@@ -240,6 +240,14 @@ class JobStore:
 
 
 
+class _BoardView:
+    """只给 option_support 用的轻量视图：从 blackboard.json 的字典还原所需字段。"""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self.options = list(data.get("options") or [])
+        self.stances = dict(data.get("stances") or {})
+
+
 def _consensus_matrix(board: dict[str, Any], support: list[dict[str, Any]]) -> dict[str, Any]:
     """角色 × 方案的立场矩阵；缺失理由/条件保留为空字符串。"""
     options = [{"id": row["id"], "key": row.get("key", ""), "name": row.get("name", "")}
@@ -528,11 +536,17 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
     snapshot = _read_json(folder / "snapshot.json")
     flow = _read_json(folder / "flow.json") or {}
     audit = _read_json(folder / "audit.json")
+    matrix = None
+    if board:
+        from .convergence import option_support
+
+        matrix = _consensus_matrix(board, option_support(_BoardView(board)))
     return {
         "id": folder.name,
         "flow": flow,
         "snapshot": snapshot,
         "board": board,
+        "consensus_matrix": matrix,
         "features": features,
         "spec": spec,
         "events": events or [],

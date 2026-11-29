@@ -134,7 +134,7 @@ python -m unittest discover -s tests -v
 | 方法 | 路径 | 用途 | 主要返回 |
 | --- | --- | --- | --- |
 | GET | `/api/runs` | 历史运行列表 | `{runs:[{id, flow, status, version, features, modules, updated, idea}]}` |
-| GET | `/api/run?id=` | 单次运行详情（历史） | `{id, flow, board, spec, audit, snapshot, features, events}`；`board` 仅在 `discuss=True` 时非空 |
+| GET | `/api/run?id=` | 单次运行详情（历史） | `{id, flow, board, consensus_matrix, spec, audit, snapshot, features, events}`；`board` 与矩阵仅在 `discuss=True` 时非空 |
 | GET | `/api/job?id=` | 本次会话的内存任务 | `{job:{id, state, flow, case, live, idea, constraints, logs, elapsed_ms, result}}` |
 | GET | `/api/job/events?id=` | 任务日志 SSE | `data: {type:"log", ...}`，结束时 `{type:"state", state, error}` |
 | POST | `/api/clarify` | 生成澄清问题（可带真实模型） | `{questions:[{id, text, blocking}]}` |
@@ -145,7 +145,7 @@ python -m unittest discover -s tests -v
 
 两点约定：
 
-1. 讨论数据有两种形状：`/api/job` 的 `result.consensus_matrix` 是「角色 × 方案」矩阵（cells 带 `role`、`role_name`、`stance`、`reason`、`condition`）；`/api/run` 只给原始 `board`，需要展示矩阵时由服务端补齐，前端不要自己算第二套。
+1. 讨论数据：`/api/job` 的 `result.consensus_matrix` 与 `/api/run` 的 `consensus_matrix` 形状一致（cells 带 `role`、`role_name`、`stance`、`reason`、`condition`，另有 `support` 支持度）。`board` 仍保留原始数据，前端不要自己算第二套矩阵。
 2. `spec` 字段在 `/api/job` 里是摘要，在 `/api/run` 里是完整规格，消费方按来源判断。
 
 ## 变更规则
