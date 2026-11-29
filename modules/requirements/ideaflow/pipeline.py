@@ -60,6 +60,21 @@ def _dedupe_objections(raw: dict[str, Any], board: Blackboard) -> dict[str, Any]
     return {**raw, "objections": fresh}
 
 
+
+def clarify_questions(idea: str, constraints: list[str] | None = None,
+                      agent: Agent | None = None) -> list[dict[str, Any]]:
+    """只跑需求分析的首轮澄清，供 Web 端在正式生成前收集人工答复。"""
+    if not idea.strip():
+        raise ContractError("EMPTY_IDEA", "想法不能为空", "idea")
+    agent = agent or MockAgent()
+    board = Blackboard(idea, constraints)
+    raw = agent.respond("clarify", role_card("ba"), isolated_context(idea, board.constraints))
+    board.add_role_output(raw, role_id="ba", stage="clarify")
+    for row in board.open_questions:
+        row["blocking"] = True
+    return list(board.open_questions)
+
+
 def run(idea: str, *, constraints: list[str] | None = None,
         out_dir: str | Path = "runs", agent: Agent | None = None,
         answers: dict[str, str] | None = None,
@@ -119,6 +134,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
 
     # ---------- 阶段 1：首轮澄清 ----------
     board.stage = "clarify"
+    events.stage = "clarify"
     say("阶段 1/7 首轮澄清：需求分析角色提出只能由人回答的阻断问题")
     clarify = safe_respond("clarify", role_card("ba"),
                            isolated_context(idea, board.constraints))
@@ -133,7 +149,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
             events.emit("ba", "clarify_questions", f"提出 {len(blocking)} 个阻断问题",
                         object_type="blackboard", object_id=run_id, version=board.version)
 
-    for row in blocking:
+    for row in list(board.open_questions):
         answer = (answers or {}).get(row["id"], "").strip()
         if answer:
             board.resolve_question(row["id"], answer, owner="human")
@@ -141,7 +157,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                                reason="人工答复", decider="human")
             events.emit("human", "question_answered", f"{row['id']}：{answer}",
                         object_type="question", object_id=row["id"], version=board.version)
-        else:
+        elif row.get("blocking"):
             board.resolve_question(row["id"], "未知，按假设继续", owner="human:assumed")
             board.add_decision(scope=f"澄清 {row['id']}", choice="未知，按假设继续",
                                reason="未答复，按文档约定标记为假设继续",
@@ -154,6 +170,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
     # ---------- 阶段 2：独立发散（互不可见） ----------
     board.stage = "diverge"
     board.round = 1
+    events.stage = "diverge"
+    events.round = 1
     say("阶段 2/7 独立发散：6 个角色并行、互不可见")
     for role in DISCUSSION_ROLES:
         # 每次都给一份全新上下文，只含原始输入，杜绝互相污染
@@ -179,9 +197,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
     for round_no in range(1, max_rounds + 1):
         board.stage = "critique"
         board.round = round_no + 1
+        events.stage = "critique"
+        events.round = round_no + 1
         say(f"阶段 3/7 第 {round_no} 轮结构化批判：必须引用论点编号并表态")
         new_objections = 0
         for role in DISCUSSION_ROLES:
+            say(f"  · 批判：{role.name}（{round_no + 1} 轮）…")
             raw = safe_respond("critique", role,
                                deepcopy({"idea": idea, "constraints": board.constraints,
                                          "claims": view}))
@@ -201,6 +222,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
 
         board.divergence = divergence_map(board)
         board.stage = "respond"
+        events.stage = "respond"
         pending = board.open_objections()
         for role in DISCUSSION_ROLES:
             mine = [row for row in pending
@@ -237,6 +259,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
 
     # ---------- 阶段 5：整合 ----------
     board.stage = "synthesize"
+    events.stage = "synthesize"
     say("阶段 4/7 方案整合：保留来源与少数意见，生成候选方案与估算")
     raw = agent.respond("synthesize", SYNTHESIZER,
                         deepcopy({"idea": idea, "constraints": board.constraints,
@@ -260,10 +283,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
 
     # ---------- 阶段 6：立场签署 ----------
     board.stage = "sign"
+    events.stage = "sign"
     say("阶段 5/7 立场签署：赞同／有条件赞同／反对／未评审")
     option_view = [{"id": row["id"], "key": row["key"], "name": row["name"]}
                    for row in board.options]
     for role in DISCUSSION_ROLES:
+        say(f"  · 签署：{role.name}…")
         raw = safe_respond("sign", role, deepcopy({"idea": idea, "options": option_view}))
         if raw is None:
             continue
@@ -282,6 +307,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
 
     # ---------- 阶段 7：伪共识检查与整合复核 ----------
     board.stage = "guard"
+    events.stage = "review"
     if needs_counterexample(board):
         say("阶段 6/7 伪共识检查：全部立场一致，要求质疑者提出反例")
         raw = safe_respond("counterexample", role_card("skeptic"),
@@ -312,6 +338,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                for row in board.claims if row["role"] == role.id]
         if not own:
             continue
+        say(f"  · 复核：{role.name}…")
         raw = safe_respond("review", role,
                            deepcopy({"claims": own, "adopted": adopted,
                                      "not_adopted": not_adopted}))
@@ -343,6 +370,17 @@ def run(idea: str, *, constraints: list[str] | None = None,
         board.resolve_objection(objection_id, decision)
         events.emit("human", "objection_resolved", f"{objection_id} 由人工裁决：{decision}",
                     object_type="objection", object_id=objection_id, version=board.version)
+
+    # ---------- 收敛前补齐讨论中追加问题的答复 ----------
+    for row in board.open_questions:
+        answer = (answers or {}).get(row["id"], "").strip()
+        if not answer or row.get("resolution"):
+            continue
+        board.resolve_question(row["id"], answer, owner="human")
+        board.add_decision(scope=f"澄清 {row['id']}", choice=answer,
+                           reason="人工答复", decider="human")
+        events.emit("human", "question_answered", f"{row['id']}：{answer}",
+                    object_type="question", object_id=row["id"], version=board.version)
 
     # ---------- 收敛判定与 Proposal ----------
     board.divergence = divergence_map(board)

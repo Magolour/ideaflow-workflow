@@ -93,22 +93,18 @@ paths:
           description: 已生成新版本规格与审计
           content:
             application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required: ["spec", "audit"]
-                properties:
-                  spec: { $ref: "#/components/schemas/SpecSummary" }
-                  audit: { $ref: "#/components/schemas/SpecAudit" }
-        "400": { $ref: "#/components/responses/BadRequest" }
+              schema: { $ref: "#/components/schemas/SpecItemResult" }
+        "400":
+          description: INVALID_BODY 或 INVALID_FIELD，请求体不合法
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
-          description: UNKNOWN_ITEM，条目不存在
+          description: UNKNOWN_RUN 或 UNKNOWN_ITEM，运行或条目不存在
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: STALE_ITEM，item_version 与当前不一致，状态保持不变
+          description: STALE_VERSION，expected_version 或 expected_hash 与当前不一致，状态保持不变
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "422":
-          description: INVALID_TEXT，文本为空或超长
+          description: NOT_EDITABLE（非 requirement 条目）或 INVALID_TEXT（空文本或超长）
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /api/graph/edit:
     post:
@@ -447,12 +443,48 @@ components:
         run_id: { type: string, minLength: 1 }
         item_id:
           type: string
-          description: 快照条目号，R/C/Q 前缀
+          description: 快照条目号，R/C/Q 前缀；只允许编辑 requirement 类型
           pattern: '^[RCQ]-\d+$'
         text: { type: string, minLength: 1, maxLength: 500 }
-        item_version: { type: integer, minimum: 1 }
+        expected_version:
+          type: integer
+          minimum: 1
+          description: 期望的规格版本；与当前不一致时返回 STALE_VERSION
+        expected_hash:
+          $ref: "enums.schema.json#/$defs/hash"
         actor: { type: string, minLength: 1 }
-        reason: { type: string }
+    SpecItemResult:
+      type: object
+      additionalProperties: false
+      required: ["run_id", "spec_id", "version", "hash", "status"]
+      properties:
+        run_id: { type: string }
+        item:
+          type: object
+          additionalProperties: false
+          required: ["id", "text"]
+          properties:
+            id: { type: string }
+            text: { type: string }
+        spec_id: { type: string }
+        version: { type: integer, minimum: 1 }
+        hash: { $ref: "enums.schema.json#/$defs/hash" }
+        snapshot_version: { type: integer, minimum: 1 }
+        snapshot_hash: { $ref: "enums.schema.json#/$defs/hash" }
+        status: { $ref: "enums.schema.json#/$defs/specStatus" }
+        audit:
+          type: object
+          additionalProperties: true
+          properties:
+            counts:
+              type: object
+              additionalProperties: false
+              required: ["blocking", "major", "minor", "total"]
+              properties:
+                blocking: { type: integer, minimum: 0 }
+                major: { type: integer, minimum: 0 }
+                minor: { type: integer, minimum: 0 }
+                total: { type: integer, minimum: 0 }
     GraphEditRequest:
       type: object
       additionalProperties: false

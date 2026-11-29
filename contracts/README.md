@@ -49,6 +49,9 @@
 18. `Progress` 新增只读字段 `mode`、`phase`、`plan_review`、`spec`（`edges` 已实现，本版补文档）；
     新增接口 `PATCH /api/spec/item`、`POST /api/graph/edit`、`GET /api/replay`、`GET /api/summary`，
     错误体统一为 `{error, message, details}`，错误码大写加下划线。
+19. `plan_review.issues` 的 `code` 目前是自由字符串，已知取值：`MODULE_WITHOUT_TASK`、`DEPENDENCY_INVALID`、`DEPENDENCY_CYCLE`、`OUT_OF_SPEC_REQUIREMENT`、`OUT_OF_SPEC_DESIGN_REF`、`OUT_OF_SPEC_INTERFACE`、`TASK_TOO_LARGE`、`MODULE_DAYS_EXCEEDED`；T-16 落地后新增 `TASK_SPLIT`（拆分发生时）与 `TEST_MISSING`（缺测试任务）。新增 code 先在这里登记。
+20. 新接口的联调样例放在 `contracts/examples/`：`spec_item.request.json`、`graph_edit.request.json`、`graph_edit.result.json`、`replay.result.json`，以及反例 `graph_edit.invalid.json`。前后端联调直接拿这几份当请求体与期望响应。
+    `spec_item.result.json` 是 PATCH /api/spec/item 的成功响应样例（平铺字段 + audit.counts），请求用 `expected_version` / `expected_hash` 做乐观锁，错误码为 STALE_VERSION、NOT_EDITABLE、UNKNOWN_RUN。
 
 ## 校验
 
@@ -123,6 +126,27 @@ python -m unittest discover -s tests -v
 规格入口返回 409 或 422 时不创建编排实例。需求模块保留运行产物，复审通过后提交新规格 JSON 重新启动。外部历史规格进入编排前需要获得当前版本的审查。想法入口兼容旧需求模块的产物格式，可从本次运行的 `audit.json` 读取审查结果。
 
 需求工作台的 `POST /api/spec/answer` 接受 `run_id`、`spec_ref`（ID、版本、哈希）、`question_id`、`option`、`answer` 和 `actor`。成功后返回新版 `spec`、`audit` 和当前 `question`。工期冲突的 A 选项修改期限快照，B 选项应用现有裁剪规则。两种修订均重新审查，旧版和人工回答保留。旧引用或重复回答返回 409，需要人工修改或无法继续裁剪的选择返回 422。需求工作台提供可直接交给编排器的 `artifact=spec-input` 下载。
+
+## 需求模块接口（已实现，未建 schema）
+
+以下接口由需求工作台提供，暂不单独建 JSON Schema；字段变更先在这里登记，避免前端各写一套。
+
+| 方法 | 路径 | 用途 | 主要返回 |
+| --- | --- | --- | --- |
+| GET | `/api/runs` | 历史运行列表 | `{runs:[{id, flow, status, version, features, modules, updated, idea}]}` |
+| GET | `/api/run?id=` | 单次运行详情（历史） | `{id, flow, board, consensus_matrix, spec, audit, snapshot, features, events}`；`board` 与矩阵仅在 `discuss=True` 时非空 |
+| GET | `/api/job?id=` | 本次会话的内存任务 | `{job:{id, state, flow, case, live, idea, constraints, logs, elapsed_ms, result}}` |
+| GET | `/api/job/events?id=` | 任务日志 SSE | `data: {type:"log", ...}`，结束时 `{type:"state", state, error}` |
+| POST | `/api/clarify` | 生成澄清问题（可带真实模型） | `{questions:[{id, text, blocking}]}` |
+| POST | `/api/spec/confirm` | 确认规格 | 确认后的规格与审计；阻断 `AUDIT_BLOCKED` 或未决问题 `UNRESOLVED_QUESTION` 返回 409 |
+| POST | `/api/llm/test` | 模型连通性测试 | `{ok, model, questions, message}`；失败 502 `LLM_UNREACHABLE` |
+| PATCH | `/api/spec/item` | 编辑单条需求 | `SpecItemResult`，见 `examples/spec_item.result.json` |
+| DELETE | `/api/run?id=` | 删除一次运行目录 | `{deleted: run_id}`；接口层无确认参数，调用即删除 |
+
+两点约定：
+
+1. 讨论数据：`/api/job` 的 `result.consensus_matrix` 与 `/api/run` 的 `consensus_matrix` 形状一致（cells 带 `role`、`role_name`、`stance`、`reason`、`condition`，另有 `support` 支持度）。`board` 仍保留原始数据，前端不要自己算第二套矩阵。
+2. `spec` 字段在 `/api/job` 里是摘要，在 `/api/run` 里是完整规格，消费方按来源判断。
 
 ## 变更规则
 
