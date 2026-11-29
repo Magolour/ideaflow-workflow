@@ -899,20 +899,14 @@ function roleClaimsBlock() {
     </div></section>`;
 }
 
-/* 作业 1：共识矩阵（角色 × 方案，四态：agree / conditional / oppose / unreviewed） */
-const STANCE_LABEL = { agree: "赞同", conditional: "有条件", oppose: "反对", disagree: "反对", unreviewed: "未评审" };
-const STANCE_CLASS = { agree: "passed", conditional: "blocked", oppose: "failed", disagree: "failed", unreviewed: "unverified" };
-const CONSENSUS_CLASS = {
-  consensus: "passed", conditional: "blocked", pending_verification: "unverified", no_consensus: "failed",
-};
-
+/* 作业 1：共识矩阵（角色 × 方案，四态）+ 共识状态 */
 function stanceMatrixBlock() {
   const disc = discussion();
   const stances = disc && disc.stances;
   const options = (disc && Array.isArray(disc.options)) ? disc.options : null;
-  if (!stances || !Object.keys(stances).length) {
+  if (!stances) {
     return `<section class="section"><header><h3>共识矩阵</h3></header>
-      <div class="body"><p class="insp-empty">未提供：/api/job 的 discussion.stances 为空（无讨论或尚未签署立场）。</p></div></section>`;
+      <div class="body"><p class="insp-empty">未提供：/api/job 的 discussion.stances 为空（无讨论或讨论未签署立场）。</p></div></section>`;
   }
   const optionIds = options && options.length
     ? options.map((o) => o.id || o.key || o)
@@ -921,20 +915,16 @@ function stanceMatrixBlock() {
     const row = (options || []).find((o) => (o.id || o.key || o) === id);
     return row ? (row.name || row.text || id) : id;
   };
-  /* 真实 board.stances 以角色 id 为键（product / tech …），显示用 roles[].name */
-  const roles = Array.isArray(disc.roles) && disc.roles.length
-    ? disc.roles.map((r) => ({ id: r.id, name: r.name || r.id }))
-    : Object.keys(stances).map((key) => ({ id: key, name: key }));
-  const cells = roles.map((role) => {
-    const row = stances[role.id] || stances[role.name] || {};
-    return `<tr><td>${esc(role.name)}</td>${optionIds.map((id) => {
-      const value = row[id] || "unreviewed";
-      return `<td><span class="badge ${STANCE_CLASS[value] || "unverified"}">${esc(STANCE_LABEL[value] || value)}</span></td>`;
-    }).join("")}</tr>`;
-  }).join("");
+  const roles = Object.keys(stances);
+  const cells = roles.map((role) => `<tr><td>${esc(role)}</td>${optionIds.map((id) => {
+    const value = (stances[role] || {})[id] || "unreviewed";
+    const label = { agree: "赞同", conditional: "有条件", disagree: "反对", unreviewed: "未评审" }[value] || value;
+    const cls = { agree: "passed", conditional: "blocked", disagree: "failed", unreviewed: "unverified" }[value] || "unverified";
+    return `<td><span class="badge ${cls}">${esc(label)}</span></td>`;
+  }).join("")}</tr>`).join("");
   const consensus = disc.consensus || null;
   return `<section class="section"><header><h3>共识矩阵</h3><span class="grow"></span>
-      ${consensus ? `<span class="badge ${CONSENSUS_CLASS[consensus.state] || "unverified"}"
+      ${consensus ? `<span class="badge ${consensus.state === "consensus" ? "passed" : (consensus.state === "blocked" || consensus.state === "unresolved" ? "failed" : "blocked")}"
         title="${esc(consensus.reason || "")}">${esc(consensus.label || consensus.state)}</span>` : '<span class="muted">共识状态未提供</span>'}
       <span class="muted">角色 × 方案 · 四态</span></header>
     <div class="body flush"><table class="grid">
