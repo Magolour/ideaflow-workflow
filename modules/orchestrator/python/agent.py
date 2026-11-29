@@ -1034,6 +1034,7 @@ class RealtimeAgent:
         return {
             "instance_id": self.instance_id,
             "status": self.status,
+            "mode": "mock" if self.mock else "live",
             "waiting_on": self.waiting_on,
             "spec_version": self.spec_version,
             "plan_id": self.plan_id,
