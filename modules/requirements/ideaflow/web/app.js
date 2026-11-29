@@ -12,6 +12,12 @@ const state = {
   case: null,
   loadedCaseText: "",
   spec: null,
+  clarifyAnswers: {},
+  clarifyIdea: "",
+  llm: { base_url: "", model: "", api_key: "" },
+  jobLogs: [],
+  jobSource: null,
+  sseLive: false,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -35,6 +41,12 @@ const els = {
   threshold: $("#threshold"),
   thresholdOut: $("#thresholdOut"),
   generate: $("#btnGenerate"),
+  clarify: $("#btnClarify"),
+  clarifyPanel: $("#clarifyPanel"),
+  clarifyStage: $("#clarifyStage"),
+  clarifyQuestions: $("#clarifyQuestions"),
+  clarifyIdeaText: $("#clarifyIdeaText"),
+  specReview: $("#specReview"),
   generateLabel: $(".btn-generate .btn-label"),
   status: $("#serverStatus"),
   empty: $("#emptyState"),
@@ -60,8 +72,7 @@ const els = {
   countQuestions: $("#countQuestions"),
   btnCopy: $("#btnCopy"),
   dlMd: $("#dlMd"),
-  dlHtml: $("#dlHtml"),
-  btnPrint: $("#btnPrint"),
+
   btnHelp: $("#btnHelp"),
   help: $("#helpDialog"),
   toast: $("#toast"),
@@ -80,15 +91,23 @@ const els = {
   specMetrics: $("#specMetrics"),
   specTabs: $("#specTabs"),
   specPaper: $("#specPaper"),
+  specToc: $("#specToc"),
   panelSnapshot: $("#panelSnapshot"),
+  panelDiscussion: $("#panelDiscussion"),
   panelDrafts: $("#panelDrafts"),
   panelAudit: $("#panelAudit"),
   countDrafts: $("#countDrafts"),
   countIssues: $("#countIssues"),
   specDlMd: $("#specDlMd"),
   specDlJson: $("#specDlJson"),
-  specPrint: $("#specPrint"),
+
   liveModel: $("#liveModel"),
+  apiConfig: $("#apiConfig"),
+  apiPreset: $("#apiPreset"),
+  apiBase: $("#apiBase"),
+  apiModel: $("#apiModel"),
+  apiModelCustom: $("#apiModelCustom"),
+  apiKey: $("#apiKey"),
   runWarnings: $("#runWarnings"),
 };
 
@@ -120,7 +139,7 @@ function formatTime(iso) {
 }
 
 function showOnly(panel) {
-  [els.empty, els.runPanel, els.errorPanel, els.resultPanel, els.specResult].forEach((node) => {
+  [els.empty, els.clarifyStage, els.runPanel, els.errorPanel, els.resultPanel, els.specResult].forEach((node) => {
     node.hidden = node !== panel;
   });
 }
@@ -152,6 +171,28 @@ function addConstraint(raw) {
   state.constraints.push(text);
   els.constraintInput.value = "";
   renderChips();
+}
+
+const META_FIELDS = [
+  ["#metaProduct", "产品类型"],
+  ["#metaUsers", "目标用户"],
+  ["#metaTech", "技术限制"],
+  ["#metaDeadline", "开发周期"],
+  ["#metaBudget", "资源预算"],
+];
+
+function structuredConstraints() {
+  return META_FIELDS
+    .map(([selector, label]) => {
+      const node = $(selector);
+      const value = (node?.value || "").trim();
+      return value ? `${label}：${value}` : "";
+    })
+    .filter(Boolean);
+}
+
+function constraintsPayload() {
+  return [...state.constraints, ...structuredConstraints()];
 }
 
 /* ------------------------------ 渲染 ------------------------------ */
@@ -306,7 +347,18 @@ function renderQuestions(data) {
     </li>`).join("")}</ul>`;
 }
 
+
+function rememberResult(flow, data) {
+  try {
+    sessionStorage.setItem("if5.lastResult", JSON.stringify({ flow, data }));
+  } catch {
+    // 文档过大或隐私模式禁用存储时忽略；不影响本次页面
+  }
+}
+
 function renderResult(data) {
+  rememberResult("proposal", data);
+  setFlow(3, [1, 2]);
   state.result = data;
   const lines = data.markdown.split("\n");
   const heading = (lines.find((line) => line.startsWith("# ")) || "").replace(/^#\s*/, "");
@@ -332,11 +384,11 @@ function renderResult(data) {
 
   const runId = encodeURIComponent(data.run_id);
   els.dlMd.href = `/api/download?run_id=${runId}&format=md`;
-  els.dlHtml.href = `/api/download?run_id=${runId}&format=html`;
 
   switchTab(initialTab);
   showOnly(els.resultPanel);
   els.resultPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+  window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 function switchTab(name) {
@@ -384,6 +436,64 @@ function showError(error) {
   showOnly(els.errorPanel);
 }
 
+
+const LLM_PRESETS = {
+  "qwen-maas": { base_url: "https://maas.qianwenaiapi.com/compatible-mode/v1", model: "qwen3.8-flash" },
+  deepseek: { base_url: "https://api.deepseek.com/v1", model: "deepseek-v4.1-flash" },
+  custom: { base_url: "", model: "" },
+};
+
+const MODEL_OPTIONS = {
+  "qwen-maas": ["qwen3.8-max", "qwen3.8-flash", "qwen4-max", "qwen3.7-plus",
+                "qwen3-max", "qwen-plus", "qwen-max", "qwen-turbo", "qwen-long"],
+  deepseek: ["deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-flash",
+             "deepseek-chat", "deepseek-reasoner"],
+  custom: [],
+};
+
+function syncModelOptions(provider, selected = "") {
+  const select = els.apiModel;
+  if (!select) return;
+  const models = MODEL_OPTIONS[provider] || [];
+  select.innerHTML = models.map((model) => `<option value="${model}">${model}</option>`).join("");
+  if (selected && !models.includes(selected)) {
+    select.insertAdjacentHTML("afterbegin", `<option value="${selected}">${selected}</option>`);
+  }
+  if (selected) select.value = selected;
+  const custom = provider === "custom";
+  select.hidden = custom;
+  if (els.apiModelCustom) {
+    els.apiModelCustom.hidden = !custom;
+    if (custom) els.apiModelCustom.value = selected || "";
+  }
+}
+
+function syncLlmFields() {
+  if (!els.apiBase) return;
+  els.apiBase.value = state.llm.base_url || "";
+  if (els.apiModel) els.apiModel.value = state.llm.model || "";
+  if (els.apiModelCustom) els.apiModelCustom.value = state.llm.model || "";
+  els.apiKey.value = "";
+}
+
+function readLlmFields() {
+  state.llm.base_url = (els.apiBase.value || "").trim();
+  state.llm.model = (els.apiPreset.value === "custom"
+    ? (els.apiModelCustom?.value || "")
+    : (els.apiModel?.value || "")).trim();
+  state.llm.api_key = (els.apiKey.value || "").trim();
+}
+
+function llmPayload() {
+  if (!els.liveModel?.checked) return null;
+  readLlmFields();
+  const payload = {};
+  if (state.llm.base_url) payload.base_url = state.llm.base_url;
+  if (state.llm.model) payload.model = state.llm.model;
+  if (state.llm.api_key) payload.api_key = state.llm.api_key;
+  return payload;
+}
+
 async function generate() {
   if (state.busy) return;
   const idea = els.idea.value.trim();
@@ -395,6 +505,8 @@ async function generate() {
   }
   els.ideaError.hidden = true;
   els.idea.classList.remove("invalid");
+  const project = $("#projectName");
+  if (project) project.textContent = idea.length > 24 ? `${idea.slice(0, 24)}…` : idea;
 
   setBusy(true);
   state.result = null;
@@ -402,18 +514,21 @@ async function generate() {
   els.timeline.innerHTML = "";
   els.runTitle.textContent = state.mode === "spec" ? "正在生成设计规格" : "正在生成设计文档";
   showOnly(els.runPanel);
+  setFlow(2, [1]);
   startClock();
 
   const live = Boolean(els.liveModel && els.liveModel.checked);
+  const llm = llmPayload();
   const body = state.mode === "spec"
-    ? { flow: "spec", idea, constraints: state.constraints, case: state.case, live }
+    ? { flow: "spec", idea, constraints: constraintsPayload(), case: state.case, live, llm,
+        answers: state.clarifyAnswers }
     : {
       flow: "proposal",
       idea,
-      constraints: state.constraints,
+      constraints: constraintsPayload(),
       max_rounds: Number(els.rounds.value),
       threshold: Number(els.threshold.value) / 100,
-      live,
+      live, llm,
     };
 
   try {
@@ -430,6 +545,7 @@ async function generate() {
       throw failure;
     }
     state.jobId = payload.job_id;
+    watchJobEvents(payload.job_id);
     pollJob();
   } catch (error) {
     showError({
@@ -438,6 +554,37 @@ async function generate() {
       path: error.path || "",
     });
   }
+}
+
+function closeJobEvents() {
+  if (state.jobSource) {
+    state.jobSource.close();
+    state.jobSource = null;
+  }
+  state.sseLive = false;
+}
+
+function watchJobEvents(jobId) {
+  closeJobEvents();
+  state.jobLogs = [];
+  const source = new EventSource(`/api/job/events?id=${encodeURIComponent(jobId)}`);
+  state.jobSource = source;
+  source.onopen = () => { state.sseLive = true; };
+  source.onmessage = (event) => {
+    let data;
+    try { data = JSON.parse(event.data); } catch { return; }
+    if (data.type === "log") {
+      state.jobLogs.push({ at: data.at, text: data.text });
+      renderTimeline(state.jobLogs);
+    } else if (data.type === "state") {
+      closeJobEvents();
+    }
+  };
+  source.onerror = () => {
+    state.sseLive = false;
+    source.close();
+    if (state.jobSource === source) state.jobSource = null;
+  };
 }
 
 async function pollJob() {
@@ -449,7 +596,7 @@ async function pollJob() {
       throw new Error(payload?.error?.message || `服务返回 ${response.status}`);
     }
     const job = payload.job;
-    renderTimeline(job.logs || []);
+    if (!state.sseLive) renderTimeline(job.logs || []);
     if (job.state === "done") {
       // 生成通常不到 1 秒；留一点时间让阶段日志可读，避免界面闪一下就跳走
       const wait = Math.max(0, 520 - (Date.now() - state.startedAt));
@@ -470,6 +617,7 @@ async function pollJob() {
       return;
     }
     if (job.state === "error") {
+      closeJobEvents();
       showError(job.error || { code: "ERROR", message: "生成失败" });
       return;
     }
@@ -483,20 +631,20 @@ async function pollJob() {
 
 const MODE_TEXT = {
   proposal: {
-    eyebrow: "Input",
-    title: "从一个想法开始",
-    sub: "六个角色独立出稿、互相批判，再整合成一份带分歧记录的设计文档。",
-    label: "生成设计文档",
-    emptyTitle: "一句想法，一份可确认的设计文档",
-    emptySub: "输入想法后，系统会走完澄清、发散、批判、整合、签署、收敛六个阶段，输出 11 章文档，并保留未解决的问题与少数意见。",
+    eyebrow: "Design proposal",
+    title: "项目工作流",
+    sub: "先讨论、再比较，最后导出可确认的设计方案。",
+    label: "开始需求分析",
+    emptyTitle: "把一个想法，变成可实现的产品",
+    emptySub: "描述你的想法，IdeaFlow 将协助你完成需求分析和产品设计。",
   },
   spec: {
-    eyebrow: "Specification",
-    title: "从想法到设计规格",
-    sub: "需求快照 → 两组独立方案 → 逐份评审 → 设计规格 → 自审查 → 修订 → 人工问题。",
+    eyebrow: "Design specification",
+    title: "项目工作流",
+    sub: "需求快照 → A/B 方案 → 评审 → 设计规格 → 自审查 → 人工确认。",
     label: "生成设计规格",
-    emptyTitle: "一句想法，一份可追溯的设计规格",
-    emptySub: "先把输入固化成带编号与来源的需求快照，再让两组独立出方案、逐份评审、整合规格，并做覆盖、冲突与验收自审查。",
+    emptyTitle: "把一个想法，变成可实现的产品",
+    emptySub: "描述你的想法，IdeaFlow 将协助你完成需求分析和产品设计。",
   },
 };
 
@@ -504,9 +652,45 @@ const SPEC_TYPE_LABEL = { requirement: "明确要求", constraint: "约束", ope
 const SPEC_PRIORITY_LABEL = { must: "必须", should: "应当", could: "可选" };
 const SPEC_SATISFIES = { full: "完全满足", partial: "部分满足", declined: "不满足" };
 
-const specTabFromUrl = ["snapshot", "drafts", "doc", "audit"].includes(query.get("stab"))
+const specTabFromUrl = ["snapshot", "discussion", "drafts", "doc", "audit"].includes(query.get("stab"))
   ? query.get("stab")
   : "snapshot";
+
+
+const FLOW_LABELS = { active: "进行中", done: "已完成", pending: "待处理", todo: "待生成" };
+
+function setFlow(active, done = []) {
+  const steps = $$("#flowNav .flow-step");
+  steps.forEach((step) => {
+    const index = Number(step.dataset.step);
+    step.classList.toggle("active", index === active);
+    step.classList.toggle("done", done.includes(index));
+    const badge = step.querySelector(".flow-badge");
+    if (badge) badge.textContent = index === active ? FLOW_LABELS.active
+      : done.includes(index) ? FLOW_LABELS.done : FLOW_LABELS.todo;
+  });
+}
+
+function buildSpecToc(html) {
+  if (!els.specToc) return;
+  const holder = document.createElement("div");
+  holder.innerHTML = html;
+  const heads = Array.from(holder.querySelectorAll("h2"));
+  els.specToc.innerHTML = heads.map((head, index) => {
+    const id = `spec-sec-${index}`;
+    head.id = id;
+    return `<a href="#${id}" class="${head.tagName === "H3" ? "sub" : ""}" data-toc="${id}">${escapeHtml(head.textContent)}</a>`;
+  }).join("");
+  els.specToc.querySelectorAll("a[data-toc]").forEach((link) => {
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      const target = document.getElementById(link.dataset.toc);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+  // 把带 id 的标题写回正文
+  els.specPaper.innerHTML = holder.innerHTML;
+}
 
 function setMode(mode) {
   state.mode = mode === "spec" ? "spec" : "proposal";
@@ -518,8 +702,10 @@ function setMode(mode) {
   els.railTitle.textContent = text.title;
   els.railSub.textContent = text.sub;
   els.generateLabel.textContent = text.label;
-  els.advancedOptions.hidden = state.mode !== "proposal";
+  els.advancedOptions.hidden = false;
   els.caseField.hidden = state.mode !== "spec";
+  if (els.clarify) els.clarify.hidden = state.mode !== "spec";
+  if (state.mode !== "spec" && els.clarifyPanel) els.clarifyPanel.hidden = true;
   els.emptyTitle.textContent = text.emptyTitle;
   els.emptySub.textContent = text.emptySub;
   if (state.mode === "spec") {
@@ -569,6 +755,7 @@ function switchSpecTab(name) {
 
 function renderSpecResult(data) {
   state.spec = data;
+  rememberResult("spec", data);
   const spec = data.spec;
   const latest = data.audits[data.audits.length - 1];
 
@@ -590,16 +777,42 @@ function renderSpecResult(data) {
     els.specBanner.className = "spec-banner";
     els.specBanner.hidden = false;
     els.specBanner.innerHTML = '<div><b>规格仍有阻断</b>。请在「审查与修订」核对问题清单。</div>';
+  } else if (spec.status !== "confirmed") {
+    els.specBanner.className = "spec-banner";
+    els.specBanner.hidden = false;
+    els.specBanner.innerHTML = `<div><b>规格尚未人工确认</b>。确认后升版为 confirmed，并重新导出同版文件。</div>
+      <div class="confirm-box">
+        <input id="confirmActor" placeholder="确认人" value="产品负责人">
+        <input id="confirmReason" placeholder="确认理由" value="审查通过，同意进入开发">
+        <button class="link-btn" id="btnConfirmSpec" type="button">确认规格</button>
+      </div>`;
   } else {
     els.specBanner.hidden = true;
   }
 
   els.specMetrics.innerHTML = specMetricBlock(data);
   els.specPaper.innerHTML = data.html;
+  buildSpecToc(data.html);
+  renderSpecReview(data);
+  setFlow(4, [1, 2, 3]);
+  const specStepBadge = document.querySelector('#flowNav [data-step="4"] .flow-badge');
+  if (specStepBadge) {
+    specStepBadge.classList.remove("warn", "bad");
+    if (spec.status === "blocked") {
+      specStepBadge.textContent = "存在问题";
+      specStepBadge.classList.add("bad");
+    } else if (data.question || spec.status === "awaiting_human") {
+      specStepBadge.textContent = "待确认";
+      specStepBadge.classList.add("warn");
+    } else if (spec.status === "confirmed") {
+      specStepBadge.textContent = "已完成";
+    }
+  }
   els.countDrafts.textContent = data.drafts.length;
   els.countIssues.textContent = latest.counts.total;
 
   renderSnapshotPanel(data);
+  renderDiscussionPanel(data);
   renderDraftsPanel(data);
   renderAuditPanel(data);
 
@@ -610,6 +823,7 @@ function renderSpecResult(data) {
   switchSpecTab(specTabFromUrl);
   showOnly(els.specResult);
   els.specResult.scrollIntoView({ behavior: "smooth", block: "start" });
+  window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 function specMetricBlock(data) {
@@ -643,6 +857,313 @@ function specMetricBlock(data) {
       <span class="v">${data.tradeoffs.counts.total}</span>
       <p class="note">${data.tradeoffs.counts.requirement_vs_schedule} 条涉及需求</p>
     </div>`;
+}
+
+
+const DIVERGENCE_TEXT = { fact: "事实分歧", value: "价值分歧", tradeoff: "权衡分歧" };
+const ROLE_NAMES = {
+  ba: "需求分析", user: "用户视角", tech: "技术专家",
+  innovation: "创新顾问", risk: "风险评估", skeptic: "质疑者",
+  synthesizer: "记录员", host: "主持人", human: "人工",
+};
+const EVIDENCE_TEXT = { fact: "事实", rule: "规则", value: "价值", assumption: "假设" };
+const STANCE_TEXT = { agree: "赞同", conditional: "有条件赞同", oppose: "反对", unreviewed: "未评审" };
+function roleName(id) { return ROLE_NAMES[id] || id || "—"; }
+const DISPOSITION_TEXT = {
+  adopted: "已采纳", rejected: "已拒绝", deferred: "延期验证",
+  pending_evidence: "待证据", human_required: "待人工裁决",
+};
+
+
+async function confirmSpec() {
+  if (!state.spec) return;
+  const actor = ($("#confirmActor")?.value || "").trim();
+  const reason = ($("#confirmReason")?.value || "").trim();
+  if (!actor || !reason) {
+    toast("确认人与理由不能为空");
+    return;
+  }
+  try {
+    const response = await fetch("/api/spec/confirm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ run_id: state.spec.run_id, actor, reason }),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body?.error?.message || `服务返回 ${response.status}`);
+    els.specBanner.className = "spec-banner ok";
+    els.specBanner.innerHTML = `<div><b>规格已确认 v${escapeHtml(body.version)}</b>：${escapeHtml(reason)}</div>`;
+    els.specSub.textContent += ` ｜ 已由 ${actor} 确认`;
+    toast(`规格已确认：v${body.version}`);
+  } catch (error) {
+    toast(`确认失败：${error.message}`);
+  }
+}
+
+
+function renderSpecReview(data) {
+  if (!els.specReview) return;
+  const latest = (data.audits || [])[data.audits.length - 1] || {};
+  const counts = latest.counts || {};
+  const issues = latest.issues || [];
+  const headings = Array.from(els.specPaper.querySelectorAll("h2")).length;
+  const requirementCount = (data.snapshot?.items || []).filter((x) => x.type === "requirement").length;
+  const open = (data.spec?.open_items || []).length;
+  const blocking = counts.blocking || 0;
+  els.specReview.innerHTML = `
+    <div class="review-card"><h4>规格完整度</h4>
+      <div class="review-kv"><span>正文章节</span><b>${headings}</b></div>
+      <div class="review-kv"><span>明确需求</span><b>${requirementCount}</b></div>
+      <div class="review-kv"><span>待确认</span><b>${open}</b></div>
+      <div class="review-kv"><span>阻断</span><b>${blocking}</b></div>
+    </div>
+    <div class="review-card"><h4>审查问题</h4>
+      ${issues.length ? issues.slice(0, 8).map((row) => {
+        const target = (row.requirement_ids || [])[0] || "";
+        return `<div class="review-issue">
+        <code>${escapeHtml(row.type || "")}</code><p>${escapeHtml(row.message || "")}</p>
+        ${target ? `<button type="button" class="review-find" data-find="${escapeHtml(target)}">定位 ${escapeHtml(target)}</button>` : ""}
+      </div>`;
+      }).join("") : '<p class="src">没有审查问题</p>'}
+    </div>
+    <div class="review-card"><h4>操作</h4>
+      <div class="review-kv"><span>Markdown</span><a href="/api/download?run_id=${encodeURIComponent(data.run_id)}&artifact=spec-md">下载</a></div>
+      <div class="review-kv"><span>JSON</span><a href="/api/download?run_id=${encodeURIComponent(data.run_id)}&artifact=spec-input">下载</a></div>
+    </div>`;
+}
+
+function renderDiscussionPanel(data) {
+  const disc = data.discussion;
+  if (!disc) {
+    els.panelDiscussion.innerHTML = `<div class="subsection"><h3>讨论过程</h3>
+      <span>本次规格没有讨论记录（discuss=False）。</span></div>`;
+    return;
+  }
+  const roles = disc.roles || [];
+  const stages = disc.stages || [];
+  const events = disc.events || [];
+  const claims = disc.claims || [];
+  const objections = disc.objections || [];
+  const options = disc.options || [];
+  const keyOpinions = disc.key_opinions || [];
+  const consensus = disc.consensus || {};
+  const termination = disc.termination || {};
+  const divergence = disc.divergence || {};
+
+  const stageHtml = stages.map((stage) => `<span class="disc-stage ${stage.done ? "done" : ""}">
+    ${escapeHtml(stage.label)}</span>`).join('<i class="disc-arrow">→</i>');
+
+  const roleHtml = roles.map((role) => `<article class="disc-role ${role.participated ? "on" : "off"}">
+    <header><b>${escapeHtml(role.name)}</b><span>${role.participated ? "已参与" : "未发言"}</span></header>
+    <p>${escapeHtml(role.focus || "")}</p>
+    <div class="disc-role-stats"><span>主张 ${role.claims}</span><span>异议 ${role.objections}</span>
+      <span>立场 ${role.stances}</span></div>
+  </article>`).join("");
+
+  const unresolved = (disc.open_questions || []).filter((row) =>
+    !row.resolution || String(row.resolution).startsWith("未知"));
+  const questionRows = (disc.open_questions || []).map((row) => `<tr>
+    <td class="tag-mono">${escapeHtml(row.id)}</td>
+    <td>${escapeHtml(row.text)}</td>
+    <td>${row.blocking ? "阻断" : "可延后"}</td>
+    <td>${escapeHtml(row.owner || "")}</td>
+    <td>${escapeHtml(row.resolution || "未解决")}</td>
+  </tr>`).join("");
+
+  const assumptionRows = (disc.assumptions || []).map((row) => `<tr>
+    <td class="tag-mono">${escapeHtml(row.id)}</td>
+    <td>${escapeHtml(row.text || row.assumption || "")}</td>
+    <td class="src">${escapeHtml(row.reason || row.source || "")}</td>
+  </tr>`).join("");
+
+  const decisionRows = (disc.decisions || []).map((row) => `<tr data-dec="${escapeHtml(row.id)}" data-claims="${escapeHtml((row.claim_ids || []).join(" "))}" class="disc-link-row">
+    <td class="tag-mono">${escapeHtml(row.id)}</td>
+    <td>${escapeHtml(row.scope || "")}</td>
+    <td>${escapeHtml(row.choice || "")}</td>
+    <td>${escapeHtml(row.reason || "")}</td>
+    <td>${escapeHtml((row.requirement_ids || []).join("、") || "未映射")}</td>
+  </tr>`).join("");
+
+  const claimRows = claims.map((claim) => `<tr data-claim="${escapeHtml(claim.id)}" class="disc-link-row">
+    <td class="tag-mono">${escapeHtml(claim.id)}</td>
+    <td>${escapeHtml(roleName(claim.role))}</td>
+    <td>${escapeHtml(EVIDENCE_TEXT[claim.evidence] || claim.evidence || "")}</td>
+    <td>${escapeHtml(claim.text)}</td>
+    <td class="src">${escapeHtml(claim.reason || "")}</td>
+  </tr>`).join("");
+
+  const objectionRows = objections.map((obj) => `<tr>
+    <td class="tag-mono">${escapeHtml(obj.id)}</td>
+    <td>${escapeHtml(obj.target)}</td>
+    <td>${escapeHtml(roleName(obj.role))}</td>
+    <td>${escapeHtml(obj.severity || "")}</td>
+    <td>${escapeHtml(DIVERGENCE_TEXT[divergence[obj.id]] || "—")}</td>
+    <td>${escapeHtml(obj.text || "")}</td>
+    <td>${obj.response
+      ? `${escapeHtml(roleName(obj.response.role))} · ${escapeHtml(STANCE_TEXT[obj.response.position] || obj.response.position)}：${escapeHtml(obj.response.argument || "")}`
+      : '<span class="mini-flag">未回应</span>'}</td>
+    <td>${escapeHtml(obj.status || "open")}</td>
+  </tr>`).join("");
+
+  const optionCards = options.map((option) => {
+    const reasons = option.stance_reasons || {};
+    const rows = roles.map((role) => {
+      const cell = reasons[role.id] || {};
+      const stance = cell.stance || (disc.stances?.[role.id] || {})[option.id] || "unreviewed";
+      return `<tr><td>${escapeHtml(role.name)}</td>
+        <td class="stance-${escapeHtml(stance)}">${escapeHtml(STANCE_TEXT[stance] || stance)}</td>
+        <td>${escapeHtml(cell.reason || "—")}</td>
+        <td>${escapeHtml(cell.condition || "—")}</td></tr>`;
+    }).join("");
+    return `<article class="disc-option"><header><b>${escapeHtml(option.id)} · ${escapeHtml(option.name)}</b>
+      <span>${escapeHtml(option.cost_days || "—")} 天 · 风险 ${escapeHtml(option.risk || "—")}</span></header>
+      <p>${(option.scope || []).map((x) => `<span class="tagtype">${escapeHtml(x)}</span>`).join(" ")}</p>
+      <table class="spec-table"><thead><tr><th>角色</th><th>立场</th><th>理由</th><th>条件</th></tr></thead>
+      <tbody>${rows}</tbody></table></article>`;
+  }).join("");
+
+  const opinionRows = keyOpinions.map((row) => `<tr>
+    <td class="tag-mono">${escapeHtml(row.claim)}</td><td>${escapeHtml(roleName(row.role))}</td>
+    <td>${escapeHtml(row.text)}</td><td>${escapeHtml(row.responses.join("；") || "—")}</td>
+    <td>${escapeHtml(DISPOSITION_TEXT[row.status] || row.label || row.status)}</td>
+    <td class="src">${escapeHtml(row.reason)}</td></tr>`).join("");
+
+  const rounds = [...new Set(events.map((event) => event.round).filter((x) => x !== undefined))];
+  const eventRows = events.map((event, index) => `<div class="disc-event" data-role="${escapeHtml(event.actor)}" data-round="${escapeHtml(event.round)}" data-index="${index}">
+    <span class="seq">#${escapeHtml(event.seq)}</span>
+    <span class="who">${escapeHtml(roleName(event.actor))}</span>
+    <span class="what"><b>${escapeHtml(event.action)}</b> ${escapeHtml(event.detail || "")}</span>
+    <span class="when">${escapeHtml(formatTime(event.ts))}</span></div>`).join("");
+
+  els.panelDiscussion.innerHTML = `
+    <div class="subsection"><h3>讨论过程</h3>
+      <span>${escapeHtml(consensus.label || consensus.state || "—")} ｜ 轮次 ${disc.round} ｜ 事件 ${events.length}
+        ｜ <a href="#panelSpecDoc" data-goto="doc">查看最终设计规格 →</a></span></div>
+    <div class="disc-banner">${escapeHtml(consensus.reason || "")}<br>
+      <span>停止原因：${escapeHtml(termination.label || termination.reason || "未记录")}</span></div>
+    <div class="disc-stages">${stageHtml}</div>
+    <h3 class="disc-h">参与角色</h3>
+    <div class="disc-roles">${roleHtml}</div>
+    <h3 class="disc-h">讨论时间线</h3>
+    <div class="disc-filter">
+      <select id="discRole"><option value="">全部角色</option>${roles.map((r) => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)}</option>`).join("")}</select>
+      <select id="discRound"><option value="">全部轮次</option>${rounds.map((r) => `<option value="${r}">第 ${r} 轮</option>`).join("")}</select>
+      <button class="link-btn" id="discReplay" type="button">回放讨论</button>
+      <span id="discReplayState" class="src"></span>
+    </div>
+    <div class="disc-timeline" id="discTimeline">${eventRows}</div>
+    <h3 class="disc-h">澄清问题
+      ${unresolved.length ? `<button class="link-btn" id="btnReprompt" type="button">补充答复并重新生成</button>` : ""}
+    </h3>
+    <table class="spec-table"><thead><tr><th>编号</th><th>问题</th><th>类型</th><th>处理人</th><th>结论</th></tr></thead>
+      <tbody>${questionRows || '<tr><td colspan="5">没有澄清问题</td></tr>'}</tbody></table>
+    ${unresolved.length ? `<div class="reprompt" id="repromptBox" hidden>
+      <div class="reprompt-head">补充澄清：填好后点下方「带答复重新生成」；未填的仍按假设继续。</div>
+      ${unresolved.map((row) => `<label class="reprompt-row">
+        <span class="tag-mono">${escapeHtml(row.id)}</span>
+        <span>${escapeHtml(row.text)}</span>
+        <input data-qid="${escapeHtml(row.id)}" placeholder="输入答复">
+      </label>`).join("")}
+      <button type="button" id="btnRepromptSubmit">带答复重新生成</button>
+    </div>` : ""}
+    <h3 class="disc-h">假设 ASM</h3>
+    <table class="spec-table"><thead><tr><th>编号</th><th>假设</th><th>依据/说明</th></tr></thead>
+      <tbody>${assumptionRows || '<tr><td colspan="3">没有假设</td></tr>'}</tbody></table>
+    <h3 class="disc-h">观点 CLM</h3>
+    <table class="spec-table"><thead><tr><th>编号</th><th>角色</th><th>依据</th><th>主张</th><th>理由</th></tr></thead><tbody>${claimRows}</tbody></table>
+    <h3 class="disc-h">异议 OBJ 与回应</h3>
+    <table class="spec-table"><thead><tr><th>编号</th><th>指向</th><th>提出者</th><th>严重度</th><th>分歧</th><th>内容</th><th>回应</th><th>状态</th></tr></thead><tbody>${objectionRows}</tbody></table>
+    <h3 class="disc-h">候选方案与立场矩阵</h3>
+    <div class="disc-options">${optionCards || '<p class="src">没有候选方案</p>'}</div>
+    <h3 class="disc-h">决策 DEC</h3>
+    <table class="spec-table"><thead><tr><th>编号</th><th>范围</th><th>选择</th><th>理由</th><th>需求</th></tr></thead>
+      <tbody>${decisionRows || '<tr><td colspan="5">没有决策</td></tr>'}</tbody></table>
+    <h3 class="disc-h">关键意见处理</h3>
+    <table class="spec-table"><thead><tr><th>主张</th><th>角色</th><th>内容</th><th>回应</th><th>处理</th><th>理由</th></tr></thead><tbody>${opinionRows}</tbody></table>`;
+
+  const roleFilter = $("#discRole");
+  const roundFilter = $("#discRound");
+  const applyFilter = () => {
+    const role = roleFilter.value;
+    const round = roundFilter.value;
+    $$("#discTimeline .disc-event").forEach((node) => {
+      const matchRole = !role || node.dataset.role === role;
+      const matchRound = !round || node.dataset.round === round;
+      node.hidden = !(matchRole && matchRound);
+    });
+  };
+  roleFilter.addEventListener("change", applyFilter);
+  roundFilter.addEventListener("change", applyFilter);
+
+  const reprompt = $("#btnReprompt");
+  const submitRepromptAnswers = () => {
+    if (!els.idea.value.trim()) {
+      toast("输入想法后再补充澄清");
+      return;
+    }
+    const answers = {};
+    $$("#repromptBox input[data-qid]").forEach((input) => {
+      const value = input.value.trim();
+      if (value) answers[input.dataset.qid] = value;
+    });
+    if (!Object.keys(answers).length) {
+      toast("没有填写新的答复");
+      return;
+    }
+    state.clarifyAnswers = { ...state.clarifyAnswers, ...answers };
+    generate();
+  };
+  if (reprompt) {
+    reprompt.addEventListener("click", () => {
+      const box = $("#repromptBox");
+      if (!box) return;
+      if (box.hidden) {
+        box.hidden = false;
+        box.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+      submitRepromptAnswers();
+    });
+    const submit = $("#btnRepromptSubmit");
+    if (submit) submit.addEventListener("click", submitRepromptAnswers);
+  }
+
+  els.panelDiscussion.addEventListener("click", (event) => {
+    const claimRow = event.target.closest("tr[data-claim]");
+    if (!claimRow) return;
+    const claimId = claimRow.dataset.claim;
+    const hits = $$("#panelDiscussion tr[data-dec]").filter((row) =>
+      (row.dataset.claims || "").split(/\s+/).includes(claimId));
+    $$("#panelDiscussion tr.dec-hit").forEach((row) => row.classList.remove("dec-hit"));
+    if (!hits.length) {
+      toast(`${claimId} 没有直接对应的决策，可能被整合进其他方案或列为非目标。`);
+      return;
+    }
+    hits.forEach((row) => row.classList.add("dec-hit"));
+    hits[0].scrollIntoView({ behavior: "smooth", block: "center" });
+    toast(`${claimId} 对应 ${hits.map((row) => row.dataset.dec).join("、")}`);
+  });
+
+  let replayIndex = 0;
+  let replayTimer = null;
+  $("#discReplay").addEventListener("click", () => {
+    if (replayTimer) { clearInterval(replayTimer); replayTimer = null; return; }
+    const nodes = $$("#discTimeline .disc-event").filter((node) => !node.hidden);
+    replayIndex = 0;
+    replayTimer = setInterval(() => {
+      nodes.forEach((node) => node.classList.remove("playing"));
+      if (replayIndex >= nodes.length) {
+        clearInterval(replayTimer); replayTimer = null;
+        $("#discReplayState").textContent = "回放结束";
+        return;
+      }
+      const node = nodes[replayIndex];
+      node.classList.add("playing");
+      node.scrollIntoView({ block: "nearest" });
+      $("#discReplayState").textContent = `第 ${replayIndex + 1}/${nodes.length} 条`;
+      replayIndex += 1;
+    }, 700);
+  });
 }
 
 function renderSnapshotPanel(data) {
@@ -724,20 +1245,56 @@ function renderDraftsPanel(data) {
     ? `<ul class="rev-changes">${notAdopted}</ul>`
     : '<p class="empty-inline">没有未采纳的差异。</p>';
 
+  const disc = data.discussion || {};
+  const consensus = disc.consensus || {};
+  const unresolved = (disc.open_questions || []).filter((row) =>
+    !row.resolution || String(row.resolution).startsWith("未知"));
+  const participated = (disc.roles || []).filter((row) => row.participated).length;
+  const discussionSummary = `
+    <aside class="design-side">
+      <section class="side-card">
+        <p class="eyebrow">Discussion</p>
+        <h3>讨论摘要</h3>
+        <p class="side-lead">${escapeHtml(consensus.label || consensus.state || "暂无共识结论")}</p>
+        <p class="side-muted">${escapeHtml(consensus.reason || "本次讨论未记录原因。")}</p>
+        <div class="side-kv"><span>参与角色</span><b>${participated}</b></div>
+        <div class="side-kv"><span>讨论轮次</span><b>${disc.round ?? "—"}</b></div>
+        <div class="side-kv"><span>未解决</span><b>${unresolved.length}</b></div>
+        <button type="button" class="btn-ghost side-action" data-goto="discussion">查看完整讨论 →</button>
+      </section>
+      <section class="side-card">
+        <h3>当前分歧</h3>
+        ${(disc.objections || []).length ? (disc.objections || []).slice(0, 4).map((row) => `
+          <div class="side-item"><b>${escapeHtml(row.id)}</b><p>${escapeHtml(row.text || "")}</p></div>`).join("")
+          : '<p class="side-muted">没有未处理的异议。</p>'}
+      </section>
+      <section class="side-card">
+        <h3>最终决策</h3>
+        ${(disc.decisions || []).length ? (disc.decisions || []).slice(0, 4).map((row) => `
+          <div class="side-item"><b>${escapeHtml(row.id)}</b><p>${escapeHtml(row.choice || "")}</p></div>`).join("")
+          : '<p class="side-muted">还没有决策记录。</p>'}
+      </section>
+    </aside>`;
+
   els.panelDrafts.innerHTML = `
-    <div class="subsection"><h3>两组草案</h3>
-      <span>${data.drafts.map((row) => `${row.group} ${row.commit_days} 天`).join(" ｜ ")}</span></div>
-    <div class="ab-grid">${cards}</div>
+    <div class="design-layout">
+      <div class="design-main">
+        <div class="subsection"><h3>两组草案</h3>
+          <span>${data.drafts.map((row) => `${row.group} ${row.commit_days} 天`).join(" ｜ ")}</span></div>
+        <div class="ab-grid">${cards}</div>
 
-    <div class="subsection"><h3>取舍对照</h3>
-      <span>期限 ${data.tradeoffs.project.deadline_days ?? "未给出"} 天</span></div>
-    ${trades}
+        <div class="subsection"><h3>取舍对照</h3>
+          <span>期限 ${data.tradeoffs.project.deadline_days ?? "未给出"} 天</span></div>
+        ${trades}
 
-    <div class="subsection"><h3>评审分歧</h3><span>${disagreements.length} 条</span></div>
-    ${disRows}
+        <div class="subsection"><h3>评审分歧</h3><span>${disagreements.length} 条</span></div>
+        ${disRows}
 
-    <div class="subsection"><h3>未采纳的差异</h3><span>${(data.spec.not_adopted || []).length} 项</span></div>
-    ${notAdoptedBlock}`;
+        <div class="subsection"><h3>未采纳的差异</h3><span>${(data.spec.not_adopted || []).length} 项</span></div>
+        ${notAdoptedBlock}
+      </div>
+      ${discussionSummary}
+    </div>`;
 }
 
 function renderAuditPanel(data) {
@@ -874,6 +1431,124 @@ async function submitSpecAnswer(event) {
 
 /* ------------------------------ 事件绑定 ------------------------------ */
 
+
+function clarifyCategory(text) {
+  const value = String(text || "");
+  if (/(用户|人群|场景|谁|角色)/.test(value)) return "用户与场景";
+  if (/(技术|系统|接口|部署|数据|架构|兼容)/.test(value)) return "技术约束";
+  if (/(性能|安全|合规|体验|可用性|响应|并发)/.test(value)) return "非功能需求";
+  if (/(规则|审批|流程|权限|边界|禁止)/.test(value)) return "业务规则";
+  if (/(功能|范围|能力|核心|优先)/.test(value)) return "功能与范围";
+  return "范围与验收";
+}
+
+function clarifyWhy(text) {
+  const category = clarifyCategory(text);
+  if (category === "用户与场景") return "目标用户或使用场景会直接改变功能优先级与验收口径。";
+  if (category === "技术约束") return "技术边界会影响方案选择、成本与可交付范围。";
+  if (category === "非功能需求") return "非功能指标需要可验证的阈值，否则无法验收。";
+  if (category === "业务规则") return "规则决定异常路径与人工审批节点，不能默认假设。";
+  return "不回答会保留为假设，影响需求范围与验收标准。";
+}
+
+async function clarifySpec() {
+  const idea = els.idea.value.trim();
+  if (!idea) {
+    els.ideaError.hidden = false;
+    els.idea.classList.add("invalid");
+    return;
+  }
+  els.clarify.disabled = true;
+  els.clarify.textContent = "正在澄清…";
+  try {
+    const response = await fetch("/api/clarify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({
+        idea, constraints: constraintsPayload(),
+        live: Boolean(els.liveModel && els.liveModel.checked),
+        llm: llmPayload(),
+      }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload?.error?.message || `服务返回 ${response.status}`);
+    const questions = payload.questions || [];
+    if (state.clarifyIdea !== idea) {
+      state.clarifyAnswers = {};
+      state.clarifyIdea = idea;
+    }
+    showOnly(els.clarifyStage);
+    els.clarifyIdeaText.textContent = idea;
+    setFlow(2, [1]);
+    const updateCounts = () => {
+      const answered = Object.keys(state.clarifyAnswers).length;
+      const answeredNode = $("#clarifyAnswered");
+      const pendingNode = $("#clarifyPending");
+      if (answeredNode) answeredNode.textContent = String(answered);
+      if (pendingNode) pendingNode.textContent = String(Math.max(0, questions.length - answered));
+    };
+    if (!questions.length) {
+      els.clarifyQuestions.innerHTML = '<div class="clarify-empty">没有必须由人回答的阻断问题，可以直接确认。</div>';
+      updateCounts();
+      return;
+    }
+    const groups = [];
+    questions.forEach((question) => {
+      const category = clarifyCategory(question.text);
+      let group = groups.find((row) => row.name === category);
+      if (!group) {
+        group = { name: category, rows: [] };
+        groups.push(group);
+      }
+      group.rows.push(question);
+    });
+    els.clarifyQuestions.innerHTML = groups.map((group) => `<section class="clarify-group">
+      <h4>${escapeHtml(group.name)}<span>${group.rows.length}</span></h4>
+      ${group.rows.map((question) => `<div class="clarity-q" data-qid="${escapeHtml(question.id)}">
+        <div class="q-head"><span class="q-id">${escapeHtml(question.id)}</span>
+          <b>${escapeHtml(question.text)}</b></div>
+        <p class="q-why">${escapeHtml(clarifyWhy(question.text))}</p>
+        <input data-qid="${escapeHtml(question.id)}" placeholder="输入你的答复，或留空按假设继续">
+        <div class="q-actions">
+          <button type="button" data-skip="${escapeHtml(question.id)}">跳过</button>
+          <button type="button" data-unknown="${escapeHtml(question.id)}">暂时无法确定</button>
+        </div>
+      </div>`).join("")}
+    </section>`).join("");
+    els.clarifyQuestions.querySelectorAll("input[data-qid]").forEach((input) => {
+      input.addEventListener("input", () => {
+        const value = input.value.trim();
+        if (value) state.clarifyAnswers[input.dataset.qid] = value;
+        else delete state.clarifyAnswers[input.dataset.qid];
+        updateCounts();
+      });
+    });
+    els.clarifyQuestions.querySelectorAll("[data-skip]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const input = els.clarifyQuestions.querySelector(`input[data-qid="${button.dataset.skip}"]`);
+        if (input) input.value = "";
+        delete state.clarifyAnswers[button.dataset.skip];
+        updateCounts();
+        toast("已跳过，生成时保留为待确认假设");
+      });
+    });
+    els.clarifyQuestions.querySelectorAll("[data-unknown]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const input = els.clarifyQuestions.querySelector(`input[data-qid="${button.dataset.unknown}"]`);
+        if (input) input.value = "暂时无法确定，先按假设继续";
+        state.clarifyAnswers[button.dataset.unknown] = "暂时无法确定，先按假设继续";
+        updateCounts();
+      });
+    });
+    updateCounts();
+  } catch (error) {
+    toast(`澄清失败：${error.message}`);
+  } finally {
+    els.clarify.disabled = false;
+    els.clarify.textContent = "先澄清（可选）";
+  }
+}
+
 function bind() {
   els.panelAudit.addEventListener("submit", submitSpecAnswer);
   els.idea.addEventListener("input", () => {
@@ -886,6 +1561,169 @@ function bind() {
       clearCaseSelection();
     }
   });
+
+  if (els.clarify) els.clarify.addEventListener("click", clarifySpec);
+
+  const settings = $("#apiSettings");
+  const openSettings = () => {
+    if (!settings) return;
+    els.apiConfig.hidden = false;
+    if (!settings.open) settings.showModal();
+  };
+  if (settings) {
+    if ($("#btnModelSettings")) $("#btnModelSettings").addEventListener("click", openSettings);
+    if ($("#btnOpenSettings")) $("#btnOpenSettings").addEventListener("click", openSettings);
+    if ($("#btnCloseSettings")) $("#btnCloseSettings").addEventListener("click", () => settings.close());
+    settings.addEventListener("click", (event) => {
+      if (event.target === settings) settings.close();
+    });
+  }
+  if ($("#btnNewProject")) {
+    $("#btnNewProject").addEventListener("click", () => {
+      state.result = null;
+      state.spec = null;
+      state.jobId = null;
+      state.clarifyAnswers = {};
+      state.constraints = [];
+      els.idea.value = "";
+      els.ideaCount.textContent = "0 / 1200";
+      renderChips();
+      META_FIELDS.forEach(([selector]) => {
+        const node = $(selector);
+        if (node) node.value = "";
+      });
+      setMode("proposal");
+      setFlow(1);
+      showOnly(els.empty);
+      const project = $("#projectName");
+      if (project) project.textContent = "未命名项目";
+      els.idea.focus();
+    });
+  }
+  $$("#flowNav .flow-step").forEach((step) => {
+    step.addEventListener("click", () => {
+      const index = Number(step.dataset.step);
+      if (index === 1) {
+        showOnly(els.empty);
+        els.idea.focus();
+        setFlow(1);
+      } else if (index === 2) {
+        setMode("spec");
+        clarifySpec();
+      } else if (index === 3) {
+        if (state.spec) {
+          setMode("spec");
+          showOnly(els.specResult);
+          switchSpecTab("drafts");
+          setFlow(3, [1, 2]);
+        } else if (state.result) {
+          setMode("proposal");
+          showOnly(els.resultPanel);
+          setFlow(3, [1, 2]);
+        } else {
+          showOnly(els.empty);
+          toast("先生成一次设计方案");
+        }
+      } else {
+        setMode("spec");
+        if (state.spec) { showOnly(els.specResult); switchSpecTab("doc"); setFlow(4, [1, 2, 3]); }
+        else { showOnly(els.empty); toast("先生成一次设计规格"); }
+      }
+    });
+  });
+
+  if (els.apiConfig) {
+    const apiSwitch = $(".api-switch");
+    if (apiSwitch) {
+      apiSwitch.addEventListener("click", (event) => {
+        if (!event.target.closest("#btnApiConfig")) return;
+        els.apiConfig.hidden = !els.apiConfig.hidden;
+      });
+    }
+    els.apiPreset.addEventListener("change", () => {
+      const provider = els.apiPreset.value;
+      const preset = LLM_PRESETS[provider] || LLM_PRESETS.custom;
+      if (preset.base_url) els.apiBase.value = preset.base_url;
+      syncModelOptions(provider, preset.model);
+      if (preset.model) {
+        if (els.apiModelCustom) els.apiModelCustom.value = preset.model;
+      }
+    });
+    $("#apiSave").addEventListener("click", () => {
+      readLlmFields();
+      localStorage.setItem("if5.llm.base", state.llm.base_url);
+      localStorage.setItem("if5.llm.model", state.llm.model);
+      updateModeStatus(true);
+      if (!els.liveModel.checked) {
+        toast("已保存；勾选“使用真实 API”后生效");
+      }
+      $("#apiSettings")?.close();
+    });
+    $("#apiTest")?.addEventListener("click", async () => {
+      const button = $("#apiTest");
+      readLlmFields();
+      const config = {};
+      if (state.llm.base_url) config.base_url = state.llm.base_url;
+      if (state.llm.model) config.model = state.llm.model;
+      if (state.llm.api_key) config.api_key = state.llm.api_key;
+      button.disabled = true;
+      button.textContent = "测试中…";
+      try {
+        const response = await fetch("/api/llm/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({ llm: config }),
+        });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(body?.error?.message || `服务返回 ${response.status}`);
+        const msg = `✓ 连接成功：${body.model || "模型"}`;
+        const holder = $("#apiTestMsg");
+        if (holder) {
+          holder.textContent = msg;
+          holder.className = "api-test-result ok";
+          holder.scrollIntoView({ block: "nearest" });
+        }
+      } catch (error) {
+        const msg = `✕ 连接失败：${error.message}`;
+        const holder = $("#apiTestMsg");
+        if (holder) {
+          holder.textContent = msg;
+          holder.className = "api-test-result error";
+        }
+      } finally {
+        button.disabled = false;
+        button.textContent = "测试连接";
+      }
+    });
+    $("#apiClear").addEventListener("click", () => {
+      state.llm = { base_url: "", model: "", api_key: "" };
+      els.apiKey.value = "";
+      els.apiBase.value = "";
+      els.apiModel.value = "";
+      localStorage.removeItem("if5.llm.base");
+      localStorage.removeItem("if5.llm.model");
+      toast("已清除本地模型配置");
+    });
+    els.liveModel.addEventListener("change", () => {
+      updateModeStatus(true);
+      if (els.liveModel.checked && !els.apiKey.value) {
+        toast("真实 API 已开启：填写 Key，或留空使用服务端环境变量");
+      }
+    });
+  }
+
+  if (els.clarifyStage) {
+    $("#btnClarifyBack").addEventListener("click", () => { showOnly(els.empty); setFlow(1); });
+    $("#btnClarifySkip").addEventListener("click", () => { state.clarifyAnswers = {}; generate(); });
+    $("#btnClarifyGenerate").addEventListener("click", () => {
+      $$("#clarifyQuestions input[data-qid]").forEach((input) => {
+        const value = input.value.trim();
+        if (value) state.clarifyAnswers[input.dataset.qid] = value;
+        else delete state.clarifyAnswers[input.dataset.qid];
+      });
+      generate();
+    });
+  }
 
   els.form.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -936,15 +1774,30 @@ function bind() {
     if (tab) switchSpecTab(tab.dataset.stab);
   });
 
-  els.specBanner.addEventListener("click", (event) => {
+  els.specResult.addEventListener("click", (event) => {
     const link = event.target.closest("[data-goto]");
     if (link) switchSpecTab(link.dataset.goto);
+    if (event.target.closest("#btnConfirmSpec")) confirmSpec();
   });
 
-  els.specPrint.addEventListener("click", () => {
-    switchSpecTab("doc");
-    setTimeout(() => window.print(), 60);
-  });
+
+
+  if (els.specReview) {
+    els.specReview.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-find]");
+      if (!button || !els.specPaper) return;
+      const needle = button.dataset.find;
+      const nodes = Array.from(els.specPaper.querySelectorAll("*"))
+        .filter((node) => node.children.length === 0 && node.textContent.includes(needle));
+      if (!nodes.length) {
+        toast(`正文中暂未找到 ${needle}`);
+        return;
+      }
+      nodes[0].scrollIntoView({ behavior: "smooth", block: "center" });
+      nodes[0].classList.add("issue-highlight");
+      setTimeout(() => nodes[0].classList.remove("issue-highlight"), 1800);
+    });
+  }
 
   els.rounds.addEventListener("input", () => { els.roundsOut.textContent = els.rounds.value; });
   els.threshold.addEventListener("input", () => { els.thresholdOut.textContent = `${els.threshold.value}%`; });
@@ -978,23 +1831,31 @@ function bind() {
     }
   });
 
-  els.btnPrint.addEventListener("click", () => {
-    switchTab("doc");
-    setTimeout(() => window.print(), 60);
-  });
+
   els.retry.addEventListener("click", () => generate());
   els.btnHelp.addEventListener("click", () => els.help.showModal());
+}
+
+function updateModeStatus(ok = true) {
+  if (!els.status) return;
+  if (!ok) {
+    updateModeStatus(false);
+    return;
+  }
+  els.status.className = "status ok";
+  const model = (els.apiModel?.value || state.llm.model || "").trim();
+  els.status.innerHTML = els.liveModel?.checked
+    ? `<i></i>真实 API${model ? " · " + model : " · 服务端模型"}`
+    : "<i></i>本地运行 · 离线 Mock";
 }
 
 async function checkServer() {
   try {
     const response = await fetch("/api/health");
     if (!response.ok) throw new Error("bad status");
-    els.status.className = "status ok";
-    els.status.innerHTML = "<i></i>本地服务正常 · 离线 Mock";
+    updateModeStatus(true);
   } catch {
-    els.status.className = "status bad";
-    els.status.innerHTML = "<i></i>未连接到服务";
+    updateModeStatus(false);
     if (location.protocol === "file:") {
       showError({
         code: "NEED_SERVER",
@@ -1008,16 +1869,50 @@ const presetIdea = query.get("idea");
 const presetCase = query.get("case");
 const autoRun = query.get("auto") === "1";
 
+state.llm.base_url = localStorage.getItem("if5.llm.base") || "";
+state.llm.model = localStorage.getItem("if5.llm.model") || "";
+syncLlmFields();
+if (els.apiPreset) {
+  const provider = state.llm.base_url.includes("deepseek") ? "deepseek"
+    : state.llm.base_url.includes("qianwen") || state.llm.base_url.includes("dashscope")
+      ? "qwen-maas" : "custom";
+  els.apiPreset.value = provider;
+  syncModelOptions(provider, state.llm.model);
+}
+
 setMode(query.get("mode") === "spec" ? "spec" : "proposal");
 if (query.get("live") === "1") els.liveModel.checked = true;
 bind();
 renderChips();
 checkServer();
 
+if (query.get("restore") === "last") {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem("if5.lastResult") || "null");
+    if (saved?.data) {
+      if (saved.flow === "spec") renderSpecResult(saved.data);
+      else renderResult(saved.data);
+    } else {
+      toast("没有可恢复的上次项目，请重新输入想法");
+    }
+  } catch {
+    toast("上次项目已失效，请重新输入想法");
+  }
+}
+
 if (presetIdea) {
   els.idea.value = presetIdea.slice(0, 1200);
   els.ideaCount.textContent = `${els.idea.value.length} / 1200`;
   query.getAll("constraint").forEach(addConstraint);
+}
+
+if (query.get("settings") === "1") {
+  setTimeout(() => $("#btnOpenSettings")?.click(), 0);
+}
+
+if (query.get("clarify") === "1") {
+  setMode("spec");
+  setTimeout(() => clarifySpec(), 0);
 }
 
 /* 演示链接：/?mode=spec&case=campus-books-tight&auto=1 直接出规格 */

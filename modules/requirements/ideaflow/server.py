@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -25,13 +26,15 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
 from .agents import LLMAgent
+from .confirm import confirm_spec
 from .contracts import (CONSENSUS_LABEL, DIVERGENCE_LABEL, SEVERITY_LABEL,
                         STANCE_LABEL, ContractError)
-from .pipeline import run
+from .pipeline import clarify_questions, run
 from .render_html import PAPER_CSS, document_html, render_markdown
 from .resolutions import answer_question
 from .roles import ALL_ROLES, DISCUSSION_ROLES
 from .spec import load_spec
+from .spec_edit import edit_spec_item
 from .specflow import CASE_NAMES, load_case, run as run_spec
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -75,6 +78,7 @@ class Job:
     flow: str = "proposal"
     case: str | None = None
     live: bool = False
+    llm: dict[str, str] | None = None
     state: str = "queued"
     logs: list[dict[str, Any]] = field(default_factory=list)
     error: dict[str, str] | None = None
@@ -166,7 +170,7 @@ class JobStore:
         agent = None
         if job.live:
             try:
-                agent = LLMAgent()
+                agent = self._agent(job)
             except ContractError as error:
                 self._fail(job, error.code, error.message, error.path)
                 return
@@ -197,14 +201,15 @@ class JobStore:
         agent = None
         if job.live:
             try:
-                agent = LLMAgent()
+                agent = self._agent(job)
             except ContractError as error:
                 self._fail(job, error.code, error.message, error.path)
                 return
         try:
             raw = load_case(job.case) if job.case else job.idea
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
-                              case_name=job.case, progress=progress, agent=agent, discuss=True)
+                              case_name=job.case, progress=progress, agent=agent,
+                              discuss=True, answers=job.answers)
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)
             return
@@ -218,11 +223,50 @@ class JobStore:
         job.result = result.payload
         job.state = "done"
 
+    @staticmethod
+    def _agent(job: Job) -> "LLMAgent":
+        config = job.llm or {}
+        return LLMAgent(
+            base_url=config.get("base_url") or None,
+            api_key=config.get("api_key") or None,
+            model=config.get("model") or None,
+        )
+
     def _fail(self, job: Job, code: str, message: str, path: str) -> None:
         job.log(f"失败：{code} {message}", self)
         job.error = {"code": code, "message": message, "path": path}
         job.finished_at = time.time()
         job.state = "error"
+
+
+
+def _consensus_matrix(board: dict[str, Any], support: list[dict[str, Any]]) -> dict[str, Any]:
+    """角色 × 方案的立场矩阵；缺失理由/条件保留为空字符串。"""
+    options = [{"id": row["id"], "key": row.get("key", ""), "name": row.get("name", "")}
+               for row in board.get("options", [])]
+    role_ids = list(board.get("stances", {}))
+    cells = []
+    for role_id in role_ids:
+        for option in board.get("options", []):
+            reason = (option.get("stance_reasons") or {}).get(role_id) or {}
+            cells.append({
+                "role": role_id,
+                "role_name": ALL_ROLES[role_id].name if role_id in ALL_ROLES else role_id,
+                "option": option["id"],
+                "option_key": option.get("key", ""),
+                "stance": reason.get("stance")
+                or (board.get("stances", {}).get(role_id) or {}).get(option["id"], "unreviewed"),
+                "reason": reason.get("reason", ""),
+                "condition": reason.get("condition", ""),
+            })
+    return {
+        "options": options,
+        "roles": [{"id": role_id,
+                   "name": ALL_ROLES[role_id].name if role_id in ALL_ROLES else role_id}
+                  for role_id in role_ids],
+        "cells": cells,
+        "support": support,
+    }
 
 
 def _result_payload(result: Any) -> dict[str, Any]:
@@ -285,6 +329,7 @@ def _result_payload(result: Any) -> dict[str, Any]:
                       "reason": board["consensus"]["reason"]},
         "termination": result.report["termination"],
         "options": options,
+        "consensus_matrix": _consensus_matrix(board, result.report["support"]),
         "decisions": board["decisions"],
         "objections": objections,
         "questions": questions,
@@ -308,13 +353,40 @@ def _clean_text(value: Any, *, field: str, limit: int) -> str:
     return text
 
 
+
+def _llm_options(payload: dict[str, Any]) -> dict[str, str]:
+    """只接受调用方显式提供的三项配置；不落盘、不回显。"""
+    raw = payload.get("llm")
+    if raw in (None, {}):
+        return {}
+    if not isinstance(raw, dict):
+        raise ApiError(400, "INVALID_FIELD", "llm 必须是对象")
+    allowed = ("base_url", "api_key", "model")
+    options: dict[str, str] = {}
+    for key in allowed:
+        value = raw.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise ApiError(400, "INVALID_FIELD", f"llm.{key} 必须是字符串")
+        value = value.strip()
+        if len(value) > 500:
+            raise ApiError(400, "INVALID_FIELD", f"llm.{key} 过长")
+        if value:
+            options[key] = value
+    return options
+
+
 def _parse_generate(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ApiError(400, "INVALID_BODY", "请求体必须是 JSON 对象")
 
     live = bool(payload.get("live"))
-    if live and not (os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY")):
-        raise ApiError(400, "LLM_NOT_CONFIGURED", "服务端未配置 AI_API_KEY，无法使用真实模型")
+    llm_config = _llm_options(payload)
+    if live and not (llm_config.get("api_key")
+                     or os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY")):
+        raise ApiError(400, "LLM_NOT_CONFIGURED",
+                       "未提供 API Key，且服务端未配置 AI_API_KEY，无法使用真实模型")
 
     flow = payload.get("flow", "proposal")
     if flow not in ("proposal", "spec"):
@@ -371,10 +443,101 @@ def _parse_generate(payload: Any) -> dict[str, Any]:
 
     return {"idea": idea or case or "", "constraints": constraints, "answers": answers,
             "max_rounds": max_rounds, "threshold": round(threshold, 2),
-            "flow": flow, "case": case, "live": live}
+            "flow": flow, "case": case, "live": live, "llm": llm_config}
 
 
 # ---------------------------------------------------------------- HTTP 层
+
+
+
+def _safe_run_dir(base: Path, run_id: str) -> Path | None:
+    if not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
+        return None
+    target = (base / run_id).resolve()
+    if target.parent != base.resolve() or not target.is_dir():
+        return None
+    return target
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _read_events(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def scan_runs(base: Path, *, limit: int = 60) -> list[dict[str, Any]]:
+    """列出运行目录，供控制台侧栏使用。"""
+    rows: list[dict[str, Any]] = []
+    for folder in sorted(base.iterdir(), key=lambda item: item.stat().st_mtime, reverse=True):
+        if not folder.is_dir() or folder.name.startswith("."):
+            continue
+        spec = _read_json(folder / "spec.json") or {}
+        snapshot = _read_json(folder / "snapshot.json") or {}
+        features = _read_json(folder / "features.json") or {}
+        proposal = folder / "proposal.md"
+        if not (spec or snapshot or proposal.exists()):
+            continue
+        idea = ((snapshot.get("source") or {}).get("raw_text")
+                or snapshot.get("raw_text") or "").strip().splitlines()
+        rows.append({
+            "id": folder.name,
+            "flow": "spec" if spec else "proposal",
+            "idea": (idea[0][:80] if idea else folder.name),
+            "status": spec.get("status") or ("done" if proposal.exists() else "unknown"),
+            "version": spec.get("version"),
+            "features": len(features.get("features") or []),
+            "modules": len(spec.get("modules") or []),
+            "updated": datetime.fromtimestamp(folder.stat().st_mtime, timezone.utc).isoformat(),
+        })
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
+    """把一个运行目录聚合成控制台需要的单份 payload。"""
+    folder = _safe_run_dir(base, run_id)
+    if folder is None:
+        return None
+    board = features = spec = events = None
+    discussion_dir = None
+    for candidate in sorted(folder.glob("discussion/*")):
+        if candidate.is_dir() and (candidate / "blackboard.json").is_file():
+            discussion_dir = candidate
+            break
+    if discussion_dir is not None:
+        board = _read_json(discussion_dir / "blackboard.json")
+        events = _read_events(discussion_dir / "events.jsonl")
+    spec = _read_json(folder / "spec.json")
+    features = _read_json(folder / "features.json")
+    snapshot = _read_json(folder / "snapshot.json")
+    flow = _read_json(folder / "flow.json") or {}
+    audit = _read_json(folder / "audit.json")
+    return {
+        "id": folder.name,
+        "flow": flow,
+        "snapshot": snapshot,
+        "board": board,
+        "features": features,
+        "spec": spec,
+        "events": events or [],
+        "audit": audit,
+    }
 
 
 def make_server(host: str, port: int, runs_dir: str | Path, *,
@@ -394,6 +557,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             try:
                 if route.path in ("/", "/index.html"):
                     self._send_static("index.html")
+                elif route.path in ("/console", "/console.html"):
+                    self._send_static("console.html")
                 elif route.path.startswith("/static/"):
                     self._send_static(route.path[len("/static/"):])
                 elif route.path == "/api/health":
@@ -403,6 +568,17 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     self._handle_case(parse_qs(route.query))
                 elif route.path == "/api/job":
                     self._handle_job(parse_qs(route.query))
+                elif route.path == "/api/job/events":
+                    self._handle_job_events(parse_qs(route.query))
+                elif route.path == "/api/runs":
+                    self._send_json(HTTPStatus.OK, {"runs": scan_runs(base)})
+                elif route.path == "/api/run":
+                    query = parse_qs(route.query)
+                    run_id = (query.get("id") or [""])[0]
+                    payload = load_run(base, run_id)
+                    if payload is None:
+                        raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
+                    self._send_json(HTTPStatus.OK, payload)
                 elif route.path == "/api/download":
                     self._handle_download(parse_qs(route.query))
                 else:
@@ -413,11 +589,21 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
         def do_POST(self) -> None:  # noqa: N802
             route = urlparse(self.path)
             try:
-                if route.path not in ("/api/generate", "/api/spec/answer"):
+                if route.path not in ("/api/generate", "/api/spec/answer", "/api/clarify",
+                                      "/api/spec/confirm", "/api/llm/test"):
                     raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
                 payload = self._read_json()
                 if route.path == "/api/spec/answer":
                     self._handle_spec_answer(payload)
+                    return
+                if route.path == "/api/clarify":
+                    self._handle_clarify(payload)
+                    return
+                if route.path == "/api/llm/test":
+                    self._handle_llm_test(payload)
+                    return
+                if route.path == "/api/spec/confirm":
+                    self._handle_spec_confirm(payload)
                     return
                 options = _parse_generate(payload)
                 job = store.create(**options)
@@ -427,7 +613,115 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             except ApiError as error:
                 self._send_error(error)
 
+        def do_DELETE(self) -> None:  # noqa: N802
+            route = urlparse(self.path)
+            try:
+                if route.path != "/api/run":
+                    raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
+                query = parse_qs(route.query)
+                run_id = (query.get("id") or [""])[0]
+                target = _safe_run_dir(base, run_id)
+                if target is None:
+                    raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
+                shutil.rmtree(target)
+                self._send_json(HTTPStatus.OK, {"deleted": run_id})
+            except ApiError as error:
+                self._send_error(error)
+            except OSError as error:
+                self._send_error(ApiError(500, "DELETE_FAILED", str(error)))
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            route = urlparse(self.path)
+            if route.path != "/api/spec/item":
+                self._send_error(ApiError(404, "NOT_FOUND", f"找不到 {route.path}"))
+                return
+            try:
+                payload = self._read_json()
+                if not isinstance(payload, dict):
+                    raise ApiError(400, "INVALID_BODY", "请求体必须是对象")
+                run_id = str(payload.get("run_id") or "").strip()
+                directory = store.run_dir(run_id)
+                if directory is None:
+                    raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
+                expected = payload.get("expected_version")
+                if expected is not None and type(expected) is not int:
+                    raise ApiError(400, "INVALID_FIELD", "expected_version 必须是整数")
+                result = edit_spec_item(
+                    directory, item_id=str(payload.get("item_id") or ""),
+                    text=str(payload.get("text") or ""),
+                    actor=str(payload.get("actor") or ""),
+                    expected_version=expected,
+                    expected_hash=(str(payload["expected_hash"]).strip()
+                                   if payload.get("expected_hash") else None),
+                )
+            except ApiError as error:
+                self._send_error(error)
+                return
+            except ContractError as error:
+                status = {"UNKNOWN_RUN": 404, "UNKNOWN_ITEM": 404,
+                          "STALE_VERSION": 409, "NOT_EDITABLE": 422,
+                          "INVALID_TEXT": 422}.get(error.code, 400)
+                self._send_error(ApiError(status, error.code, error.message))
+                return
+            self._send_json(HTTPStatus.OK, result)
+
         # ---------- 处理函数 ----------
+
+        def _handle_spec_confirm(self, payload: Any) -> None:
+            if not isinstance(payload, dict):
+                raise ApiError(400, "INVALID_BODY", "请求体必须是对象")
+            run_id = str(payload.get("run_id") or "").strip()
+            directory = store.run_dir(run_id)
+            if directory is None:
+                raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
+            try:
+                result = confirm_spec(directory, actor=str(payload.get("actor") or ""),
+                                      reason=str(payload.get("reason") or ""))
+            except ContractError as error:
+                status = {"UNKNOWN_RUN": 404, "AUDIT_BLOCKED": 409,
+                          "UNRESOLVED_QUESTION": 409}.get(error.code, 400)
+                raise ApiError(status, error.code, error.message) from error
+            self._send_json(HTTPStatus.OK, result)
+
+        def _handle_llm_test(self, payload: Any) -> None:
+            if not isinstance(payload, dict):
+                raise ApiError(400, "INVALID_BODY", "请求体必须是对象")
+            try:
+                agent = LLMAgent(**_llm_options(payload))
+                rows = clarify_questions("连接测试：一个最小需求", [], agent=agent)
+            except ContractError as error:
+                raise ApiError(422, error.code, error.message) from error
+            except Exception as error:  # noqa: BLE001 - 网络错误统一回给设置页
+                raise ApiError(502, "LLM_UNREACHABLE", str(error)) from None
+            self._send_json(HTTPStatus.OK, {
+                "ok": True, "model": agent.model, "questions": len(rows),
+                "message": "连接成功，模型返回了可校验的澄清结果",
+            })
+
+        def _handle_clarify(self, payload: Any) -> None:
+            if not isinstance(payload, dict):
+                raise ApiError(400, "INVALID_BODY", "请求体必须是对象")
+            idea = str(payload.get("idea") or "").strip()
+            if not idea:
+                raise ApiError(400, "EMPTY_IDEA", "想法不能为空")
+            constraints = payload.get("constraints") or []
+            if not isinstance(constraints, list):
+                raise ApiError(400, "INVALID_FIELD", "约束必须是数组")
+            agent = None
+            if payload.get("live"):
+                try:
+                    agent = LLMAgent(**_llm_options(payload))
+                except ContractError as error:
+                    raise ApiError(400, error.code, error.message) from error
+            try:
+                rows = clarify_questions(idea, [str(item) for item in constraints],
+                                         agent=agent)
+            except ContractError as error:
+                raise ApiError(422, error.code, error.message) from error
+            self._send_json(HTTPStatus.OK, {"questions": [
+                {"id": row["id"], "text": row["text"], "blocking": row.get("blocking", True)}
+                for row in rows
+            ]})
 
         def _handle_spec_answer(self, payload: Any) -> None:
             run_id = payload.get("run_id") if isinstance(payload, dict) else None
@@ -458,6 +752,35 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             title = next((line.strip().lstrip("#").strip()
                           for line in raw.splitlines() if line.strip()), name)
             self._send_json(HTTPStatus.OK, {"name": name, "title": title, "text": text})
+
+        def _handle_job_events(self, query: dict[str, list[str]]) -> None:
+            job_id = (query.get("id") or [""])[0]
+            job = store.get(job_id)
+            if job is None:
+                raise ApiError(404, "UNKNOWN_JOB", "任务不存在或已过期")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            sent = 0
+            try:
+                while True:
+                    logs = job.view(include_result=False)["logs"]
+                    for row in logs[sent:]:
+                        body = json.dumps({"type": "log", **row}, ensure_ascii=False)
+                        self.wfile.write(f"data: {body}\n\n".encode("utf-8"))
+                    sent = len(logs)
+                    if job.state in ("done", "error"):
+                        body = json.dumps({"type": "state", "state": job.state,
+                                           "error": job.error}, ensure_ascii=False)
+                        self.wfile.write(f"data: {body}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        return
+                    self.wfile.flush()
+                    time.sleep(0.4)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def _handle_job(self, query: dict[str, list[str]]) -> None:
             job_id = (query.get("id") or [""])[0]
