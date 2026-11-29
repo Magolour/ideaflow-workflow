@@ -188,6 +188,7 @@ class ContractTest(unittest.TestCase):
         by_file.update(api["components"]["schemas"])
         cases = {
             "spec_item.request.json": "SpecItemPatch",
+            "spec_item.result.json": "SpecItemResult",
             "graph_edit.request.json": "GraphEditRequest",
             "graph_edit.invalid.json": "GraphEditRequest",
             "graph_edit.result.json": "GraphEditResult",
