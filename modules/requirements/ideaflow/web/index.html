@@ -304,15 +304,8 @@
       <input id="apiBase" placeholder="https://.../v1" autocomplete="off">
     </label>
     <label>模型名称
-      <input id="apiModel" list="apiModelList" placeholder="qwen-plus" autocomplete="off">
-      <datalist id="apiModelList">
-        <option value="qwen4-max"></option><option value="qwen3.7-plus"></option>
-        <option value="qwen3.8-flash"></option><option value="qwen3-max"></option>
-        <option value="qwen-plus"></option><option value="qwen-max"></option>
-        <option value="qwen-turbo"></option><option value="qwen-long"></option>
-        <option value="deepseek-flash"></option><option value="deepseek-v4-pro"></option>
-        <option value="deepseek-chat"></option><option value="deepseek-reasoner"></option>
-      </datalist>
+      <select id="apiModel"></select>
+      <input id="apiModelCustom" placeholder="输入模型 ID，例如 qwen3.8-max" autocomplete="off" hidden>
     </label>
     <label>API Key
       <input id="apiKey" type="password" placeholder="仅本次会话使用，不写入磁盘" autocomplete="off">

@@ -106,6 +106,7 @@ const els = {
   apiPreset: $("#apiPreset"),
   apiBase: $("#apiBase"),
   apiModel: $("#apiModel"),
+  apiModelCustom: $("#apiModelCustom"),
   apiKey: $("#apiKey"),
   runWarnings: $("#runWarnings"),
 };
@@ -437,35 +438,49 @@ function showError(error) {
 
 
 const LLM_PRESETS = {
-  "qwen-maas": { base_url: "https://maas.qianwenaiapi.com/compatible-mode/v1", model: "qwen4-max" },
-  deepseek: { base_url: "https://api.deepseek.com/v1", model: "deepseek-flash" },
+  "qwen-maas": { base_url: "https://maas.qianwenaiapi.com/compatible-mode/v1", model: "qwen3.8-flash" },
+  deepseek: { base_url: "https://api.deepseek.com/v1", model: "deepseek-v4.1-flash" },
   custom: { base_url: "", model: "" },
 };
 
 const MODEL_OPTIONS = {
-  "qwen-maas": ["qwen4-max", "qwen3.7-plus", "qwen3.8-flash", "qwen3-max",
-                "qwen-plus", "qwen-max", "qwen-turbo", "qwen-long"],
-  deepseek: ["deepseek-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"],
+  "qwen-maas": ["qwen3.8-max", "qwen3.8-flash", "qwen4-max", "qwen3.7-plus",
+                "qwen3-max", "qwen-plus", "qwen-max", "qwen-turbo", "qwen-long"],
+  deepseek: ["deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-flash",
+             "deepseek-chat", "deepseek-reasoner"],
   custom: [],
 };
 
-function syncModelOptions(provider) {
-  const list = $("#apiModelList");
-  if (!list) return;
-  list.innerHTML = (MODEL_OPTIONS[provider] || [])
-    .map((model) => `<option value="${model}"></option>`).join("");
+function syncModelOptions(provider, selected = "") {
+  const select = els.apiModel;
+  if (!select) return;
+  const models = MODEL_OPTIONS[provider] || [];
+  select.innerHTML = models.map((model) => `<option value="${model}">${model}</option>`).join("");
+  if (selected && !models.includes(selected)) {
+    select.insertAdjacentHTML("afterbegin", `<option value="${selected}">${selected}</option>`);
+  }
+  if (selected) select.value = selected;
+  const custom = provider === "custom";
+  select.hidden = custom;
+  if (els.apiModelCustom) {
+    els.apiModelCustom.hidden = !custom;
+    if (custom) els.apiModelCustom.value = selected || "";
+  }
 }
 
 function syncLlmFields() {
   if (!els.apiBase) return;
   els.apiBase.value = state.llm.base_url || "";
-  els.apiModel.value = state.llm.model || "";
+  if (els.apiModel) els.apiModel.value = state.llm.model || "";
+  if (els.apiModelCustom) els.apiModelCustom.value = state.llm.model || "";
   els.apiKey.value = "";
 }
 
 function readLlmFields() {
   state.llm.base_url = (els.apiBase.value || "").trim();
-  state.llm.model = (els.apiModel.value || "").trim();
+  state.llm.model = (els.apiPreset.value === "custom"
+    ? (els.apiModelCustom?.value || "")
+    : (els.apiModel?.value || "")).trim();
   state.llm.api_key = (els.apiKey.value || "").trim();
 }
 
@@ -1629,17 +1644,17 @@ function bind() {
       const provider = els.apiPreset.value;
       const preset = LLM_PRESETS[provider] || LLM_PRESETS.custom;
       if (preset.base_url) els.apiBase.value = preset.base_url;
-      if (preset.model) els.apiModel.value = preset.model;
-      syncModelOptions(provider);
+      syncModelOptions(provider, preset.model);
+      if (preset.model) {
+        if (els.apiModelCustom) els.apiModelCustom.value = preset.model;
+      }
     });
     $("#apiSave").addEventListener("click", () => {
       readLlmFields();
       localStorage.setItem("if5.llm.base", state.llm.base_url);
       localStorage.setItem("if5.llm.model", state.llm.model);
       updateModeStatus(true);
-      if (els.liveModel.checked) {
-        toast(`已选择 ${state.llm.model || "服务端默认模型"}`);
-      } else {
+      if (!els.liveModel.checked) {
         toast("已保存；勾选“使用真实 API”后生效");
       }
       $("#apiSettings")?.close();
@@ -1661,14 +1676,13 @@ function bind() {
         });
         const body = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(body?.error?.message || `服务返回 ${response.status}`);
-        const msg = `✓ 连接成功：${body.model || "模型"}，返回 ${body.questions} 个澄清问题`;
+        const msg = `✓ 连接成功：${body.model || "模型"}`;
         const holder = $("#apiTestMsg");
         if (holder) {
           holder.textContent = msg;
           holder.className = "api-test-result ok";
           holder.scrollIntoView({ block: "nearest" });
         }
-        toast(msg);
       } catch (error) {
         const msg = `✕ 连接失败：${error.message}`;
         const holder = $("#apiTestMsg");
@@ -1676,7 +1690,6 @@ function bind() {
           holder.textContent = msg;
           holder.className = "api-test-result error";
         }
-        toast(msg);
       } finally {
         button.disabled = false;
         button.textContent = "测试连接";
@@ -1864,7 +1877,7 @@ if (els.apiPreset) {
     : state.llm.base_url.includes("qianwen") || state.llm.base_url.includes("dashscope")
       ? "qwen-maas" : "custom";
   els.apiPreset.value = provider;
-  syncModelOptions(provider);
+  syncModelOptions(provider, state.llm.model);
 }
 
 setMode(query.get("mode") === "spec" ? "spec" : "proposal");

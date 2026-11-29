@@ -95,6 +95,23 @@
 .run-check{position:absolute;left:8px;top:9px}
 .run-check input{width:14px;height:14px}
 .newrun[hidden]{display:none}
+.confirm-dialog{border:1px solid #E6E8EC;border-radius:14px;padding:18px 20px;width:min(380px,calc(100vw - 32px));background:#fff;color:#20242C;box-shadow:0 24px 70px rgba(20,28,45,.22)}
+.confirm-dialog::backdrop{background:rgba(20,28,45,.32);backdrop-filter:blur(2px)}
+.confirm-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.confirm-head h3{margin:0;font-size:16px;color:#20242C}
+.confirm-x{border:0;background:transparent;color:#737B88;font-size:16px;cursor:pointer;padding:4px}
+.confirm-text{margin:0 0 4px;color:#20242C;font-size:14px;line-height:1.6}
+.confirm-hint{margin:0 0 16px;color:#737B88;font-size:12px}
+.confirm-actions{display:flex;justify-content:flex-end;gap:8px}
+.confirm-actions button{height:36px;padding:0 14px;border-radius:9px;cursor:pointer;font-size:13px;border:1px solid #E6E8EC;background:#fff;color:#20242C}
+.confirm-actions .confirm-danger{background:#DC5252;border-color:#DC5252;color:#fff}
+.confirm-actions .confirm-danger:hover{background:#c74646}
+.confirm-actions .confirm-cancel:hover{background:#F7F8FA}
+.history-toolbar{display:flex;align-items:center;gap:8px;justify-content:flex-end;margin:0 0 10px;font-size:12px;color:#737B88}
+.history-toolbar b{color:#20242C}
+.history-toolbar button{padding:6px 10px;border:1px solid #E6E8EC;border-radius:8px;background:#fff;color:#20242C;cursor:pointer;font-size:12px}
+.history-toolbar button:hover{border-color:#4F6EF7;color:#4F6EF7}
+.history-toolbar button:disabled{opacity:.45;cursor:not-allowed}
 </style>
 <style>
   /* 与主工作台统一的浅色控制台主题 */
@@ -162,6 +179,11 @@
   </form>
 </aside>
 <main>
+  <div class="history-toolbar">
+    <span>已选 <b id="selectedCount">0</b> 项</span>
+    <button type="button" id="downloadMd" disabled>下载选中 Markdown</button>
+    <button type="button" id="downloadJson" disabled>下载选中 JSON</button>
+  </div>
   <div class="drop" id="drop">
     <div><strong>拖入运行产物</strong><div class="sub">可多选；只拖 blackboard 也能看讨论</div></div>
     <div class="toolbar">
@@ -181,6 +203,16 @@
 
   <div id="view"></div>
 </main>
+
+<dialog class="confirm-dialog" id="deleteDialog">
+  <div class="confirm-head"><h3>删除运行记录</h3><button type="button" class="confirm-x" id="confirmClose" aria-label="关闭">✕</button></div>
+  <p class="confirm-text" id="deleteText"></p>
+  <p class="confirm-hint">运行目录与产物会一并删除，且不能恢复。</p>
+  <div class="confirm-actions">
+    <button type="button" class="confirm-cancel" id="confirmCancel">取消</button>
+    <button type="button" class="confirm-danger" id="confirmDelete">确认删除</button>
+  </div>
+</dialog>
 
 <script>
 const ROLE_ORDER=["ba","user","tech","innovation","risk","skeptic"];
@@ -468,10 +500,60 @@ function updateDeleteButton(){
   if(all){ all.checked=boxes.length>0 && boxes.every(box=>box.checked); }
 }
 
+
+function askDelete(count){
+  const dialog=$("deleteDialog");
+  if(!dialog) return Promise.resolve(confirm(`确认删除选中的 ${count} 个运行？`));
+  $("deleteText").textContent=`确认删除选中的 ${count} 个运行？`;
+  return new Promise(resolve=>{
+    const done=value=>{ dialog.close(); resolve(value); };
+    $("confirmCancel").onclick=()=>done(false);
+    $("confirmClose").onclick=()=>done(false);
+    $("confirmDelete").onclick=()=>done(true);
+    dialog.addEventListener("cancel", event=>{ event.preventDefault(); done(false); }, {once:true});
+    dialog.showModal();
+  });
+}
+
+
+function selectedSpecIds(){
+  const all=Array.from(document.querySelectorAll("#runs .run"))
+    .filter(node=>node.dataset.flow==="spec");
+  return selectedRunIds().filter(id=>all.some(node=>node.dataset.id===id));
+}
+
+function updateDownloadButtons(){
+  const ids=selectedRunIds();
+  const specs=selectedSpecIds();
+  const count=$("selectedCount");
+  if(count) count.textContent=String(ids.length);
+  ["downloadMd","downloadJson"].forEach(key=>{
+    const button=$(key);
+    if(button) button.disabled=!specs.length;
+  });
+}
+
+function downloadSelected(artifact){
+  const ids=selectedSpecIds();
+  if(!ids.length){
+    alert("请先勾选至少一个带设计规格的历史项目。");
+    return;
+  }
+  ids.forEach((id,index)=>{
+    setTimeout(()=>{
+      const anchor=document.createElement("a");
+      anchor.href=`/api/download?run_id=${encodeURIComponent(id)}&artifact=${artifact}`;
+      anchor.download="";
+      document.body.appendChild(anchor); anchor.click(); anchor.remove();
+    }, index*250);
+  });
+}
+
+
 async function deleteSelectedRuns(){
   const ids=selectedRunIds();
   if(!ids.length) return;
-  if(!confirm(`确认删除选中的 ${ids.length} 个运行？产物目录会一并删除，不能恢复。`)) return;
+  if(!(await askDelete(ids.length))) return;
   const active=document.querySelector(".run.active")?.dataset.id;
   for(const id of ids){
     try{
@@ -494,7 +576,7 @@ async function refreshRuns(){
   try{
     const {runs}=await fetchJson("/api/runs");
     if(!runs.length){holder.innerHTML='<div class="empty">还没有运行记录</div>';return}
-    holder.innerHTML=runs.map(r=>`<div class="run" data-id="${esc(r.id)}">
+    holder.innerHTML=runs.map(r=>`<div class="run" data-id="${esc(r.id)}" data-flow="${esc(r.flow)}">
       <label class="run-check" title="选择"><input type="checkbox" data-select="${esc(r.id)}"></label>
       <div class="idea">${esc(r.idea||r.id)}</div>
       <div class="rid">${esc(r.id)}</div>
@@ -504,8 +586,9 @@ async function refreshRuns(){
       if(event.target.closest("input")) return;
       openRun(node.dataset.id);
     }));
-    holder.querySelectorAll("input[data-select]").forEach(box=>box.addEventListener("change",updateDeleteButton));
+    holder.querySelectorAll("input[data-select]").forEach(box=>box.addEventListener("change",()=>{updateDeleteButton();updateDownloadButtons();}));
     updateDeleteButton();
+    updateDownloadButtons();
     if(!state.board) openRun(runs[0].id);
   }catch(err){holder.innerHTML=`<div class="empty">读取失败：${esc(err.message)}</div>`}
 }
@@ -522,9 +605,11 @@ async function openRun(id){
 $("refresh").addEventListener("click",refreshRuns);
 $("selectAll")?.addEventListener("change",event=>{
   document.querySelectorAll("#runs input[data-select]").forEach(box=>{box.checked=event.target.checked});
-  updateDeleteButton();
+  updateDeleteButton(); updateDownloadButtons();
 });
 $("deleteSelected")?.addEventListener("click",deleteSelectedRuns);
+$("downloadMd")?.addEventListener("click",()=>downloadSelected("spec-md"));
+$("downloadJson")?.addEventListener("click",()=>downloadSelected("spec-input"));
 
 $("newRun").addEventListener("submit",async event=>{
   event.preventDefault();
