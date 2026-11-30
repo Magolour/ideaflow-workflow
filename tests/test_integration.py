@@ -59,9 +59,13 @@ class SpecToPlanToRuntimeTest(unittest.TestCase):
 
     def test_depends_on_maps_module_ids_to_task_ids(self):
         plan = plan_from_spec(two_module_spec())
-        self.assertEqual([task["task_id"] for task in plan["tasks"]], ["T1", "T2"])
-        self.assertEqual(plan["tasks"][1]["depends_on"], ["T1"])
-        self.assertEqual(plan["tasks"][1]["design_refs"], ["M-02"])
+        code_tasks = [task for task in plan["tasks"] if task.get("kind") == "code"]
+        self.assertEqual([task["task_id"] for task in code_tasks], ["T1", "T2"])
+        second = next(task for task in plan["tasks"] if task["task_id"] == "T2")
+        self.assertEqual(second["depends_on"], ["T1"])
+        self.assertEqual(second["design_refs"], ["M-02"])
+        test_tasks = [task for task in plan["tasks"] if task.get("kind") == "test"]
+        self.assertEqual([task["task_id"] for task in test_tasks], ["T1T", "T2T"])
 
     def test_unknown_module_dependency_rejected(self):
         spec = two_module_spec()
@@ -87,8 +91,9 @@ class SpecToPlanToRuntimeTest(unittest.TestCase):
 
         self.assertEqual(state["plan_id"], "PLAN-001")
         self.assertEqual(state["spec_version"], f"v{spec['version']}")
-        self.assertEqual(state["total"], 2)
-        self.assertEqual(len(state["execution_order"]), 2)
+        code_tasks = [row for row in state["tasks"] if row.get("kind") == "code"]
+        self.assertEqual(len(code_tasks), 2)
+        self.assertEqual(len(state["execution_order"]), state["total"])
         self.assertEqual(agent.tasks["T2"]["deliverable"], spec["modules"][1]["deliverable"])
         self.assertEqual(agent.tasks["T2"]["acceptance_items"],
                          spec["modules"][1]["acceptance_items"])

@@ -1,0 +1,162 @@
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_api_gaps import ROOT, get_json, post_json, running_server, wait_for_progress  # noqa: E402
+
+sys.path.insert(0, str(ROOT / "modules" / "orchestrator" / "python"))
+
+from plan_adapter import plan_from_spec  # noqa: E402
+from plan_review import review_plan  # noqa: E402
+
+SPEC = json.loads((ROOT / "contracts" / "examples" / "spec.normal.json")
+                  .read_text(encoding="utf-8"))
+
+
+def codes(review: dict) -> set[str]:
+    return {row["code"] for row in review["issues"]}
+
+
+class PlanGenerationTest(unittest.TestCase):
+    """T-16：默认给 code 任务追加测试任务，并在评审里检查覆盖。"""
+
+    def test_default_plan_appends_test_tasks(self):
+        plan = plan_from_spec(json.loads(json.dumps(SPEC)))
+        kinds = [(task["task_id"], task.get("kind")) for task in plan["tasks"]]
+        self.assertIn(("T1", "code"), kinds)
+        self.assertIn(("T1T", "test"), kinds)
+        test_task = next(task for task in plan["tasks"] if task["task_id"] == "T1T")
+        self.assertEqual(test_task["depends_on"], ["T1"])
+
+    def test_missing_test_task_is_reported(self):
+        plan = plan_from_spec(json.loads(json.dumps(SPEC)))
+        plan["tasks"] = [task for task in plan["tasks"] if task["task_id"] != "T1T"]
+        review = review_plan(SPEC, plan)
+        self.assertIn("TEST_MISSING", codes(review))
+        missing = next(row for row in review["issues"] if row["code"] == "TEST_MISSING")
+        self.assertEqual(missing["task_id"], "T1")
+
+    def test_oversized_module_reports_task_split(self):
+        spec = json.loads(json.dumps(SPEC))
+        spec["modules"][0]["estimate_days"] = 6
+        plan = plan_from_spec(spec)
+        review = review_plan(spec, plan)
+        self.assertIn("TASK_SPLIT", codes(review))
+        split = next(row for row in review["issues"] if row["code"] == "TASK_SPLIT")
+        self.assertIn("6", split["message"])
+
+
+class GraphEditTest(unittest.TestCase):
+    """T-05：图编辑的五类非法输入与合法编辑后的版本推进。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        self.out = Path(self.tmp.name)
+
+    def start(self, base):
+        body = post_json(f"{base}/api/start", json.loads(json.dumps(SPEC)))
+        return body["progress"]
+
+    def edit(self, base, progress, ops, version=None):
+        payload = {
+            "plan_id": progress["plan_id"],
+            "plan_version": progress["plan_version"] if version is None else version,
+            "ops": ops,
+            "actor": "tester",
+            "reason": "用例",
+        }
+        try:
+            return post_json(f"{base}/api/graph/edit", payload), 200
+        except Exception as error:  # HTTPError
+            import urllib.error
+
+            if isinstance(error, urllib.error.HTTPError):
+                with error as response:
+                    return json.load(response), response.code
+            raise
+
+    def test_duplicate_edge_is_rejected_with_both_ends(self):
+        with running_server(self.out) as (base, _):
+            progress = self.start(base)
+            body, code = self.edit(base, progress, [
+                {"op": "add_edge", "from": "T1", "to": "T1T", "type": "force"}])
+        self.assertEqual(code, 409)
+        self.assertEqual(body["error"], "GRAPH_EDGE_EXISTS")
+        self.assertEqual(body["details"], {"from": "T1", "to": "T1T"})
+
+    def test_cycle_is_rejected(self):
+        with running_server(self.out) as (base, _):
+            progress = self.start(base)
+            # T1 → T1T 已存在，再加 T1T → T1 即构成环
+            body, code = self.edit(base, progress, [
+                {"op": "add_edge", "from": "T1T", "to": "T1", "type": "force"}])
+        self.assertEqual(code, 409)
+        self.assertEqual(body["error"], "GRAPH_CYCLE")
+
+    def test_stale_plan_version_is_rejected(self):
+        with running_server(self.out) as (base, _):
+            progress = self.start(base)
+            body, code = self.edit(base, progress, [
+                {"op": "del_edge", "from": "T1", "to": "T1T"}], version=progress["plan_version"] + 3)
+        self.assertEqual(code, 409)
+        self.assertEqual(body["error"], "PLAN_VERSION_STALE")
+
+    def test_valid_edit_bumps_version_and_regates(self):
+        with running_server(self.out) as (base, _):
+            progress = self.start(base)
+            body, code = self.edit(base, progress, [
+                {"op": "del_edge", "from": "T1", "to": "T1T"}])
+            after = get_json(f"{base}/api/progress")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["plan"]["version"], progress["plan_version"] + 1)
+        self.assertEqual(after["plan_version"], progress["plan_version"] + 1)
+        self.assertEqual(after["waiting_on"]["gate_type"], "plan_approval")
+        self.assertEqual(after["running"], 0)
+
+
+class LifecycleTest(unittest.TestCase):
+    """T-03/T-04：任务时间戳与暂停。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        self.out = Path(self.tmp.name)
+
+    def test_tasks_carry_ordered_timestamps(self):
+        with running_server(self.out, auto_exec=True) as (base, _):
+            body = post_json(f"{base}/api/start", json.loads(json.dumps(SPEC)))
+            progress = body["progress"]
+            post_json(f"{base}/api/events", {"type": "human_op", "action": "approve",
+                                             "operator": "tester",
+                                             "plan_id": progress["plan_id"],
+                                             "plan_version": progress["plan_version"]})
+            state = wait_for_progress(base, lambda row: row["status"] == "delivery_pending")
+        for task in state["tasks"]:
+            self.assertTrue(task.get("started_at"), f"{task['task_id']} 缺 started_at")
+            self.assertTrue(task.get("finished_at"), f"{task['task_id']} 缺 finished_at")
+            self.assertLessEqual(task["started_at"], task["finished_at"])
+
+    def test_paused_task_is_not_dispatched(self):
+        with running_server(self.out) as (base, _):
+            body = post_json(f"{base}/api/start", json.loads(json.dumps(SPEC)))
+            progress = body["progress"]
+            post_json(f"{base}/api/events", {"type": "human_op", "action": "pause",
+                                             "task_id": "T1", "operator": "tester"})
+            post_json(f"{base}/api/events", {"type": "human_op", "action": "approve",
+                                             "operator": "tester",
+                                             "plan_id": progress["plan_id"],
+                                             "plan_version": progress["plan_version"]})
+            time.sleep(1.2)
+            state = get_json(f"{base}/api/progress")
+        task = next(row for row in state["tasks"] if row["task_id"] == "T1")
+        self.assertEqual(task["status"], "pending", "暂停的任务不应被派发")
+
+
+if __name__ == "__main__":
+    unittest.main()

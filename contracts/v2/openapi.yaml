@@ -125,7 +125,7 @@ paths:
               schema: { $ref: "#/components/schemas/GraphEditResult" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "409":
-          description: PLAN_VERSION_STALE，或图不合法（GRAPH_CYCLE / GRAPH_DANGLING / GRAPH_SELF_DEP / GRAPH_DUP_ID / GRAPH_TASK_STARTED），details 带具体对象
+          description: PLAN_VERSION_STALE，或图不合法（GRAPH_CYCLE / GRAPH_DANGLING / GRAPH_SELF_DEP / GRAPH_DUP_ID / GRAPH_TASK_STARTED / GRAPH_EDGE_EXISTS），details 带具体对象
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "422":
           description: INVALID_OP，操作不受支持或参数缺失

@@ -24,8 +24,9 @@ SPEC = {
 }
 
 
-def make_plan() -> dict:
-    return json.loads(json.dumps(plan_from_spec(SPEC, plan_id="PLAN-REVIEW")))
+def make_plan(with_tests: bool = False) -> dict:
+    return json.loads(json.dumps(plan_from_spec(SPEC, plan_id="PLAN-REVIEW",
+                                                with_test_tasks=with_tests)))
 
 
 def codes(review: dict) -> set[str]:

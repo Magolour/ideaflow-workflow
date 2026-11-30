@@ -50,6 +50,7 @@
     新增接口 `PATCH /api/spec/item`、`POST /api/graph/edit`、`GET /api/replay`、`GET /api/summary`，
     错误体统一为 `{error, message, details}`，错误码大写加下划线。
 19. `plan_review.issues` 的 `code` 目前是自由字符串，已知取值：`MODULE_WITHOUT_TASK`、`DEPENDENCY_INVALID`、`DEPENDENCY_CYCLE`、`OUT_OF_SPEC_REQUIREMENT`、`OUT_OF_SPEC_DESIGN_REF`、`OUT_OF_SPEC_INTERFACE`、`TASK_TOO_LARGE`、`MODULE_DAYS_EXCEEDED`；T-16 落地后新增 `TASK_SPLIT`（拆分发生时）与 `TEST_MISSING`（缺测试任务）。新增 code 先在这里登记。
+21. `POST /api/graph/edit` 的错误码：`PLAN_VERSION_STALE`、`GRAPH_CYCLE`（details.cycle）、`GRAPH_DANGLING`（details.missing）、`GRAPH_SELF_DEP` / `GRAPH_DUP_ID` / `GRAPH_TASK_STARTED`（details.task_id）、`GRAPH_EDGE_EXISTS`（details.from / to）、`INVALID_OP`。
 20. 新接口的联调样例放在 `contracts/examples/`：`spec_item.request.json`、`graph_edit.request.json`、`graph_edit.result.json`、`replay.result.json`，以及反例 `graph_edit.invalid.json`。前后端联调直接拿这几份当请求体与期望响应。
     `spec_item.result.json` 是 PATCH /api/spec/item 的成功响应样例（平铺字段 + audit.counts），请求用 `expected_version` / `expected_hash` 做乐观锁，错误码为 STALE_VERSION、NOT_EDITABLE、UNKNOWN_RUN。
 

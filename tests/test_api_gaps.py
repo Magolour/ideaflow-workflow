@@ -134,7 +134,10 @@ class ApiGapTest(unittest.TestCase):
         progress = body["progress"]
         self.assertTrue(str(progress["plan_id"]).startswith("PLAN-"))
         self.assertEqual(progress["spec_version"], f"v{spec['version']}")
-        self.assertEqual(progress["total"], len(spec["modules"]))
+        code_tasks = [task for task in progress["tasks"] if task.get("kind") == "code"]
+        self.assertEqual(len(code_tasks), len(spec["modules"]))
+        self.assertGreaterEqual(progress["total"], len(code_tasks),
+                                "默认会为 code 任务追加测试任务，总数不少于 code 数")
 
     def test_requirement_goes_through_spec(self):
         with running_server(self.out) as (base, _):
