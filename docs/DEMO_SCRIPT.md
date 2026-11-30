@@ -178,9 +178,16 @@ python eval/arith_check.py --target eval/arith_ref.py --count 300
 2026-12-01 实测（T-19 已接入）：把上面三条验收写成任务验收项后，模型生成 107 行 `arith.py`，
 证据 `command=codegen:deepseek-chat`、`exit_code=0`、`duration_ms=4115`，
 `python eval/arith_check.py --target <生成文件> --count 300` 得到 `300/300 passed`、退出码 0。
-因为测试任务还没有 `cmd:`，交付仍显示 `unverified`——要走到 `passed` 需要测试任务带命令（归成员 4 的 `plan_adapter`）。
 另一条实测：验收项若写成"整数四则运算"，生成的实现会做整除，300 题只过 144/300；
 验收项要写明"可含小数、除法按实数除、误差 1e-6 以内"，生成质量由任务验收项决定。
+
+2026-12-01 补测（规格入口，完整链路）：把 `cmd: python -B arith_check.py --target arith.py --count 300`
+写进规格模块的验收项后，计划里这条命令落在 `T1T`，code 任务保留实现描述。真实模型跑完整流程，
+三个测试任务都是 `passed`（`stdout_tail` 分别是 `300/300 passed` 与 `checked 300 cases, 0 failures`），
+code 任务仍是 `unverified`。交付清单能同时看到"生成完成"和"验证通过"两种状态。
+
+> 注意：模型规划会改写验收文案（例如给命令尾巴加"全部通过"），所以测试命令只取规格原文；
+> 规格没写命令时，测试任务默认对唯一的 `.py` 产物跑 `python -m py_compile`，只算语法检查。
 
 ---
 

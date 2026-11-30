@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -338,14 +339,79 @@ def _needs_review(task: dict) -> bool:
     return any(hint in text for hint in CORE_PATH_HINTS)
 
 
-def _attach_test_review(tasks: list[dict]) -> list[dict]:
-    """给每个 code 任务追加测试任务 T{n}T，必要时再追加评审任务 T{n}R。"""
+COMMAND_RE = re.compile(r"^\s*(?:cmd|command)\s*:\s*(.+?)\s*$", re.I)
+
+
+def _strip_acceptance_command(task: dict) -> None:
+    """验收项里的 cmd: 属于测试任务：从 code 任务摘掉，code 任务只留描述。
+
+    留在 code 任务上的话，派发时就会先跑命令（文件还没生成），任务直接失败。
+    """
+    kept = []
+    for item in task.get("acceptance_items") or []:
+        if COMMAND_RE.match(str(item)):
+            continue
+        kept.append(item)
+    task["acceptance_items"] = kept or [f"完成 {task.get('deliverable') or task['name']}"]
+
+
+def _module_commands(spec: dict) -> dict[str, list[str]]:
+    """规格模块验收项里写明的命令，按模块 ID 索引。
+
+    命令以规格原文为准：模型规划时会把验收项改写一遍（加"全部通过"之类），
+    改写后的命令跑不通，所以不从任务文案里取命令。
+    """
+    commands: dict[str, list[str]] = {}
+    for module in spec.get("modules") or []:
+        module_id = str(module.get("id") or "")
+        if not module_id:
+            continue
+        found = [match.group(1) for item in module.get("acceptance_items") or []
+                 if (match := COMMAND_RE.match(str(item)))]
+        if found:
+            commands[module_id] = found
+    return commands
+
+
+def _default_test_command(task: dict) -> tuple[str | None, str | None]:
+    """没有显式命令时，对唯一的 .py 产物做语法编译，让测试任务真跑一次。"""
+    if "human" in str(task.get("suggested_role") or "ai"):
+        return None, None
+    paths = [str(path) for path in task.get("write_paths") or []
+             if str(path).lower().endswith(".py")]
+    if len(paths) == 1:
+        return f"python -m py_compile {paths[0]}", f"{paths[0]} 通过语法编译"
+    return None, None
+
+
+def _attach_test_review(tasks: list[dict], commands: dict[str, list[str]] | None = None
+                        ) -> list[dict]:
+    """给每个 code 任务追加测试任务 T{n}T，必要时再追加评审任务 T{n}R。
+
+    测试任务带上真正执行的命令：规格里写明的 cmd: 优先，否则对单文件产物做语法编译；
+    两者都没有时仍只记人工证据（交付为 unverified）。
+    """
     result: list[dict] = []
     for task in tasks:
         task.setdefault("kind", "code")
+        command = note = None
+        if task.get("kind") == "code":
+            _strip_acceptance_command(task)
+            for ref in task.get("design_refs") or []:
+                found = (commands or {}).get(str(ref)) or []
+                if found:
+                    command = found[0]
+                    note = f"执行 {task['task_id']} 的验收命令并通过"
+                    break
+            if command is None:
+                command, note = _default_test_command(task)
         result.append(task)
         if task.get("kind") != "code":
             continue
+
+        acceptance = [f"覆盖 {task['task_id']} 的全部验收项并通过"]
+        if command:
+            acceptance = [note, f"cmd: {command}"]
 
         test_id = f"{task['task_id']}T"
         result.append({
@@ -353,7 +419,7 @@ def _attach_test_review(tasks: list[dict]) -> list[dict]:
             "name": f"测试：{task['name']}",
             "kind": "test",
             "deliverable": f"{task['name']} 的测试用例与执行记录",
-            "acceptance_items": [f"覆盖 {task['task_id']} 的全部验收项并通过"],
+            "acceptance_items": acceptance,
             "suggested_role": task.get("suggested_role") or "ai",
             "priority": task.get("priority") or "high",
             "requirement_refs": list(task.get("requirement_refs") or []),
@@ -482,7 +548,8 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
             "hash": spec.get("hash") or "0" * 64,
         },
         "max_parallel": max_parallel,
-        "tasks": _attach_test_review(tasks) if with_test_tasks else tasks,
+        "tasks": (_attach_test_review(tasks, _module_commands(spec))
+                  if with_test_tasks else tasks),
         "status": "draft",
         "created_at": created_at or _now(),
     }
@@ -681,7 +748,8 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
                     "hash": spec.get("hash") or "0" * 64,
                 },
                 "max_parallel": max_parallel,
-                "tasks": _attach_test_review(tasks) if with_test_tasks else tasks,
+                "tasks": (_attach_test_review(tasks, _module_commands(spec))
+                          if with_test_tasks else tasks),
                 "status": "draft",
                 "created_at": _now(),
             }

@@ -56,6 +56,10 @@
 22. 编码执行器（T-19）的证据 `command` 写 `codegen:<model>`，`exit_code=0` 只表示生成成功，
     `delivery` 判定按 `unverified` 处理——生成不等于验证，测试任务真跑过命令才算 `passed`；
     多文件、空代码、写路径越界统一失败，`stdout_tail` 以 `CODEGEN_FAILED: <reason>` 开头。
+23. 测试任务 `T{n}T` 的执行命令来自规格模块验收项里的 `cmd:` 行：计划生成时把它从 code 任务
+    移到测试任务（留在 code 任务上会先跑命令、文件还没生成）。命令取规格原文，
+    不取模型规划改写后的文案；规格没写命令时对唯一的 `.py` 产物默认 `python -m py_compile <路径>`，
+    `human` 角色与非 Python 产物不给默认命令。
 
 ## 校验
 
