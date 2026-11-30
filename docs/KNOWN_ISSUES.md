@@ -19,3 +19,12 @@
 | 上下游模块尚未集成，需求和可视化模块为协作占位 | 已打通：想法 → 讨论 → 规格 → 计划 → 编排 → 交付，真实模型全程跑通 | `output/front-live/`；`docs/MEMBER_1_ACCEPTANCE.md` |
 | resource 边参与阻塞调度 | 已修：`resource` 边不参与分层与调度 | `agent.py` 的 `planned_edges`/`topo_layers`；`tests/test_scheduling.py` |
 | 原型 normalize_tasks 丢弃描述、估时、规格引用 | 已修：描述、`estimate_days`、`requirement_refs`、`design_refs`、`write_paths` 均保留并透传 | `entry.py` 的 `normalize_tasks`；`tests/test_api_gaps.py` 的来源断言 |
+
+## 执行侧已知问题（2026-11-30 复核）
+
+| 问题 | 影响 | 归属 | 状态 |
+| --- | --- | --- | --- |
+| Windows 下“命令不存在”识别失败：`cmd` 输出 GBK 中文，执行器按 UTF-8 解码成乱码，`missing_command` 匹配不到，`exit_code` 保留 1 而不是 -1 | `tests/test_observability.py::test_missing_command_records_minus_one` 在本机红、Linux CI 绿；“未能执行”与“执行失败”混用 | 成员 3 | 待修（P0） |
+| `manual` 成功证据写 `exit_code=0`，但判定为 `unverified`、覆盖率不计 | 磁盘文件与判定矛盾，第三方读 `evidence.json` 会误判为真跑成功 | 成员 3 | 待修（P1），建议 manual 一律 -1 |
+| 超时路径没有测试：`EXEC_TIMEOUT` 硬编码 30s，无法在测试里缩短 | 超时分支（记 -1 与 TIMEOUT）没被验证过 | 成员 3 | 待修（P2），建议支持注入 |
+| 回放非整数 `seq` 返回 `SEQ_OUT_OF_RANGE` | 语义应为参数非法，不影响功能 | 成员 3 | 记录（P2） |
