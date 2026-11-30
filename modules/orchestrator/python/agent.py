@@ -1144,9 +1144,9 @@ class RealtimeAgent:
                         raise GraphEditError("INVALID_OP", f"边类型非法：{edge_type}",
                                              {"op": kind, "type": edge_type}, status=422)
                     if any(e["from"] == source and e["to"] == target for e in edges):
-                        raise GraphEditError("GRAPH_DUP_ID",
+                        raise GraphEditError("GRAPH_EDGE_EXISTS",
                                              f"边已存在：{source} → {target}",
-                                             {"task_id": target})
+                                             {"from": source, "to": target})
                     ensure_editable(target)
                     edges.append({"from": source, "to": target, "type": edge_type,
                                   "reason": str(packet.get("reason") or "")})

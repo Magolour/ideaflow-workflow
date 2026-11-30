@@ -386,11 +386,11 @@ def _attach_test_review(tasks: list[dict]) -> list[dict]:
 
 def plan_from_spec(spec: dict, *, plan_id: str | None = None,
                    max_parallel: int = 2, created_at: str | None = None,
-                   with_test_tasks: bool = False) -> dict:
+                   with_test_tasks: bool = True) -> dict:
     """spec.json -> plan.json。
 
     做确定性映射 + 模块内拆分：estimate_days > 3 的模块按接口/验收项/写路径/工期上限拆。
-    with_test_tasks=True 时给每个 code 任务追加 T{n}T 测试任务与 T{n}R 评审任务。
+    默认给每个 code 任务追加 T{n}T 测试任务与 T{n}R 评审任务；传 False 可关闭。
     """
     modules = spec.get("modules") or []
     if not modules:
@@ -644,7 +644,7 @@ def _validate_plan_tasks(data: dict, spec: dict) -> list[dict]:
 
 def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
                        max_parallel: int = 2,
-                       with_test_tasks: bool = False) -> dict:
+                       with_test_tasks: bool = True) -> dict:
     """调用模型，根据规格生成更细的任务清单；失败时回退确定性映射。"""
     modules = spec.get("modules") or []
     spec_id = spec.get("spec_id")
@@ -693,7 +693,7 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
 
 def write_plan(spec_path: str | Path, out_dir: str | Path,
                plan_id: str | None = None, max_parallel: int = 2,
-               use_llm: bool = False, with_test_tasks: bool = False) -> Path:
+               use_llm: bool = False, with_test_tasks: bool = True) -> Path:
     """读取 spec.json，生成 plan.json 并返回文件路径。"""
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     if use_llm:
@@ -716,12 +716,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--plan-id", default=None, help="自定义计划号，默认 PLAN-<spec_id>")
     parser.add_argument("--max-parallel", type=int, default=2, help="最大并行数，默认 2")
     parser.add_argument("--llm", action="store_true", help="调用模型拆出更细的任务清单")
-    parser.add_argument("--with-tests", action="store_true",
-                        help="给每个 code 任务追加测试任务 T{n}T 与评审任务 T{n}R")
+    parser.add_argument("--no-tests", action="store_true",
+                        help="不生成测试任务 T{n}T 与评审任务 T{n}R（默认生成）")
     args = parser.parse_args(argv)
 
     path = write_plan(args.spec, args.out, args.plan_id, args.max_parallel,
-                      use_llm=args.llm, with_test_tasks=args.with_tests)
+                      use_llm=args.llm, with_test_tasks=not args.no_tests)
     plan = json.loads(path.read_text(encoding="utf-8"))
     layers = {}
     for task in plan["tasks"]:
