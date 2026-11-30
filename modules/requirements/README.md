@@ -551,3 +551,17 @@ python eval/run_eval.py --case device-booking --real
 | 五 | Web 工作台：输入、生成进度、文档预览、下载与打印 | ✅ 基础版完成（人工确认节点待做） |
 
 暂不做：数据库、多租户、真实代码生成与部署。契约变更须升版本并同步文档与样例。
+
+## 并列实现：ReqRound
+
+`modules/requirements/reqround/` 是独立的 4 Agent 需求圆桌实现，产出带版本的需求快照、
+`handoff.json` 和可由编排器任务入口消费的 `handoff_orchestrator_request.json`。
+
+它**不参与本目录 `ideaflow` 的 spec/audit/review 链路**，也不替换 `ideaflow`；两个实现
+按“独立模块”并列维护。运行与测试：
+
+```bash
+cd modules/requirements/reqround
+python -m unittest discover -s tests -v
+python run.py serve --port 8770
+```

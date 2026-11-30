@@ -7,6 +7,7 @@
 | 路径 | 职责 | 状态 |
 | --- | --- | --- |
 | modules/requirements | 需求澄清、规格整理与输出 | 离线讨论闭环可跑；待换真实模型 |
+| modules/requirements/reqround | 独立 4 Agent 需求圆桌与 handoff 任务包 | 已并入；独立运行，通过 tasks 包对接编排器 |
 | modules/orchestrator | 任务拆解、依赖分析、调度与事件 API | 原型可跑；接口缺口见下方清单 |
 | modules/visualization | 独立可视化界面 | 未建；原型 UI 在 orchestrator/web |
 | contracts/v2 | 公共契约（9 份 schema + openapi）与样例 | **已生效**，字段变更需先改 schema/样例/断言 |
@@ -18,6 +19,10 @@
 
 需求模块已可按「一句想法 → 多角色讨论 → 11 章 Proposal」离线运行，
 入口与边界见 modules/requirements/README.md。
+
+`modules/requirements/reqround/` 是另一套独立的需求圆桌实现，产出需求快照和
+`handoff_orchestrator_request.json` 任务包；它不是 `ideaflow` 的 spec 管线，
+不参与规格审查门禁，详见该目录 README 与 `docs/INTEGRATION.md`。
 
 ## 启动现有原型（PowerShell）
 
