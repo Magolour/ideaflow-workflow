@@ -91,6 +91,20 @@ class CodegenTest(unittest.TestCase):
     def test_default_path_uses_task_id(self):
         self.assertEqual(target_path(task(task_id="T7", write_paths=[])), "t7.py")
 
+    def test_directory_write_path_puts_file_inside(self):
+        self.assertEqual(target_path(task(write_paths=["src/modules/list_search/"])),
+                         "src/modules/list_search/t1.py")
+        self.assertEqual(target_path(task(write_paths=["src/modules/detail"])),
+                         "src/modules/detail/t1.py")
+
+    def test_ungeneratable_paths_are_not_attempted(self):
+        from codegen import generatable
+
+        self.assertTrue(generatable(task()))
+        self.assertFalse(generatable(task(write_paths=["a.py", "b.py"])))
+        self.assertFalse(generatable(task(write_paths=["web/index.html", "web/app.js"])))
+        self.assertFalse(generatable(task(write_paths=["README.md"])))
+
     def test_path_traversal_rejected(self):
         with self.assertRaises(CodegenError) as ctx:
             generate(task(write_paths=["../evil.py"]), self.out, chat=stub({"code": "a = 1\n"}))
@@ -116,6 +130,8 @@ class CodegenGateTest(unittest.TestCase):
             self.assertFalse(self._applicable(task(kind="test"), mock=False))
             cmd_task = task(acceptance_items=['cmd: python -c "print(1)"'])
             self.assertFalse(self._applicable(cmd_task, mock=False))
+            html_task = task(write_paths=["web/index.html"])
+            self.assertFalse(self._applicable(html_task, mock=False))
 
     def test_switch_can_be_turned_off(self):
         with mock.patch.dict(os.environ, {"IDE_FLOW_CODEGEN": "0"}):

@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
-from codegen import CodegenError, generate as generate_code
+from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
 from entry import RequirementsUnavailable, normalize_tasks, parse_start, reviewed_replacement
 from plan_adapter import plan_from_spec
 from plan_review import review_plan
@@ -95,12 +95,18 @@ def _codegen_enabled() -> bool:
 
 def _codegen_applicable(task: dict, *, mock: bool = False,
                         manual_failure: bool = False) -> bool:
-    """只有写了命令才执行；没命令的 code 任务走生成，其余仍记人工证据。"""
+    """只有写了命令才执行；没命令的 code 任务走生成，其余仍记人工证据。
+
+    落点定不下来（多个 .py、非 Python 产物）时不生成，退回人工证据，
+    避免"生成不了"被当成"任务失败"卡住整条链。
+    """
     if manual_failure or mock:
         return False
     if str(task.get("kind") or "") != "code":
         return False
     if _task_command(task):
+        return False
+    if not codegen_generatable(task):
         return False
     return _codegen_enabled()
 

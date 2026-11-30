@@ -94,17 +94,36 @@ def _clean_path(raw: str) -> str:
     return path
 
 
+def _is_directory(path: str) -> bool:
+    if path.endswith("/"):
+        return True
+    return "." not in path.rsplit("/", 1)[-1]
+
+
 def target_path(task: dict) -> str:
-    """生成文件的落点：优先 write_paths 里唯一的 .py，否则用任务号命名。"""
+    """生成文件的落点：write_paths 唯一的 .py，或唯一的目录下按任务号命名。"""
     paths = [p for p in (_clean_path(item) for item in task.get("write_paths") or []) if p]
     python_paths = [p for p in paths if p.lower().endswith(".py")]
     if len(python_paths) == 1:
         return python_paths[0]
     if len(python_paths) > 1:
         raise CodegenError("MULTI_PATH", "write_paths 里有多个 .py：" + ", ".join(python_paths))
-    if paths:
-        raise CodegenError("NO_PYTHON_PATH", "write_paths 里没有 .py：" + ", ".join(paths))
-    return f"{str(task.get('task_id') or 'task').lower()}.py"
+    filename = f"{str(task.get('task_id') or 'task').lower()}.py"
+    if not paths:
+        return filename
+    if len(paths) == 1 and _is_directory(paths[0]):
+        # 规格里按模块给目录（src/modules/xxx/）时，落在目录下，文件名用任务号避免冲突
+        return f"{paths[0].rstrip('/')}/{filename}"
+    raise CodegenError("NO_PYTHON_PATH", "write_paths 里没有可生成的 .py：" + ", ".join(paths))
+
+
+def generatable(task: dict) -> bool:
+    """能不能确定生成落点；不确定就退回人工证据，不要让任务失败卡住整条链。"""
+    try:
+        target_path(task)
+    except CodegenError:
+        return False
+    return True
 
 
 def _resolve_in_root(out_dir: Path, relative: str) -> Path:
