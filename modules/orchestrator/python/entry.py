@@ -57,6 +57,8 @@ def normalize_tasks(data) -> tuple[list[dict], str]:
         }
         if isinstance(item.get("estimate_days"), (int, float)):
             task["estimate_days"] = float(item["estimate_days"])
+        if item.get("kind"):
+            task["kind"] = str(item["kind"])
         normalized.append(task)
     if not normalized:
         raise ValueError("任务清单为空")
@@ -111,7 +113,11 @@ def requirement_to_spec(requirement: str, out_dir: Path) -> dict:
 
 
 def _build_plan(spec: dict, use_llm: bool) -> dict:
-    return plan_from_spec_llm(spec) if use_llm else plan_from_spec(spec)
+    """生成计划；IDE_FLOW_TEST_TASKS=1 时为每个 code 任务追加测试与评审任务。"""
+    with_tests = os.getenv("IDE_FLOW_TEST_TASKS") == "1"
+    if use_llm:
+        return plan_from_spec_llm(spec, with_test_tasks=with_tests)
+    return plan_from_spec(spec, with_test_tasks=with_tests)
 
 
 def parse_start(data, requirements_output: Path, list_version: str,

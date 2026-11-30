@@ -36,6 +36,55 @@ DEFAULT_BASE_URL = "https://ws-381dxklyh659xv9g.cn-beijing.maas.aliyuncs.com/com
 DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
 EDGE_TYPES = {"force", "data", "resource"}
 BLOCKING_EDGE_TYPES = {"force", "data"}  # resource 只表示共享资源，不参与调度阻塞
+GRAPH_EDIT_OPS = {"add_edge", "del_edge", "set_edge_type"}
+# 任务一旦离开 pending/ready，就不再允许改它的依赖边
+GRAPH_EDIT_LOCKED_STATES = {"running", "review", "done", "failed", "blocked", "skipped"}
+
+
+class GraphEditError(Exception):
+    """图编辑失败的统一错误：error / message / details 三件套。"""
+
+    def __init__(self, code: str, message: str, details: dict | None = None,
+                 status: int = 409) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details or {}
+        self.status = status
+
+
+def find_cycle(task_ids: set[str], edges: list[dict]) -> list[str] | None:
+    """在阻塞边上找一条环，返回环上的任务序列；无环返回 None。"""
+    graph: dict[str, list[str]] = {task_id: [] for task_id in task_ids}
+    for edge in edges:
+        if edge.get("type") not in BLOCKING_EDGE_TYPES:
+            continue
+        if edge.get("from") in graph and edge.get("to") in graph:
+            graph[edge["from"]].append(edge["to"])
+
+    state: dict[str, int] = {}
+    stack: list[str] = []
+
+    def visit(node: str) -> list[str] | None:
+        state[node] = 1
+        stack.append(node)
+        for child in graph[node]:
+            if state.get(child) == 1:
+                return stack[stack.index(child):] + [child]
+            if state.get(child, 0) == 0:
+                found = visit(child)
+                if found:
+                    return found
+        stack.pop()
+        state[node] = 2
+        return None
+
+    for task_id in sorted(graph):
+        if state.get(task_id, 0) == 0:
+            found = visit(task_id)
+            if found:
+                return found
+    return None
 
 
 def load_env() -> None:
@@ -362,6 +411,7 @@ class RealtimeAgent:
         self.log: list[dict] = []
         self.decisions: list[dict] = []
         self.delivery: dict | None = None
+        self.paused: set[str] = set()
         self.artifact_seq = 0
         self._auto_thread: threading.Thread | None = None
         self.queue: queuelib.PriorityQueue = queuelib.PriorityQueue()
@@ -378,7 +428,7 @@ class RealtimeAgent:
         return last
 
     def emit(self, actor: str, object_type: str, object_id: str,
-             action: str, detail: str) -> None:
+             action: str, detail: str) -> dict:
         with self.lock:
             terminal = sum(1 for t in self.tasks.values() if t["status"] in TERMINAL)
             text = f"{detail}｜进度 {terminal}/{len(self.tasks)}" if self.tasks else detail
@@ -389,6 +439,7 @@ class RealtimeAgent:
             with self.events_path.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(event, ensure_ascii=False) + "\n")
             self.log.append(event)
+            return event
 
     # ----- 启动 -----
 
@@ -415,8 +466,12 @@ class RealtimeAgent:
             self.spec_version = spec_version
             self.auto_execute = self.auto_exec
 
-            self.tasks = {task["task_id"]: {**task, "status": "pending", "attempts": 0}
-                          for task in tasks}
+            self.tasks = {
+                task["task_id"]: {**task, "status": "pending", "attempts": 0,
+                                  "kind": task.get("kind") or "code",
+                                  "started_at": None, "finished_at": None}
+                for task in tasks
+            }
             self.edges, self.layers, self.order = edges, layers, order
             self.analysis_summary = f"{pm_summary}｜{summary}".strip("｜") if pm_summary else summary
             self.started = True
@@ -517,8 +572,11 @@ class RealtimeAgent:
         if str(packet.get("result")) == "done":
             task["status"] = "done"
             self._record_artifact(task)
-            self.emit("ai", "task", task_id, "task_done",
-                      detail or f"完成 {task['name']}")
+            done = self.emit("ai", "task", task_id, "task_done",
+                             detail or f"完成 {task['name']}")
+            task["finished_at"] = done["ts"]
+            self.emit("system", "task", task_id, "task_finished",
+                      f"任务 {task_id} 结束")
         else:
             task["attempts"] += 1
             if task["attempts"] <= MAX_RETRY:
@@ -526,16 +584,25 @@ class RealtimeAgent:
                           f"{detail or '执行失败'}，第 {task['attempts']} 次自动重试")
                 self.emit("system", "task", task_id, "task_dispatched",
                           f"重新派发 {task['name']}")
+                restarted = self.emit("system", "task", task_id, "task_started",
+                                      f"任务 {task_id} 重新开始")
+                task["started_at"] = restarted["ts"]
             else:
                 task["status"] = "failed"
-                self.emit("ai", "task", task_id, "task_failed",
-                          f"{detail or '执行失败'}，重试额度用尽")
+                failed = self.emit("ai", "task", task_id, "task_failed",
+                                   f"{detail or '执行失败'}，重试额度用尽")
+                task["finished_at"] = failed["ts"]
+                self.emit("system", "task", task_id, "task_finished",
+                          f"任务 {task_id} 结束")
                 self._open_gate("task_failed", task_id,
                                 f"任务 {task_id} 失败，等待人工接管")
         self._dispatch_ready()
 
     def _human_op(self, packet: dict) -> None:
         action = str(packet.get("action") or "")
+        if action in {"pause", "resume"}:
+            self._pause_op(packet, action)
+            return
         if self._waiting_for_plan() or "plan_id" in packet or "plan_version" in packet or action == "return":
             self._plan_op(packet)
             return
@@ -559,15 +626,39 @@ class RealtimeAgent:
             task["status"] = {"approve": "done", "reject": "blocked",
                               "skip": "skipped"}[action]
         self._record_decision(action, task_id, reason, operator)
-        self.emit(f"human:{operator}", "instance",
-                  self.instance_id, "human_gate_exited",
-                  f"{action} {task_id}" + (f"：{reason}" if reason else ""))
+        exited = self.emit(f"human:{operator}", "instance",
+                           self.instance_id, "human_gate_exited",
+                           f"{action} {task_id}" + (f"：{reason}" if reason else ""))
+        if task and action in {"reject", "skip"}:
+            task["finished_at"] = exited["ts"]
         if task and action == "approve":
-            self.emit(f"human:{operator}", "task", task_id,
-                      "task_done", f"人工确认完成 {task['name']}")
+            done = self.emit(f"human:{operator}", "task", task_id,
+                             "task_done", f"人工确认完成 {task['name']}")
+            task["finished_at"] = done["ts"]
         if action == "reject":
             self._cascade_blocked(task_id)
         self._dispatch_ready()
+
+    def _pause_op(self, packet: dict, action: str) -> None:
+        """暂停/恢复单个任务：暂停期间不派发，任务状态保持不变。"""
+        task_id = str(packet.get("task_id") or "")
+        task = self.tasks.get(task_id)
+        if not task:
+            raise ValueError(f"暂停/恢复引用了不存在的任务：{task_id}")
+        operator = str(packet.get("operator") or "demo")
+        if action == "pause":
+            if task["status"] in TERMINAL or task["status"] in {"failed", "blocked"}:
+                raise ValueError(f"任务 {task_id} 已结束，不能暂停")
+            self.paused.add(task_id)
+            self.emit(f"human:{operator}", "task", task_id, "task_paused",
+                      f"暂停 {task['name']}，恢复前不再派发")
+        else:
+            if task_id not in self.paused:
+                raise ValueError(f"任务 {task_id} 未处于暂停状态")
+            self.paused.discard(task_id)
+            self.emit(f"human:{operator}", "task", task_id, "task_resumed",
+                      f"恢复 {task['name']}")
+            self._dispatch_ready()
 
     def _plan_op(self, packet: dict) -> None:
         if not self._waiting_for_plan():
@@ -846,6 +937,8 @@ class RealtimeAgent:
                 task = self.tasks[task_id]
                 if task["status"] != "pending" or not self._deps_done(task_id):
                     continue
+                if task_id in self.paused:
+                    continue
                 if "human" in task["suggested_role"]:
                     if self.waiting_on:
                         continue
@@ -855,6 +948,9 @@ class RealtimeAgent:
                 task["status"] = "running"
                 self.emit("system", "task", task_id, "task_dispatched",
                           f"派发 {task['name']}（{task['suggested_role']}）")
+                started = self.emit("system", "task", task_id, "task_started",
+                                    f"任务 {task_id} 开始执行")
+                task["started_at"] = started["ts"]
                 progressed = True
         self._maybe_complete()
 
@@ -985,6 +1081,132 @@ class RealtimeAgent:
         self._auto_thread = threading.Thread(target=run, daemon=True)
         self._auto_thread.start()
 
+    # ----- 图编辑 -----
+
+    def edit_graph(self, packet: dict) -> dict:
+        """按 ops 改依赖图：成功则升版、回待批、写两条事件；失败不产生任何事件。"""
+        with self.lock:
+            if not self.started or not self.plan:
+                raise GraphEditError("PLAN_VERSION_STALE",
+                                     "实例尚未启动，没有可编辑的计划", status=409)
+
+            plan_id = str(packet.get("plan_id") or "")
+            if plan_id and plan_id != self.plan_id:
+                raise GraphEditError("PLAN_VERSION_STALE",
+                                     f"计划 ID 不匹配：{plan_id}，当前 {self.plan_id}",
+                                     {"plan_id": self.plan_id})
+
+            current = int(self.plan.get("version") or 1)
+            version = packet.get("plan_version")
+            if type(version) is not int or version != current:
+                raise GraphEditError("PLAN_VERSION_STALE",
+                                     f"计划版本已变更，当前 v{current}",
+                                     {"current_version": current, "given_version": version})
+
+            ops = packet.get("ops")
+            if not isinstance(ops, list) or not ops:
+                raise GraphEditError("INVALID_OP", "ops 必须是非空数组", status=422)
+
+            task_ids = set(self.tasks)
+            edges = [dict(edge) for edge in self.edges]
+
+            def ensure_editable(task_id: str) -> None:
+                task = self.tasks.get(task_id)
+                if task and task["status"] in GRAPH_EDIT_LOCKED_STATES:
+                    raise GraphEditError("GRAPH_TASK_STARTED",
+                                         f"任务 {task_id} 已开始，不能改它的依赖边",
+                                         {"task_id": task_id})
+
+            for op in ops:
+                if not isinstance(op, dict):
+                    raise GraphEditError("INVALID_OP", "每个 op 必须是对象", status=422)
+                kind = str(op.get("op") or "")
+                if kind not in GRAPH_EDIT_OPS:
+                    raise GraphEditError("INVALID_OP", f"不支持的 op：{kind or '(空)'}",
+                                         {"op": kind}, status=422)
+
+                source = str(op.get("from") or "").strip()
+                target = str(op.get("to") or "").strip()
+                if not source or not target:
+                    raise GraphEditError("INVALID_OP", f"{kind} 缺少 from/to",
+                                         {"op": kind}, status=422)
+                if source == target:
+                    raise GraphEditError("GRAPH_SELF_DEP", f"{source} 不能依赖自身",
+                                         {"task_id": source})
+                missing = [node for node in (source, target) if node not in task_ids]
+                if missing:
+                    raise GraphEditError("GRAPH_DANGLING", "依赖边端点不存在",
+                                         {"missing": missing})
+
+                if kind == "add_edge":
+                    edge_type = str(op.get("type") or "force")
+                    if edge_type not in EDGE_TYPES:
+                        raise GraphEditError("INVALID_OP", f"边类型非法：{edge_type}",
+                                             {"op": kind, "type": edge_type}, status=422)
+                    if any(e["from"] == source and e["to"] == target for e in edges):
+                        raise GraphEditError("GRAPH_DUP_ID",
+                                             f"边已存在：{source} → {target}",
+                                             {"task_id": target})
+                    ensure_editable(target)
+                    edges.append({"from": source, "to": target, "type": edge_type,
+                                  "reason": str(packet.get("reason") or "")})
+                else:
+                    matches = [e for e in edges
+                               if e["from"] == source and e["to"] == target]
+                    if not matches:
+                        raise GraphEditError("GRAPH_DANGLING",
+                                             f"边不存在：{source} → {target}",
+                                             {"missing": [source, target]})
+                    ensure_editable(target)
+                    if kind == "del_edge":
+                        edges = [e for e in edges
+                                 if not (e["from"] == source and e["to"] == target)]
+                    else:
+                        edge_type = str(op.get("type") or "")
+                        if edge_type not in EDGE_TYPES:
+                            raise GraphEditError("INVALID_OP", f"边类型非法：{edge_type}",
+                                                 {"op": kind, "type": edge_type}, status=422)
+                        for edge in matches:
+                            edge["type"] = edge_type
+
+            cycle = find_cycle(task_ids, edges)
+            if cycle:
+                raise GraphEditError("GRAPH_CYCLE", "依赖成环：" + " → ".join(cycle),
+                                     {"cycle": cycle})
+
+            layers, order = topo_layers(sorted(task_ids), edges)
+            deps: dict[str, list[str]] = {task_id: [] for task_id in task_ids}
+            for edge in edges:
+                if edge.get("type") in BLOCKING_EDGE_TYPES:
+                    deps[edge["to"]].append(edge["from"])
+
+            for task_id, task in self.tasks.items():
+                task["depends_on"] = deps[task_id]
+            new_version = current + 1
+            self.plan = {
+                **self.plan,
+                "version": new_version,
+                "tasks": [{**task, "depends_on": deps[task["task_id"]]}
+                          for task in self.plan.get("tasks") or []],
+            }
+            self.edges, self.layers, self.order = edges, layers, order
+
+            actor = str(packet.get("actor") or "human:unknown")
+            self.emit(actor, "plan", self.plan_id, "plan_edited",
+                      f"计划编辑 {len(ops)} 个操作，升版 v{new_version}")
+            self.emit("system", "graph", self.graph_id, "graph_validated",
+                      f"图校验通过：{len(edges)} 条依赖边、{len(layers)} 个并行组")
+            self.waiting_on = None
+            self._open_gate("plan_approval", self.plan_id,
+                            f"计划 {self.plan_id} v{new_version} 待批准")
+            self.save(update_graph=True)
+            self._write_plan_artifacts(self.plan)
+            return {
+                "plan": {"plan_id": self.plan_id, "version": new_version},
+                "edges": [dict(edge) for edge in self.edges],
+                "layers": [list(layer) for layer in self.layers],
+            }
+
     # ----- 计划产物 -----
 
     def _write_plan_artifacts(self, plan: dict) -> None:
@@ -1055,6 +1277,9 @@ class RealtimeAgent:
             "last_error": self.last_error,
             "tasks": [
                 {"task_id": t["task_id"], "name": t["name"], "status": t["status"],
+                 "kind": t.get("kind") or "code",
+                 "started_at": t.get("started_at"),
+                 "finished_at": t.get("finished_at"),
                  "attempts": t["attempts"], "suggested_role": t["suggested_role"],
                  "priority": t["priority"], "deliverable": t["deliverable"],
                  "acceptance_items": t["acceptance_items"],
@@ -1223,6 +1448,9 @@ class AgentHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/start":
                 progress = self.agent.start(data, raw)
                 self._send(200, {"accepted": True, "progress": progress})
+            elif parsed.path == "/api/graph/edit":
+                result = self.agent.edit_graph(data if isinstance(data, dict) else {})
+                self._send(200, result)
             elif parsed.path == "/api/events":
                 packets = data.get("events") if isinstance(data, dict) and "events" in data else [data]
                 for packet in packets:
@@ -1234,6 +1462,9 @@ class AgentHandler(BaseHTTPRequestHandler):
                 self._send(404, {"error": "not found"})
         except SpecGateError as exc:
             self._send(exc.status, {"error": exc.code, "message": str(exc), "details": exc.details})
+        except GraphEditError as exc:
+            self._send(exc.status, {"error": exc.code, "message": exc.message,
+                                    "details": exc.details})
         except RequirementsUnavailable as exc:
             self._send(503, {"error": str(exc)})
         except RuntimeError as exc:

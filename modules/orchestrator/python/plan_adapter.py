@@ -188,7 +188,7 @@ def _chunk_interfaces(interfaces: list, acceptance: list, write_paths: list,
         idx = len(parts)
         segment = interfaces[i:i + chunk_size]
         days = _distribute_days(total_days, needed, idx)
-        label = _interface_label(segment) if idx > 0 else ""
+        label = _interface_label(segment)
         parts.append(_make_part(label, segment, acceptance, write_paths, days, "interfaces"))
     # 如果接口数不够填满 needed（比如 needed=4 但接口分成 3 段），最后一段兜底补
     while len(parts) < needed:
@@ -207,7 +207,7 @@ def _chunk_acceptance(interfaces: list, acceptance: list, write_paths: list,
         idx = len(parts)
         segment = acceptance[i:i + chunk_size]
         days = _distribute_days(total_days, needed, idx)
-        label = _interface_label(segment) if idx > 0 else ""
+        label = _interface_label(segment)
         parts.append(_make_part(label, interfaces, segment, write_paths, days, "acceptance"))
     return parts[:needed]
 
@@ -222,7 +222,7 @@ def _chunk_paths(interfaces: list, acceptance: list, write_paths: list,
         idx = len(parts)
         segment = write_paths[i:i + chunk_size]
         days = _distribute_days(total_days, needed, idx)
-        label = _interface_label(segment) if idx > 0 else ""
+        label = _interface_label(segment)
         parts.append(_make_part(label, interfaces, acceptance, segment, days, "paths"))
     return parts[:needed]
 
@@ -280,11 +280,117 @@ def _distribute_days(total: float, count: int, index: int) -> float:
     return base
 
 
+# 测试任务与评审任务的固定估时（不参与粒度判定与工期守恒）
+TEST_DAYS = 0.5
+REVIEW_DAYS = 0.5
+
+# 验收项命中这些词，视为涉及核心路径，需要额外评审
+CORE_PATH_HINTS = ("核心", "core", "登录", "鉴权", "支付", "结算", "同步")
+
+
+def _part_acceptance(part: dict, module: dict, index: int) -> list[str]:
+    """给拆分段生成自己的验收项，不整份复制父任务。
+
+    按接口拆 -> 用该段接口写验收项；按验收项拆 -> 用切片后的验收项；
+    按路径拆 -> 用该段路径写；兜底段 -> 取模块验收项里对应的一条。
+    """
+    reason = part.get("split_reason")
+    if reason == "acceptance":
+        items = [str(item) for item in part.get("acceptance_items") or []]
+        if items:
+            return items
+
+    if reason == "paths":
+        paths = [str(path) for path in part.get("write_paths") or []]
+        if paths:
+            return [f"完成 {path} 的实现并通过单元自测" for path in paths]
+
+    items: list[str] = []
+    for itf in part.get("interfaces") or []:
+        line = _interface_acceptance(itf)
+        if line not in items:
+            items.append(line)
+    if items:
+        # 按工期兜底拆时接口是整份复用的，用阶段号区分，避免各段验收项一字不差
+        module_if_count = len(module.get("interfaces") or [])
+        if reason != "interfaces" and module_if_count and len(items) == module_if_count:
+            items = [f"阶段 {index + 1}：{line}" for line in items]
+        return items
+
+    for path in part.get("write_paths") or []:
+        line = f"完成 {path} 的实现并通过单元自测"
+        if line not in items:
+            items.append(line)
+    if items:
+        return items
+
+    module_items = [str(item) for item in module.get("acceptance_items") or []]
+    if module_items:
+        return [module_items[min(index, len(module_items) - 1)]]
+    return [f"阶段 {index + 1} 功能验收通过"]
+
+
+def _needs_review(task: dict) -> bool:
+    """写路径非空或验收项涉及核心路径的 code 任务需要评审。"""
+    if task.get("write_paths"):
+        return True
+    text = " ".join(str(item) for item in task.get("acceptance_items") or [])
+    return any(hint in text for hint in CORE_PATH_HINTS)
+
+
+def _attach_test_review(tasks: list[dict]) -> list[dict]:
+    """给每个 code 任务追加测试任务 T{n}T，必要时再追加评审任务 T{n}R。"""
+    result: list[dict] = []
+    for task in tasks:
+        task.setdefault("kind", "code")
+        result.append(task)
+        if task.get("kind") != "code":
+            continue
+
+        test_id = f"{task['task_id']}T"
+        result.append({
+            "task_id": test_id,
+            "name": f"测试：{task['name']}",
+            "kind": "test",
+            "deliverable": f"{task['name']} 的测试用例与执行记录",
+            "acceptance_items": [f"覆盖 {task['task_id']} 的全部验收项并通过"],
+            "suggested_role": task.get("suggested_role") or "ai",
+            "priority": task.get("priority") or "high",
+            "requirement_refs": list(task.get("requirement_refs") or []),
+            "design_refs": list(task.get("design_refs") or []),
+            "depends_on": [task["task_id"]],
+            "write_paths": [],
+            "review_required": False,
+            "estimate_days": TEST_DAYS,
+        })
+
+        if not _needs_review(task):
+            continue
+        result.append({
+            "task_id": f"{task['task_id']}R",
+            "name": f"评审：{task['name']}",
+            "kind": "review",
+            "deliverable": f"{task['name']} 的评审结论",
+            "acceptance_items": [f"评审 {task['task_id']} 的实现与测试记录并留痕"],
+            "suggested_role": task.get("suggested_role") or "ai",
+            "priority": task.get("priority") or "high",
+            "requirement_refs": list(task.get("requirement_refs") or []),
+            "design_refs": list(task.get("design_refs") or []),
+            "depends_on": [test_id],
+            "write_paths": [],
+            "review_required": False,
+            "estimate_days": REVIEW_DAYS,
+        })
+    return result
+
+
 def plan_from_spec(spec: dict, *, plan_id: str | None = None,
-                   max_parallel: int = 2, created_at: str | None = None) -> dict:
+                   max_parallel: int = 2, created_at: str | None = None,
+                   with_test_tasks: bool = False) -> dict:
     """spec.json -> plan.json。
 
     做确定性映射 + 模块内拆分：estimate_days > 3 的模块按接口/验收项/写路径/工期上限拆。
+    with_test_tasks=True 时给每个 code 任务追加 T{n}T 测试任务与 T{n}R 评审任务。
     """
     modules = spec.get("modules") or []
     if not modules:
@@ -320,6 +426,7 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
             if segs:
                 outer_deps.append(segs[-1])
 
+        split = len(parts) > 1
         module_task_ids = []
         for p_idx, part in enumerate(parts):
             task_id = f"T{next_idx}"
@@ -329,20 +436,21 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
             # 第一段依赖模块外依赖；后续段依赖前一段
             deps = list(outer_deps) if p_idx == 0 else [module_task_ids[p_idx - 1]]
 
-            task_name = f"{name}" if p_idx == 0 else f"{name} · {part['label'] or f'阶段 {p_idx + 1}'}"
-
-            # 验收项：先用 part 里的验收项，再把该段接口转成可读描述追加，最后兜底
-            acceptance = list(part.get("acceptance_items") or [])
-            for itf in part.get("interfaces") or []:
-                if not isinstance(itf, dict):
-                    continue
-                line = _interface_acceptance(itf)
-                if line not in acceptance:
-                    acceptance.append(line)
-            if not acceptance and p_idx == 0:
-                acceptance = list(module.get("acceptance_items") or ["验收通过"])
-            if not acceptance:
-                acceptance = [f"阶段 {p_idx + 1} 功能验收通过"]
+            if split:
+                label = part.get("label") or f"阶段 {p_idx + 1}"
+                task_name = f"{name} · {label}"
+                acceptance = _part_acceptance(part, module, p_idx)
+            else:
+                task_name = name
+                acceptance = list(part.get("acceptance_items") or [])
+                for itf in part.get("interfaces") or []:
+                    if not isinstance(itf, dict):
+                        continue
+                    line = _interface_acceptance(itf)
+                    if line not in acceptance:
+                        acceptance.append(line)
+                if not acceptance:
+                    acceptance = list(module.get("acceptance_items") or ["验收通过"])
 
             # 写路径：每段带上自己拆分的路径，没有就兜底模块路径
             write_paths = list(part.get("write_paths") or module.get("write_paths") or [])
@@ -374,7 +482,7 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
             "hash": spec.get("hash") or "0" * 64,
         },
         "max_parallel": max_parallel,
-        "tasks": tasks,
+        "tasks": _attach_test_review(tasks) if with_test_tasks else tasks,
         "status": "draft",
         "created_at": created_at or _now(),
     }
@@ -535,7 +643,8 @@ def _validate_plan_tasks(data: dict, spec: dict) -> list[dict]:
 
 
 def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
-                       max_parallel: int = 2) -> dict:
+                       max_parallel: int = 2,
+                       with_test_tasks: bool = False) -> dict:
     """调用模型，根据规格生成更细的任务清单；失败时回退确定性映射。"""
     modules = spec.get("modules") or []
     spec_id = spec.get("spec_id")
@@ -572,7 +681,7 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
                     "hash": spec.get("hash") or "0" * 64,
                 },
                 "max_parallel": max_parallel,
-                "tasks": tasks,
+                "tasks": _attach_test_review(tasks) if with_test_tasks else tasks,
                 "status": "draft",
                 "created_at": _now(),
             }
@@ -584,13 +693,15 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
 
 def write_plan(spec_path: str | Path, out_dir: str | Path,
                plan_id: str | None = None, max_parallel: int = 2,
-               use_llm: bool = False) -> Path:
+               use_llm: bool = False, with_test_tasks: bool = False) -> Path:
     """读取 spec.json，生成 plan.json 并返回文件路径。"""
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     if use_llm:
-        plan = plan_from_spec_llm(spec, plan_id=plan_id, max_parallel=max_parallel)
+        plan = plan_from_spec_llm(spec, plan_id=plan_id, max_parallel=max_parallel,
+                                  with_test_tasks=with_test_tasks)
     else:
-        plan = plan_from_spec(spec, plan_id=plan_id, max_parallel=max_parallel)
+        plan = plan_from_spec(spec, plan_id=plan_id, max_parallel=max_parallel,
+                              with_test_tasks=with_test_tasks)
     target = Path(out_dir)
     target.mkdir(parents=True, exist_ok=True)
     path = target / "plan.json"
@@ -605,10 +716,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--plan-id", default=None, help="自定义计划号，默认 PLAN-<spec_id>")
     parser.add_argument("--max-parallel", type=int, default=2, help="最大并行数，默认 2")
     parser.add_argument("--llm", action="store_true", help="调用模型拆出更细的任务清单")
+    parser.add_argument("--with-tests", action="store_true",
+                        help="给每个 code 任务追加测试任务 T{n}T 与评审任务 T{n}R")
     args = parser.parse_args(argv)
 
     path = write_plan(args.spec, args.out, args.plan_id, args.max_parallel,
-                      use_llm=args.llm)
+                      use_llm=args.llm, with_test_tasks=args.with_tests)
     plan = json.loads(path.read_text(encoding="utf-8"))
     layers = {}
     for task in plan["tasks"]:

@@ -33,10 +33,17 @@ SEVERITY_BY_CODE = {
     "OUT_OF_SPEC_REQUIREMENT": "blocking",
     "OUT_OF_SPEC_DESIGN_REF": "blocking",
     "OUT_OF_SPEC_INTERFACE": "blocking",
-    # 重要：工期超预算/任务过大
+    # 重要：工期超预算/任务过大/缺少测试/发生拆分
     "TASK_TOO_LARGE": "major",
     "MODULE_DAYS_EXCEEDED": "major",
+    "TEST_MISSING": "major",
+    "TASK_SPLIT": "major",
 }
+
+
+def _task_kind(task: dict) -> str:
+    """任务类型；契约规定缺省按 code 处理。"""
+    return str(task.get("kind") or "code")
 
 
 def _cycles(task_ids: set[str], prerequisites: dict[str, list[str]]) -> list[list[str]]:
@@ -143,9 +150,10 @@ def review_plan(spec: dict, plan: dict) -> dict:
             else:
                 prerequisites[task_id].append(source)
 
-        # 工期超限
+        # 工期超限（测试/评审任务不参与粒度判定）
         days = task.get("estimate_days")
-        if isinstance(days, (int, float)) and days > MAX_ESTIMATE_DAYS:
+        if (_task_kind(task) == "code" and isinstance(days, (int, float))
+                and days > MAX_ESTIMATE_DAYS):
             issues.append({
                 "code": "TASK_TOO_LARGE", "severity": SEVERITY_BY_CODE["TASK_TOO_LARGE"],
                 "task_id": task_id, "estimate_days": float(days),
@@ -216,9 +224,11 @@ def review_plan(spec: dict, plan: dict) -> dict:
                 "message": f"模块 {module_id}（{module.get('name') or '未命名'}）没有任何任务覆盖",
             })
 
-    # ── 3. 工期守恒：模块拆分后合计不超原模块 ────────────
+    # ── 3. 工期守恒：模块拆分后合计不超原模块（只统计 code 任务）──
     module_day_sum: dict[str, float] = {}
     for task in tasks:
+        if _task_kind(task) != "code":
+            continue
         for ref in task.get("design_refs") or []:
             ref = str(ref)
             days = task.get("estimate_days")
@@ -235,6 +245,44 @@ def review_plan(spec: dict, plan: dict) -> dict:
                 "code": "MODULE_DAYS_EXCEEDED", "severity": SEVERITY_BY_CODE["MODULE_DAYS_EXCEEDED"],
                 "module_id": mid, "original_days": orig, "split_days": round(total, 2),
                 "message": f"模块 {mid} 原工期 {orig}d，拆分后合计 {round(total, 2)}d，超出 {DAYS_TOLERANCE:.0%} 容差",
+            })
+
+    # ── 4. 测试任务覆盖与拆分记录（仅对带 kind 的计划生效）──
+    if any("kind" in task for task in tasks):
+        test_parents: set[str] = set()
+        for task in tasks:
+            if _task_kind(task) == "test":
+                test_parents.update(str(dep) for dep in task.get("depends_on") or [])
+
+        for task in tasks:
+            if _task_kind(task) != "code":
+                continue
+            task_id = str(task.get("task_id"))
+            if task_id not in test_parents:
+                issues.append({
+                    "code": "TEST_MISSING", "severity": SEVERITY_BY_CODE["TEST_MISSING"],
+                    "task_id": task_id,
+                    "message": f"任务 {task_id} 没有对应的测试任务 {task_id}T",
+                })
+
+        code_by_module: dict[str, list[str]] = {}
+        for task in tasks:
+            if _task_kind(task) != "code":
+                continue
+            refs = [str(ref) for ref in task.get("design_refs") or []]
+            if len(refs) == 1:
+                code_by_module.setdefault(refs[0], []).append(str(task.get("task_id")))
+
+        for module_id, ids in code_by_module.items():
+            if len(ids) < 2:
+                continue
+            original = scope["mod_total_days"].get(module_id)
+            origin_text = f"{original:g}d" if original is not None else "未知"
+            issues.append({
+                "code": "TASK_SPLIT", "severity": SEVERITY_BY_CODE["TASK_SPLIT"],
+                "module_id": module_id, "original_days": original, "parts": len(ids),
+                "message": (f"模块 {module_id} 原估时 {origin_text}，"
+                            f"拆成 {len(ids)} 条任务：{', '.join(ids)}"),
             })
 
     # ── 汇总 ────────────────────────────────────────────────
