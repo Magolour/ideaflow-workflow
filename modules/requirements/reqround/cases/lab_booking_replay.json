@@ -1,0 +1,1143 @@
+{
+  "schema": "reqround.replay.v1",
+  "source_run": "R-20261120-140227-8d11",
+  "title": "高校实验室设备预约管理系统",
+  "entries": {
+    "architect:1:diverge": {
+      "stance": "需求主体清晰，但身份授权来源、并发一致性、审批超时与机时口径四处未定，直接决定架构与验收。",
+      "findings": [
+        {
+          "finding_id": "F-R1-architect-01",
+          "round": 1,
+          "role": "architect",
+          "role_name": "架构评审",
+          "kind": "missing",
+          "target_id": null,
+          "statement": "CAS 只返回学工号和姓名，系统内所需的角色（实验室管理员、设备处审批人、导师）没有来源定义",
+          "why_it_matters": "审批路由（S-011 两级审批）和权限边界完全依赖角色归属，角色数据没来源就无法判定谁有权审批、谁有权看哪个实验室的看板",
+          "severity": "blocking",
+          "proposal": "在快照中单列一条约束：角色授权数据必须在系统内维护，并新增澄清项确认初始角色名单的录入方式",
+          "question": "实验室管理员、设备处审批人的名单由谁提供、以什么形式导入？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-022",
+              "quote": "但 CAS 只提供学工号和姓名，不提供导师关系。",
+              "valid": true,
+              "start": 669,
+              "end": 693,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-011",
+              "quote": "普通设备由实验室管理员审批，贵重设备（单价 10 万元以上）还要设备处二次审批。",
+              "valid": true,
+              "start": 419,
+              "end": 459,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-architect-02",
+          "round": 1,
+          "role": "architect",
+          "role_name": "架构评审",
+          "kind": "risk",
+          "target_id": null,
+          "statement": "原文只要求",
+          "why_it_matters": "",
+          "severity": "major",
+          "proposal": "",
+          "question": null,
+          "sources": [],
+          "citation_ok": false,
+          "warnings": []
+        }
+      ],
+      "proposed_items": []
+    },
+    "user:1:diverge": {
+      "stance": "核心用户是一线师生与实验室管理员，首版要让预约、审批、签到顺利可用；模糊的优先级、费用、爽约和导师统计应先澄清，避免后期改动。",
+      "findings": [
+        {
+          "finding_id": "F-R1-user-01",
+          "round": 1,
+          "role": "user",
+          "role_name": "用户代言人",
+          "kind": "conflict",
+          "target_id": null,
+          "statement": "设备分层标准冲突：设备处按单价 10 万元以上，实验室老师主张按功率和危险等级；同一设备可能被归为不同审批层级",
+          "why_it_matters": "直接决定审批链走一级还是两级，影响预约流程和用户体验；规则不清会在验收时反复修改",
+          "severity": "blocking",
+          "proposal": "把规则拆成可配置的“审批层级条件”，首版至少明确一个默认判定口径，并允许管理员手工标记贵重设备",
+          "question": "首版以单价 10 万元为唯一硬标准，还是允许实验室按危险等级补充标记？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-011",
+              "quote": "贵重设备（单价 10 万元以上）还要设备处二次审批",
+              "valid": true,
+              "start": 433,
+              "end": 458,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-028",
+              "quote": "但实验室李老师认为按功率和危险等级分更合理",
+              "valid": true,
+              "start": 826,
+              "end": 847,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-user-02",
+          "round": 1,
+          "role": "user",
+          "role_name": "用户代言人",
+          "kind": "conflict",
+          "target_id": null,
+          "statement": "同一时段冲突时“老师优先”与“先到先得”并存，系统无法同时自动裁决",
+          "why_it_matters": "这是高频争抢场景，规则不明会让师生对预约结果不服，也会让开发无法实现冲突校验",
+          "severity": "blocking",
+          "proposal": "明确一致规则，或首版仍按先到先得、冲突时人工协调，并给出错误提示；把角色优先作为后续可选能力",
+          "question": "老师与学生同时约同一设备时段时，系统应拒绝后提交、按角色优先，还是交给管理员人工调整？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-029",
+              "quote": "冲突时谁优先？",
+              "valid": true,
+              "start": 851,
+              "end": 858,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-030",
+              "quote": "老师说\"老师优先\"，但学生助教说\"先到先得\"",
+              "valid": true,
+              "start": 858,
+              "end": 880,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-user-03",
+          "round": 1,
+          "role": "user",
+          "role_name": "用户代言人",
+          "kind": "risk",
+          "target_id": null,
+          "statement": "爽约只在口头提醒，没有系统记录和限制规则；师生可能占死时段而不签到",
+          "why_it_matters": "设备利用率是核心目标，缺少爽约处理会降低真实使用率，也影响管理员与学生的公平感",
+          "severity": "major",
+          "proposal": "首版先记录签到/签退缺失为爽约事实供统计，是否限约作为待澄清项，避免首版强加处罚",
+          "question": "首版是否只需要记录爽约次数，还是要对连续爽约限制预约？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-034",
+              "quote": "爽约怎么处理？",
+              "valid": true,
+              "start": 941,
+              "end": 948,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-036",
+              "quote": "现在只是口头提醒",
+              "valid": true,
+              "start": 960,
+              "end": 968,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-user-04",
+          "round": 1,
+          "role": "user",
+          "role_name": "用户代言人",
+          "kind": "ambiguity",
+          "target_id": null,
+          "statement": "“修改预约”是否包括改设备、改时段、改用途/人数不清，也未说明修改后是否重新审批",
+          "why_it_matters": "这决定用户的操作体验和审批负担，也影响冲突校验与历史留痕",
+          "severity": "major",
+          "proposal": "把修改定义清楚：允许改哪些字段、改时段是否重新校验冲突、审批中或已审批后是否退回重审",
+          "question": "预约修改哪些内容需要重新走审批？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-013",
+              "quote": "申请人可以查看、修改、取消自己尚未开始的预约",
+              "valid": true,
+              "start": 474,
+              "end": 496,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-user-05",
+          "round": 1,
+          "role": "user",
+          "role_name": "用户代言人",
+          "kind": "risk",
+          "target_id": null,
+          "statement": "300 多台设备 Excel 格式不统一且部分无设备编号，批量导入可能丢失或错并设备",
+          "why_it_matters": "导入失败会直接卡住上线首日，师生看不到可约设备；无编号设备的唯一性也无法保证",
+          "severity": "blocking",
+          "proposal": "明确导入前的模板校验、错误行提示和人工补录流程，并约定无编号设备的临时标识规则",
+          "question": "无设备编号的老台账如何生成唯一标识，由谁负责补齐？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-044",
+              "quote": "现有 Excel 台账大概 300 多台设备，格式不统一，有的没有设备编号",
+              "valid": true,
+              "start": 1096,
+              "end": 1133,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-user-06",
+          "round": 1,
+          "role": "user",
+          "role_name": "用户代言人",
+          "kind": "scope",
+          "target_id": null,
+          "statement": "微信小程序、导师名下学生机时统计、计费预留都只是会上提出，尚未确认是否进首版",
+          "why_it_matters": "首版预算 15 万、工期 12 周、仅 2 人，若默认全做会挤压核心预约闭环，反而影响上线",
+          "severity": "major",
+          "proposal": "把这三项显式列为待澄清或范围外，由用户确认首版优先级；建议首版不做计费和小程序",
+          "question": "首版是否明确不做计费、小程序和导师维度统计，只保证预约到机时统计闭环？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-033",
+              "quote": "首版要不要预留计费模块？",
+              "valid": true,
+              "start": 926,
+              "end": 938,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-039",
+              "quote": "要不要做微信小程序？",
+              "valid": true,
+              "start": 1001,
+              "end": 1011,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-041",
+              "quote": "能不能顺便统计每个导师名下学生用了多少机时",
+              "valid": true,
+              "start": 1035,
+              "end": 1056,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        }
+      ],
+      "proposed_items": [
+        {
+          "type": "open_question",
+          "title": "老师与学生冲突时谁优先",
+          "statement": "同一设备同一时段老师与学生同时预约时，系统应如何裁决？",
+          "priority": "must",
+          "origin": "explicit",
+          "category": null,
+          "blocking": true,
+          "why": "冲突校验是核心流程，规则不明导致无法实现和验收",
+          "options": [
+            "按先到先得自动拒绝后提交",
+            "按老师优先自动保留老师预约",
+            "系统不做角色优先，冲突交给管理员人工协调",
+            "仅对贵重设备启用老师优先"
+          ],
+          "assumption": "首版按先到先得自动拒绝后提交，老师优先不自动实现，冲突由管理员线下协调",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-030",
+              "quote": "老师说\"老师优先\"，但学生助教说\"先到先得\"，王老师没有明确"
+            }
+          ],
+          "proposal_id": "P-R1-user-01",
+          "proposed_by": "user"
+        },
+        {
+          "type": "open_question",
+          "title": "贵重设备判定口径",
+          "statement": "首版认定“贵重设备”的唯一标准是什么，是否需要实验室补充标记？",
+          "priority": "must",
+          "origin": "explicit",
+          "category": null,
+          "blocking": true,
+          "why": "决定审批层级和流程长度，影响预约体验和开发范围",
+          "options": [
+            "只按单价 10 万元以上自动判定",
+            "按单价为主、实验室可手工标记危险或高功率设备",
+            "完全由实验室逐台标记审批层级"
+          ],
+          "assumption": "按单价 10 万元以上自动判定，同时允许实验室管理员手工标记需二次审批的设备",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-028",
+              "quote": "王老师说\"10 万以上\"，但实验室李老师认为按功率和危险等级分更合理"
+            }
+          ],
+          "proposal_id": "P-R1-user-02",
+          "proposed_by": "user"
+        },
+        {
+          "type": "open_question",
+          "title": "爽约是否限制预约",
+          "statement": "首版只记录爽约，还是对连续爽约的学生/老师限制后续预约？",
+          "priority": "should",
+          "origin": "explicit",
+          "category": null,
+          "blocking": false,
+          "why": "影响公平与设备利用率，也影响是否需要处罚规则和申诉流程",
+          "options": [
+            "只记录并展示爽约次数，不限制",
+            "连续爽约达到阈值后自动暂停预约一段时间",
+            "由管理员手工决定是否限制"
+          ],
+          "assumption": "首版只记录爽约事实并在看板展示，不自动限制预约",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-035",
+              "quote": "连续爽约是否要限制预约？"
+            }
+          ],
+          "proposal_id": "P-R1-user-03",
+          "proposed_by": "user"
+        },
+        {
+          "type": "open_question",
+          "title": "预约修改是否重审",
+          "statement": "申请人修改已提交或已审批的预约时，哪些修改需要重新审批？",
+          "priority": "must",
+          "origin": "derived",
+          "category": null,
+          "blocking": false,
+          "why": "不明确会让审批状态和冲突校验产生歧义，影响用户预期",
+          "options": [
+            "改时段或设备需重新审批，改用途和人数不需要",
+            "任何修改都退回重新审批",
+            "审批通过后不允许修改，只能取消重约"
+          ],
+          "assumption": "改时段或设备需重新校验冲突并重新审批；改用途、同行人数、联系方式不需要重审",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-013",
+              "quote": "申请人可以查看、修改、取消自己尚未开始的预约"
+            }
+          ],
+          "proposal_id": "P-R1-user-04",
+          "proposed_by": "user"
+        },
+        {
+          "type": "open_question",
+          "title": "导师维度机时统计",
+          "statement": "首版是否需要按导师统计学生机时，用于年底考核？",
+          "priority": "could",
+          "origin": "explicit",
+          "category": null,
+          "blocking": false,
+          "why": "CAS 不提供导师关系，若要做必须额外维护师生关系，成本与工期影响大",
+          "options": [
+            "首版不做，仅统计设备/实验室/申请人维度",
+            "首版由管理员导入师生关系表后统计",
+            "先预留数据字段，推广后再做"
+          ],
+          "assumption": "首版不做导师维度统计，列为后续需求",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-041",
+              "quote": "能不能顺便统计每个导师名下学生用了多少机时，用于年底考核"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-042",
+              "quote": "这个王老师\"觉得可以\"，但没列入预算"
+            }
+          ],
+          "proposal_id": "P-R1-user-05",
+          "proposed_by": "user"
+        },
+        {
+          "type": "open_question",
+          "title": "无网络接口老设备登记",
+          "statement": "2 台无网络接口的老设备如何在系统中登记使用，是否需要人工代签或纸质登记后补录？",
+          "priority": "must",
+          "origin": "explicit",
+          "category": null,
+          "blocking": false,
+          "why": "影响机时统计完整性和预约看板的真实性，也涉及管理员操作负担",
+          "options": [
+            "由管理员在系统中代签到/代签退",
+            "允许预约后补录实际起止时间",
+            "首版不纳入系统，继续纸质登记"
+          ],
+          "assumption": "由实验室管理员在系统中代签到/代签退，并记录操作人",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-045",
+              "quote": "实验室有 2 台老设备没有网络接口，只能人工登记"
+            }
+          ],
+          "proposal_id": "P-R1-user-06",
+          "proposed_by": "user"
+        }
+      ],
+      "notes": "本轮最关键的是把“冲突优先规则”和“贵重设备判定”定下来，否则审批和预约闭环无法验收；小程序、计费、导师统计建议明确移出首版。"
+    },
+    "qa:1:diverge": {
+      "stance": "多条需求缺少可判定口径（冲突判定、签到边界、机时计算、批量取消），不先定清楚验收必吵。",
+      "findings": [
+        {
+          "finding_id": "F-R1-qa-01",
+          "round": 1,
+          "role": "qa",
+          "role_name": "验收测试",
+          "kind": "testability",
+          "target_id": null,
+          "statement": "「实时检查同一台设备的时间冲突」没有定义什么算冲突：是否含缓冲间隔、跨天预约、审批中占位、同行人数超容量是否算冲突。",
+          "why_it_matters": "冲突判定是预约核心，口径不同会导致测试用例无法编写，上线后仍出现重复预约即验收不通过。",
+          "severity": "blocking",
+          "proposal": "要求明确冲突判定规则：占位状态集合、缓冲时长、并发提交的处理方式，并写成可判定的验收用例。",
+          "question": "两台预约首尾相接（如 9:00-10:00 与 10:00-11:00）算不算冲突？审批中的预约是否占用时段？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-010",
+              "quote": "提交预约时要实时检查同一台设备的时间冲突，冲突就拒绝提交，并给出最近的可选时段",
+              "valid": true,
+              "start": 367,
+              "end": 406,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-qa-02",
+          "round": 1,
+          "role": "qa",
+          "role_name": "验收测试",
+          "kind": "ambiguity",
+          "target_id": null,
+          "statement": "「机时」按签到签退时间计算的边界未定义：迟到、早退、忘记签退、提前签到、跨零点、单次超长占用如何计算。",
+          "why_it_matters": "机时统计直接进月度报表给设备处，无边界规则会出现负值、超长值或漏算，报表不可信。",
+          "severity": "blocking",
+          "proposal": "明确机时起止点、异常情形（未签退/未签到）的取值规则和上限，作为报表验收依据。",
+          "question": "预约 9:00-10:00 但 9:20 才签到、10:30 才签退，机时算 60 分钟还是 70 分钟？忘记签退如何处理？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-016",
+              "quote": "系统按签到签退时间计算机时",
+              "valid": true,
+              "start": 526,
+              "end": 539,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-qa-03",
+          "round": 1,
+          "role": "qa",
+          "role_name": "验收测试",
+          "kind": "missing",
+          "target_id": null,
+          "statement": "「最近的可选时段」缺少定义：在多长时间窗口内查找、返回几个、按什么顺序、找不到时返回什么。",
+          "why_it_matters": "无法判定结果是否正确，测试无法断言；若返回空或返回远期时段，用户体验与验收结论都会争执。",
+          "severity": "major",
+          "proposal": "明确推荐时段的时间窗口、返回条数与无可用时段的提示方式。",
+          "question": "推荐时段是否限定在同一设备、未来 7 天内、最多 3 条？若整周无空闲，应提示什么？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-010",
+              "quote": "并给出最近的可选时段",
+              "valid": true,
+              "start": 396,
+              "end": 406,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-qa-04",
+          "round": 1,
+          "role": "qa",
+          "role_name": "验收测试",
+          "kind": "ambiguity",
+          "target_id": null,
+          "statement": "「尚未开始的预约」可修改与取消，但修改后是否需要重新走审批、审批中能否取消、已签到的能否取消均未定义。",
+          "why_it_matters": "涉及审批状态机与数据一致性，规则模糊会导致越权修改或审批绕过，验收时无法判定对错。",
+          "severity": "major",
+          "proposal": "明确预约状态机与各状态下可执行动作、修改后是否触发重新审批。",
+          "question": "审批中的预约能否取消？修改时间或同行人数后是否要重新审批？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-013",
+              "quote": "申请人可以查看、修改、取消自己尚未开始的预约",
+              "valid": true,
+              "start": 474,
+              "end": 496,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-qa-05",
+          "round": 1,
+          "role": "qa",
+          "role_name": "验收测试",
+          "kind": "testability",
+          "target_id": null,
+          "statement": "表格导入要求未定义失败路径：缺少设备编号、编号重复、格式不统一的行如何处置，是否允许部分成功。",
+          "why_it_matters": "300 多台设备格式不统一，若导入规则不清，导入验收会出现“数据部分丢失但无报错”的争议。",
+          "severity": "blocking",
+          "proposal": "要求明确导入校验规则、编号缺失的兜底方式、失败行的错误报告与整体回滚策略。",
+          "question": "导入时编号为空的设备是拒绝该行、自动生成编号，还是允许空编号导入？批量导入是全部成功或全部失败，还是允许部分成功？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-008",
+              "quote": "支持增删改查和 Excel 批量导入",
+              "valid": true,
+              "start": 300,
+              "end": 318,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-044",
+              "quote": "有的没有设备编号",
+              "valid": true,
+              "start": 1125,
+              "end": 1133,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-qa-06",
+          "round": 1,
+          "role": "qa",
+          "role_name": "验收测试",
+          "kind": "missing",
+          "target_id": null,
+          "statement": "「管理员能看到当天的设备使用看板」未定义统计口径与刷新粒度：使用率分母是 24 小时还是可预约时段，机时是否含未签到预约。",
+          "why_it_matters": "使用率算法不同，同一看板数值差异巨大，设备处据此考核时无法验收。",
+          "severity": "major",
+          "proposal": "要求给出使用率与机时的计算公式与统计时间粒度。",
+          "question": "使用率 = 已用机时 / 可预约时段总时长，还是 / 24 小时？看板数据是实时还是每日刷新？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-017",
+              "quote": "按设备、实验室、时间段统计使用率和机时",
+              "valid": true,
+              "start": 560,
+              "end": 579,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        }
+      ],
+      "proposed_items": [
+        {
+          "type": "open_question",
+          "title": "冲突判定与占位规则",
+          "statement": "预约冲突的判定口径是什么（含缓冲间隔、审批中占位、同行人数超容量）？",
+          "priority": "must",
+          "origin": "derived",
+          "category": null,
+          "blocking": true,
+          "why": "冲突判定是预约与并发一致性的验收基线，不定则无法编写通过/不通过用例。",
+          "options": [
+            "首尾相接算冲突，且审批中预约占用时段",
+            "首尾相接不算冲突，仅审批通过后占用时段",
+            "允许配置缓冲间隔（如 15 分钟），超容量按冲突拒绝"
+          ],
+          "assumption": "首尾相接不算冲突；提交即占用时段（含审批中）；超过设备可容纳人数按冲突拒绝。",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-010",
+              "quote": "提交预约时要实时检查同一台设备的时间冲突，冲突就拒绝提交"
+            }
+          ],
+          "proposal_id": "P-R1-qa-01",
+          "proposed_by": "qa"
+        },
+        {
+          "type": "open_question",
+          "title": "机时计算边界规则",
+          "statement": "签到签退异常情形下的机时应如何计算？",
+          "priority": "must",
+          "origin": "derived",
+          "category": null,
+          "blocking": true,
+          "why": "机时进报表与未来计费，边界不定会导致报表数值无法复现、无法验收。",
+          "options": [
+            "按实际签到签退差计算，未签退按预约结束时间封顶",
+            "按预约时段计算，签到签退仅记录偏差",
+            "按实际差值计算并设单次上限，未签退标记异常人工核对"
+          ],
+          "assumption": "按实际签到签退差值计算；未签退按预约结束时间封顶并标记异常；未签到则该次机时记 0。",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-016",
+              "quote": "系统按签到签退时间计算机时"
+            }
+          ],
+          "proposal_id": "P-R1-qa-02",
+          "proposed_by": "qa"
+        },
+        {
+          "type": "open_question",
+          "title": "预约修改与审批重入",
+          "statement": "预约修改后是否需要重新审批，各状态下允许的动作边界是什么？",
+          "priority": "must",
+          "origin": "derived",
+          "category": null,
+          "blocking": true,
+          "why": "决定审批状态机与权限校验，不定则开发返工、越权难以判定。",
+          "options": [
+            "任何修改都回到待审批",
+            "仅修改时间或设备需重新审批，用途/联系方式不用",
+            "审批中不可修改只能取消"
+          ],
+          "assumption": "修改时间、设备或同行人数需重新审批；审批中只能取消不能修改。",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-013",
+              "quote": "申请人可以查看、修改、取消自己尚未开始的预约"
+            }
+          ],
+          "proposal_id": "P-R1-qa-03",
+          "proposed_by": "qa"
+        },
+        {
+          "type": "open_question",
+          "title": "Excel 导入校验与失败处理",
+          "statement": "批量导入时缺失或重复设备编号的处置规则与失败策略是什么？",
+          "priority": "must",
+          "origin": "derived",
+          "category": null,
+          "blocking": true,
+          "why": "现有台账格式不统一，导入规则不清会直接导致初始化数据不可信、验收无法通过。",
+          "options": [
+            "整批校验，任一行失败则全部回滚并输出错误清单",
+            "允许部分成功，失败行单独报告",
+            "缺编号自动生成临时编号并标记待补全"
+          ],
+          "assumption": "整批校验、全部成功或全部回滚，并输出逐行错误清单；设备编号为必填。",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-044",
+              "quote": "现有 Excel 台账大概 300 多台设备，格式不统一，有的没有设备编号"
+            }
+          ],
+          "proposal_id": "P-R1-qa-04",
+          "proposed_by": "qa"
+        },
+        {
+          "type": "open_question",
+          "title": "看板与报表统计口径",
+          "statement": "使用率与机时报表的计算公式、统计时间粒度、导出格式分别是什么？",
+          "priority": "should",
+          "origin": "derived",
+          "category": null,
+          "blocking": false,
+          "why": "同一数据不同口径会产生不同数字，报表作为交付物必须可复算。",
+          "options": [
+            "使用率=已用机时/可预约时段总时长",
+            "使用率=已用机时/24 小时",
+            "按实验室自定义开放时段为分母"
+          ],
+          "assumption": "使用率以设备可预约时段为分母；报表按自然月、按设备汇总，导出 Excel。",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-018",
+              "quote": "系统要能导出月度机时报表给设备处"
+            }
+          ],
+          "proposal_id": "P-R1-qa-05",
+          "proposed_by": "qa"
+        },
+        {
+          "type": "open_question",
+          "title": "爽约与未签到处理",
+          "statement": "预约后未签到是否记为爽约，爽约是否影响后续预约资格？",
+          "priority": "should",
+          "origin": "derived",
+          "category": null,
+          "blocking": false,
+          "why": "原文仅口头提醒，若不定义则系统无失败路径可测，也无法判定时段是否自动释放。",
+          "options": [
+            "仅记录爽约次数，不限制预约",
+            "爽约达阈值后暂停预约资格一段时间",
+            "不做爽约记录，首版仅在看板标记未使用"
+          ],
+          "assumption": "首版仅记录并可在看板查看爽约，不做预约限制；超时未签到的时段自动释放。",
+          "acceptance": null,
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-035",
+              "quote": "连续爽约是否要限制预约？"
+            }
+          ],
+          "proposal_id": "P-R1-qa-06",
+          "proposed_by": "qa"
+        }
+      ],
+      "notes": "建议主持人优先锁定冲突判定、机时边界、导入失败策略三项，否则验收阶段必然扯皮。"
+    },
+    "analyst:1:diverge": {
+      "stance": "原始需求主体清晰，但计价、冲突优先、批量审批等六处未定，需先立可验收项并把未定项列为待澄清。",
+      "findings": [
+        {
+          "finding_id": "F-R1-analyst-01",
+          "round": 1,
+          "role": "analyst",
+          "role_name": "需求分析师",
+          "kind": "ambiguity",
+          "target_id": null,
+          "statement": "「设备状态（可用/维修/停用）」与预约可用性之间的关系未定义：维修/停用设备是否仍可被预约、审批通过后设备转维修如何处理已约时段",
+          "why_it_matters": "直接影响预约冲突校验与看板的可用时段计算，是验收时空闲时段是否正确的判定点",
+          "severity": "major",
+          "proposal": "拆为待澄清项，建议默认：仅「可用」状态设备可预约，状态变更不影响已审批预约但提示管理员人工处理",
+          "question": "维修/停用设备是否允许提交预约？设备中途转维修，已通过的预约怎么处理？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-008",
+              "quote": "状态（可用/维修/停用）",
+              "valid": true,
+              "start": 274,
+              "end": 286,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-009",
+              "quote": "可以按设备、日期查看空闲时段并提交预约",
+              "valid": true,
+              "start": 328,
+              "end": 347,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-analyst-02",
+          "round": 1,
+          "role": "analyst",
+          "role_name": "需求分析师",
+          "kind": "missing",
+          "target_id": null,
+          "statement": "「签到签退」的执行方式与主体未说明：由申请人自助在网页点击，还是由实验室管理员登记；老设备仅能人工登记时口径是否一致",
+          "why_it_matters": "机时统计全部依赖签到签退时间，执行方式不定则机时报表无法判定准确性，也无法验收",
+          "severity": "blocking",
+          "proposal": "立为待澄清项，建议默认：申请人在网页自助签到签退，管理员可代录；代录记录单独标记",
+          "question": "签到签退由谁在什么端完成？管理员可否代签或补录？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-015",
+              "quote": "到实验室后要签到，结束时签退；",
+              "valid": true,
+              "start": 511,
+              "end": 526,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-045",
+              "quote": "实验室有 2 台老设备没有网络接口，只能人工登记。",
+              "valid": true,
+              "start": 1137,
+              "end": 1162,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-analyst-03",
+          "round": 1,
+          "role": "analyst",
+          "role_name": "需求分析师",
+          "kind": "missing",
+          "target_id": null,
+          "statement": "「12 周后上线试用一个月，再决定是否推广」中的试用范围、试用期内的成功判定标准与验收责任方未定义",
+          "why_it_matters": "涉及工期与验收条件，若无判定标准，试用期结束无法给出是否推广的结论",
+          "severity": "major",
+          "proposal": "立为待澄清项，明确试用覆盖哪些实验室、由谁判定、以什么指标判定通过",
+          "question": "试用一个月覆盖哪几个实验室多少台设备？由谁依据什么标准判定可推广？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-046",
+              "quote": "希望 12 周后能上线试用一个月，再决定是否推广到全校。",
+              "valid": true,
+              "start": 1165,
+              "end": 1193,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-analyst-04",
+          "round": 1,
+          "role": "analyst",
+          "role_name": "需求分析师",
+          "kind": "risk",
+          "target_id": null,
+          "statement": "现有 Excel 台账 300 多台设备、格式不统一、部分无设备编号，而需求要求按设备批量导入并支持冲突校验与统计",
+          "why_it_matters": "无编号或编号重复会导致导入失败或设备身份混淆，直接影响台账导入与机时统计的正确性，也可能吃掉 12 周工期",
+          "severity": "major",
+          "proposal": "在导入需求中明确导入校验规则（重号/缺号设备的处理），并把台账清洗责任与时间点写成待澄清项",
+          "question": "缺设备编号的台账记录由谁补编号？导入时遇到重号或格式不符的文件如何处置？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-044",
+              "quote": "现有 Excel 台账大概 300 多台设备，格式不统一，有的没有设备编号。",
+              "valid": true,
+              "start": 1096,
+              "end": 1134,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-008",
+              "quote": "支持增删改查和 Excel 批量导入",
+              "valid": true,
+              "start": 300,
+              "end": 318,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-analyst-05",
+          "round": 1,
+          "role": "analyst",
+          "role_name": "需求分析师",
+          "kind": "testability",
+          "target_id": null,
+          "statement": "「按设备、实验室、时间段统计使用率和机时」中统计口径未定义：使用率的分母（可用时长？工作日？24 小时？）和小时颗粒度不明",
+          "why_it_matters": "报表数字无法复算，月度机时报表给到设备处后一旦被质疑就难以解释，验收无判定依据",
+          "severity": "major",
+          "proposal": "把统计口径写成待澄清项，给出「按设备可用时段为分母/按自然日历为分母」等候选",
+          "question": "使用率的分母是什么？统计颗粒度按小时还是按半天？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-017",
+              "quote": "按设备、实验室、时间段统计使用率和机时。",
+              "valid": true,
+              "start": 560,
+              "end": 580,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-018",
+              "quote": "系统要能导出月度机时报表给设备处。",
+              "valid": true,
+              "start": 584,
+              "end": 601,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        },
+        {
+          "finding_id": "F-R1-analyst-06",
+          "round": 1,
+          "role": "analyst",
+          "role_name": "需求分析师",
+          "kind": "scope",
+          "target_id": null,
+          "statement": "导师名下学生机时统计（用于年底考核）经王老师「觉得可以」但未列入预算，属典型范围蔓延",
+          "why_it_matters": "依赖 CAS 不提供的导师关系，且涉及考核用途，若不明确排除会侵入首版工期",
+          "severity": "major",
+          "proposal": "列为范围外并说明理由，同时保留为待澄清项，若首版不做则需明确数据来源",
+          "question": "首版是否确认不做导师维度统计？",
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-041",
+              "quote": "能不能顺便统计每个导师名下学生用了多少机时，用于年底考核？",
+              "valid": true,
+              "start": 1035,
+              "end": 1064,
+              "match": "segment"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-022",
+              "quote": "但 CAS 只提供学工号和姓名，不提供导师关系。",
+              "valid": true,
+              "start": 669,
+              "end": 693,
+              "match": "segment"
+            }
+          ],
+          "citation_ok": true,
+          "warnings": []
+        }
+      ],
+      "proposed_items": [
+        {
+          "type": "requirement",
+          "title": "设备台账增删改查与字段维护",
+          "statement": "系统应支持设备台账的新增、查询、修改、删除，覆盖设备编号、名称、型号、所属实验室、状态、负责人、校准到期日、维保到期日八项字段。",
+          "priority": "must",
+          "origin": "explicit",
+          "category": null,
+          "blocking": false,
+          "why": null,
+          "options": [],
+          "assumption": null,
+          "acceptance": [
+            "新增一台设备后可按设备编号查询到该记录，且八个字段值均可正确显示",
+            "修改任一字段并保存后重新打开，显示为修改后的值",
+            "删除（或停用）一台设备后，该设备不再出现在可预约设备列表中"
+          ],
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-008",
+              "quote": "设备台账要能维护设备编号、名称、型号、所属实验室、状态（可用/维修/停用）、负责人、校准和维保到期日，支持增删改查"
+            }
+          ],
+          "proposal_id": "P-R1-analyst-01",
+          "proposed_by": "analyst"
+        },
+        {
+          "type": "requirement",
+          "title": "台账 Excel 批量导入",
+          "statement": "系统应支持通过 Excel 文件批量导入设备台账，并在导入结果中给出成功条数与失败条数及失败原因。",
+          "priority": "must",
+          "origin": "explicit",
+          "category": null,
+          "blocking": false,
+          "why": null,
+          "options": [],
+          "assumption": null,
+          "acceptance": [
+            "上传一份含 N 条设备记录的 Excel，导入完成后显示成功 N 条",
+            "上传一份含重号或缺必填字段的 Excel，系统逐条给出失败原因且不写入失败记录"
+          ],
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-008",
+              "quote": "支持增删改查和 Excel 批量导入"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-044",
+              "quote": "格式不统一，有的没有设备编号"
+            }
+          ],
+          "proposal_id": "P-R1-analyst-02",
+          "proposed_by": "analyst"
+        },
+        {
+          "type": "requirement",
+          "title": "按设备日期查空闲并提交预约",
+          "statement": "用户应能按设备和日期查询空闲时段，并选择时段提交预约，提交时填写用途、同行人数和联系方式。",
+          "priority": "must",
+          "origin": "explicit",
+          "category": null,
+          "blocking": false,
+          "why": null,
+          "options": [],
+          "assumption": null,
+          "acceptance": [
+            "选定设备与日期后，页面列出该日的空闲时段，已被占用的时段不出现或标记为不可选",
+            "提交预约时未填用途、同行人数或联系方式，系统拒绝提交并提示缺失项",
+            "提交成功后，申请人在“我的预约”中能看到该条记录及待审批状态"
+          ],
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-009",
+              "quote": "学生和老师可以按设备、日期查看空闲时段并提交预约，填写用途、同行人数和联系方式。"
+            }
+          ],
+          "proposal_id": "P-R1-analyst-03",
+          "proposed_by": "analyst"
+        },
+        {
+          "type": "requirement",
+          "title": "提交时实时时间冲突校验",
+          "statement": "系统应在提交预约时实时校验同一台设备的时间冲突，冲突则拒绝提交并给出该设备最近的可选时段。",
+          "priority": "must",
+          "origin": "explicit",
+          "category": null,
+          "blocking": false,
+          "why": null,
+          "options": [],
+          "assumption": null,
+          "acceptance": [
+            "对同一设备已被占用的时段再次提交，系统返回拒绝并提示冲突",
+            "拒绝结果中至少列出 1 个该设备最近的可选时段",
+            "两人几乎同时提交同一设备同一时段，只有一条成功，另一条被拒绝"
+          ],
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-010",
+              "quote": "提交预约时要实时检查同一台设备的时间冲突，冲突就拒绝提交，并给出最近的可选时段。"
+            }
+          ],
+          "proposal_id": "P-R1-analyst-04",
+          "proposed_by": "analyst"
+        },
+        {
+          "type": "requirement",
+          "title": "两级审批与结果通知",
+          "statement": "系统应支持预约审批流程：普通设备由所属实验室管理员审批，单价 10 万元以上的贵重设备在管理员审批后还需设备处二次审批；审批通过后通知申请人。",
+          "priority": "must",
+          "origin": "explicit",
+          "category": null,
+          "blocking": false,
+          "why": null,
+          "options": [],
+          "assumption": null,
+          "acceptance": [
+            "普通设备预约仅出现管理员一级审批，审批通过后状态变为已通过",
+            "单价 10 万元以上设备的预约在管理员通过后停留于待设备处审批，需第二级通过才变为已通过",
+            "审批通过后申请人可在系统内收到通知，且通知内容包含设备与预约时段"
+          ],
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-011",
+              "quote": "普通设备由实验室管理员审批，贵重设备（单价 10 万元以上）还要设备处二次审批。"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-012",
+              "quote": "审批通过后通知申请人。"
+            }
+          ],
+          "proposal_id": "P-R1-analyst-05",
+          "proposed_by": "analyst"
+        },
+        {
+          "type": "open_question",
+          "title": "取消与修改预约的边界",
+          "statement": "申请人修改或取消尚未开始的预约时，是否允许修改已审批通过的预约？修改后是否需重新审批？取消已通过的预约是否要通知审批人？",
+          "priority": "must",
+          "origin": "derived",
+          "category": null,
+          "blocking": false,
+          "why": "直接决定审批状态机与时段释放逻辑，不定则无法设计状态流转与验收",
+          "options": [
+            "可改可取消，修改后需重新走原审批链",
+            "可取消不可改已通过预约，需取消后重新提交",
+            "未审批的预约可自由改，已审批的只能取消"
+          ],
+          "assumption": "未审批预约可自由修改与取消；已审批预约只能取消，取消后自动释放时段并通知审批人",
+          "acceptance": [],
+          "sources": [
+            {
+              "kind": "input_span",
+              "seg_id": "S-013",
+              "quote": "申请人可以查看、修改、取消自己尚未开始的预约；"
+            },
+            {
+              "kind": "input_span",
+              "seg_id": "S-014",
+              "quote": "取消后自动释放时段。"
+            }
+          ],
+          "proposal_id": "P-R1-analyst-06",
+          "proposed_by": "analyst"
+        }
+      ],
+      "notes": "六处未谈拢（设备分级、冲突优先、计费预留、爽约、批量审批、小程序）我未在本轮展开成条目，请主持人排定澄清顺序，建议把「设备分级口径」和「冲突优先规则」放在最前面，这两条不定会卡住冲突校验与审批流程的设计。"
+    }
+  }
+}
