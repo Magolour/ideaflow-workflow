@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
+from codegen import CodegenError, generate as generate_code
 from entry import RequirementsUnavailable, normalize_tasks, parse_start, reviewed_replacement
 from plan_adapter import plan_from_spec
 from plan_review import review_plan
@@ -82,6 +83,26 @@ def _task_command(task: dict) -> str | None:
         if match:
             return _normalise_command(match.group(1))
     return None
+
+
+def _codegen_enabled() -> bool:
+    """T-19 编码执行器开关：显式设置优先，未设置时有模型 key 才启用。"""
+    flag = os.getenv("IDE_FLOW_CODEGEN")
+    if flag is not None:
+        return flag.strip().lower() not in {"0", "false", "off", "no"}
+    return bool(os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY"))
+
+
+def _codegen_applicable(task: dict, *, mock: bool = False,
+                        manual_failure: bool = False) -> bool:
+    """只有写了命令才执行；没命令的 code 任务走生成，其余仍记人工证据。"""
+    if manual_failure or mock:
+        return False
+    if str(task.get("kind") or "") != "code":
+        return False
+    if _task_command(task):
+        return False
+    return _codegen_enabled()
 
 
 def _normalise_command(command: str) -> str:
@@ -1327,11 +1348,49 @@ class RealtimeAgent:
             "content_hash": content_hash,
         }
 
+    def _execute_codegen(self, task: dict) -> dict:
+        """T-19：调用模型生成单文件代码；生成成功也只记 unverified。"""
+        model = _model_candidates()[0]
+        started = time.perf_counter()
+        generated = None
+        released = self._release_lock_if_owned(self.lock)
+        try:
+            try:
+                generated = generate_code(task, self.out_dir, chat=chat_json, model=model)
+            except CodegenError as exc:
+                output = f"CODEGEN_FAILED: {exc}"
+            except SystemExit as exc:  # 未配置模型 key
+                output = f"CODEGEN_FAILED: {exc}"
+            except Exception as exc:  # 网络或解析异常也要留证据
+                output = f"CODEGEN_ERROR: {exc}"
+        finally:
+            if released:
+                self.lock.acquire()
+        duration_ms = max(0, int((time.perf_counter() - started) * 1000))
+        if generated is not None:
+            output = (f"CODEGEN {generated['path']} lines={generated['lines']} "
+                      f"sha256={generated['content_hash'][:12]} model={model}")
+            if generated["notes"]:
+                output += f"\n{generated['notes']}"
+            self.emit("ai", "task", task["task_id"], "task_codegen",
+                      f"生成 {generated['path']}（{generated['lines']} 行，{model}）")
+        return {
+            "command": f"codegen:{model}",
+            "exit_code": 0 if generated is not None else -1,
+            "stdout_tail": self._tail(output),
+            "duration_ms": duration_ms,
+            "environment": _environment(),
+            "content_hash": (generated["content_hash"] if generated is not None
+                             else _sha256_text(output)),
+        }
+
     def _execute_task(self, task: dict, *, manual_failure: bool = False,
                       detail: str = "") -> dict:
         command = _task_command(task)
         if command and not manual_failure:
             evidence = self._execute_command(task, command)
+        elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure):
+            evidence = self._execute_codegen(task)
         else:
             evidence = self._manual_evidence(task, failed=manual_failure, detail=detail)
         self._record_evidence(task, evidence)
@@ -1390,7 +1449,8 @@ class RealtimeAgent:
             return "unverified"
         if int(latest.get("exit_code", 0)) != 0:
             return "failed"
-        if str(latest.get("command") or "manual") == "manual":
+        command = str(latest.get("command") or "manual")
+        if command == "manual" or command.startswith("codegen"):
             return "unverified"
         return "passed"
 

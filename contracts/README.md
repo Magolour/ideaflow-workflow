@@ -53,6 +53,9 @@
 21. `POST /api/graph/edit` 的错误码：`PLAN_VERSION_STALE`、`GRAPH_CYCLE`（details.cycle）、`GRAPH_DANGLING`（details.missing）、`GRAPH_SELF_DEP` / `GRAPH_DUP_ID` / `GRAPH_TASK_STARTED`（details.task_id）、`GRAPH_EDGE_EXISTS`（details.from / to）、`INVALID_OP`。
 20. 新接口的联调样例放在 `contracts/examples/`：`spec_item.request.json`、`graph_edit.request.json`、`graph_edit.result.json`、`replay.result.json`，以及反例 `graph_edit.invalid.json`。前后端联调直接拿这几份当请求体与期望响应。
     `spec_item.result.json` 是 PATCH /api/spec/item 的成功响应样例（平铺字段 + audit.counts），请求用 `expected_version` / `expected_hash` 做乐观锁，错误码为 STALE_VERSION、NOT_EDITABLE、UNKNOWN_RUN。
+22. 编码执行器（T-19）的证据 `command` 写 `codegen:<model>`，`exit_code=0` 只表示生成成功，
+    `delivery` 判定按 `unverified` 处理——生成不等于验证，测试任务真跑过命令才算 `passed`；
+    多文件、空代码、写路径越界统一失败，`stdout_tail` 以 `CODEGEN_FAILED: <reason>` 开头。
 
 ## 校验
 
