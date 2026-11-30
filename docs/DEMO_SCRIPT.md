@@ -117,7 +117,8 @@ PY
 
 ## 第 3 步：真实执行证据与交付三态（成员 3）
 
-> 依赖：T-02（证据与三态）、T-16（生成测试任务）。执行器未接入前，用人工参考实现 + 手写 `evidence.json` 验证接线。
+> 依赖：T-02（执行器与证据）、T-19（编码执行器）、T-16（生成测试任务）。
+> 执行器未接入前，用人工参考实现 + 手写 `evidence.json` 验证接线；接入后按 3.3 的 300 题案例走真实链路。
 
 ```bash
 # 3.1 批准计划，观察是否开始派发
@@ -142,6 +143,37 @@ PY
 | 交付三态 | 任一 `exit_code != 0` → `failed`；全 0 且有证据 → `passed`；无证据 → `unverified` |
 
 3.2 造一个失败任务：把测试命令改成必然失败（例如 `python -c "raise SystemExit(2)"`），重跑该任务，交付清单应显示 `failed` 且能展开看到退出码 2。
+
+### 3.3 300 题案例：从需求到经过测试的产品（T-19）
+
+案例资产已就绪，执行器接入后按这条走真实链路：
+
+| 资产 | 路径 | 用途 |
+| --- | --- | --- |
+| 需求文案 | `eval/cases/arithmetic-300.md` | 作为想法/设计文档输入，生成规格与计划 |
+| 校验脚本 | `eval/arith_check.py` | 生成 300 道题并校验，退出码 0/1 |
+| 参考实现 | `eval/arith_ref.py` | 人工参考实现，生成失败时保底演示 |
+
+```bash
+# 单独验证校验脚本本身可用（不依赖平台）
+python eval/arith_check.py --target eval/arith_ref.py --count 300
+# 期望：300/300 passed，退出码 0
+```
+
+平台侧的期望链路：
+
+1. 用 `eval/cases/arithmetic-300.md` 作为输入生成规格与计划；
+2. 计划里出现 `code` 任务与其对应的 `test` 任务（`T{n}T`），测试命令为
+   `python eval/arith_check.py --target <生成的文件> --count 300`；
+3. code 任务由 T-19 生成单文件实现，落在 `write_paths` 内；
+4. test 任务执行上述命令，`evidence.json` 记录 `command`、`exit_code`、`stdout_tail`（应为 `300/300 passed`）；
+5. 交付显示 `passed`，点开证据能看到命令与退出码。
+
+| 检查点 | 期望 |
+| --- | --- |
+| 代码产出 | `write_paths` 内出现生成的文件，证据里有 `content_hash` 与行数 |
+| 测试证据 | 测试任务 `exit_code=0`，`stdout_tail` 含 `300/300 passed` |
+| 失败路径 | 故意把参考实现改成算错一道题，测试任务应变 `failed`，证据含非 0 退出码 |
 
 ---
 
