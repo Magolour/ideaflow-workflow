@@ -27,4 +27,5 @@
 | Windows 下“命令不存在”识别失败：`cmd` 输出 GBK 中文，执行器按 UTF-8 解码成乱码，`missing_command` 匹配不到，`exit_code` 保留 1 而不是 -1 | `tests/test_observability.py::test_missing_command_records_minus_one` 在本机红、Linux CI 绿；“未能执行”与“执行失败”混用 | 成员 3 | 待修（P0） |
 | `manual` 成功证据写 `exit_code=0`，但判定为 `unverified`、覆盖率不计 | 磁盘文件与判定矛盾，第三方读 `evidence.json` 会误判为真跑成功 | 成员 3 | 待修（P1），建议 manual 一律 -1 |
 | 超时路径没有测试：`EXEC_TIMEOUT` 硬编码 30s，无法在测试里缩短 | 超时分支（记 -1 与 TIMEOUT）没被验证过 | 成员 3 | 待修（P2），建议支持注入 |
+| 命令输出的中文在 Windows 上乱码：执行器按 UTF-8 解码 `cmd` 的 GBK 输出，`stdout_tail` 里的中文变成替换字符 | 证据可读性差，演示时输出摘要看不懂；与“命令不存在识别失败”同源 | 成员 3 | 待修（P1），建议按 `locale.getpreferredencoding` 解码 |
 | 回放非整数 `seq` 返回 `SEQ_OUT_OF_RANGE` | 语义应为参数非法，不影响功能 | 成员 3 | 记录（P2） |
