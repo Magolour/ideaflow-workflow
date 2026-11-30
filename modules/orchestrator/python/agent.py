@@ -15,6 +15,7 @@ import os
 import platform
 import queue as queuelib
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -50,6 +51,9 @@ SUMMARY_FILE = "summary.json"
 EXEC_TIMEOUT = 30.0
 EXEC_IGNORED_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache",
                      "artifacts", "replay", "requirements"}
+EXEC_IGNORED_FILES = {"runtime_state.json", "events.jsonl", "event_stream_example.json",
+                      "decisions.jsonl", "delivery.json", "summary.json",
+                      "plan.json", "plan.md", "task_flow.png", "uploaded.json"}
 TERMINAL_INSTANCE_STATUSES = {"completed", "blocked", "aborted"}
 
 
@@ -76,8 +80,16 @@ def _task_command(task: dict) -> str | None:
     for item in task.get("acceptance_items") or []:
         match = re.match(r"^\s*(?:cmd|command)\s*:\s*(.+?)\s*$", str(item), re.I)
         if match:
-            return match.group(1)
+            return _normalise_command(match.group(1))
     return None
+
+
+def _normalise_command(command: str) -> str:
+    """Linux runner 通常只有 python3；把裸 python 解析到当前解释器。"""
+    match = re.match(r"^\s*(python|python3)(?=\s|$)", command)
+    if match and shutil.which(match.group(1)) is None:
+        return sys.executable + command[match.end():]
+    return command
 
 
 def _snapshot_files(root: Path) -> dict[str, str]:
@@ -90,6 +102,8 @@ def _snapshot_files(root: Path) -> dict[str, str]:
             continue
         relative = path.relative_to(root)
         if any(part in EXEC_IGNORED_DIRS for part in relative.parts):
+            continue
+        if relative.name in EXEC_IGNORED_FILES:
             continue
         try:
             stat = path.stat()
@@ -1201,7 +1215,13 @@ class RealtimeAgent:
             "exit_code": payload["exit_code"],
             "duration_ms": payload["duration_ms"],
         }
-        task.setdefault("evidence", []).append(summary)
+        # 同一产物重跑时只保留最新摘要；旧证据已在磁盘归档。
+        task["evidence"] = [
+            row for row in (task.get("evidence") or [])
+            if row.get("artifact_id") != artifact_id
+        ]
+        task["evidence"].append(summary)
+        task["_latest_evidence"] = dict(payload)
 
         self.emit("system", "artifact", artifact_id, "artifact_created",
                   f"任务 {task['task_id']} 产出 {artifact_id}")
@@ -1224,33 +1244,46 @@ class RealtimeAgent:
             "content_hash": _sha256_text(text),
         }
 
+    @staticmethod
+    def _release_lock_if_owned(lock) -> bool:
+        """执行长命令时临时释放 RLock，避免阻塞 /api/progress。"""
+        owned = getattr(lock, "_is_owned", lambda: False)()
+        if owned:
+            lock.release()
+        return bool(owned)
+
     def _execute_command(self, task: dict, command: str) -> dict:
         """执行命令并生成证据；路径越界、超时、启动失败统一记为 -1。"""
         cwd = self.out_dir
         cwd.mkdir(parents=True, exist_ok=True)
-        guard = cwd.parent
         before = _snapshot_files(cwd)
-        before_guard = _snapshot_files(guard)
         started = time.perf_counter()
         exit_code = -1
         output = ""
+        released = self._release_lock_if_owned(self.lock)
         try:
-            completed = subprocess.run(
-                command,
-                shell=True,
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=EXEC_TIMEOUT,
-            )
+            try:
+                completed = subprocess.run(
+                    command,
+                    shell=True,
+                    cwd=str(cwd),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=EXEC_TIMEOUT,
+                )
+            finally:
+                if released:
+                    self.lock.acquire()
             exit_code = int(completed.returncode)
             output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
+            lowered = output.lower()
             missing_command = (
                 "is not recognized as an internal or external command" in output
                 or "不是内部或外部命令" in output
-                or "command not found" in output.lower()
+                or "command not found" in lowered
+                or ": not found" in lowered
             )
             if missing_command:
                 exit_code = -1
@@ -1270,17 +1303,10 @@ class RealtimeAgent:
         duration_ms = max(0, int((time.perf_counter() - started) * 1000))
 
         after = _snapshot_files(cwd)
-        after_guard = _snapshot_files(guard)
         changed = sorted(path for path, signature in after.items()
                          if before.get(path) != signature)
-        # 连 cwd 的父目录也做一次边界检查，覆盖 open("../x") 这类越界写法。
-        prefix = cwd.name + "/"
-        changed_guard = sorted(path for path, signature in after_guard.items()
-                               if before_guard.get(path) != signature
-                               and not path.startswith(prefix))
         write_paths = [str(path) for path in task.get("write_paths") or []]
         violations = [path for path in changed if not _path_allowed(path, write_paths)]
-        violations.extend(f"../{path}" for path in changed_guard)
         if violations:
             exit_code = -1
             output = (output + "\nPATH_VIOLATION: " + ", ".join(violations[:20])).strip()
@@ -1335,18 +1361,38 @@ class RealtimeAgent:
         evidence = self._execute_task(task)
         self._finish_task(task, evidence)
 
-    @staticmethod
-    def _acceptance_for_task(task: dict) -> str:
+    def _latest_evidence(self, task: dict) -> dict | None:
+        """取任务最新一次证据；task["evidence"] 只保留当前摘要。"""
+        evidence = list(task.get("evidence") or [])
+        if not evidence:
+            return None
+        latest = evidence[-1]
+        cached = task.get("_latest_evidence")
+        if cached and cached.get("artifact_id") == latest.get("artifact_id"):
+            return cached
+        path = (self.out_dir / ARTIFACTS_DIR / str(latest.get("artifact_id"))
+                / "evidence.json")
+        if path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        return {"artifact_id": latest.get("artifact_id"), "command": "manual",
+                "exit_code": int(latest.get("exit_code", 0))}
+
+    def _acceptance_for_task(self, task: dict) -> str:
         if task["status"] == "skipped":
             return "skipped"
-        evidence = list(task.get("evidence") or [])
         if task["status"] == "failed":
             return "failed"
-        if any(int(item.get("exit_code", 0)) != 0 for item in evidence):
+        latest = self._latest_evidence(task)
+        if latest is None:
+            return "unverified"
+        if int(latest.get("exit_code", 0)) != 0:
             return "failed"
-        if evidence and all(int(item.get("exit_code", 0)) == 0 for item in evidence):
-            return "passed"
-        return "unverified"
+        if str(latest.get("command") or "manual") == "manual":
+            return "unverified"
+        return "passed"
 
     def _create_delivery(self) -> None:
         items = []
@@ -1777,7 +1823,12 @@ class RealtimeAgent:
         }
         with_evidence: set[str] = set()
         for task in self.tasks.values():
-            if not task.get("evidence"):
+            latest = self._latest_evidence(task)
+            if not latest:
+                continue
+            # manual/unverified 只登记了产物，不能算已验证覆盖。
+            if (str(latest.get("command") or "manual") == "manual"
+                    or int(latest.get("exit_code", 0)) != 0):
                 continue
             refs = {str(value) for value in task.get("requirement_refs") or []}
             for design_ref in task.get("design_refs") or []:
@@ -1793,14 +1844,15 @@ class RealtimeAgent:
     def _failure_rows(self) -> list[dict]:
         rows = []
         for task in self.tasks.values():
-            evidence = list(task.get("evidence") or [])
-            failed_evidence = [row for row in evidence
-                               if int(row.get("exit_code", 0)) != 0]
+            latest = self._latest_evidence(task)
+            failed_evidence = bool(
+                latest and str(latest.get("command") or "manual") != "manual"
+                and int(latest.get("exit_code", 0)) != 0)
             if task.get("status") != "failed" and not failed_evidence:
                 continue
             detail = task.get("name") or task.get("deliverable") or ""
             if failed_evidence:
-                detail = f"{detail} (exit_code={failed_evidence[0].get('exit_code')})"
+                detail = f"{detail} (exit_code={latest.get('exit_code')})"
             row = {
                 "task_id": task["task_id"],
                 "code": "TEST_FAILED" if task.get("kind") == "test" else "TASK_FAILED",

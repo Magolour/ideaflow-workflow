@@ -32,7 +32,7 @@ def _http_error(url: str) -> tuple[int, dict]:
 
 
 class EvidenceTest(unittest.TestCase):
-    def test_manual_evidence_is_passed(self):
+    def test_manual_evidence_is_unverified(self):
         out = self._out()
         with running_server(out, auto_exec=True) as (base, _):
             started = post_json(f"{base}/api/start", {"tasks": [{
@@ -55,6 +55,23 @@ class EvidenceTest(unittest.TestCase):
         schema = _inline(schema, {"enums.schema.json": enums})
         Draft202012Validator(schema).validate(payload)
         self.assertEqual(payload["command"], "manual")
+        self.assertEqual(state["delivery"]["items"][0]["acceptance"], "unverified")
+
+    def test_real_command_is_passed(self):
+        out = self._out("real")
+        with running_server(out) as (base, _):
+            started = post_json(f"{base}/api/start", {"tasks": [{
+                "task_id": "T1", "name": "真实命令", "deliverable": "输出",
+                "acceptance_items": ['cmd: python -c "print(\'ok\')"'],
+                "suggested_role": "ai", "priority": "high",
+            }]})["progress"]
+            _approve_plan(base, started)
+            state = wait_for_progress(base, lambda p: p["status"] == "delivery_pending")
+        task = state["tasks"][0]
+        self.assertEqual(task["evidence"][0]["exit_code"], 0)
+        artifact = out / "artifacts" / task["evidence"][0]["artifact_id"] / "evidence.json"
+        payload = json.loads(artifact.read_text(encoding="utf-8"))
+        self.assertNotEqual(payload["command"], "manual")
         self.assertEqual(state["delivery"]["items"][0]["acceptance"], "passed")
 
     def test_failed_command_and_unverified_human_task(self):
@@ -86,6 +103,52 @@ class EvidenceTest(unittest.TestCase):
             state = wait_for_progress(base, lambda p: p["status"] == "delivery_pending")
         self.assertEqual(state["tasks"][0]["evidence"], [])
         self.assertEqual(state["delivery"]["items"][0]["acceptance"], "unverified")
+
+    def test_rerun_uses_latest_evidence_and_archives_old(self):
+        out = self._out("rerun")
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "helper.py").write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            "p = Path('flag.txt')\n"
+            "if not p.exists():\n"
+            "    p.write_text('fail')\n"
+            "    raise SystemExit(1)\n"
+            "if p.read_text() == 'fail':\n"
+            "    p.write_text('ok')\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        with running_server(out) as (base, _):
+            started = post_json(f"{base}/api/start", {"tasks": [{
+                "task_id": "T1", "name": "可重跑命令", "deliverable": "结果",
+                "acceptance_items": ["cmd: python helper.py"],
+                "suggested_role": "ai", "priority": "high",
+                "write_paths": ["flag.txt"],
+            }]})["progress"]
+            _approve_plan(base, started)
+            failed = wait_for_progress(base, lambda p: p["tasks"][0]["status"] == "failed")
+            artifact_id = failed["tasks"][0]["evidence"][0]["artifact_id"]
+            self.assertGreater(failed["tasks"][0]["evidence"][0]["exit_code"], 0)
+            post_json(f"{base}/api/events", {
+                "type": "change", "change_id": "CR-RETRY", "reopen": ["T1"],
+                "summary": "修复后重跑",
+            })
+            wait_for_progress(base, lambda p: p["tasks"][0]["status"] == "done")
+            post_json(f"{base}/api/events", {"type": "human_op", "action": "approve",
+                                             "operator": "tester"})
+            pending = wait_for_progress(base, lambda p: p["status"] == "delivery_pending")
+            self.assertEqual(pending["delivery"]["items"][0]["acceptance"], "passed")
+            post_json(f"{base}/api/events", {"type": "human_op", "action": "approve",
+                                             "operator": "tester"})
+            completed = wait_for_progress(base, lambda p: p["status"] == "completed")
+            summary = get_json(f"{base}/api/summary")
+        self.assertEqual(completed["tasks"][0]["evidence"][0]["exit_code"], 0)
+        self.assertTrue((out / "artifacts" / artifact_id / "evidence.v1.json").exists())
+        latest = json.loads((out / "artifacts" / artifact_id / "evidence.json")
+                            .read_text(encoding="utf-8"))
+        self.assertEqual(latest["exit_code"], 0)
+        self.assertEqual(summary["failures"], [])
 
     def test_missing_command_records_minus_one(self):
         out = self._out("missing")
@@ -186,6 +249,32 @@ class ReplaySummaryTest(unittest.TestCase):
         self.assertEqual(json.loads((self.out / "summary.json").read_text(encoding="utf-8")),
                          summary)
         self.assertTrue(state["delivery"]["status"] == "confirmed")
+        schema = json.loads((ROOT / "contracts" / "v2" / "summary.schema.json")
+                            .read_text(encoding="utf-8"))
+        enums = json.loads((ROOT / "contracts" / "v2" / "enums.schema.json")
+                           .read_text(encoding="utf-8"))
+        validator = Draft202012Validator(_inline(schema, {"enums.schema.json": enums}))
+        validator.validate(summary)
+        validator.validate(json.loads((self.out / "summary.json").read_text(encoding="utf-8")))
+
+    def test_summary_coverage_object_matches_schema(self):
+        spec = json.loads((ROOT / "contracts" / "examples" / "spec.normal.json")
+                          .read_text(encoding="utf-8"))
+        with running_server(self.out, auto_exec=True) as (base, _):
+            started = post_json(f"{base}/api/start", spec)["progress"]
+            _approve_plan(base, started)
+            wait_for_progress(base, lambda p: p["status"] == "delivery_pending")
+            post_json(f"{base}/api/events", {"type": "human_op", "action": "approve",
+                                             "operator": "tester"})
+            wait_for_progress(base, lambda p: p["status"] == "completed")
+            summary = get_json(f"{base}/api/summary")
+        self.assertIsInstance(summary["coverage"], dict)
+        self.assertEqual(summary["coverage"]["requirements"], 1)
+        schema = json.loads((ROOT / "contracts" / "v2" / "summary.schema.json")
+                            .read_text(encoding="utf-8"))
+        enums = json.loads((ROOT / "contracts" / "v2" / "enums.schema.json")
+                           .read_text(encoding="utf-8"))
+        Draft202012Validator(_inline(schema, {"enums.schema.json": enums})).validate(summary)
 
 
 if __name__ == "__main__":
