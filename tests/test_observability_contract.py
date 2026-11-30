@@ -194,5 +194,27 @@ class RerunEvidenceTest(unittest.TestCase):
         self.assertEqual(latest["exit_code"], 0)
 
 
+class BlockedSummaryTest(unittest.TestCase):
+    """交付驳回后实例进入 blocked，summary 仍应可读。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        self.out = Path(self.tmp.name)
+
+    def test_blocked_instance_has_summary(self):
+        with running_server(self.out) as (base, _):
+            progress = post_json(f"{base}/api/start", COMMAND_TASK)["progress"]
+            approve_plan(base)
+            wait_for_progress(base, lambda p: p["status"] == "delivery_pending")
+            post_json(f"{base}/api/events", {"type": "human_op", "action": "reject",
+                                             "reason": "验收不通过", "operator": "tester"})
+            state = wait_for_progress(base, lambda p: p["status"] == "blocked")
+            summary = get_json(f"{base}/api/summary")
+        self.assertEqual(summary["status"], "blocked")
+        self.assertEqual(state["delivery"]["status"], "rejected")
+        self.assertEqual([], validate("summary.schema.json", summary))
+
+
 if __name__ == "__main__":
     unittest.main()

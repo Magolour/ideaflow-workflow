@@ -28,4 +28,6 @@
 | `manual` 成功证据写 `exit_code=0`，但判定为 `unverified`、覆盖率不计 | 磁盘文件与判定矛盾，第三方读 `evidence.json` 会误判为真跑成功 | 成员 3 | 待修（P1），建议 manual 一律 -1 |
 | 超时路径没有测试：`EXEC_TIMEOUT` 硬编码 30s，无法在测试里缩短 | 超时分支（记 -1 与 TIMEOUT）没被验证过 | 成员 3 | 待修（P2），建议支持注入 |
 | 命令输出的中文在 Windows 上乱码：执行器按 UTF-8 解码 `cmd` 的 GBK 输出，`stdout_tail` 里的中文变成替换字符 | 证据可读性差，演示时输出摘要看不懂；与“命令不存在识别失败”同源 | 成员 3 | 待修（P1），建议按 `locale.getpreferredencoding` 解码 |
+| 超时只杀 shell，子进程继续跑：`EXEC_TIMEOUT=30s`，但 `shell=True` 下只结束 cmd，子进程跑满 40s 才结束，实测 `duration_ms=40178` | 超时后仍可能继续写文件、占用资源，证据里的耗时与阈值不一致 | 成员 3 | 待修（P1），建议用进程组或 `creationflags` 结束整棵树 |
+| 命令任务失败后没有重试入口：`human_op` 只接受 approve / reject / skip，自动重试只对 AI 回报失败生效（`MAX_RETRY=2`） | 失败的命令任务只能人工放行或跳过，想重跑只能走 change reopen | 成员 3 | 记录（P2），需产品确认是否需要 retry |
 | 回放非整数 `seq` 返回 `SEQ_OUT_OF_RANGE` | 语义应为参数非法，不影响功能 | 成员 3 | 记录（P2） |
