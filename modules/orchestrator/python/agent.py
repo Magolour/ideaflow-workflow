@@ -8,11 +8,15 @@
 """
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
+import platform
 import queue as queuelib
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -40,6 +44,85 @@ GRAPH_EDIT_OPS = {"add_edge", "del_edge", "set_edge_type"}
 # 任务一旦离开 pending/ready，就不再允许改它的依赖边
 GRAPH_EDIT_LOCKED_STATES = {"running", "review", "done", "failed", "blocked", "skipped"}
 
+# 执行证据与终态：产物目录、回放快照目录、总结文件
+ARTIFACTS_DIR = "artifacts"
+REPLAY_DIR = "replay"
+SUMMARY_FILE = "summary.json"
+EXEC_TIMEOUT = 30.0
+EXEC_IGNORED_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache",
+                     "artifacts", "replay", "requirements"}
+EXEC_IGNORED_FILES = {"runtime_state.json", "events.jsonl", "event_stream_example.json",
+                      "decisions.jsonl", "delivery.json", "summary.json",
+                      "plan.json", "plan.md", "task_flow.png", "uploaded.json"}
+TERMINAL_INSTANCE_STATUSES = {"completed", "blocked", "aborted"}
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _file_hash(path: Path) -> str:
+    """文件内容哈希；用于代码执行的 content_hash。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _environment() -> str:
+    return (f"python {platform.python_version()} / {platform.system()} "
+            f"{platform.release()}")
+
+
+def _task_command(task: dict) -> str | None:
+    """从验收项读取执行命令的过渡约定：`cmd: ...`（也接受 command:）。"""
+    for item in task.get("acceptance_items") or []:
+        match = re.match(r"^\s*(?:cmd|command)\s*:\s*(.+?)\s*$", str(item), re.I)
+        if match:
+            return _normalise_command(match.group(1))
+    return None
+
+
+def _normalise_command(command: str) -> str:
+    """Linux runner 通常只有 python3；把裸 python 解析到当前解释器。"""
+    match = re.match(r"^\s*(python|python3)(?=\s|$)", command)
+    if match and shutil.which(match.group(1)) is None:
+        return sys.executable + command[match.end():]
+    return command
+
+
+def _snapshot_files(root: Path) -> dict[str, str]:
+    """记录工作目录内普通文件的路径与大小，用于检测越界写入。"""
+    files: dict[str, str] = {}
+    if not root.is_dir():
+        return files
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if any(part in EXEC_IGNORED_DIRS for part in relative.parts):
+            continue
+        if relative.name in EXEC_IGNORED_FILES:
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        files[relative.as_posix()] = f"{stat.st_size}:{stat.st_mtime_ns}"
+    return files
+
+
+def _path_allowed(relative: str, write_paths: list[str]) -> bool:
+    candidate = relative.replace("\\", "/").lstrip("./")
+    for raw in write_paths:
+        allowed = str(raw).replace("\\", "/").strip().lstrip("./").rstrip("/")
+        if not allowed:
+            continue
+        if candidate == allowed or candidate.startswith(allowed + "/"):
+            return True
+    return False
+
 
 class GraphEditError(Exception):
     """图编辑失败的统一错误：error / message / details 三件套。"""
@@ -51,6 +134,28 @@ class GraphEditError(Exception):
         self.message = message
         self.details = details or {}
         self.status = status
+
+
+class ReplayError(Exception):
+    """回放序号越界；由 HTTP 层转成 400。"""
+
+    code = "SEQ_OUT_OF_RANGE"
+
+    def __init__(self, message: str, details: dict | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.details = details or {}
+
+
+class SummaryError(Exception):
+    """终态总结尚不可用；由 HTTP 层转成 409。"""
+
+    code = "NOT_TERMINAL"
+
+    def __init__(self, message: str, details: dict | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.details = details or {}
 
 
 def find_cycle(task_ids: set[str], edges: list[dict]) -> list[str] | None:
@@ -413,6 +518,10 @@ class RealtimeAgent:
         self.delivery: dict | None = None
         self.paused: set[str] = set()
         self.artifact_seq = 0
+        self.replay_dir = out_dir / REPLAY_DIR
+        self.replay_dir.mkdir(parents=True, exist_ok=True)
+        self.summary_path = out_dir / SUMMARY_FILE
+        self.gate_log: list[dict] = []
         self._auto_thread: threading.Thread | None = None
         self.queue: queuelib.PriorityQueue = queuelib.PriorityQueue()
         self._tick = itertools.count()
@@ -439,7 +548,48 @@ class RealtimeAgent:
             with self.events_path.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(event, ensure_ascii=False) + "\n")
             self.log.append(event)
+            self._checkpoint_replay(self.seq, event["ts"])
             return event
+
+    # ----- 回放快照 -----
+
+    def _replay_path(self, seq: int) -> Path:
+        return self.replay_dir / f"seq-{seq:06d}.json"
+
+    def _checkpoint_replay(self, seq: int, at: str | None = None,
+                           *, state: dict | None = None,
+                           edges: list[dict] | None = None) -> None:
+        """把某一事件序号之后的状态落盘，供 GET /api/replay 读取。
+
+        事件本身只带 detail，无法还原完整状态；这里用与 runtime_state 相同的
+        snapshot() 构建状态，因此回放结果和实时落盘使用同一套形态。
+        """
+        if seq < 0:
+            return
+        payload = {
+            "state": state if state is not None else self.snapshot(),
+            "edges": edges if edges is not None else [dict(edge) for edge in self.edges],
+            "at": at or now_iso(),
+        }
+        self._replay_path(seq).write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def replay(self, seq: int) -> dict:
+        if type(seq) is not int or seq < 0 or seq > self.seq:
+            raise ReplayError("事件序号超出范围",
+                              {"seq": seq, "max_seq": self.seq})
+        path = self._replay_path(seq)
+        if path.exists():
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        elif seq == self.seq:
+            payload = {"state": self.snapshot(),
+                       "edges": [dict(edge) for edge in self.edges],
+                       "at": now_iso()}
+        else:
+            raise ReplayError("该序号没有可回放的状态快照",
+                              {"seq": seq, "max_seq": self.seq})
+        return {"state": payload["state"], "edges": payload["edges"],
+                "at": payload["at"]}
 
     # ----- 启动 -----
 
@@ -477,6 +627,7 @@ class RealtimeAgent:
             self.started = True
             self.upload_path.parent.mkdir(parents=True, exist_ok=True)
             self.upload_path.write_bytes(raw)
+            self._checkpoint_replay(0, now_iso())
             self.emit("system", "instance", self.instance_id, "created",
                       f"实例创建，绑定计划 {self.plan_id}（规格 {spec_version}）"
                       if self.plan_id else f"实例创建，绑定规格 {spec_version}")
@@ -570,13 +721,8 @@ class RealtimeAgent:
                 f"任务 {task_id} 当前状态为 {task['status']}，只有 running 的 AI 任务可以回报")
         detail = str(packet.get("detail") or "")
         if str(packet.get("result")) == "done":
-            task["status"] = "done"
-            self._record_artifact(task)
-            done = self.emit("ai", "task", task_id, "task_done",
-                             detail or f"完成 {task['name']}")
-            task["finished_at"] = done["ts"]
-            self.emit("system", "task", task_id, "task_finished",
-                      f"任务 {task_id} 结束")
+            evidence = self._execute_task(task)
+            self._finish_task(task, evidence, failure_detail=detail)
         else:
             task["attempts"] += 1
             if task["attempts"] <= MAX_RETRY:
@@ -588,14 +734,8 @@ class RealtimeAgent:
                                       f"任务 {task_id} 重新开始")
                 task["started_at"] = restarted["ts"]
             else:
-                task["status"] = "failed"
-                failed = self.emit("ai", "task", task_id, "task_failed",
-                                   f"{detail or '执行失败'}，重试额度用尽")
-                task["finished_at"] = failed["ts"]
-                self.emit("system", "task", task_id, "task_finished",
-                          f"任务 {task_id} 结束")
-                self._open_gate("task_failed", task_id,
-                                f"任务 {task_id} 失败，等待人工接管")
+                evidence = self._execute_task(task, manual_failure=True, detail=detail)
+                self._finish_task(task, evidence, failure_detail=detail)
         self._dispatch_ready()
 
     def _human_op(self, packet: dict) -> None:
@@ -625,7 +765,8 @@ class RealtimeAgent:
         if task:
             task["status"] = {"approve": "done", "reject": "blocked",
                               "skip": "skipped"}[action]
-        self._record_decision(action, task_id, reason, operator)
+        decision = self._record_decision(action, task_id, reason, operator)
+        self._gate_close(decision["actor"], decision["decision_id"])
         exited = self.emit(f"human:{operator}", "instance",
                            self.instance_id, "human_gate_exited",
                            f"{action} {task_id}" + (f"：{reason}" if reason else ""))
@@ -674,8 +815,10 @@ class RealtimeAgent:
         if action == "approve":
             plan["status"] = "approved"
             self._write_plan_artifacts(plan)
-            self._record_decision("approve", self.plan_id, "", operator,
-                                  target_type="plan", target_version=plan["version"])
+            decision = self._record_decision("approve", self.plan_id, "", operator,
+                                             target_type="plan",
+                                             target_version=plan["version"])
+            self._gate_close(decision["actor"], decision["decision_id"])
             self.waiting_on = None
             self.status = "running"
             self.emit(f"human:{operator}", "instance", self.instance_id, "human_gate_exited",
@@ -708,8 +851,11 @@ class RealtimeAgent:
         edges, summary, layers, order = self._build_plan_graph(tasks)
         artifact = old_spec if target == "spec" else old_plan
         target_id = artifact["spec_id"] if target == "spec" else self.plan_id
-        self._record_decision("return", target_id, reason, operator, target_type=target,
-                              target_version=artifact["version"], return_to=target)
+        decision = self._record_decision("return", target_id, reason, operator,
+                                         target_type=target,
+                                         target_version=artifact["version"],
+                                         return_to=target)
+        self._gate_close(decision["actor"], decision["decision_id"])
         self.emit(f"human:{operator}", target, target_id, f"{target}_returned",
                   f"{target_id} v{artifact['version']} 已退回：{reason}")
         self.plan, self.spec = plan, spec
@@ -951,10 +1097,30 @@ class RealtimeAgent:
                 started = self.emit("system", "task", task_id, "task_started",
                                     f"任务 {task_id} 开始执行")
                 task["started_at"] = started["ts"]
+                if _task_command(task):
+                    self._run_task_with_command(task)
                 progressed = True
         self._maybe_complete()
 
+    def _gate_start(self, gate_type: str, object_id: str) -> None:
+        self.gate_log.append({
+            "gate_type": gate_type,
+            "object_id": object_id,
+            "entered_at": now_iso(),
+            "pending": True,
+        })
+
+    def _gate_close(self, actor: str = "system",
+                    decision_id: str | None = None) -> None:
+        for row in reversed(self.gate_log):
+            if row.get("pending"):
+                row.update({"pending": False, "exited_at": now_iso(), "actor": actor})
+                if decision_id:
+                    row["decision_id"] = decision_id
+                return
+
     def _open_gate(self, gate_type: str, object_id: str, detail: str) -> None:
+        self._gate_start(gate_type, object_id)
         self.waiting_on = {"gate_type": gate_type, "waiting_for": "human",
                            "object_id": object_id, "since": now_iso()}
         self.status = "waiting_human"
@@ -979,18 +1145,58 @@ class RealtimeAgent:
                 self.status = "waiting_human"
             else:
                 self.status = "blocked"
+                self._write_summary()
             return
         if not self.waiting_on:
             self.status = "running"
 
     # ----- 产物与交付 -----
 
-    def _record_artifact(self, task: dict) -> str:
-        """任务完成时登记产物，交付记录据此可追溯。"""
-        self.artifact_seq += 1
-        artifact_id = f"ART-{self.artifact_seq:04d}"
-        folder = self.out_dir / "artifacts" / artifact_id
+    @staticmethod
+    def _tail(text: str, limit: int = 2000) -> str:
+        return text[-limit:] if len(text) > limit else text
+
+    @staticmethod
+    def _archive_old_evidence(folder: Path) -> None:
+        """同一产物重跑时保留旧证据：evidence.json → evidence.vN.json。"""
+        current = folder / "evidence.json"
+        if not current.exists():
+            return
+        index = 1
+        while (folder / f"evidence.v{index}.json").exists():
+            index += 1
+        current.rename(folder / f"evidence.v{index}.json")
+
+    def _record_evidence(self, task: dict, evidence: dict) -> str:
+        """落盘 artifacts/ART-xxxx/evidence.json，并同步任务证据摘要。
+
+        同一任务重跑时复用该任务的产物目录，先把旧证据归档为 evidence.vN.json，
+        再写本次 evidence.json。
+        """
+        existing_ids = list(task.get("artifact_ids") or [])
+        if existing_ids:
+            artifact_id = existing_ids[-1]
+        else:
+            self.artifact_seq += 1
+            artifact_id = f"ART-{self.artifact_seq:04d}"
+        folder = self.out_dir / ARTIFACTS_DIR / artifact_id
         folder.mkdir(parents=True, exist_ok=True)
+        self._archive_old_evidence(folder)
+
+        payload = {
+            "artifact_id": artifact_id,
+            "task_id": task["task_id"],
+            "kind": task.get("kind") or "code",
+            "command": evidence.get("command") or "manual",
+            "exit_code": int(evidence.get("exit_code", -1)),
+            "stdout_tail": self._tail(str(evidence.get("stdout_tail") or "")),
+            "duration_ms": max(0, int(evidence.get("duration_ms", 0))),
+            "environment": evidence.get("environment") or _environment(),
+            "content_hash": evidence.get("content_hash") or _sha256_text(""),
+        }
+        (folder / "evidence.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
         record = {
             "artifact_id": artifact_id,
             "task_id": task["task_id"],
@@ -1000,10 +1206,193 @@ class RealtimeAgent:
         }
         (folder / "artifact.json").write_text(
             json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        task.setdefault("artifact_ids", []).append(artifact_id)
+
+        if artifact_id not in existing_ids:
+            task.setdefault("artifact_ids", []).append(artifact_id)
+        summary = {
+            "artifact_id": artifact_id,
+            "kind": payload["kind"],
+            "exit_code": payload["exit_code"],
+            "duration_ms": payload["duration_ms"],
+        }
+        # 同一产物重跑时只保留最新摘要；旧证据已在磁盘归档。
+        task["evidence"] = [
+            row for row in (task.get("evidence") or [])
+            if row.get("artifact_id") != artifact_id
+        ]
+        task["evidence"].append(summary)
+        task["_latest_evidence"] = dict(payload)
+
         self.emit("system", "artifact", artifact_id, "artifact_created",
                   f"任务 {task['task_id']} 产出 {artifact_id}")
+        self.emit(
+            "system", "artifact", artifact_id, "evidence_recorded",
+            f"artifact_id={artifact_id} exit_code={payload['exit_code']} "
+            f"duration_ms={payload['duration_ms']}",
+        )
         return artifact_id
+
+    def _manual_evidence(self, task: dict, *, failed: bool = False,
+                         detail: str = "") -> dict:
+        text = detail or ("manual failure" if failed else "manual completion")
+        return {
+            "command": "manual",
+            "exit_code": -1 if failed else 0,
+            "stdout_tail": self._tail(text),
+            "duration_ms": 0,
+            "environment": _environment(),
+            "content_hash": _sha256_text(text),
+        }
+
+    @staticmethod
+    def _release_lock_if_owned(lock) -> bool:
+        """执行长命令时临时释放 RLock，避免阻塞 /api/progress。"""
+        owned = getattr(lock, "_is_owned", lambda: False)()
+        if owned:
+            lock.release()
+        return bool(owned)
+
+    def _execute_command(self, task: dict, command: str) -> dict:
+        """执行命令并生成证据；路径越界、超时、启动失败统一记为 -1。"""
+        cwd = self.out_dir
+        cwd.mkdir(parents=True, exist_ok=True)
+        before = _snapshot_files(cwd)
+        started = time.perf_counter()
+        exit_code = -1
+        output = ""
+        released = self._release_lock_if_owned(self.lock)
+        try:
+            try:
+                completed = subprocess.run(
+                    command,
+                    shell=True,
+                    cwd=str(cwd),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=EXEC_TIMEOUT,
+                )
+            finally:
+                if released:
+                    self.lock.acquire()
+            exit_code = int(completed.returncode)
+            output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
+            lowered = output.lower()
+            missing_command = (
+                "is not recognized as an internal or external command" in output
+                or "不是内部或外部命令" in output
+                or "command not found" in lowered
+                or ": not found" in lowered
+            )
+            if missing_command:
+                exit_code = -1
+        except subprocess.TimeoutExpired as exc:
+            output = f"TIMEOUT after {EXEC_TIMEOUT:.0f}s"
+            stdout = exc.stdout or ""
+            stderr = exc.stderr or ""
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode("utf-8", "replace")
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", "replace")
+            output = f"{output}\n{stdout}\n{stderr}".strip()
+        except OSError as exc:
+            output = f"START_FAILED: {exc}"
+        except Exception as exc:  # 执行器不允许吞异常
+            output = f"EXEC_ERROR: {exc}"
+        duration_ms = max(0, int((time.perf_counter() - started) * 1000))
+
+        after = _snapshot_files(cwd)
+        changed = sorted(path for path, signature in after.items()
+                         if before.get(path) != signature)
+        write_paths = [str(path) for path in task.get("write_paths") or []]
+        violations = [path for path in changed if not _path_allowed(path, write_paths)]
+        if violations:
+            exit_code = -1
+            output = (output + "\nPATH_VIOLATION: " + ", ".join(violations[:20])).strip()
+
+        content_hash = _sha256_text(output)
+        for relative in changed:
+            if _path_allowed(relative, write_paths):
+                candidate = cwd / relative
+                if candidate.is_file():
+                    content_hash = _file_hash(candidate)
+                    break
+        return {
+            "command": command,
+            "exit_code": exit_code,
+            "stdout_tail": self._tail(output),
+            "duration_ms": duration_ms,
+            "environment": _environment(),
+            "content_hash": content_hash,
+        }
+
+    def _execute_task(self, task: dict, *, manual_failure: bool = False,
+                      detail: str = "") -> dict:
+        command = _task_command(task)
+        if command and not manual_failure:
+            evidence = self._execute_command(task, command)
+        else:
+            evidence = self._manual_evidence(task, failed=manual_failure, detail=detail)
+        self._record_evidence(task, evidence)
+        return evidence
+
+    def _finish_task(self, task: dict, evidence: dict, *, failure_detail: str = "") -> None:
+        """按证据结果收口任务状态并写事件；失败任务开门等待人工接管。"""
+        task_id = task["task_id"]
+        if evidence["exit_code"] == 0:
+            task["status"] = "done"
+            done = self.emit("ai", "task", task_id, "task_done",
+                             failure_detail or f"完成 {task['name']}")
+            task["finished_at"] = done["ts"]
+            self.emit("system", "task", task_id, "task_finished",
+                      f"任务 {task_id} 结束")
+            return
+        task["status"] = "failed"
+        failed = self.emit("ai", "task", task_id, "task_failed",
+                           failure_detail or "执行失败，退出码非 0")
+        task["finished_at"] = failed["ts"]
+        self.emit("system", "task", task_id, "task_finished",
+                  f"任务 {task_id} 结束")
+        self._open_gate("task_failed", task_id,
+                        f"任务 {task_id} 失败，等待人工接管")
+
+    def _run_task_with_command(self, task: dict) -> None:
+        evidence = self._execute_task(task)
+        self._finish_task(task, evidence)
+
+    def _latest_evidence(self, task: dict) -> dict | None:
+        """取任务最新一次证据；task["evidence"] 只保留当前摘要。"""
+        evidence = list(task.get("evidence") or [])
+        if not evidence:
+            return None
+        latest = evidence[-1]
+        cached = task.get("_latest_evidence")
+        if cached and cached.get("artifact_id") == latest.get("artifact_id"):
+            return cached
+        path = (self.out_dir / ARTIFACTS_DIR / str(latest.get("artifact_id"))
+                / "evidence.json")
+        if path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        return {"artifact_id": latest.get("artifact_id"), "command": "manual",
+                "exit_code": int(latest.get("exit_code", 0))}
+
+    def _acceptance_for_task(self, task: dict) -> str:
+        if task["status"] == "skipped":
+            return "skipped"
+        if task["status"] == "failed":
+            return "failed"
+        latest = self._latest_evidence(task)
+        if latest is None:
+            return "unverified"
+        if int(latest.get("exit_code", 0)) != 0:
+            return "failed"
+        if str(latest.get("command") or "manual") == "manual":
+            return "unverified"
+        return "passed"
 
     def _create_delivery(self) -> None:
         items = []
@@ -1014,7 +1403,7 @@ class RealtimeAgent:
             items.append({
                 "task_id": task_id,
                 "artifact_ids": list(task.get("artifact_ids") or []),
-                "acceptance": "passed" if task["status"] == "done" else "skipped",
+                "acceptance": self._acceptance_for_task(task),
             })
         delivery = {
             "delivery_id": "DLV-0001",
@@ -1027,6 +1416,7 @@ class RealtimeAgent:
             delivery["plan_id"] = self.plan_id
         self.delivery = delivery
         self._write_delivery()
+        self._gate_start("delivery_confirm", delivery["delivery_id"])
         self.emit("system", "delivery", delivery["delivery_id"], "delivery_created",
                   f"交付记录 {delivery['delivery_id']} 待人工确认（{len(items)} 项）")
 
@@ -1041,6 +1431,7 @@ class RealtimeAgent:
         approved = action == "approve"
         decision = self._record_decision(action, delivery["delivery_id"], reason,
                                          operator, target_type="delivery")
+        self._gate_close(decision["actor"], decision["decision_id"])
         delivery.update({
             "status": "confirmed" if approved else "rejected",
             "decided_by": decision["actor"],
@@ -1053,6 +1444,7 @@ class RealtimeAgent:
                   "delivery_confirmed" if approved else "delivery_rejected",
                   f"交付 {delivery['delivery_id']} 已确认" if approved
                   else f"交付 {delivery['delivery_id']} 已驳回：{reason}")
+        self._write_summary()
 
     def _start_auto_executor(self) -> None:
         """自动执行器：把 running 的 AI 任务逐个收尾，仅在 --auto-exec 时启用。"""
@@ -1248,6 +1640,41 @@ class RealtimeAgent:
 
     # ----- 对外输出 -----
 
+    def _phase(self) -> str:
+        """Progress.phase：编排器不参与上游讨论，只覆盖能观测到的阶段。"""
+        if not self.started:
+            return "spec" if self.spec is not None else "plan"
+        if self.delivery is not None and self.status in {
+                "delivery_pending", "completed", "blocked"}:
+            return "delivery"
+        if self._waiting_for_plan():
+            return "graph"
+        if self.status in TERMINAL_INSTANCE_STATUSES and self.delivery is None:
+            return "execution"
+        return "execution" if self.status in {"running", "waiting_human"} else "plan"
+
+    def _spec_summary(self) -> dict | None:
+        if self.spec is None:
+            return None
+        spec = self.spec
+        review = spec.get("review") or {}
+        audit = review.get("audit") or {}
+        counts = audit.get("counts") or {}
+        summary = {
+            "spec_id": str(spec.get("spec_id") or ""),
+            "version": int(spec.get("version") or 1),
+            "status": str(spec.get("status") or "draft"),
+        }
+        if spec.get("hash"):
+            summary["hash"] = spec["hash"]
+        if review.get("status"):
+            summary["review_status"] = review["status"]
+        summary["audit_counts"] = {
+            key: int(counts.get(key, 0))
+            for key in ("blocking", "major", "minor", "total")
+        }
+        return summary
+
     def snapshot(self) -> dict:
         counts = {state: sum(1 for t in self.tasks.values() if t["status"] == state)
                   for state in ["pending", "running", "done", "failed", "blocked", "skipped"]}
@@ -1257,6 +1684,8 @@ class RealtimeAgent:
             "instance_id": self.instance_id,
             "status": self.status,
             "mode": "mock" if self.mock else "live",
+            "phase": self._phase(),
+            "spec": self._spec_summary(),
             "waiting_on": self.waiting_on,
             "spec_version": self.spec_version,
             "plan_id": self.plan_id,
@@ -1289,6 +1718,7 @@ class RealtimeAgent:
                  "write_paths": t.get("write_paths", []),
                  "review_required": t.get("review_required", False),
                  "artifact_ids": list(t.get("artifact_ids") or []),
+                 "evidence": [dict(row) for row in (t.get("evidence") or [])],
                  **({"estimate_days": t["estimate_days"]} if "estimate_days" in t else {})}
                 for t in self.tasks.values()
             ],
@@ -1312,12 +1742,192 @@ class RealtimeAgent:
                 "event_log": list(self.log),
             }
 
+    # ----- 终态总结 -----
+
+    @staticmethod
+    def _parse_ts(value: str | None) -> datetime | None:
+        if not value:
+            return None
+        try:
+            return datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _gate_waits(self) -> list[dict]:
+        rows = []
+        now = datetime.now(timezone.utc).astimezone()
+        for gate in self.gate_log:
+            start = self._parse_ts(gate.get("entered_at"))
+            end = self._parse_ts(gate.get("exited_at"))
+            if start is None:
+                continue
+            seconds = max(0.0, ((end or now) - start).total_seconds())
+            row = {"gate_type": gate.get("gate_type") or "task_execution",
+                   "object_id": gate.get("object_id") or "",
+                   "seconds": round(seconds, 3)}
+            if gate.get("actor"):
+                row["actor"] = gate["actor"]
+            if gate.get("decision_id"):
+                row["decision_id"] = gate["decision_id"]
+            if gate.get("pending"):
+                row["pending"] = True
+            rows.append(row)
+        return rows
+
+    def _bound_snapshot_requirements(self) -> set[str]:
+        """规格绑定快照里的 requirement 编号；找不到快照时退回 spec 映射。"""
+        if self.spec is None:
+            return set()
+        ref = self.spec.get("snapshot_ref") or {}
+        root = self.out_dir / "requirements"
+        if ref and root.exists():
+            for path in root.rglob("snapshot*.json"):
+                try:
+                    snapshot = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(snapshot, dict):
+                    continue
+                if ref.get("snapshot_id") and snapshot.get("snapshot_id") != ref["snapshot_id"]:
+                    continue
+                if ref.get("version") is not None and int(snapshot.get("version") or 1) != int(ref["version"]):
+                    continue
+                if ref.get("hash") and snapshot.get("hash") not in (None, ref["hash"]):
+                    continue
+                return {str(item.get("id")) for item in snapshot.get("items", [])
+                        if item.get("type") == "requirement" and item.get("id")}
+        requirement_ids = set()
+        for row in self.spec.get("mapping") or []:
+            if row.get("requirement_id"):
+                requirement_ids.add(str(row["requirement_id"]))
+        for module in self.spec.get("modules") or []:
+            requirement_ids.update(str(value) for value in module.get("requirement_ids") or [])
+        return requirement_ids
+
+    def _coverage(self) -> dict | str:
+        requirements = self._bound_snapshot_requirements()
+        if not requirements:
+            return "not_applicable"
+        spec = self.spec or {}
+        with_module: set[str] = set()
+        module_requirements: dict[str, set[str]] = {}
+        for module in spec.get("modules") or []:
+            refs = {str(value) for value in module.get("requirement_ids") or []}
+            with_module.update(refs & requirements)
+            if module.get("id"):
+                module_requirements[str(module["id"])] = refs
+        with_acceptance = {
+            str(row.get("requirement_id"))
+            for row in spec.get("acceptance") or []
+            if row.get("requirement_id") in requirements
+        }
+        with_evidence: set[str] = set()
+        for task in self.tasks.values():
+            latest = self._latest_evidence(task)
+            if not latest:
+                continue
+            # manual/unverified 只登记了产物，不能算已验证覆盖。
+            if (str(latest.get("command") or "manual") == "manual"
+                    or int(latest.get("exit_code", 0)) != 0):
+                continue
+            refs = {str(value) for value in task.get("requirement_refs") or []}
+            for design_ref in task.get("design_refs") or []:
+                refs.update(module_requirements.get(str(design_ref), set()))
+            with_evidence.update(refs & requirements)
+        return {
+            "requirements": len(requirements),
+            "with_module": len(with_module),
+            "with_acceptance": len(with_acceptance),
+            "with_evidence": len(with_evidence),
+        }
+
+    def _failure_rows(self) -> list[dict]:
+        rows = []
+        for task in self.tasks.values():
+            latest = self._latest_evidence(task)
+            failed_evidence = bool(
+                latest and str(latest.get("command") or "manual") != "manual"
+                and int(latest.get("exit_code", 0)) != 0)
+            if task.get("status") != "failed" and not failed_evidence:
+                continue
+            detail = task.get("name") or task.get("deliverable") or ""
+            if failed_evidence:
+                detail = f"{detail} (exit_code={latest.get('exit_code')})"
+            row = {
+                "task_id": task["task_id"],
+                "code": "TEST_FAILED" if task.get("kind") == "test" else "TASK_FAILED",
+            }
+            if detail:
+                row["detail"] = str(detail)[:500]
+            rows.append(row)
+        return rows
+
+    def _build_summary(self) -> dict:
+        terminal = self.status in TERMINAL_INSTANCE_STATUSES
+        events = list(self.log)
+        start_ts = next((row.get("ts") for row in events
+                         if row.get("action") == "created"), None)
+        if start_ts is None and events:
+            start_ts = events[0].get("ts")
+        end_ts = events[-1].get("ts") if events and terminal else None
+        start = self._parse_ts(start_ts)
+        end = self._parse_ts(end_ts)
+        seconds = max(0.0, (end - start).total_seconds()) if start and end else 0.0
+        actions = [row.get("action") for row in events]
+        summary = {
+            "run_id": self.instance_id,
+            "status": self.status,
+            "duration": {
+                "start": start_ts or now_iso(),
+                "end": end_ts,
+                "seconds": round(seconds, 3),
+            },
+            "gate_waits": self._gate_waits(),
+            "rework": {
+                "retries": actions.count("task_retried"),
+                "returns": actions.count("plan_returned") + actions.count("spec_returned"),
+                "changes": actions.count("change_submitted"),
+            },
+            "failures": self._failure_rows(),
+            "coverage": self._coverage(),
+            "open_items": [
+                {"id": str(row.get("id") or ""),
+                 "question": str(row.get("question") or ""),
+                 **({"blocking": bool(row.get("blocking"))} if "blocking" in row else {})}
+                for row in ((self.spec or {}).get("open_items") or [])
+                if row.get("id") and row.get("question")
+            ],
+        }
+        return summary
+
+    def _write_summary(self) -> dict:
+        summary = self._build_summary()
+        self.summary_path.write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        return summary
+
+    def summary(self) -> dict:
+        if self.status not in TERMINAL_INSTANCE_STATUSES:
+            raise SummaryError("实例尚未进入终态", {"status": self.status})
+        if self.summary_path.exists():
+            try:
+                return json.loads(self.summary_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        return self._write_summary()
+
     def save(self, update_graph: bool = False) -> None:
         with self.lock:
             payload = {"state": self.snapshot(), "edges": self.edges,
                        "updated_at": now_iso()}
             self.state_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._checkpoint_replay(self.seq, now_iso(),
+                                    state=payload["state"], edges=self.edges)
+            if self.status in TERMINAL_INSTANCE_STATUSES and self.started:
+                self._write_summary()
+            elif self.summary_path.exists():
+                self.summary_path.unlink(missing_ok=True)
             if self.started:
                 (self.out_dir / "event_stream_example.json").write_text(
                     json.dumps(self.event_stream(), ensure_ascii=False, indent=2),
@@ -1356,6 +1966,11 @@ class AgentHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
+
+    def _send_error(self, code: int, error: str, message: str,
+                    details: dict | None = None) -> None:
+        self._send(code, {"error": error, "message": message,
+                          "details": details or {}})
 
     def _body(self) -> tuple[object, bytes]:
         length = int(self.headers.get("Content-Length") or 0)
@@ -1438,6 +2053,30 @@ class AgentHandler(BaseHTTPRequestHandler):
                         "has_more": len(remaining) > limit,
                     })
             self._send(200, payload)
+        elif parsed.path == "/api/replay":
+            query = parse_qs(parsed.query)
+            raw = (query.get("seq", [""])[0] or "").strip()
+            try:
+                seq = int(raw)
+            except ValueError:
+                self._send_error(400, "SEQ_OUT_OF_RANGE", "seq 必须是整数",
+                                 {"seq": raw})
+                return
+            try:
+                with self.agent.lock:
+                    result = self.agent.replay(seq)
+            except ReplayError as exc:
+                self._send_error(400, exc.code, exc.message, exc.details)
+                return
+            self._send(200, result)
+        elif parsed.path == "/api/summary":
+            try:
+                with self.agent.lock:
+                    summary = self.agent.summary()
+            except SummaryError as exc:
+                self._send_error(409, exc.code, exc.message, exc.details)
+                return
+            self._send(200, summary)
         else:
             self._send(404, {"error": "not found"})
 
