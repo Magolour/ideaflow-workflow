@@ -37,6 +37,10 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+# 上游都是本机/内网地址：显式禁用代理，避免 Windows 系统代理把 127.0.0.1 也转发出去（表现为 502）。
+# 只影响本模块与两个上游之间的请求，不改系统设置、也不影响页面访问外网。
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 
@@ -102,7 +106,7 @@ def _http_json(method: str, url: str, payload: dict | None = None,
         headers["Content-Type"] = "application/json; charset=utf-8"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _NO_PROXY_OPENER.open(request, timeout=timeout) as response:
             return response.status, _read_json(response.read())
     except urllib.error.HTTPError as error:
         return error.code, _read_json(error.read() or b"")
@@ -176,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
         request = urllib.request.Request(url, data=body or None, headers=headers,
                                          method=method)
         try:
-            with urllib.request.urlopen(request, timeout=Config.timeout) as response:
+            with _NO_PROXY_OPENER.open(request, timeout=Config.timeout) as response:
                 raw = response.read()
                 content_type = (response.headers.get("Content-Type")
                                 or "application/json; charset=utf-8")

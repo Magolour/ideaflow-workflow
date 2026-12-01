@@ -1,4 +1,4 @@
-"""可视化模块（成员5）的回归断言。
+﻿"""可视化模块（成员5）的回归断言。
 
 两类检查：
   1. 页面锚点：计划号/规格版本徽标、按 layers 并排的依赖图、任务详情（来源/产物）、
@@ -196,7 +196,7 @@ class WorkbenchPageTest(unittest.TestCase):
         self.assertIn("unverified", self.js)
         self.assertIn("not_applicable", self.js, "summary.coverage 可能是字符串 not_applicable")
         self.assertIn("NOT_TERMINAL", self.js, "未终态 409 不能当错误处理")
-        self.assertIn("codegen:", self.js, "编码执行器的证据按 unverified 处理")
+        self.assertIn("codegen", self.js, "编码执行器的证据按 unverified 处理")
 
     def test_replay_is_read_only(self):
         self.assertIn('document.body.dataset.mode = "replay"', self.js)
@@ -207,6 +207,23 @@ class WorkbenchPageTest(unittest.TestCase):
     def test_plan_ops_carry_plan_reference(self):
         for token in ("plan_version", "return_to", "can_return_spec", "gate_type"):
             self.assertIn(token, self.js, f"计划审批缺少 {token}")
+
+    def test_evidence_states_manual_and_codegen(self):
+        """manual / codegen 一律 unverified：即使 exit_code=-1 也不能标成 failed（成员 3 的口径）。"""
+        generated = self.js.index("if (isGeneratedEvidence(latest)) return \"unverified\";")
+        failed = self.js.index("if (Number.isFinite(exit) && exit !== 0) return \"failed\";")
+        self.assertLess(generated, failed, "生成类证据的判断必须排在 failed 之前")
+        self.assertIn('command.startsWith("codegen")', self.js)
+        self.assertNotIn('startsWith("codegen:")', self.js)
+        # 证据徽标走统一判定，不再直接按 exit_code 红绿
+        self.assertIn("evidenceRowState(e)", self.js)
+        self.assertNotIn('Number(e.exit_code) === 0 ? "passed" : "failed"', self.js)
+
+    def test_proxy_requests_bypass_system_proxy(self):
+        """本机上游不能被 Windows 系统代理转发（否则 127.0.0.1 会 502）。"""
+        self.assertIn("urllib.request.ProxyHandler({})", self.server)
+        self.assertIn("_NO_PROXY_OPENER.open(", self.server)
+        self.assertNotIn("urllib.request.urlopen(request", self.server)
 
     def test_proxy_routes_cover_new_endpoints(self):
         for path in ("/api/job", "/api/spec/", "/api/graph/edit", "/api/replay",

@@ -1,4 +1,4 @@
-# 可视化模块（成员 5：工作台与可视化）
+﻿# 可视化模块（成员 5：工作台与可视化）
 
 本目录是**唯一的交付界面**：三栏工作台 + 聚合代理。旧的 `modules/orchestrator/web/index.html`
 与需求模块自带的页面保留只读，不再维护、不再作为演示界面（分工口径：所有界面操作进本页面）。
@@ -79,7 +79,7 @@ python modules/visualization/server.py --port 8080 \
 | 共识/分歧矩阵直接消费 `consensus_matrix` | `consensusMatrix()` 取 `result.consensus_matrix` → `/api/run` 的 `consensus_matrix` → `discussion.consensus_matrix`，渲染 `cells[].role_name/stance/reason/condition` 与 `support[]`，**不再自己从 board 算矩阵** |
 | `PATCH /api/spec/item` 乐观锁 | 请求带 `expected_version` / `expected_hash`（来自 `snapshot.version/hash`）；响应按平铺字段更新；错误码 `STALE_VERSION` / `NOT_EDITABLE` / `UNKNOWN_RUN` / `INVALID_TEXT` 逐条提示 |
 | `POST /api/graph/edit` 错误码与操作 | 本地先校验 `GRAPH_CYCLE` / `GRAPH_DANGLING` / `GRAPH_SELF_DEP` / `GRAPH_EDGE_EXISTS`（details.from/to）/ `GRAPH_TASK_STARTED` / `INVALID_OP`；操作支持 `add_edge` / `del_edge` / `set_edge_type`；成功按响应更新 `plan.version` 与 `edges`，`PLAN_VERSION_STALE` 提示刷新 |
-| 交付三态 | `evidenceState()`：无证据 → `unverified`；最新一条 `exit_code≠0` → `failed`；`command=manual` 或 `codegen:<model>` → `unverified`（生成不等于验证）；其余真跑且 0 → `passed`。看板优先用后端 `delivery.items[].acceptance` |
+| 交付三态 | `evidenceState()`：无证据 → `unverified`；最新一条 `exit_code≠0` → `failed`；`command=manual` 或 `codegen…`（前缀匹配，含 `codegen:<model>`）→ `unverified`（生成不等于验证，即使 `exit_code=-1` 也不判 failed）；其余真跑且 0 → `passed`。看板优先用后端 `delivery.items[].acceptance` |
 | 回放 / 总结 | `GET /api/replay?seq=N`：整页切只读、暂停轮询、黄条「回放中」；`400 SEQ_OUT_OF_RANGE` 友好提示；`GET /api/summary` 的 `409 NOT_TERMINAL` 显示「未到终态」而不是报错；`summary.coverage` 兼容对象与字符串 `"not_applicable"` 两种形态 |
 | `Progress.mode` / `phase` / `plan_review` | mode 徽标读 `Progress.mode`；阶段导航优先 `Progress.phase`；计划评审面板展开 `plan_review.issues`（code / task_id / message） |
 | 计划审批带计划引用 | 批准/退回计划都带 `plan_id` + `plan_version`；退回规格带 `return_to=spec`，按钮按 `Progress.can_return_spec` 禁用并给原因 |

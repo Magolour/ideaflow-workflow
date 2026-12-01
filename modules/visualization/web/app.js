@@ -1,4 +1,4 @@
-/* =====================================================================
+﻿/* =====================================================================
    IdeaFlow 工作台前端
    数据来源（全部同源，经 modules/visualization/server.py 代理）：
      /api/progress   编排器：快照 + edges + 事件增量（成员 3 装配）
@@ -530,19 +530,28 @@ function criticalPath() {
 
 /* 交付三态（表 14）：任一 exit_code≠0 → failed；有证据且全 0 → passed；无证据 → unverified */
 /* 交付三态（contracts/README 第 17、22 条）：
+   - 没跑命令（manual / codegen…）→ unverified，即使 exit_code=-1 也不能算 failed
    - 最新一条证据 exit_code != 0 → failed
-   - 最新一条真实跑过命令且 exit_code == 0 → passed
-   - 没跑命令（manual / codegen:<model> / 无证据）→ unverified，绝不当 passed */
+   - 最新一条真实跑过命令且 exit_code == 0 → passed */
+function isGeneratedEvidence(entry) {
+  const command = String((entry && entry.command) || "manual");
+  return command === "manual" || command.startsWith("codegen");
+}
 function evidenceState(evidence) {
   const rows = Array.isArray(evidence) ? evidence : [];
   if (!rows.length) return "unverified";
   const latest = rows[rows.length - 1];
-  const command = String(latest.command || "manual");
-  const generated = command === "manual" || command.startsWith("codegen:");
+  if (isGeneratedEvidence(latest)) return "unverified";
   const exit = Number(latest.exit_code);
   if (Number.isFinite(exit) && exit !== 0) return "failed";
-  if (generated) return "unverified";
   return "passed";
+}
+/* 单条证据的三态：生成不算验证，manual/codegen 统一灰，不按 exit_code 标红 */
+function evidenceRowState(entry) {
+  if (isGeneratedEvidence(entry)) return "unverified";
+  const exit = Number(entry && entry.exit_code);
+  if (Number.isFinite(exit) && exit !== 0) return "failed";
+  return exit === 0 ? "passed" : "unverified";
 }
 function acceptanceOf(item, task) {
   if (item && item.acceptance) return item.acceptance;
@@ -1286,7 +1295,7 @@ function evidenceBlock() {
         <td class="mono">${esc(t.task_id)}</td>
         <td>${acceptanceBadge(acceptanceOf(null, t))}</td>
         <td class="mono">${esc(e.command || "manual")}</td>
-        <td class="mono">${Number(e.exit_code) === 0 ? `<span style="color:var(--green)">0</span>` : `<span style="color:var(--red)">${esc(e.exit_code)}</span>`}</td>
+        <td class="mono">${isGeneratedEvidence(e) ? `<span class="muted">${esc(e.exit_code)}（未跑命令）</span>` : (Number(e.exit_code) === 0 ? `<span style="color:var(--green)">0</span>` : `<span style="color:var(--red)">${esc(e.exit_code)}</span>`)}</td>
         <td class="mono">${e.duration_ms != null ? esc(e.duration_ms) + " ms" : "—"}</td>
         <td class="mono">${esc(e.artifact_id || "—")}</td>
       </tr>`).join("")).join("")}
@@ -1314,7 +1323,7 @@ function deliveryBlock() {
       <td class="mono">${esc((item.artifact_ids || []).join(", ") || "未提供")}</td>
       <td>${acceptanceBadge(state)}</td>
       <td>${evidence.length
-        ? `<details class="inline"><summary>${evidence.length} 条证据</summary>${evidence.map((e) => `<div class="evidence"><div class="row1"><span class="badge ${Number(e.exit_code) === 0 ? "passed" : "failed"}">exit ${esc(e.exit_code)}</span><span class="cmd">${esc(e.command || "manual")}</span></div>${e.stdout_tail ? `<pre>${esc(e.stdout_tail)}</pre>` : ""}</div>`).join("")}</details>`
+        ? `<details class="inline"><summary>${evidence.length} 条证据</summary>${evidence.map((e) => `<div class="evidence"><div class="row1"><span class="badge ${evidenceRowState(e)}">${isGeneratedEvidence(e) ? "未跑命令" : "exit " + esc(e.exit_code)}</span><span class="cmd">${esc(e.command || "manual")}</span></div>${e.stdout_tail ? `<pre>${esc(e.stdout_tail)}</pre>` : ""}</div>`).join("")}</details>`
         : '<span class="badge unverified">无证据</span>'}</td>
     </tr>`;
   }).join("");
@@ -1567,7 +1576,7 @@ function renderTaskInspector(taskId) {
         : `<p class="insp-empty">产物未提供</p>`}
       ${evidence && evidence.length
         ? evidence.map((e) => `<div class="evidence">
-            <div class="row1"><span class="badge ${Number(e.exit_code) === 0 ? "passed" : "failed"}">exit ${esc(e.exit_code)}</span>
+            <div class="row1"><span class="badge ${evidenceRowState(e)}">${isGeneratedEvidence(e) ? "未跑命令" : "exit " + esc(e.exit_code)}</span>
             <span class="cmd">${esc(e.command || "manual")}</span>
             ${e.duration_ms != null ? `<span class="muted">${esc(e.duration_ms)} ms</span>` : ""}</div>
             ${e.environment ? `<div class="muted mono">${esc(e.environment)}</div>` : ""}
