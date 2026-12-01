@@ -1,4 +1,4 @@
-"""可视化模块（成员5）的回归断言。
+﻿"""可视化模块（成员5）的回归断言。
 
 两类检查：
   1. 页面锚点：计划号/规格版本徽标、按 layers 并排的依赖图、任务详情（来源/产物）、
@@ -136,6 +136,105 @@ vm.runInContext("pull = async () => {}; refreshEntryTag = () => {}; toast = () =
 """
         result = subprocess.run(["node", "-", str(PAGE)], input=script, text=True,
                                 capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class WorkbenchPageTest(unittest.TestCase):
+    """统一工作台（modules/visualization/web）的回归断言。
+
+    旧页面 modules/orchestrator/web/index.html 保留只读，上面的锚点断言继续跑；
+    这里只覆盖新页面与聚合代理，避免「改写后没人守」。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.web = ROOT / "modules" / "visualization" / "web"
+        cls.html = (cls.web / "index.html").read_text(encoding="utf-8")
+        cls.js = (cls.web / "app.js").read_text(encoding="utf-8")
+        cls.css = (cls.web / "app.css").read_text(encoding="utf-8")
+        cls.server = (ROOT / "modules" / "visualization" / "server.py").read_text(encoding="utf-8")
+
+    def test_three_column_skeleton_and_statusbar(self):
+        for anchor in ('id="stageList"', 'id="view-graph"', 'id="view-process"', 'id="view-board"',
+                       'id="inspector"', 'id="sbGates"', 'id="sbPlan"', 'id="sbSpec"',
+                       'id="btnLive"', 'id="replayBar"', 'id="modal"', 'id="toast"'):
+            self.assertIn(anchor, self.html, f"缺少锚点 {anchor}")
+
+    def test_page_is_self_contained(self):
+        # 只允许同源的 /app.js、/app.css（由 server.py 静态托管），不允许远端 CDN / 构建产物
+        self.assertNotIn("http://", self.html)
+        self.assertNotIn("https://", self.html)
+        self.assertNotIn("cdn.", self.html)
+        self.assertIn('src="/app.js"', self.html)
+        self.assertIn('href="/app.css"', self.html)
+        self.assertGreater(len(self.js), 40_000, "app.js 应承载完整渲染逻辑")
+
+    def test_nine_stages_match_document(self):
+        for key in ("discussion", "snapshot", "draft", "review", "spec",
+                    "plan", "graph", "execution", "delivery"):
+            self.assertIn(f'key: "{key}"', self.js, f"九阶段缺少 {key}")
+
+    def test_consumes_consensus_matrix_not_second_implementation(self):
+        self.assertIn("consensus_matrix", self.js)
+        # 契约：前端直接渲染 consensus_matrix，不要自己从 board 算第二套矩阵
+        self.assertIn("cell.stance", self.js)
+        self.assertIn("role_name", self.js)
+
+    def test_spec_item_uses_optimistic_lock(self):
+        for token in ("expected_version", "expected_hash", "STALE_VERSION", "NOT_EDITABLE"):
+            self.assertIn(token, self.js, f"PATCH /api/spec/item 缺少 {token}")
+        self.assertIn('"/api/spec/item"', self.js)
+
+    def test_graph_edit_error_codes_and_ops(self):
+        for token in ("GRAPH_CYCLE", "GRAPH_DANGLING", "GRAPH_SELF_DEP", "GRAPH_DUP_ID",
+                      "GRAPH_EDGE_EXISTS", "GRAPH_TASK_STARTED", "PLAN_VERSION_STALE", "INVALID_OP"):
+            self.assertIn(token, self.js, f"图编辑错误码缺少 {token}")
+        for op in ("add_edge", "del_edge", "set_edge_type"):
+            self.assertIn(op, self.js, f"图编辑操作缺少 {op}")
+
+    def test_delivery_tri_state_and_summary_forms(self):
+        self.assertIn("unverified", self.js)
+        self.assertIn("not_applicable", self.js, "summary.coverage 可能是字符串 not_applicable")
+        self.assertIn("NOT_TERMINAL", self.js, "未终态 409 不能当错误处理")
+        self.assertIn("codegen", self.js, "编码执行器的证据按 unverified 处理")
+
+    def test_replay_is_read_only(self):
+        self.assertIn('document.body.dataset.mode = "replay"', self.js)
+        self.assertIn("SEQ_OUT_OF_RANGE", self.js)
+        self.assertIn('data-mode="replay"', self.css, "回放态应有只读视觉")
+        self.assertIn("if (S.mode === \"replay\") return;", self.js, "回放时应暂停实时轮询")
+
+    def test_plan_ops_carry_plan_reference(self):
+        for token in ("plan_version", "return_to", "can_return_spec", "gate_type"):
+            self.assertIn(token, self.js, f"计划审批缺少 {token}")
+
+    def test_evidence_states_manual_and_codegen(self):
+        """manual / codegen 一律 unverified：即使 exit_code=-1 也不能标成 failed（成员 3 的口径）。"""
+        generated = self.js.index("if (isGeneratedEvidence(latest)) return \"unverified\";")
+        failed = self.js.index("if (Number.isFinite(exit) && exit !== 0) return \"failed\";")
+        self.assertLess(generated, failed, "生成类证据的判断必须排在 failed 之前")
+        self.assertIn('command.startsWith("codegen")', self.js)
+        self.assertNotIn('startsWith("codegen:")', self.js)
+        # 证据徽标走统一判定，不再直接按 exit_code 红绿
+        self.assertIn("evidenceRowState(e)", self.js)
+        self.assertNotIn('Number(e.exit_code) === 0 ? "passed" : "failed"', self.js)
+
+    def test_proxy_requests_bypass_system_proxy(self):
+        """本机上游不能被 Windows 系统代理转发（否则 127.0.0.1 会 502）。"""
+        self.assertIn("urllib.request.ProxyHandler({})", self.server)
+        self.assertIn("_NO_PROXY_OPENER.open(", self.server)
+        self.assertNotIn("urllib.request.urlopen(request", self.server)
+
+    def test_proxy_routes_cover_new_endpoints(self):
+        for path in ("/api/job", "/api/spec/", "/api/graph/edit", "/api/replay",
+                     "/api/summary", "/api/runs", "/api/run", "/api/events", "/api/progress"):
+            self.assertIn(path, self.server, f"聚合代理缺少路由 {path}")
+        self.assertIn("UPSTREAM_UNAVAILABLE", self.server)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 做语法检查")
+    def test_app_js_parses(self):
+        result = subprocess.run(["node", "--check", str(self.web / "app.js")],
+                                capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

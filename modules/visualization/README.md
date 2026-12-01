@@ -1,92 +1,148 @@
 ﻿# 可视化模块（成员 5：工作台与可视化）
 
-`../orchestrator/web/index.html` 是工作流唯一的操作界面：输入入口、审查详情、人工放行/驳回、
-任务依赖图、任务来源与产物、决策记录、交付确认、导出，全部在这一个自包含页面里完成。
-本目录放**可视化自己的东西**：契约夹具与验收说明，不重复实现业务状态。
+本目录是**唯一的交付界面**：三栏工作台 + 聚合代理。旧的 `modules/orchestrator/web/index.html`
+与需求模块自带的页面保留只读，不再维护、不再作为演示界面（分工口径：所有界面操作进本页面）。
 
-## 一、本模块交付什么
-
-| 交付物 | 路径 | 说明 |
-| --- | --- | --- |
-| 工作台页面 | `modules/orchestrator/web/index.html` | 单文件，无构建、无外部依赖；由 `agent.py` 直接托管在 `/` |
-| 契约夹具 | `modules/visualization/progress_fixture.py` | 按 `contracts/v2` 返回**字段齐全**的 Progress，用于验证交付确认/决策/来源/产物 |
-| 回归断言 | `tests/test_visualization.py` | 13 条：页面锚点 6 条 + 夹具过契约 7 条 |
-| 验收截图 | `docs/screenshots/member5/*.png` | 建图、任务详情、交付确认、决策记录、计划入口五张 |
-
-## 二、契约 v2 里分给成员 5 的五项，对应在哪
-
-| 契约要求（`契约v2合并通知.md`） | 页面实现 | 截图 |
-| --- | --- | --- |
-| 计划号 / 规格版本徽标 | 顶栏 `#bPlan`（plan_id，缺失时显示“无计划号”）、`#bSpec`（`v{spec.version}`）、另有 `#bGraph`、`#bList` | 1、3、4 |
-| 按 layers 并排依赖图 | `renderGraph()`：每个 layer 一列，列头写「第 N 层 · 并行 k」；`force` 实线、`data` 虚线、`resource` 点线（不阻塞） | 1、2 |
-| 任务详情（交付物、验收项、来源、产物） | 右栏「任务详情」：交付物、验收项、`requirement_refs`/`design_refs`（来源）、`artifact_ids`（产物）、`depends_on` 与下游 | 2 |
-| 决策记录 | 右栏「决策记录」：优先读 `Progress.decisions`；字段未透传时按 `human_gate_exited` 事件推导并**明确标注**，字段与 `decision.schema.json` 对齐 | 4 |
-| 交付确认按钮 | 左侧「③ 交付确认」：`status=delivery_pending` 时列交付清单（验收结论、产物编号）并给「确认交付 / 退回」；退回必须填理由 | 3 |
-
-另外，模块说明里要求的四项也在：
-
-- **运行时间线**：右栏「运行时间线」按阶段分组（建图 / 规格 / 计划 / 执行 / 人工介入 / 变更与修订 / 交付），
-  每条带角色（系统 / AI / 人·xxx / 发生时间）与实质内容，可筛「全部 / 关键 / 人工 / 变更与修订 / 失败」；
-  顶部「修订链」把一次评审意见（`change_submitted`）与它的重排、恢复任务串起来，并给出**可点击的受影响任务**。
-- **暂停时显示原因与可执行操作**：`waiting_on` 非空时左侧「② 待人工处理」显示门类型、对象、进入时间、
-  已等待时长、原因解释，以及放行 / 跳过 / 驳回三个按钮；`delivery_confirm` 门改为「确认交付 / 退回」。
-- **刷新后恢复当前记录**：页面启动时 `since=0` 全量拉一次事件与快照，选中任务、当前页签、筛选项存在
-  localStorage，刷新后原样恢复（不依赖前端缓存业务数据）。
-- **导出**：`导出计划`（JSON，含 tasks/edges/layers/decisions/delivery）与 `导出 Markdown`（可直接进交付物）。
-
-## 三、状态与数据口径（不做前端推断）
-
-- 唯一数据源是 `GET /api/progress`：快照字段 + `edges` + （带 `since/limit` 时）`event_log`。
-- 页面每 1.5 秒轮询增量，`next_since` 作游标；刷新后从 0 重拉，保证事件不丢不重。
-- 所有人工操作都走 `POST /api/events`，页面不在本地先改状态（无乐观更新）。
-- `layers` 缺失或与任务数不一致时，前端按 `edges` 求最长路径兜底（与后端 `topo_layers` 同口径，
-  `resource` 边不参与分层），仅用于显示，不回写后端。
-
-## 四、现在能演什么、还等谁
-
-后端尚未透传的字段（见 `contracts/README.md` 的「待实现」表）已在页面上逐处标注，**不会静默显示错**：
-
-| 字段 | 现状 | 页面行为 | 等谁 |
-| --- | --- | --- | --- |
-| `Progress.decisions` | 未透传 | 用 `human_gate_exited` 事件推导，顶部黄色提示「等成员4 透传」 | 成员 4 |
-| `Progress.delivery` | 未实现 | `delivery_pending` 时提示“交付记录未返回”，按钮仍可用 | 成员 1/4 |
-| `TaskState.requirement_refs/design_refs` | 未透传 | 显示“未提供”并提示由 `plan_adapter` 透传 | 成员 4 |
-| `TaskState.artifact_ids` | 未实现 | 显示“尚未登记产物” | 成员 1/4 |
-| `delivery_pending` 状态 | 未实现（现在全终态直接 `completed`） | 完成态显示“本次未生成交付记录” | 成员 1/4 |
-
-字段一通，页面立即按契约渲染，**不需要改前端**（`tests/test_visualization.py` 的夹具就是用齐全字段跑的）。
-
-## 五、怎么跑
-
-```bash
-# 1) 真实链路（mock 模型，不烧 token）
-python modules/orchestrator/python/agent.py serve --port 8000 --out output/demo --mock
-#    浏览器打开 http://127.0.0.1:8000/
-#    左侧「示例」按钮填入 4 个任务，点「开始编排」
-
-# 2) 可视化契约夹具（字段齐全的场景：交付确认 + 决策 + 来源 + 产物）
-python modules/visualization/progress_fixture.py --port 8012
-#    浏览器打开 http://127.0.0.1:8012/
-#    点「确认交付」→ 实例 completed，决策记录多一条 target_type=delivery
-
-# 3) 回归
-python -m unittest tests.test_visualization -v
+```
+modules/visualization/
+├── server.py             # 同端口托管页面 + 把两个上游代理到同源（解决无 CORS）
+├── web/
+│   ├── index.html        # 三栏骨架：顶栏 / 阶段导航 / 三视图 / 检查器 / 状态栏
+│   ├── app.css           # 设计令牌（文档 4.8）：14/18/12px、8/4 圆角、状态色
+│   └── app.js            # 数据层 + 流程/依赖图/看板 + 检查器 + 回放 + 图编辑
+├── e2e_member5.py        # 真实双上游端到端联调脚本（7 个操作入口逐个跑）
+├── demo_upstreams.py     # 双上游替身：上游没起时也能走查（字段按真实契约）
+└── progress_fixture.py   # 早前的 Progress 契约夹具（保留，给成员 6 做断言用）
 ```
 
-## 六、验收对照（模块验收：从网页完成一次全流程，能定位意见→修订与任务来源，刷新后恢复）
+## 一、怎么跑
 
-| 验收动作 | 操作 | 观察点 |
+```bash
+# 1) 真上游
+python modules/orchestrator/python/agent.py serve --port 8000 --out output/demo --mock
+cd modules/requirements && python -c "from ideaflow.server import main; main(['--port','8001'])"
+
+# 2) 聚合服务：页面与两个上游同源
+python modules/visualization/server.py --port 8080 \
+    --orchestrator http://127.0.0.1:8000 --requirements http://127.0.0.1:8001
+
+# 浏览器打开
+http://127.0.0.1:8080/?job=<需求模块 job_id>     # 本次会话
+http://127.0.0.1:8080/?run=<运行目录名>           # 历史运行（/api/run）
+```
+
+上游没起时用替身（联调/走查专用，不进交付链路）：
+
+```bash
+python modules/visualization/demo_upstreams.py --orchestrator 8100 --requirements 8101
+python modules/visualization/server.py --port 8080 \
+    --orchestrator http://127.0.0.1:8100 --requirements http://127.0.0.1:8101
+# http://127.0.0.1:8080/?job=JOB-20261126-01
+```
+
+## 二、代理路由（server.py）
+
+| 上游 | 路径 |
+| --- | --- |
+| 需求模块（成员 2） | `GET /api/job`、`GET /api/job/events`、`GET /api/runs`、`GET /api/run`、`PATCH /api/spec/item`、`POST /api/spec/answer`、`POST /api/spec/confirm`、`POST /api/clarify`、`POST /api/generate`、`GET/DELETE /api/run`、`GET /api/download`、`GET /api/case`、`POST /api/llm/test` |
+| 编排器（成员 1/3/4） | `GET /api/progress`、`POST /api/start`、`POST /api/import`、`POST /api/events`、`POST /api/graph/edit`、`GET /api/replay`、`GET /api/summary`、`GET /api/health` |
+| 本服务 | `GET /api/agg/health`（一次问两个上游，供顶栏与状态栏） |
+
+上游不在线返回 `502 {error:"UPSTREAM_UNAVAILABLE", message, details:{upstream,path}}`，
+页面显示「需求模块不可用 / 编排器不可用」并给重试，不伪装成空数据。上游错误体原样透传。
+
+## 三、页面结构（文档 3.5 / 4.x）
+
+```
+顶栏：项目/运行切换 · mode 徽标（Progress.mode） · 健康与同步 · 导出报告 · 新建运行
+左栏：九个阶段（状态点 + 时长/条目/待办）  观测：质量门禁 / 事件回放（运行对比=后续）
+主区：流程 | 依赖图 | 看板     顶部：实时 / 回放（只读） + 质量门禁徽标
+右栏：检查器（无选中→运行概览；选中任务→溯源/内容/产物与证据/决策/事件/操作；选中阶段→判据/操作/事件）
+底栏：后端与两个上游 · 存储 · 计划与版本 · 阶段 · 规格 · 质量门禁 · 同步时间（回放时显示 seq 位置）
+```
+
+- **九阶段**：讨论 / 需求快照 / 方案草案 / 评审整合 / 设计规格 → 任务计划 / 依赖编排 / 执行 / 交付确认。
+  前五阶段的判据来自需求模块（`snapshot` / `drafts` / `reviews` / `spec`），后四阶段来自事件与快照；
+  规格状态以 `Progress.spec` 为准（编排器按当前 spec.json 装配），阶段导航优先读 `Progress.phase`。
+- **依赖图**：按 `layers` 分列（层头「第 N 层 · 并行 k」）；`force` 实线 / `data` 虚线 / `resource` 点线且不参与分层；
+  节点带状态色、角色、`code/test/review` 类型、`M-xx`、估时、产物圆点；关键路径按估时取最长路径；缩放 <60% 隐藏次要信息。
+  默认会显示计划自动生成的测试任务 `T{n}T`（kind=test）与评审任务 `T{n}R`（kind=review）。
+- **看板**：进度 / 人工介入 / 成本（未提供，等 `/api/metrics`）/ 质量四张卡；阶段相关区块：
+  讨论时间线、角色主张、共识/分歧矩阵、异议与未决、人工问答（A/B/C + 理由）、
+  需求快照（可改单条文本）、设计规格与审查、计划审批与评审问题、执行证据（三态）、交付看板、运行总结。
+- **检查器操作**：按对象状态给按钮（表 9 矩阵），禁用时给原因；写操作先确认，退回/跳过/终止必填理由。
+
+## 四、契约对齐（v2.1 增补，逐条落到代码）
+
+| 契约（contracts/README 第 16–23 条） | 页面实现 |
+| --- | --- |
+| 共识/分歧矩阵直接消费 `consensus_matrix` | `consensusMatrix()` 取 `result.consensus_matrix` → `/api/run` 的 `consensus_matrix` → `discussion.consensus_matrix`，渲染 `cells[].role_name/stance/reason/condition` 与 `support[]`，**不再自己从 board 算矩阵** |
+| `PATCH /api/spec/item` 乐观锁 | 请求带 `expected_version` / `expected_hash`（来自 `snapshot.version/hash`）；响应按平铺字段更新；错误码 `STALE_VERSION` / `NOT_EDITABLE` / `UNKNOWN_RUN` / `INVALID_TEXT` 逐条提示 |
+| `POST /api/graph/edit` 错误码与操作 | 本地先校验 `GRAPH_CYCLE` / `GRAPH_DANGLING` / `GRAPH_SELF_DEP` / `GRAPH_EDGE_EXISTS`（details.from/to）/ `GRAPH_TASK_STARTED` / `INVALID_OP`；操作支持 `add_edge` / `del_edge` / `set_edge_type`；成功按响应更新 `plan.version` 与 `edges`，`PLAN_VERSION_STALE` 提示刷新 |
+| 交付三态 | `evidenceState()`：无证据 → `unverified`；最新一条 `exit_code≠0` → `failed`；`command=manual` 或 `codegen…`（前缀匹配，含 `codegen:<model>`）→ `unverified`（生成不等于验证，即使 `exit_code=-1` 也不判 failed）；其余真跑且 0 → `passed`。看板优先用后端 `delivery.items[].acceptance` |
+| 回放 / 总结 | `GET /api/replay?seq=N`：整页切只读、暂停轮询、黄条「回放中」；`400 SEQ_OUT_OF_RANGE` 友好提示；`GET /api/summary` 的 `409 NOT_TERMINAL` 显示「未到终态」而不是报错；`summary.coverage` 兼容对象与字符串 `"not_applicable"` 两种形态 |
+| `Progress.mode` / `phase` / `plan_review` | mode 徽标读 `Progress.mode`；阶段导航优先 `Progress.phase`；计划评审面板展开 `plan_review.issues`（code / task_id / message） |
+| 计划审批带计划引用 | 批准/退回计划都带 `plan_id` + `plan_version`；退回规格带 `return_to=spec`，按钮按 `Progress.can_return_spec` 禁用并给原因 |
+
+## 五、七个操作入口（本周验收范围）
+
+| 操作 | 接口 | 页面位置 |
 | --- | --- | --- |
-| 全流程 | 示例 / 粘贴 spec / 粘贴 plan → 开始编排 → 放行人工门 → AI 回报 → 交付确认 | 状态栏 `created → running → waiting_human → delivery_pending → completed` |
-| 意见 → 修订 | 右栏「运行时间线」顶部「修订链」 | 一条 `CR-xxx`：意见原文 → 修订结果（重排/恢复任务）→ 受影响任务（可点） |
-| 任务来源 | 点任一节点 → 「任务详情」 | 交付物、验收项、需求条款 R-xx、设计模块 M-xx、产物 ART-xx、前置/下游 |
-| 刷新恢复 | F5 | 事件数、选中任务、当前页签、筛选项全部还原 |
+| 读讨论、规格与共识矩阵 | `GET /api/job` + `GET /api/run` | 左栏前五阶段 + 看板作业 1 区块 |
+| 改需求（单条文本，升版重审） | `PATCH /api/spec/item` | 需求快照表 → 改文本（理由必填） |
+| 回答人工问题 A/B/C + 理由 | `POST /api/spec/answer` | 看板「人工问答」 |
+| 计划审批 / 退回 / 交付确认与驳回 | `POST /api/events`（`human_op`） | 计划审批面板、交付看板、检查器操作 |
+| 依赖图加边 / 删边 / 改类型 | `POST /api/graph/edit` | 依赖图「编辑」→ 加边 / 删边 / 改类型 |
+| 单任务暂停 / 恢复 | `POST /api/events`（`human_op` + `pause/resume`） | 检查器（running / pending 任务） |
+| 按 seq 只读回放 + 终态总结 + 证据 | `GET /api/replay`、`GET /api/summary` | 顶栏「回放（只读）」、交付阶段「运行总结」、执行「证据」 |
 
-## 七、已知限制
+规格批准走需求模块的 `POST /api/spec/confirm`（规格门禁在需求侧），批准后才能生成计划。
 
-1. 退回「规格 / 计划」的入口由成员 1 定义（契约原文：退回入口由成员1 定），页面暂未自造接口；
-   定完后照 `humanOp()` 接两个按钮即可。规格阶段的评审详情在需求模块自带页面，不在此重复实现。
-2. 页面是纯静态单文件，没有前端框架；若要接多实例或权限，再拆组件（当前规模不需要）。
-3. 时间线一次最多渲染最近 220 条事件，超出部分在「事件流」里仍可看全（避免 DOM 过大）。
-4. 节点标题截断 14 字，全文在鼠标悬停的 `title` 与右侧详情里。
-5. 深链 `/#task=T4&tab=detail` 可复现某次评审现场，方便截图与答辩跳转。
+## 六、缺字段一律「未提供」，不推断
+
+后端没给的字段（当前：`Progress.storage`、`Progress.analysis` 之外的指标、`/api/metrics`）在页面上显示灰色
+「未提供」徽标或明确提示，不猜值、不补默认值。字段一通即按契约渲染，页面不需要改代码。
+
+## 七、端到端联调（真实上游，不只用替身）
+
+```bash
+# 先在需求工作台生成一次 spec 运行（记得 discuss=true 才有讨论数据）
+# 再跑脚本，它会自己走：规格确认 → 导出手工规格 → 编排器建图 → 计划批准
+#   → 图编辑（加边/改类型/删边/重复边/成环）→ 暂停恢复 → 任务完成
+#   → 交付三态与确认 → 回放 → 总结 → 代理层
+python modules/visualization/e2e_member5.py \
+    --job <job_id> --run <运行目录名> \
+    --req http://127.0.0.1:8011 --orch http://127.0.0.1:8012 --proxy http://127.0.0.1:8080
+```
+
+最近一次真实跑分（2026-12-01，mock 编排器 + mock 规格）：
+
+```
+OK  200  1 GET /api/job            OK  200  7a graph/edit add T1→T2T（plan v2）
+OK  409  2 spec/answer（已回答过）  OK  409  7b 重复加边 → GRAPH_EDGE_EXISTS
+OK  200  3 spec/confirm v3         OK  200  7c set_edge_type（v3）
+OK  200  5 /api/start 12 任务      OK  200  7d del_edge（v4）
+OK  409  7e 反向成环 → GRAPH_CYCLE OK  202  8 计划批准（带 plan_id/plan_version）
+OK  202  9a pause T1               OK  202  9b resume T1
+OK  202  11 交付确认               OK  200  12a replay?seq=5
+OK  400  12b seq 越界              OK  200  12c summary（coverage 为对象）
+OK  200  13 代理 /api/progress     OK  200  14 代理 /api/job
+```
+
+证据：mock 执行器不真跑命令，交付三态全为 `unverified`（契约第 17/22 条，生成不等于验证），
+这是正确行为，不是缺数据。
+
+截图：`docs/screenshots/member5/`（规格共识矩阵、依赖图含 T{n}T、交付三态与总结卡、回放）。
+
+## 八、自查
+
+```bash
+# 两套回归都要绿（注意要把 Python 与 Node 放到 PATH，否则真跑命令的用例会因 9009 失败）
+python -m unittest discover -s tests
+cd modules/requirements && python -m unittest discover -s tests
+node --check modules/visualization/web/app.js
+```
+
+`tests/test_visualization.py` 里 `PageAnchorTest` 守旧页面（保留只读、不破坏既有回归），
+`WorkbenchPageTest` 守新页面：三栏锚点、九阶段、consensus_matrix、乐观锁、图编辑错误码、
+三态与 coverage 两形态、回放只读、代理路由。
