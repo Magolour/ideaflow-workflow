@@ -18,6 +18,7 @@ from .contracts import CONSENSUS_LABEL, ContractError
 from .convergence import key_opinions
 from .features import claim_requirements, synthesize
 from .pipeline import run as run_discussion
+from .proposal import render_proposal
 from .pipeline import slugify
 from .race import run_race, save_race
 from .reviews import review_all
@@ -90,6 +91,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
 
     board = None
     discussion = None
+    proposal_markdown: str | None = None
     if discuss:
         say("先跑讨论：澄清 → 六角色发散 → 批判/回应 → 整合 → 签署")
         discussion = run_discussion(raw_text, constraints=constraints,
@@ -102,6 +104,10 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             agent.bind_run(target)
         say(f"讨论完成：{len(board.claims)} 条主张、"
             f"{len(board.unresolved_blocking())} 条未解决阻断")
+        proposal_markdown = render_proposal(
+            board, run_id=run_id, created_at=now_iso(),
+            agent_name=getattr(agent, "name", "mock") if agent else "mock")
+        (target / "proposal.md").write_text(proposal_markdown, encoding="utf-8")
 
     snapshot = build(raw_text, constraints=constraints, board=board).confirm(confirm)
     save(snapshot, target)
@@ -176,6 +182,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         "markdown": f"spec.v{spec.version}.md",
         "question": "human_question.json" if question else "",
         "manifest": "manifest.json",
+        "prd": "proposal.md" if proposal_markdown else "",
     }
     markdown = saved["markdown_text"]
     log = target / "ai_calls.jsonl"
@@ -185,7 +192,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                         if line.strip()])
     payload = _payload(run_id, snapshot, race, reviews, spec, audits, question, files,
                        markdown, case_name, ai_calls=ai_calls, board=board,
-                       discussion=discussion)
+                       discussion=discussion, prd_markdown=proposal_markdown)
     write_json(target / "flow.json", {
         "run_id": run_id, "flow": "spec", "case": case_name,
         "status": spec.status,
@@ -208,8 +215,10 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     if question:
         extras["human_question.json"] = question
         extras[f"human_question.v{spec.version}.json"] = question
-    deliver(target, snapshot, race.drafts, extras=extras,
-            texts={files["markdown"]: markdown, "spec.md": markdown})
+    texts = {files["markdown"]: markdown, "spec.md": markdown}
+    if proposal_markdown:
+        texts["proposal.md"] = proposal_markdown
+    deliver(target, snapshot, race.drafts, extras=extras, texts=texts)
 
     say(f"导出 {files['markdown']} ｜ 状态 {spec.status}")
     return SpecFlowResult(run_id=run_id, out_dir=target, snapshot=snapshot, race=race,
@@ -268,7 +277,8 @@ def _payload(run_id: str, snapshot: Any, race: Any, reviews: dict[str, Any], spe
              audits: list[dict[str, Any]], question: dict[str, Any] | None,
              files: dict[str, str], markdown: str,
              case_name: str | None, *, ai_calls: int = 0,
-             board: Any | None = None, discussion: Any | None = None) -> dict[str, Any]:
+             board: Any | None = None, discussion: Any | None = None,
+             prd_markdown: str | None = None) -> dict[str, Any]:
     items = [{
         "id": item["id"], "type": item["type"],
         "label": {"requirement": "明确要求", "constraint": "约束", "open": "待澄清"}[item["type"]],
@@ -333,6 +343,10 @@ def _payload(run_id: str, snapshot: Any, race: Any, reviews: dict[str, Any], spe
         "files": files,
         "markdown": markdown,
         "html": render_markdown(markdown),
+        "prd": ({
+            "markdown": prd_markdown,
+            "html": render_markdown(prd_markdown),
+        } if prd_markdown else None),
     }
 
 

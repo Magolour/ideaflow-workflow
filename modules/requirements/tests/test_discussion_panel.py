@@ -15,7 +15,7 @@ class DiscussionPanelTest(unittest.TestCase):
         self.assertIn('id="panelDiscussion"', html)
         self.assertIn('id="btnClarify"', html)
         self.assertIn('id="clarifyPanel"', html)
-        for anchor in ('id="flowNav"', 'id="clarifyStage"', 'id="specToc"',
+        for anchor in ('id="flowNav"', 'id="clarifyStage"', 'id="specToc"', 'id="prdPaper"', 'id="specDlPrd"',
                        'id="specReview"', 'id="btnOpenSettings"',
                        'id="apiConfig"', 'id="apiBase"', 'id="apiModel"',
                        'id="apiKey"', 'id="apiPreset"'):

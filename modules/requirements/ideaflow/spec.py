@@ -89,6 +89,30 @@ def _conflict_constraint(choice: str, snapshot: Snapshot) -> dict[str, Any] | No
     return None
 
 
+
+_COMMAND_RE = re.compile(
+    r"(?:^|[\s，。；;`])((?:python3?|pytest|node|npm|pnpm|yarn|bash|sh|go\s+test)\s+[A-Za-z0-9_./{}$:=-]+(?:\s+[A-Za-z0-9_./{}$:=-]+)*)")
+_CODE_FILE_RE = re.compile(
+    r"(?<![\w:])\.?/?((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|java|go|rs|sh|sql))")
+
+
+def command_for(text: str) -> tuple[str, list[str]]:
+    """从需求原文提取可执行命令与代码文件；没有就返回空，不猜。"""
+    value = str(text or "")
+    match = _COMMAND_RE.search(value)
+    command = ""
+    if match:
+        command = match.group(1).strip().strip("`").strip()
+    paths = []
+    source = command or value
+    for path in _CODE_FILE_RE.findall(source):
+        path = path.lstrip("./")
+        if path and path not in paths:
+            paths.append(path)
+    if not command and paths and paths[0].endswith(".py"):
+        command = f"python {paths[0]}"
+    return command, paths
+
 def acceptance_for(decision: dict[str, Any], index: int) -> dict[str, Any]:
     if decision["satisfies"] == "full":
         criterion = (f"在 5 台测试设备上完成「{decision['scope']}」主流程，"
@@ -100,6 +124,9 @@ def acceptance_for(decision: dict[str, Any], index: int) -> dict[str, Any]:
     else:
         criterion = f"「{decision['scope']}」的 3 个核心路径可用，缺失能力登记为待决项"
         verify = "自动化用例 + 录屏"
+    command, _ = command_for(decision.get("scope", ""))
+    if command:
+        criterion = f"{criterion}\ncmd: {command}"
     return {"id": f"AC-{index:02d}", "requirement_id": decision["requirement_ids"][0],
             "criterion": criterion, "verify": verify}
 
@@ -318,6 +345,7 @@ def build_spec(snapshot: Snapshot, drafts: dict[str, Draft],
         decisions.append(decision)
 
         module_name = _unique_module_name(_module_name(item["text"], index), used_names)
+        _, module_paths = command_for(item["text"])
         module = {
             "id": f"M-{index:02d}",
             "name": module_name,
@@ -329,7 +357,7 @@ def build_spec(snapshot: Snapshot, drafts: dict[str, Draft],
             "deliverable": f"{module_name}交付物",
             "acceptance_items": [acceptance_for(decision, index)["criterion"]],
             "depends_on": [],
-            "write_paths": [],
+            "write_paths": module_paths,
             "suggested_role": "ai+human" if decision["needs_human"] else "ai",
         }
         modules.append(module)
@@ -615,6 +643,7 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
         if estimate is None:
             missing_estimates.append({"feature": feature_id, "name": name})
         criterion = _feature_criterion(name, description)
+        _, module_paths = command_for(f"{name} {description}")
         decision = {
             "id": f"DEC-{index:02d}",
             "scope": description,
@@ -637,7 +666,7 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
             "deliverable": f"{name}交付物",
             "acceptance_items": [criterion],
             "depends_on": [],
-            "write_paths": [],
+            "write_paths": module_paths,
             "suggested_role": "ai",
         }
         decisions.append(decision)
@@ -649,6 +678,23 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
         acceptance.append({"id": "", "requirement_id": refs[0],
                            "criterion": criterion,
                            "verify": "按验收场景逐条演示，记录实际结果"})
+
+    # 功能清单模式下模块可能只引用 F-xx；若模块确实引用了带命令的需求，补上命令与写路径。
+    for module, acceptance_row in zip(modules, acceptance):
+        for requirement_id in module.get("requirement_ids") or []:
+            item = next((row for row in snapshot.items
+                         if row["id"] == requirement_id), None)
+            if item is None:
+                continue
+            command, paths = command_for(item.get("text", ""))
+            if not command:
+                continue
+            for path in paths:
+                if path not in module["write_paths"]:
+                    module["write_paths"].append(path)
+            if f"cmd: {command}" not in acceptance_row["criterion"]:
+                acceptance_row["criterion"] = f"{acceptance_row['criterion']}\ncmd: {command}"
+            module["acceptance_items"] = [acceptance_row["criterion"]]
 
     _assign_dependencies(modules)
     for index, row in enumerate(acceptance, 1):

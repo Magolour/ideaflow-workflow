@@ -115,9 +115,10 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
     parts += [spec.architecture, ""]
 
     parts += ["## 7 功能模块及职责", ""]
-    parts += [_table(["模块", "职责", "需求", "估算"],
+    parts += [_table(["模块", "职责", "需求", "写路径", "估算"],
                      [[row["id"], row["responsibility"],
                        "、".join(row["requirement_ids"]) or "未映射",
+                       "、".join(row.get("write_paths") or []) or "—",
                        row.get("estimate_days") if row.get("estimate_days") is not None else "待补"]
                       for row in spec.modules]), ""]
 

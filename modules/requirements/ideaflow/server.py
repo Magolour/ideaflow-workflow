@@ -832,9 +832,14 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             self._send_file(body, content_type, f"{run_id}.{fmt}", f"design-document.{fmt}")
 
         def _send_artifact(self, run_dir: Path, artifact: str, run_id: str) -> None:
-            if artifact not in ("spec-md", "spec-json", "spec-input", "question"):
-                raise ApiError(400, "INVALID_ARTIFACT", "artifact 只支持 spec-md、spec-json、spec-input、question")
-            if artifact == "question":
+            if artifact not in ("spec-md", "spec-json", "spec-input", "question", "prd"):
+                raise ApiError(400, "INVALID_ARTIFACT",
+                               "artifact 只支持 spec-md、spec-json、spec-input、question、prd")
+            if artifact == "prd":
+                target = (run_dir / "proposal.md").resolve()
+                content_type = "text/markdown; charset=utf-8"
+                fallback, suffix = "prd.md", "proposal.md"
+            elif artifact == "question":
                 spec = load_spec(run_dir)
                 if not spec.escalation:
                     raise ApiError(404, "NO_OPEN_QUESTION", "该规格当前没有人工问题")

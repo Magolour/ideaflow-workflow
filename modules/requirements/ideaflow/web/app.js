@@ -92,6 +92,7 @@ const els = {
   specTabs: $("#specTabs"),
   specPaper: $("#specPaper"),
   specToc: $("#specToc"),
+  prdPaper: $("#prdPaper"),
   panelSnapshot: $("#panelSnapshot"),
   panelDiscussion: $("#panelDiscussion"),
   panelDrafts: $("#panelDrafts"),
@@ -100,6 +101,7 @@ const els = {
   countIssues: $("#countIssues"),
   specDlMd: $("#specDlMd"),
   specDlJson: $("#specDlJson"),
+  specDlPrd: $("#specDlPrd"),
 
   liveModel: $("#liveModel"),
   apiConfig: $("#apiConfig"),
@@ -652,7 +654,7 @@ const SPEC_TYPE_LABEL = { requirement: "明确要求", constraint: "约束", ope
 const SPEC_PRIORITY_LABEL = { must: "必须", should: "应当", could: "可选" };
 const SPEC_SATISFIES = { full: "完全满足", partial: "部分满足", declined: "不满足" };
 
-const specTabFromUrl = ["snapshot", "discussion", "drafts", "doc", "audit"].includes(query.get("stab"))
+const specTabFromUrl = ["snapshot", "discussion", "drafts", "prd", "doc", "audit"].includes(query.get("stab"))
   ? query.get("stab")
   : "snapshot";
 
@@ -819,6 +821,18 @@ function renderSpecResult(data) {
   const runId = encodeURIComponent(data.run_id);
   els.specDlMd.href = `/api/download?run_id=${runId}&artifact=spec-md`;
   els.specDlJson.href = `/api/download?run_id=${runId}&artifact=spec-input`;
+  if (data.prd && els.prdPaper) {
+    els.prdPaper.innerHTML = data.prd.html || "";
+    if (els.specDlPrd) {
+      els.specDlPrd.hidden = false;
+      els.specDlPrd.href = `/api/download?run_id=${runId}&artifact=prd`;
+    }
+  } else {
+    if (els.prdPaper) {
+      els.prdPaper.innerHTML = '<p class="src">该运行没有 PRD。</p>';
+    }
+    if (els.specDlPrd) els.specDlPrd.hidden = true;
+  }
 
   switchSpecTab(specTabFromUrl);
   showOnly(els.specResult);
