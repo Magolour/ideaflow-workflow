@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import locale
 import os
 import platform
 import queue as queuelib
@@ -49,7 +50,7 @@ GRAPH_EDIT_LOCKED_STATES = {"running", "review", "done", "failed", "blocked", "s
 ARTIFACTS_DIR = "artifacts"
 REPLAY_DIR = "replay"
 SUMMARY_FILE = "summary.json"
-EXEC_TIMEOUT = 30.0
+EXEC_TIMEOUT = float(os.getenv("EXEC_TIMEOUT", "30"))
 EXEC_IGNORED_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache",
                      "artifacts", "replay", "requirements"}
 EXEC_IGNORED_FILES = {"runtime_state.json", "events.jsonl", "event_stream_example.json",
@@ -74,6 +75,19 @@ def _file_hash(path: Path) -> str:
 def _environment() -> str:
     return (f"python {platform.python_version()} / {platform.system()} "
             f"{platform.release()}")
+
+
+def _decode_output(data: bytes | str | None) -> str:
+    """Windows cmd 输出通常是 GBK；按系统 locale 解码而不是硬编码 UTF-8。"""
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    encoding = locale.getpreferredencoding(False) or "utf-8"
+    try:
+        return data.decode(encoding)
+    except UnicodeDecodeError:
+        return data.decode(encoding, "replace")
 
 
 def _task_command(task: dict) -> str | None:
@@ -765,7 +779,8 @@ class RealtimeAgent:
                 task["started_at"] = restarted["ts"]
             else:
                 evidence = self._execute_task(task, manual_failure=True, detail=detail)
-                self._finish_task(task, evidence, failure_detail=detail)
+                self._finish_task(task, evidence, failure_detail=detail,
+                                  manual_failure=True)
         self._dispatch_ready()
 
     def _human_op(self, packet: dict) -> None:
@@ -1267,7 +1282,8 @@ class RealtimeAgent:
         text = detail or ("manual failure" if failed else "manual completion")
         return {
             "command": "manual",
-            "exit_code": -1 if failed else 0,
+            # manual 不是真实执行成功；-1 避免下游把 evidence 读成跑通。
+            "exit_code": -1,
             "stdout_tail": self._tail(text),
             "duration_ms": 0,
             "environment": _environment(),
@@ -1298,16 +1314,15 @@ class RealtimeAgent:
                     shell=True,
                     cwd=str(cwd),
                     capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     timeout=EXEC_TIMEOUT,
                 )
             finally:
                 if released:
                     self.lock.acquire()
             exit_code = int(completed.returncode)
-            output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
+            stdout = _decode_output(completed.stdout)
+            stderr = _decode_output(completed.stderr)
+            output = (stdout + "\n" + stderr).strip()
             lowered = output.lower()
             missing_command = (
                 "is not recognized as an internal or external command" in output
@@ -1319,12 +1334,8 @@ class RealtimeAgent:
                 exit_code = -1
         except subprocess.TimeoutExpired as exc:
             output = f"TIMEOUT after {EXEC_TIMEOUT:.0f}s"
-            stdout = exc.stdout or ""
-            stderr = exc.stderr or ""
-            if isinstance(stdout, bytes):
-                stdout = stdout.decode("utf-8", "replace")
-            if isinstance(stderr, bytes):
-                stderr = stderr.decode("utf-8", "replace")
+            stdout = _decode_output(exc.stdout)
+            stderr = _decode_output(exc.stderr)
             output = f"{output}\n{stdout}\n{stderr}".strip()
         except OSError as exc:
             output = f"START_FAILED: {exc}"
@@ -1405,10 +1416,13 @@ class RealtimeAgent:
         self._record_evidence(task, evidence)
         return evidence
 
-    def _finish_task(self, task: dict, evidence: dict, *, failure_detail: str = "") -> None:
+    def _finish_task(self, task: dict, evidence: dict, *,
+                     failure_detail: str = "", manual_failure: bool = False) -> None:
         """按证据结果收口任务状态并写事件；失败任务开门等待人工接管。"""
         task_id = task["task_id"]
-        if evidence["exit_code"] == 0:
+        manual_ok = (str(evidence.get("command") or "") == "manual"
+                     and not manual_failure)
+        if evidence["exit_code"] == 0 or manual_ok:
             task["status"] = "done"
             done = self.emit("ai", "task", task_id, "task_done",
                              failure_detail or f"完成 {task['name']}")
@@ -1428,6 +1442,27 @@ class RealtimeAgent:
     def _run_task_with_command(self, task: dict) -> None:
         evidence = self._execute_task(task)
         self._finish_task(task, evidence)
+
+    def enrich_progress(self, payload: dict) -> dict:
+        """HTTP Progress 额外带命令原文与输出尾部，供前端展开证据。"""
+        for task in payload.get("tasks") or []:
+            rows = []
+            for summary in task.get("evidence") or []:
+                row = dict(summary)
+                artifact_id = str(row.get("artifact_id") or "")
+                meta = task.get("_latest_evidence")
+                if not (meta and meta.get("artifact_id") == artifact_id):
+                    path = self.out_dir / ARTIFACTS_DIR / artifact_id / "evidence.json"
+                    try:
+                        meta = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        meta = None
+                if meta:
+                    row["command"] = str(meta.get("command") or "manual")
+                    row["stdout_tail"] = str(meta.get("stdout_tail") or "")
+                rows.append(row)
+            task["evidence"] = rows
+        return payload
 
     def _latest_evidence(self, task: dict) -> dict | None:
         """取任务最新一次证据；task["evidence"] 只保留当前摘要。"""
@@ -1456,11 +1491,12 @@ class RealtimeAgent:
         latest = self._latest_evidence(task)
         if latest is None:
             return "unverified"
-        if int(latest.get("exit_code", 0)) != 0:
-            return "failed"
         command = str(latest.get("command") or "manual")
+        # manual 的 exit_code 固定为 -1，但它是人工证据，不是执行失败。
         if command == "manual" or command.startswith("codegen"):
             return "unverified"
+        if int(latest.get("exit_code", 0)) != 0:
+            return "failed"
         return "passed"
 
     def _create_delivery(self) -> None:
@@ -1895,8 +1931,9 @@ class RealtimeAgent:
             latest = self._latest_evidence(task)
             if not latest:
                 continue
-            # manual/unverified 只登记了产物，不能算已验证覆盖。
-            if (str(latest.get("command") or "manual") == "manual"
+            # manual/codegen 都不是真实命令验证，不能算已验证覆盖。
+            command = str(latest.get("command") or "manual")
+            if (command == "manual" or command.startswith("codegen")
                     or int(latest.get("exit_code", 0)) != 0):
                 continue
             refs = {str(value) for value in task.get("requirement_refs") or []}
@@ -1914,8 +1951,9 @@ class RealtimeAgent:
         rows = []
         for task in self.tasks.values():
             latest = self._latest_evidence(task)
+            command = str((latest or {}).get("command") or "manual")
             failed_evidence = bool(
-                latest and str(latest.get("command") or "manual") != "manual"
+                latest and command != "manual" and not command.startswith("codegen")
                 and int(latest.get("exit_code", 0)) != 0)
             if task.get("status") != "failed" and not failed_evidence:
                 continue
@@ -2109,7 +2147,8 @@ class AgentHandler(BaseHTTPRequestHandler):
                     return
                 limit = min(limit, 1000)
             with self.agent.lock:
-                payload = {**self.agent.snapshot(), "edges": self.agent.edges}
+                payload = self.agent.enrich_progress(
+                    {**self.agent.snapshot(), "edges": self.agent.edges})
                 if paged:
                     stream = self.agent.event_stream()
                     remaining = [e for e in stream["event_log"] if e["seq"] > since]

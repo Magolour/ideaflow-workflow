@@ -45,7 +45,7 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(task["status"], "done")
         self.assertEqual(len(task["evidence"]), 1)
         evidence = task["evidence"][0]
-        self.assertEqual(evidence["exit_code"], 0)
+        self.assertEqual(evidence["exit_code"], -1)
         artifact = out / "artifacts" / evidence["artifact_id"] / "evidence.json"
         payload = json.loads(artifact.read_text(encoding="utf-8"))
         schema = json.loads((ROOT / "contracts" / "v2" / "evidence.schema.json")
@@ -55,7 +55,23 @@ class EvidenceTest(unittest.TestCase):
         schema = _inline(schema, {"enums.schema.json": enums})
         Draft202012Validator(schema).validate(payload)
         self.assertEqual(payload["command"], "manual")
+        self.assertEqual(payload["exit_code"], -1)
         self.assertEqual(state["delivery"]["items"][0]["acceptance"], "unverified")
+
+    def test_progress_exposes_evidence_command_and_output(self):
+        out = self._out("progress")
+        with running_server(out) as (base, _):
+            started = post_json(f"{base}/api/start", {"tasks": [{
+                "task_id": "T1", "name": "真实命令", "deliverable": "输出",
+                "acceptance_items": ['cmd: python -c "print(\'ok\')"'],
+                "suggested_role": "ai", "priority": "high",
+            }]})["progress"]
+            _approve_plan(base, started)
+            wait_for_progress(base, lambda p: p["status"] == "delivery_pending")
+            progress = get_json(f"{base}/api/progress")
+        evidence = progress["tasks"][0]["evidence"][0]
+        self.assertNotEqual(evidence["command"], "manual")
+        self.assertIn("ok", evidence["stdout_tail"])
 
     def test_real_command_is_passed(self):
         out = self._out("real")
@@ -270,6 +286,8 @@ class ReplaySummaryTest(unittest.TestCase):
             summary = get_json(f"{base}/api/summary")
         self.assertIsInstance(summary["coverage"], dict)
         self.assertEqual(summary["coverage"]["requirements"], 1)
+        self.assertEqual(summary["coverage"]["with_evidence"], 0,
+                         "manual 证据不能计入已验证覆盖")
         schema = json.loads((ROOT / "contracts" / "v2" / "summary.schema.json")
                             .read_text(encoding="utf-8"))
         enums = json.loads((ROOT / "contracts" / "v2" / "enums.schema.json")
