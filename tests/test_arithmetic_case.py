@@ -74,5 +74,25 @@ class ArithmeticCaseTest(unittest.TestCase):
         self.assertNotIn("300/300 passed", tail, "算错的实现不应全过")
 
 
+class DemoSpecTest(unittest.TestCase):
+    """演示用规格：能被规格门禁放行，且把 300 题命令带到测试任务上。"""
+
+    def test_demo_spec_passes_gate_and_carries_command(self):
+        sys.path.insert(0, str(ROOT / "modules" / "orchestrator" / "python"))
+        from plan_adapter import plan_from_spec
+        from spec_gate import validate_spec_review
+
+        spec = json.loads((ROOT / "eval" / "cases" / "arith_spec.json")
+                          .read_text(encoding="utf-8"))
+        validate_spec_review(spec)
+
+        plan = plan_from_spec(spec)
+        tasks = {task["task_id"]: task for task in plan["tasks"]}
+        self.assertIn("cmd: python -B arith_check.py --target arith.py --count 300",
+                      tasks["T1T"]["acceptance_items"])
+        self.assertFalse(any(str(item).startswith("cmd:")
+                             for item in tasks["T1"]["acceptance_items"]))
+
+
 if __name__ == "__main__":
     unittest.main()

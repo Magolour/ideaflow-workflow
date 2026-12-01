@@ -150,7 +150,8 @@ PY
 
 | 资产 | 路径 | 用途 |
 | --- | --- | --- |
-| 需求文案 | `eval/cases/arithmetic-300.md` | 作为想法/设计文档输入，生成规格与计划 |
+| **演示规格** | `eval/cases/arith_spec.json` | 入口 2 直接导入，已过规格门禁，测试任务自带 300 题命令 |
+| 需求文案 | `eval/cases/arithmetic-300.md` | 入口 1 的输入，用于演示"从想法生成规格" |
 | 校验脚本 | `eval/arith_check.py` | 生成 300 道题并校验，退出码 0/1 |
 | 参考实现 | `eval/arith_ref.py` | 人工参考实现，生成失败时保底演示 |
 
@@ -160,14 +161,16 @@ python eval/arith_check.py --target eval/arith_ref.py --count 300
 # 期望：300/300 passed，退出码 0
 ```
 
-平台侧的期望链路：
+平台侧的推荐链路（入口 2，一条命令演示到底）：
 
-1. 用 `eval/cases/arithmetic-300.md` 作为输入生成规格与计划；
-2. 计划里出现 `code` 任务与其对应的 `test` 任务（`T{n}T`），测试命令为
-   `python eval/arith_check.py --target <生成的文件> --count 300`；
-3. code 任务由 T-19 生成单文件实现，落在 `write_paths` 内；
-4. test 任务执行上述命令，`evidence.json` 记录 `command`、`exit_code`、`stdout_tail`（应为 `300/300 passed`）；
-5. 交付显示 `passed`，点开证据能看到命令与退出码。
+1. 新建输出目录，把 `eval/arith_check.py` 复制进去（测试命令的 cwd 是输出目录）；
+2. 启动服务 `--out <输出目录> --auto-exec`，`POST /api/start` 提交 `eval/cases/arith_spec.json`；
+3. 批准计划：`T1` 由编码执行器生成 `arith.py`，`T1T` 执行
+   `python -B arith_check.py --target arith.py --count 300`；
+4. `T1T` 的证据是 `passed`，`stdout_tail` 为 `300/300 passed`；`T1` 是 `unverified`（生成不等于验证）。
+
+入口 1（需求文案）走的是另一条路：真模型要先跑讨论和规格（约 6 分钟），生成的规格本身不带
+`cmd:`，所以测试任务只会做 `py_compile`，演示时不要把入口 1 说成"跑过了 300 题"。
 
 | 检查点 | 期望 |
 | --- | --- |
