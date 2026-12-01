@@ -27,10 +27,10 @@
       "interfaces": [
         "evaluate(expression)"
       ],
-      "estimate_days": 1,
+      "estimate_days": 0.5,
       "deliverable": "arith.py",
       "acceptance_items": [
-        "实现 evaluate(expression)：加减乘除表达式，可含小数，先乘除后加减，除法为实数除法，误差 1e-6 以内",
+        "实现 evaluate(expression)：输入表达式字符串，直接返回数值（int 或 float，不能返回列表、元组或字符串），可含小数，先乘除后加减，除法为实数除法，误差 1e-6 以内",
         "cmd: python -B arith_check.py --target arith.py --count 300"
       ],
       "depends_on": [],
@@ -64,13 +64,13 @@
   "not_adopted": [],
   "effort": {
     "rows": [],
-    "expected_total": 3,
-    "deviation_total": 0.5,
-    "commit_days": 3.5,
+    "expected_total": 0.5,
+    "deviation_total": 0.0,
+    "commit_days": 0.5,
     "buffer_low": 2.5,
     "buffer_high": 4.5
   },
-  "hash": "c892fcb4390831834e74cc368eee4790c5481cb558d18a3670602240912b347e",
+  "hash": "703063005651e814aa00a7c09ec184bd4869e67c342238fa44f0ed43a1747f7a",
   "status": "confirmed",
   "created_at": "2026-11-20T10:10:00+08:00",
   "revisions": [],
@@ -80,7 +80,7 @@
     "spec_ref": {
       "spec_id": "SPEC-2026-001",
       "version": 1,
-      "hash": "c892fcb4390831834e74cc368eee4790c5481cb558d18a3670602240912b347e"
+      "hash": "703063005651e814aa00a7c09ec184bd4869e67c342238fa44f0ed43a1747f7a"
     },
     "snapshot_ref": {
       "snapshot_id": "REQSET-001",
@@ -91,7 +91,7 @@
       "spec_ref": {
         "spec_id": "SPEC-2026-001",
         "version": 1,
-        "hash": "c892fcb4390831834e74cc368eee4790c5481cb558d18a3670602240912b347e"
+        "hash": "703063005651e814aa00a7c09ec184bd4869e67c342238fa44f0ed43a1747f7a"
       },
       "snapshot_ref": {
         "snapshot_id": "REQSET-001",
@@ -112,7 +112,7 @@
         }
       },
       "passed": true,
-      "hash": "93a6b4675de78a581bef16df09c1d445fed55980c9d7cad9915e65903b7e5c5f"
+      "hash": "8fa25bda0b164558e0ea886032246b13477aebbe6807e2bac223dd99e7af37d6"
     },
     "question": null
   }

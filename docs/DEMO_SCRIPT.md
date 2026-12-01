@@ -164,7 +164,8 @@ python eval/arith_check.py --target eval/arith_ref.py --count 300
 平台侧的推荐链路（入口 2，一条命令演示到底）：
 
 1. 新建输出目录，把 `eval/arith_check.py` 复制进去（测试命令的 cwd 是输出目录）；
-2. 启动服务 `--out <输出目录> --auto-exec`，`POST /api/start` 提交 `eval/cases/arith_spec.json`；
+2. 启动服务 `--out <输出目录> --auto-exec`（建议加 `IDE_FLOW_LLM=0`，跳过模型规划、按规格确定性拆任务，
+   否则模型会把单模块拆成多个任务并把工期摊薄），`POST /api/start` 提交 `eval/cases/arith_spec.json`；
 3. 批准计划：`T1` 由编码执行器生成 `arith.py`，`T1T` 执行
    `python -B arith_check.py --target arith.py --count 300`；
 4. `T1T` 的证据是 `passed`，`stdout_tail` 为 `300/300 passed`；`T1` 是 `unverified`（生成不等于验证）。

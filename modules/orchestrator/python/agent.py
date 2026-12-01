@@ -624,8 +624,11 @@ class RealtimeAgent:
         with self.lock:
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
+            use_llm = (not self.mock
+                       and os.getenv("IDE_FLOW_LLM", "1").strip().lower()
+                       not in {"0", "false", "off", "no"})
             entry = parse_start(data, self.out_dir / "requirements", self.list_version,
-                                use_llm=not self.mock)
+                                use_llm=use_llm)
             tasks, spec_obj = entry.tasks, entry.spec
             spec_version, requirement, pm_summary = entry.spec_version, entry.requirement, entry.summary
             plan_id = entry.plan_id or f"PLAN-{self.instance_id}"
