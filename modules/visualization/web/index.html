@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>IdeaFlow 工作台</title>
+<link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+
+<!-- ============================ 顶栏 ============================ -->
+<header class="topbar">
+  <div class="brand">IdeaFlow <span>工作台</span></div>
+
+  <div class="pickers">
+    <label class="picker">
+      <span>项目</span>
+      <select id="projectSel" aria-label="项目"><option>未命名项目</option></select>
+    </label>
+    <label class="picker">
+      <span>运行</span>
+      <select id="runSel" aria-label="运行"><option value="">—</option></select>
+    </label>
+    <span class="mode-badge" id="modeBadge" title="Progress.mode">mode 未提供</span>
+  </div>
+
+  <div class="grow"></div>
+
+  <div class="health" id="healthChip" data-state="unknown">
+    <i></i><span id="healthText">连接中</span>
+    <em id="syncAge">同步 —</em>
+  </div>
+  <button class="btn ghost" id="btnExport" title="导出当前运行摘要（JSON）">导出报告</button>
+  <button class="btn primary" id="btnNewRun">新建运行</button>
+</header>
+
+<!-- ============================ 三栏 ============================ -->
+<main class="workbench">
+
+  <!-- 左：阶段导航 + 观测 -->
+  <aside class="rail" aria-label="阶段导航">
+    <div class="rail-title">阶段</div>
+    <ol class="stage-list" id="stageList"></ol>
+    <div class="rail-title">观测</div>
+    <button class="rail-entry" data-obs="gates">
+      质量门禁<span class="rail-count" id="gateCount">—</span>
+    </button>
+    <button class="rail-entry" data-obs="replay">事件回放<span class="rail-sub" id="replaySub">—</span></button>
+    <button class="rail-entry" disabled title="文档 8.3：本周不做运行对比">运行对比<span class="rail-sub">后续</span></button>
+  </aside>
+
+  <!-- 中：三视图 -->
+  <section class="main">
+    <div class="main-head">
+      <div class="live-chips" role="tablist" aria-label="数据模式">
+        <button class="chip on" id="btnLive" role="tab">● 实时</button>
+        <button class="chip" id="btnReplayMode" role="tab">回放（只读）</button>
+      </div>
+      <div class="gates-mini" id="gatesMini"><span class="muted">质量门禁：—</span></div>
+    </div>
+
+    <div class="viewtabs" id="viewTabs" role="tablist" aria-label="视图">
+      <button data-view="process" role="tab">流程</button>
+      <button data-view="graph" role="tab" class="on">依赖图</button>
+      <button data-view="board" role="tab">看板</button>
+    </div>
+
+    <div class="viewport">
+      <div class="view" id="view-process" hidden></div>
+      <div class="view" id="view-graph" hidden></div>
+      <div class="view" id="view-board" hidden></div>
+
+      <!-- 空态 / 加载 / 错误：四类状态共用一层 -->
+      <div class="overlay" id="overlay" hidden>
+        <div class="overlay-card">
+          <h3 id="overlayTitle">—</h3>
+          <p id="overlayText">—</p>
+          <div class="overlay-actions">
+            <button class="btn ghost" id="overlayRetry">重试</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 回放条（文档 4.7：底部显示回放位置） -->
+    <div class="replay-bar" id="replayBar" hidden>
+      <span class="replay-tag">回放（只读）</span>
+      <input type="range" id="replayRange" min="0" max="0" value="0" />
+      <span class="mono" id="replayPos">seq — / —</span>
+      <button class="btn ghost small" id="btnReplayExit">返回实时</button>
+    </div>
+  </section>
+
+  <!-- 右：检查器 -->
+  <aside class="inspector" id="inspector" aria-label="检查器"></aside>
+</main>
+
+<!-- ============================ 状态栏 ============================ -->
+<footer class="statusbar">
+  <span id="sbBackend">后端 —</span>
+  <span id="sbStorage">存储 —</span>
+  <span id="sbPlan">计划 —</span>
+  <span id="sbSpec">规格 —</span>
+  <div class="grow"></div>
+  <span id="sbGates">质量门禁 —</span>
+  <span id="sbSync">同步 —</span>
+</footer>
+
+<!-- ============================ 弹层：确认 / 理由 ============================ -->
+<div class="modal" id="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <header>
+      <h3 id="modalTitle">确认操作</h3>
+      <p id="modalHint" class="muted"></p>
+    </header>
+    <div class="modal-body">
+      <label class="field" id="modalReasonField">
+        <span id="modalReasonLabel">理由（必填）</span>
+        <textarea id="modalReason" rows="3" placeholder="写清原因，会写入决策记录"></textarea>
+      </label>
+      <label class="field" id="modalSelectField" hidden>
+        <span>选择</span>
+        <select id="modalSelect"></select>
+      </label>
+      <p class="modal-error" id="modalError" hidden></p>
+    </div>
+    <footer>
+      <button class="btn ghost" id="modalCancel">取消</button>
+      <button class="btn primary" id="modalOk">确认</button>
+    </footer>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
