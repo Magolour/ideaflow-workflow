@@ -63,6 +63,50 @@ class PlanAdapterTest(unittest.TestCase):
         plan = plan_from_spec(spec)
         self.assertTrue(plan["tasks"][0]["review_required"])
 
+    def test_acceptance_command_moves_to_test_task(self):
+        spec = json.loads(json.dumps(self.spec))
+        spec["modules"][0]["acceptance_items"] = [
+            "完成四则运算求值", "cmd: python -m pytest -q"]
+        plan = plan_from_spec(spec)
+        tasks = {task["task_id"]: task for task in plan["tasks"]}
+
+        self.assertEqual(tasks["T1"]["acceptance_items"], ["完成四则运算求值"])
+        self.assertIn("cmd: python -m pytest -q", tasks["T1T"]["acceptance_items"])
+        self.assertEqual(tasks["T1T"]["kind"], "test")
+
+    def test_test_task_defaults_to_syntax_check(self):
+        spec = json.loads(json.dumps(self.spec))
+        spec["modules"][0]["write_paths"] = ["arith.py"]
+        spec["modules"][0]["acceptance_items"] = ["实现 evaluate(expression)"]
+        plan = plan_from_spec(spec)
+        tasks = {task["task_id"]: task for task in plan["tasks"]}
+
+        self.assertIn("cmd: python -m py_compile arith.py", tasks["T1T"]["acceptance_items"])
+
+    def test_spec_command_wins_over_rewritten_copy(self):
+        from plan_adapter import _attach_test_review
+
+        tasks = [{"task_id": "T1", "name": "四则运算", "kind": "code",
+                  "design_refs": ["M-01"], "write_paths": [],
+                  "acceptance_items": ["cmd: python check.py --count 300 全部通过"],
+                  "suggested_role": "ai"}]
+        result = _attach_test_review(tasks, {"M-01": ["python check.py --count 300"]})
+        test_task = next(task for task in result if task["task_id"] == "T1T")
+
+        self.assertIn("cmd: python check.py --count 300", test_task["acceptance_items"])
+        self.assertFalse(any("全部通过" in str(item) for item in test_task["acceptance_items"]))
+        self.assertEqual(tasks[0]["acceptance_items"], ["完成 四则运算"])
+
+    def test_human_task_test_has_no_default_command(self):
+        spec = json.loads(json.dumps(self.spec))
+        spec["modules"][0]["write_paths"] = ["arith.py"]
+        spec["modules"][0]["suggested_role"] = "human"
+        plan = plan_from_spec(spec)
+        tasks = {task["task_id"]: task for task in plan["tasks"]}
+
+        self.assertFalse(any(str(item).startswith("cmd:")
+                             for item in tasks["T1T"]["acceptance_items"]))
+
 
 if __name__ == "__main__":
     unittest.main()

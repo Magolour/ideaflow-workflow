@@ -21,7 +21,7 @@
     "command": {
       "type": "string",
       "minLength": 1,
-      "description": "实际执行的命令；未真正执行时写 manual"
+      "description": "实际执行的命令；只生成未执行时写 codegen:<model>；人工确认时写 manual"
     },
     "exit_code": {
       "type": "integer",

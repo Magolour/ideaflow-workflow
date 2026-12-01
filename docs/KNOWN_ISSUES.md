@@ -7,7 +7,7 @@
 
 | 限制 | 现状 | 归属 |
 | --- | --- | --- |
-| running 只是派发状态，未接入真实执行器 | 仍未接入；任务的"完成"由 AI 回报，交付验收由状态推导（`agent.py:901`），没有命令/退出码等证据 | 成员 4 |
+| 无命令的任务仍要等 AI 回报完成 | 执行器已接入：`cmd:` 走真实命令，`codegen:<model>` 走 T-19 生成，其余记 `manual`；测试任务已能带命令，但只有单文件 Python 有默认命令（`py_compile`），其他技术栈仍 `unverified` | 成员 3/4 |
 | 重启不会恢复工作流；一次服务只接收一份初始输入 | 仍如此；`runtime_state.json` 只落快照，进程重启后需重新 `POST /api/start`，重复启动返回 409 | 成员 4 |
 | 网页跳过提示与后端将 skipped 视为依赖满足的行为不一致 | 仍未对齐口径 | 成员 4/5 |
 | 未验证真实模型的拆解质量和跨产品通用性 | 真实模型只跑过校园二手书一个想法；估时与验收文案的质量问题见 `docs/SPEC_QUALITY.md` | 全员 |
@@ -19,6 +19,17 @@
 | 上下游模块尚未集成，需求和可视化模块为协作占位 | 已打通：想法 → 讨论 → 规格 → 计划 → 编排 → 交付，真实模型全程跑通 | `output/front-live/`；`docs/MEMBER_1_ACCEPTANCE.md` |
 | resource 边参与阻塞调度 | 已修：`resource` 边不参与分层与调度 | `agent.py` 的 `planned_edges`/`topo_layers`；`tests/test_scheduling.py` |
 | 原型 normalize_tasks 丢弃描述、估时、规格引用 | 已修：描述、`estimate_days`、`requirement_refs`、`design_refs`、`write_paths` 均保留并透传 | `entry.py` 的 `normalize_tasks`；`tests/test_api_gaps.py` 的来源断言 |
+
+## 编码执行器（T-19，2026-12-01 接入）
+
+| 限制 | 现状 | 归属 |
+| --- | --- | --- |
+| 生成不等于验证 | code 任务证据是 `codegen:<model>`，仍判 `unverified`；`passed` 由测试任务给出：规格模块验收项写 `cmd: ...` 会移到 `T{n}T` 执行，没写命令时默认跑 `python -m py_compile <产物>` | 成员 6 |
+| 模型规划会改写验收文案 | LLM 规划模式下模型会把 `cmd:` 那行改写（加"全部通过"之类），跑不通；因此测试命令只取规格原文，不取任务文案 | 成员 4/6 |
+| 只支持单文件 Python | `write_paths` 是唯一 `.py` 或唯一目录时生成（目录落在 `<目录>/<任务号>.py`）；多个 `.py`、非 Python 产物不生成、退回 `manual`，不判失败；多文件、装依赖、改已有文件都不做 | 成员 6 |
+| 生成质量取决于验收项 | 验收项写"整数四则运算"时生成整除实现，300 题只过 144/300；写明小数与实数除法后 300/300 | 成员 4/6 |
+| 未做代码评审门 | 生成结果直接落盘，没有"生成 → 评审 → 通过"的分支；`T{n}R` 评审任务目前仍是人工证据 | 成员 3/4 |
+| 无 key 时静默降级 | 没配 `AI_API_KEY` 时 `IDE_FLOW_CODEGEN` 默认关闭，任务退回 `manual` 证据；显式 `IDE_FLOW_CODEGEN=1` 则失败留 `CODEGEN_FAILED` 证据 | 成员 6 |
 
 ## 执行侧已知问题（2026-11-30 复核）
 

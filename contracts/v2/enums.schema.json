@@ -144,6 +144,7 @@
         "dependency_confirmed",
         "graph_built",
         "task_dispatched",
+        "task_codegen",
         "task_done",
         "task_retried",
         "task_failed",
