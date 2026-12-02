@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from ideaflow.agents import MockAgent
-from ideaflow.spec import command_for
+from ideaflow.spec import command_for, command_is_runnable
 from ideaflow.specflow import run
 
 
@@ -31,6 +31,12 @@ class CommandExtractionTest(unittest.TestCase):
     def test_plain_requirement_has_no_command(self) -> None:
         self.assertEqual(command_for("学生可以查看成绩"), ("", []))
 
+    def test_placeholder_command_is_not_runnable(self) -> None:
+        command, paths = command_for("命令：`python eval/arith_check.py --target <程序路径> --count 300`")
+        self.assertIn("--target", command)
+        self.assertFalse(command_is_runnable(command))
+        self.assertEqual(paths, ["eval/arith_check.py"])
+
 
 class SpecCommandPayloadTest(unittest.TestCase):
     @classmethod
@@ -44,16 +50,18 @@ class SpecCommandPayloadTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.tmp.cleanup()
 
-    def test_acceptance_contains_cmd(self) -> None:
-        rows = [row for row in self.spec["acceptance"]
-                if "cmd: python eval/arith_check.py" in row["criterion"]]
-        self.assertTrue(rows)
+    def test_module_has_separate_command_item(self) -> None:
+        modules = [row for row in self.spec["modules"]
+                   if "cmd: python eval/arith_check.py" in row["acceptance_items"]]
+        self.assertTrue(modules)
+        # 命令必须单独成项：计划生成按“以 cmd: 开头”的验收项识别
+        self.assertTrue(all(isinstance(item, str) for item in modules[0]["acceptance_items"]))
+        self.assertFalse(any("cmd:" in row["criterion"] for row in self.spec["acceptance"]))
 
     def test_module_has_write_paths(self) -> None:
         rows = [row for row in self.spec["modules"]
                 if row["write_paths"] == ["eval/arith_check.py"]]
         self.assertTrue(rows)
-        self.assertIn("cmd: python eval/arith_check.py", rows[0]["acceptance_items"][0])
 
 
 if __name__ == "__main__":

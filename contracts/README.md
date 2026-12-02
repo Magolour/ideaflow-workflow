@@ -46,6 +46,9 @@
     测试任务编号用 `T{n}T`、评审任务用 `T{n}R`，`plan` 的 `task_id` 模式已放宽为 `^T-?\d+[A-Za-z]?$`。
 17. `delivery.items[].acceptance` 增加 `unverified`：没有证据不得判 `passed`；
     判定优先级为 failed → passed → unverified（见 `evidence.schema.json`）。
+    例外：本任务只有 codegen/人工证据时，若直接下游任务跑过指向其产物
+    （`write_paths` 或 `deliverable` 文件名出现在命令里）且退出码为 0 的命令，
+    本任务判 `passed` 并在 `note` 记「由 T{n}T 的验收命令验证」。
 18. `Progress` 新增只读字段 `mode`、`phase`、`plan_review`、`spec`（`edges` 已实现，本版补文档）；
     新增接口 `PATCH /api/spec/item`、`POST /api/graph/edit`、`GET /api/replay`、`GET /api/summary`，
     错误体统一为 `{error, message, details}`，错误码大写加下划线。
@@ -60,6 +63,8 @@
     移到测试任务（留在 code 任务上会先跑命令、文件还没生成）。命令取规格原文，
     不取模型规划改写后的文案；规格没写命令时对唯一的 `.py` 产物默认 `python -m py_compile <路径>`，
     `human` 角色与非 Python 产物不给默认命令。
+24. `TaskState.evidence[]` 增加可选 `command` / `stdout_tail`：`/api/progress` 和 `/api/replay`
+    都返回，前端展开证据要显示命令原文；缺这两个字段时前端显示“无命令”，不得兜底成 `manual`。
 
 ## 校验
 

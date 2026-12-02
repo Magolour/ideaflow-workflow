@@ -108,13 +108,13 @@ def _codegen_enabled() -> bool:
 
 
 def _codegen_applicable(task: dict, *, mock: bool = False,
-                        manual_failure: bool = False) -> bool:
+                        manual_failure: bool = False, codegen: bool = True) -> bool:
     """只有写了命令才执行；没命令的 code 任务走生成，其余仍记人工证据。
 
     落点定不下来（多个 .py、非 Python 产物）时不生成，退回人工证据，
     避免"生成不了"被当成"任务失败"卡住整条链。
     """
-    if manual_failure or mock:
+    if manual_failure or mock or not codegen:
         return False
     if str(task.get("kind") or "") != "code":
         return False
@@ -381,11 +381,48 @@ def planned_edges(tasks: list[dict]) -> list[dict]:
     return edges
 
 
-def analyze(tasks: list[dict], mock: bool) -> tuple[list[dict], str]:
+def model_dependency_edges(tasks: list[dict], existing: list[dict]) -> tuple[list[dict], str]:
+    """让模型补充缺失的跨模块依赖；只返回候选边，校验交给调用方。"""
+    task_ids = [task["task_id"] for task in tasks]
+    present = {(edge["from"], edge["to"]) for edge in existing}
+    payload = [{"task_id": task["task_id"], "name": task["name"],
+                "kind": task.get("kind"), "deliverable": task.get("deliverable")}
+               for task in tasks]
+    user = json.dumps({"tasks": payload,
+                       "existing_edges": [{"from": f, "to": t} for f, t in sorted(present)]},
+                      ensure_ascii=False)
+    data = chat_json(DEP_ANALYZE_PROMPT, user)
+    proposed = []
+    for row in data.get("edges") or []:
+        source = str(row.get("from") or "").strip()
+        target = str(row.get("to") or "").strip()
+        if source not in task_ids or target not in task_ids or source == target:
+            continue
+        if (source, target) in present:
+            continue
+        proposed.append({"from": source, "to": target, "type": "force",
+                         "reason": str(row.get("reason") or "")[:80]})
+    if proposed:
+        topo_layers(task_ids, list(existing) + proposed)  # 有环会抛 ValueError
+    return proposed, str(data.get("summary") or "")
+
+
+def analyze(tasks: list[dict], mock: bool, use_model: bool = True) -> tuple[list[dict], str]:
     if any(task.get("depends_on") for task in tasks):
         edges = planned_edges(tasks)
-        topo_layers([task["task_id"] for task in tasks], edges)
-        return edges, "采用计划自带依赖（未调用模型）"
+        task_ids = [task["task_id"] for task in tasks]
+        topo_layers(task_ids, edges)
+        if (not use_model or mock
+                or os.getenv("IDE_FLOW_DEPS", "1").strip().lower() in {"0", "false", "off", "no"}):
+            return edges, "采用计划自带依赖（未调用模型）"
+        try:
+            extra, summary = model_dependency_edges(tasks, edges)
+        except (SystemExit, ValueError, KeyError, TypeError) as exc:
+            print(f"  模型依赖分析跳过：{exc}")
+            return edges, "采用计划自带依赖（模型依赖分析不可用）"
+        if not extra:
+            return edges, "采用计划自带依赖（模型未补充跨模块依赖）"
+        return edges + extra, f"计划自带依赖 + 模型补充 {len(extra)} 条跨模块依赖"
     if mock:
         edges = [{"from": tasks[i]["task_id"], "to": tasks[i + 1]["task_id"],
                   "type": "force", "reason": "mock 模式按清单顺序串行"}
@@ -408,6 +445,9 @@ def analyze(tasks: list[dict], mock: bool) -> tuple[list[dict], str]:
 
 
 # ---------- 可视化 ----------
+
+DEP_ANALYZE_PROMPT = """你是研发计划的依赖审查者。给定任务清单和已有依赖边，请只补充“模块之间”的前置依赖（例如持久化应先于依赖它的功能），不要重复已有边，不要自环，不要制造环。最多给 6 条，宁缺毋滥。只输出 JSON：{"edges":[{"from":"T1","to":"T2","reason":"一句话依据"}],"summary":"整体判断"}。"""
+
 
 def draw_graph(tasks, edges, layers, out_path: Path, summary: str) -> None:
     import matplotlib
@@ -535,6 +575,9 @@ class RealtimeAgent:
         self.state_path = out_dir / "runtime_state.json"
         self.mock = mock
         self.auto_exec = auto_exec
+        self.codegen = True  # 每次运行可按请求头关掉模型生成（离线演示）
+        self.auto_deps = True  # 入口 1 离线模式下同时关掉依赖分析，保证整轮不调模型
+        self.run_files_from = 0.0  # 0 表示还没开始运行
         self.instance_id = "INST-2026-0001"
         self.spec_version = "v1.0"
         self.list_version = "v1.0"
@@ -615,6 +658,53 @@ class RealtimeAgent:
         self._replay_path(seq).write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    WORKSPACE_SKIP_DIRS = {"artifacts", "replay", "requirements", "json", "__pycache__", ".git"}
+    WORKSPACE_SKIP_FILES = {"events.jsonl", "runtime_state.json", "event_stream_example.json",
+                            "decisions.jsonl", "delivery.json", "summary.json",
+                            "plan.json", "plan.md", "uploaded.json", "uploaded_tasks.json"}
+
+    def workspace_files(self, limit: int = 200) -> dict:
+        """列出运行工作区里的产物文件（生成代码、校验脚本等），供前端预览/下载。"""
+        root = self.out_dir.resolve()
+        rows = []
+        if not self.run_files_from:
+            return {"root": str(root), "files": [], "total": 0}  # 还没有运行，没有产物
+        if root.is_dir():
+            for path in sorted(root.rglob("*")):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(root)
+                if any(part in self.WORKSPACE_SKIP_DIRS for part in relative.parts):
+                    continue
+                if relative.name in self.WORKSPACE_SKIP_FILES or relative.name.startswith("plan-"):
+                    continue
+                if relative.suffix in {".png", ".pyc"}:
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if self.run_files_from and stat.st_mtime + 1 < self.run_files_from:
+                    continue  # 运行开始前就存在的文件不是本次产物（例如预置的校验脚本）
+                rows.append({"path": relative.as_posix(), "size": stat.st_size})
+        rows.sort(key=lambda row: row["path"])
+        return {"root": str(root), "files": rows[:limit], "total": len(rows)}
+
+    def read_workspace_file(self, relative: str, limit: int = 200_000) -> dict:
+        """读取工作区内的文本文件；越界或不存在都拒绝。"""
+        root = self.out_dir.resolve()
+        target = (root / relative).resolve()
+        if root not in target.parents or not target.is_file():
+            raise ValueError(f"文件不存在或不在工作区内：{relative}")
+        data = target.read_bytes()
+        if len(data) > limit:
+            raise ValueError(f"文件过大（{len(data)} 字节），请用下载")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("不是 UTF-8 文本文件") from None
+        return {"path": relative, "size": len(data), "content": text}
+
     def replay(self, seq: int) -> dict:
         if type(seq) is not int or seq < 0 or seq > self.seq:
             raise ReplayError("事件序号超出范围",
@@ -629,8 +719,8 @@ class RealtimeAgent:
         else:
             raise ReplayError("该序号没有可回放的状态快照",
                               {"seq": seq, "max_seq": self.seq})
-        return {"state": payload["state"], "edges": payload["edges"],
-                "at": payload["at"]}
+        return {"state": self.enrich_progress(payload["state"]),
+                "edges": payload["edges"], "at": payload["at"]}
 
     # ----- 启动 -----
 
@@ -638,6 +728,7 @@ class RealtimeAgent:
         with self.lock:
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
+            self.run_files_from = time.time()  # 产物列表只认这之后写入的文件
             use_llm = (not self.mock
                        and os.getenv("IDE_FLOW_LLM", "1").strip().lower()
                        not in {"0", "false", "off", "no"})
@@ -689,7 +780,7 @@ class RealtimeAgent:
 
     def _build_plan_graph(self, tasks):
         try:
-            edges, summary = analyze(tasks, self.mock)
+            edges, summary = analyze(tasks, self.mock, use_model=self.auto_deps)
         except SystemExit as exc:
             raise RuntimeError(str(exc)) from None
         layers, order = topo_layers([task["task_id"] for task in tasks], edges)
@@ -1007,19 +1098,19 @@ class RealtimeAgent:
         self._dispatch_ready()
 
     def _reopen_tasks(self, task_ids: list[str], change_id: str, summary: str) -> None:
-        """把 blocked / failed 任务重置回 pending，重新进入调度。"""
+        """把已终态任务重置回 pending，重新进入调度（变更/返工入口）。"""
         reopened = []
         for task_id in task_ids:
             task = self.tasks.get(task_id)
             if not task:
                 raise ValueError(f"恢复操作引用了不存在的任务：{task_id}")
-            if task["status"] not in {"blocked", "failed"}:
+            if task["status"] not in {"blocked", "failed", "done", "skipped"}:
                 continue
             task["status"] = "pending"
             task["attempts"] = 0
             reopened.append(task_id)
         if not reopened:
-            raise ValueError("没有可恢复的 blocked 或 failed 任务")
+            raise ValueError("没有可重新打开的任务（blocked / failed / done / skipped）")
 
         self.list_version = self._bump(self.list_version, "v")
         self.graph_id = self._bump(self.graph_id, "G-v")
@@ -1409,7 +1500,8 @@ class RealtimeAgent:
         command = _task_command(task)
         if command and not manual_failure:
             evidence = self._execute_command(task, command)
-        elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure):
+        elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure,
+                                codegen=self.codegen):
             evidence = self._execute_codegen(task)
         else:
             evidence = self._manual_evidence(task, failed=manual_failure, detail=detail)
@@ -1483,7 +1575,8 @@ class RealtimeAgent:
         return {"artifact_id": latest.get("artifact_id"), "command": "manual",
                 "exit_code": int(latest.get("exit_code", 0))}
 
-    def _acceptance_for_task(self, task: dict) -> str:
+    def _own_acceptance(self, task: dict) -> str:
+        """只看本任务自己的证据，不借用下游验证。"""
         if task["status"] == "skipped":
             return "skipped"
         if task["status"] == "failed":
@@ -1499,17 +1592,48 @@ class RealtimeAgent:
             return "failed"
         return "passed"
 
+    def _acceptance_verifier(self, task: dict) -> str | None:
+        """下游任务跑过指向本任务产物的命令并取得退出码 0，返回该任务号。"""
+        names = {Path(str(path)).name for path in (task.get("write_paths") or []) if path}
+        deliverable = Path(str(task.get("deliverable") or "").strip()).name
+        if deliverable and "." in deliverable:
+            names.add(deliverable)
+        if not names:
+            return None
+        for other_id in self.order or list(self.tasks):
+            other = self.tasks.get(other_id) or {}
+            if task["task_id"] not in (other.get("depends_on") or []):
+                continue
+            if other.get("status") != "done" or self._own_acceptance(other) != "passed":
+                continue
+            command = str((self._latest_evidence(other) or {}).get("command") or "")
+            if any(name in command for name in names):
+                return other_id
+        return None
+
+    def _acceptance_for_task(self, task: dict) -> str:
+        own = self._own_acceptance(task)
+        if own != "unverified":
+            return own
+        return "passed" if self._acceptance_verifier(task) else "unverified"
+
     def _create_delivery(self) -> None:
         items = []
         for task_id in self.order or list(self.tasks):
             task = self.tasks[task_id]
             if task["status"] not in TERMINAL:
                 continue
-            items.append({
+            acceptance = self._acceptance_for_task(task)
+            item = {
                 "task_id": task_id,
                 "artifact_ids": list(task.get("artifact_ids") or []),
-                "acceptance": self._acceptance_for_task(task),
-            })
+                "acceptance": acceptance,
+            }
+            if acceptance == "passed" and self._own_acceptance(task) != "passed":
+                verifier = self._acceptance_verifier(task)
+                if verifier:
+                    item["note"] = f"由 {verifier} 的验收命令验证"
+            items.append(item)
         delivery = {
             "delivery_id": "DLV-0001",
             "instance_id": self.instance_id,
@@ -1553,7 +1677,7 @@ class RealtimeAgent:
 
     def _start_auto_executor(self) -> None:
         """自动执行器：把 running 的 AI 任务逐个收尾，仅在 --auto-exec 时启用。"""
-        if self._auto_thread is not None:
+        if self._auto_thread is not None and self._auto_thread.is_alive():
             return
 
         def run() -> None:
@@ -2023,9 +2147,78 @@ class RealtimeAgent:
                 pass
         return self._write_summary()
 
+    def reset(self) -> dict:
+        """清空当前实例并把本次输出归档，供同一进程反复演示。"""
+        with self.lock:
+            if not self.started:
+                return {"reset": False, "status": "created",
+                        "message": "当前没有运行实例"}
+            previous = {"instance_id": self.instance_id, "status": self.status,
+                        "plan_id": self.plan_id, "total": len(self.tasks)}
+            self.status = "aborted"  # 先让自动执行线程退出
+            self.started = False
+            archived = self._archive_outputs(previous["instance_id"])
+            self.spec = None
+            self.plan = None
+            self.plan_id = None
+            self.plan_review = None
+            self.auto_execute = False
+            self.analysis_summary = ""
+            self.tasks = {}
+            self.edges = []
+            self.layers = []
+            self.order = []
+            self.waiting_on = None
+            self.last_error = ""
+            self.log = []
+            self.decisions = []
+            self.delivery = None
+            self.paused = set()
+            self.gate_log = []
+            self.artifact_seq = 0
+            self.spec_version = "v1.0"
+            self.list_version = "v1.0"
+            self.graph_id = "G-v1.0"
+            self.codegen = True      # 新的一轮恢复默认：允许生成与依赖分析
+            self.auto_deps = True
+            self.run_files_from = 0.0
+            self._auto_thread = None  # 上一轮的自动执行线程已退出，新一轮要能重新启动
+            self.seq = 0
+            self.status = "created"
+            # 注意：不能换队列对象——工作线程阻塞在 queue.get() 上，换掉后新队列没人消费
+            while True:
+                try:
+                    self.queue.get_nowait()
+                except queuelib.Empty:
+                    break
+            self.replay_dir.mkdir(parents=True, exist_ok=True)
+            for path in (self.summary_path,):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            return {"reset": True, "previous": previous, "archived_to": str(archived)}
+
+    def _archive_outputs(self, instance_id: str) -> Path:
+        """把上一轮运行文件挪进 archive/，保留非运行文件（如验收脚本）。"""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        target = self.out_dir / "archive" / f"{stamp}-{instance_id}"
+        keep = {"arith_check.py"}
+        moved = False
+        for entry in list(self.out_dir.iterdir()):
+            if entry.name in {"archive", *keep}:
+                continue
+            target.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.move(str(entry), str(target / entry.name))
+                moved = True
+            except OSError:
+                continue
+        return target if moved else self.out_dir
+
     def save(self, update_graph: bool = False) -> None:
         with self.lock:
-            payload = {"state": self.snapshot(), "edges": self.edges,
+            payload = {"state": self.enrich_progress(self.snapshot()), "edges": self.edges,
                        "updated_at": now_iso()}
             self.state_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2177,6 +2370,19 @@ class AgentHandler(BaseHTTPRequestHandler):
                 self._send_error(400, exc.code, exc.message, exc.details)
                 return
             self._send(200, result)
+        elif parsed.path == "/api/workspace":
+            with self.agent.lock:
+                payload = self.agent.workspace_files()
+            self._send(200, payload)
+        elif parsed.path == "/api/file":
+            relative = (parse_qs(parsed.query).get("path") or [""])[0]
+            try:
+                with self.agent.lock:
+                    payload = self.agent.read_workspace_file(relative)
+            except ValueError as exc:
+                self._send_error(404, "FILE_NOT_FOUND", str(exc))
+                return
+            self._send(200, payload)
         elif parsed.path == "/api/summary":
             try:
                 with self.agent.lock:
@@ -2193,8 +2399,16 @@ class AgentHandler(BaseHTTPRequestHandler):
         try:
             data, raw = self._body()
             if parsed.path == "/api/start":
+                flag = (self.headers.get("X-IdeFlow-Codegen") or "").strip().lower()
+                if flag in {"0", "false", "off", "no"}:
+                    self.agent.codegen = False
+                deps = (self.headers.get("X-IdeFlow-Deps") or "").strip().lower()
+                if deps in {"0", "false", "off", "no"}:
+                    self.agent.auto_deps = False
                 progress = self.agent.start(data, raw)
                 self._send(200, {"accepted": True, "progress": progress})
+            elif parsed.path == "/api/reset":
+                self._send(200, self.agent.reset())
             elif parsed.path == "/api/graph/edit":
                 result = self.agent.edit_graph(data if isinstance(data, dict) else {})
                 self._send(200, result)
@@ -2202,9 +2416,9 @@ class AgentHandler(BaseHTTPRequestHandler):
                 packets = data.get("events") if isinstance(data, dict) and "events" in data else [data]
                 for packet in packets:
                     self.agent.enqueue(packet)
+                # 不在这里回传 snapshot：变更/批准会触发派发，持锁取快照会把响应拖到几十秒
                 self._send(202, {"accepted": len(packets),
-                                 "queue_size": self.agent.queue.qsize(),
-                                 "progress": self.agent.snapshot()})
+                                 "queue_size": self.agent.queue.qsize()})
             else:
                 self._send(404, {"error": "not found"})
         except SpecGateError as exc:
@@ -2214,6 +2428,8 @@ class AgentHandler(BaseHTTPRequestHandler):
                                     "details": exc.details})
         except RequirementsUnavailable as exc:
             self._send(503, {"error": str(exc)})
+        except SystemExit as exc:
+            self._send(503, {"error": "LLM_NOT_CONFIGURED", "message": str(exc)})
         except RuntimeError as exc:
             self._send(409, {"error": str(exc)})
         except (ValueError, json.JSONDecodeError) as exc:

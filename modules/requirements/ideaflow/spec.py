@@ -91,7 +91,9 @@ def _conflict_constraint(choice: str, snapshot: Snapshot) -> dict[str, Any] | No
 
 
 _COMMAND_RE = re.compile(
-    r"(?:^|[\s，。；;`])((?:python3?|pytest|node|npm|pnpm|yarn|bash|sh|go\s+test)\s+[A-Za-z0-9_./{}$:=-]+(?:\s+[A-Za-z0-9_./{}$:=-]+)*)")
+    r"(?:^|[\s，。；;`])((?:python3?|pytest|node|npm|pnpm|yarn|bash|sh|go\s+test)"
+    r"\s+[A-Za-z0-9_./:=${}<>~+ -]+)")
+_PLACEHOLDER_RE = re.compile(r"[<{]")
 _CODE_FILE_RE = re.compile(
     r"(?<![\w:])\.?/?((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|java|go|rs|sh|sql))")
 
@@ -111,7 +113,17 @@ def command_for(text: str) -> tuple[str, list[str]]:
             paths.append(path)
     if not command and paths and paths[0].endswith(".py"):
         command = f"python {paths[0]}"
-    return command, paths
+    return command.rstrip(), paths
+
+
+def command_is_runnable(command: str) -> bool:
+    """只有不含占位符、且没有悬空参数的命令，才写进验收项。"""
+    if not command or _PLACEHOLDER_RE.search(command):
+        return False
+    tokens = command.split()
+    if len(tokens) > 1 and tokens[-1].startswith("-"):
+        return False
+    return True
 
 def acceptance_for(decision: dict[str, Any], index: int) -> dict[str, Any]:
     if decision["satisfies"] == "full":
@@ -124,9 +136,6 @@ def acceptance_for(decision: dict[str, Any], index: int) -> dict[str, Any]:
     else:
         criterion = f"「{decision['scope']}」的 3 个核心路径可用，缺失能力登记为待决项"
         verify = "自动化用例 + 录屏"
-    command, _ = command_for(decision.get("scope", ""))
-    if command:
-        criterion = f"{criterion}\ncmd: {command}"
     return {"id": f"AC-{index:02d}", "requirement_id": decision["requirement_ids"][0],
             "criterion": criterion, "verify": verify}
 
@@ -345,7 +354,10 @@ def build_spec(snapshot: Snapshot, drafts: dict[str, Draft],
         decisions.append(decision)
 
         module_name = _unique_module_name(_module_name(item["text"], index), used_names)
-        _, module_paths = command_for(item["text"])
+        command, module_paths = command_for(item["text"])
+        acceptance_items = [acceptance_for(decision, index)["criterion"]]
+        if command_is_runnable(command):
+            acceptance_items.append(f"cmd: {command}")
         module = {
             "id": f"M-{index:02d}",
             "name": module_name,
@@ -355,7 +367,7 @@ def build_spec(snapshot: Snapshot, drafts: dict[str, Draft],
             "interfaces": _interfaces(item["text"], index),
             "estimate_days": decision["cost_days"],
             "deliverable": f"{module_name}交付物",
-            "acceptance_items": [acceptance_for(decision, index)["criterion"]],
+            "acceptance_items": acceptance_items,
             "depends_on": [],
             "write_paths": module_paths,
             "suggested_role": "ai+human" if decision["needs_human"] else "ai",
@@ -692,9 +704,10 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
             for path in paths:
                 if path not in module["write_paths"]:
                     module["write_paths"].append(path)
-            if f"cmd: {command}" not in acceptance_row["criterion"]:
-                acceptance_row["criterion"] = f"{acceptance_row['criterion']}\ncmd: {command}"
-            module["acceptance_items"] = [acceptance_row["criterion"]]
+            if command_is_runnable(command):
+                line = f"cmd: {command}"
+                if line not in module["acceptance_items"]:
+                    module["acceptance_items"] = list(module["acceptance_items"]) + [line]
 
     _assign_dependencies(modules)
     for index, row in enumerate(acceptance, 1):

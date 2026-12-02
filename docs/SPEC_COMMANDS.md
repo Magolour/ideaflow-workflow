@@ -2,18 +2,21 @@
 
 ## 1. 验收项里的命令
 
-需求原文包含命令时，`acceptance[].criterion` 追加一行：
+需求原文包含命令时，模块的 `acceptance_items` **追加一条单独的验收项**：
 
-```text
-cmd: python eval/arith_check.py
+```json
+"acceptance_items": ["在 5 台设备上完成主流程", "cmd: pytest tests/test_add.py"]
 ```
 
 规则：
 
+- 必须单独成项，不能拼进 `criterion` 文本：计划生成（`plan_adapter`）与执行器只认
+  “以 `cmd:` 开头”的验收项，拼在句子里会被忽略，退回 `py_compile` 或人工证据；
 - 支持 `python` / `python3` / `pytest` / `node` / `npm` / `pnpm` / `yarn` / `bash` / `sh` / `go test`；
 - 只取原文里真实出现的命令，不生成猜测命令；
 - 只有文件路径没有命令时，`.py` 默认补 `python <path>`；
-- 一个验收项最多带一条 `cmd:`。
+- 命令里还有 `<...>` / `{...}` 占位符，或以参数（`-`）结尾时**不写命令**，
+  等占位符替换实现后再放行，避免入口 1 跑一条必然失败的命令。
 
 对应模块的 `write_paths` 写入命令涉及的代码文件：
 

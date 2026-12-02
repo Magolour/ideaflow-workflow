@@ -13,6 +13,16 @@ class SpecGateError(RuntimeError):
         self.details = details or {}
 
 
+_MISMATCH_TEXT = {
+    "spec_ref_invalid": "规格缺少 spec_id/version/hash 或格式不合法",
+    "audit_missing": "审查记录缺少 audit 字段",
+    "review_spec_ref": "review.spec_ref 与规格自身的 spec_id/version/hash 不一致",
+    "review_snapshot_ref": "review.snapshot_ref 与规格的快照引用不一致",
+    "body_hash": "正文与 hash 字段不一致：粘贴或编辑过正文，需要重新出品规格",
+    "audit": "审查记录的引用、问题列表或 audit.hash 与正文不匹配",
+}
+
+
 def _digest(payload):
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -44,26 +54,47 @@ def validate_spec_review(spec):
     expected = _spec_ref(spec)
     snapshot = spec.get("snapshot_ref")
     audit = review.get("audit")
-    details = {"expected": expected, "actual": review.get("spec_ref")}
-    if (not _valid_ref(expected, "spec_id") or not _valid_ref(snapshot, "snapshot_id")
-            or review.get("spec_ref") != expected or review.get("snapshot_ref") != snapshot
-            or expected["hash"].removeprefix("sha256:") != spec_body_hash(spec)
-            or not isinstance(audit, dict)):
-        raise SpecGateError("SPEC_AUDIT_MISMATCH", "规格正文、版本或快照与审查记录不匹配",
-                            details=details)
+    computed = spec_body_hash(spec)
+    details = {"expected": expected, "actual": review.get("spec_ref"),
+               "computed_hash": computed}
+    reason = None
+    if not _valid_ref(expected, "spec_id") or not _valid_ref(snapshot, "snapshot_id"):
+        reason = "spec_ref_invalid"
+    elif not isinstance(audit, dict):
+        reason = "audit_missing"
+    elif review.get("spec_ref") != expected:
+        reason = "review_spec_ref"
+    elif review.get("snapshot_ref") != snapshot:
+        reason = "review_snapshot_ref"
+    elif expected["hash"].removeprefix("sha256:") != computed:
+        reason = "body_hash"
+    if reason:
+        raise SpecGateError("SPEC_AUDIT_MISMATCH", _MISMATCH_TEXT.get(reason, "规格与审查记录不匹配"),
+                            details={**details, "reason": reason})
 
     issues, checks = audit.get("issues"), audit.get("checks")
     audit_hash = audit.get("hash")
-    if (audit.get("spec_ref") != expected or audit.get("snapshot_ref") != snapshot
-            or not isinstance(issues, list)
-            or any(not isinstance(issue, dict) or issue.get("severity")
-                   not in ("blocking", "major", "minor") for issue in issues)
-            or not isinstance(checks, dict)
-            or not isinstance(audit_hash, str)
-            or audit_hash.removeprefix("sha256:") != _digest(
-                {"spec_ref": expected, "issues": issues, "checks": checks})):
-        raise SpecGateError("SPEC_AUDIT_MISMATCH", "审查文件内容或绑定引用不匹配",
-                            details=details)
+    audit_computed = _digest({"spec_ref": expected, "issues": issues, "checks": checks}) \
+        if isinstance(issues, list) and isinstance(checks, dict) else None
+    audit_reason = None
+    if audit.get("spec_ref") != expected:
+        audit_reason = "audit_spec_ref"
+    elif audit.get("snapshot_ref") != snapshot:
+        audit_reason = "audit_snapshot_ref"
+    elif not isinstance(issues, list) or any(
+            not isinstance(issue, dict) or issue.get("severity")
+            not in ("blocking", "major", "minor") for issue in issues):
+        audit_reason = "audit_issues"
+    elif not isinstance(checks, dict):
+        audit_reason = "audit_checks"
+    elif not isinstance(audit_hash, str) or (
+            audit_hash.removeprefix("sha256:") != (audit_computed or "")):
+        audit_reason = "audit_hash"
+    if audit_reason:
+        raise SpecGateError("SPEC_AUDIT_MISMATCH", _MISMATCH_TEXT["audit"],
+                            details={**details, "reason": audit_reason,
+                                     "audit_hash": audit_hash,
+                                     "audit_computed": audit_computed})
 
     counts = {severity: sum(issue["severity"] == severity for issue in issues)
               for severity in ("blocking", "major", "minor")}

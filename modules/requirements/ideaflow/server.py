@@ -494,7 +494,7 @@ def scan_runs(base: Path, *, limit: int = 60) -> list[dict[str, Any]]:
     for folder in sorted(base.iterdir(), key=lambda item: item.stat().st_mtime, reverse=True):
         if not folder.is_dir() or folder.name.startswith("."):
             continue
-        spec = _read_json(folder / "spec.json") or {}
+        spec = _read_json(folder / "spec.json")
         snapshot = _read_json(folder / "snapshot.json") or {}
         features = _read_json(folder / "features.json") or {}
         proposal = folder / "proposal.md"
@@ -517,6 +517,42 @@ def scan_runs(base: Path, *, limit: int = 60) -> list[dict[str, Any]]:
     return rows
 
 
+def _discussion_view(board: dict[str, Any] | None, events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """把黑板与讨论事件折成前端要的 discussion 结构（历史运行也能回看讨论）。"""
+    if not board:
+        return None
+    from .roles import DISCUSSION_ROLES
+    from .specflow import DISCUSSION_STAGES
+
+    seen = {row.get("stage") for row in events if row.get("stage")}
+    claims = list(board.get("claims") or [])
+    objections = list(board.get("objections") or [])
+    roles = []
+    for role in DISCUSSION_ROLES:
+        mine = [row for row in claims if row.get("role") == role.id]
+        against = [row for row in objections if row.get("role") == role.id]
+        roles.append({
+            "id": role.id, "name": role.name, "focus": role.focus,
+            "claims": len(mine), "objections": len(against),
+            "stances": len((board.get("stances") or {}).get(role.id, {})),
+            "participated": bool(mine),
+        })
+    return {
+        "stage": board.get("stage"),
+        "round": board.get("round"),
+        "stages": [{"key": key, "label": label, "done": key in seen}
+                   for key, label in DISCUSSION_STAGES],
+        "roles": roles,
+        "claims": claims,
+        "assumptions": list(board.get("assumptions") or []),
+        "objections": objections,
+        "options": list(board.get("options") or []),
+        "stances": board.get("stances") or {},
+        "decisions": list(board.get("decisions") or []),
+        "open_questions": list(board.get("open_questions") or []),
+    }
+
+
 def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
     """把一个运行目录聚合成控制台需要的单份 payload。"""
     folder = _safe_run_dir(base, run_id)
@@ -534,6 +570,23 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
     spec = _read_json(folder / "spec.json")
     features = _read_json(folder / "features.json")
     snapshot = _read_json(folder / "snapshot.json")
+    drafts = []
+    draft_dir = folder / "drafts"
+    if draft_dir.is_dir():
+        for path in sorted(draft_dir.glob("*.json")):
+            row = _read_json(path)
+            if isinstance(row, dict):
+                drafts.append(row)
+    reviews = _read_json(folder / "review.json") or {}
+    discussion = _discussion_view(board, events or []) or {}
+    history = {"snapshot": [], "spec": []}
+    for name, key, pattern in (("snapshot", "snapshot", "snapshot.v*.json"),
+                               ("spec", "spec", "spec.v*.json")):
+        for path in folder.glob(pattern):
+            match = re.search(r"\.v(\d+)\.json$", path.name)
+            if match:
+                history[key].append(int(match.group(1)))
+        history[key].sort()
     flow = _read_json(folder / "flow.json") or {}
     audit = _read_json(folder / "audit.json")
     matrix = None
@@ -545,6 +598,10 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
         "id": folder.name,
         "flow": flow,
         "snapshot": snapshot,
+        "drafts": drafts,
+        "reviews": reviews,
+        "discussion": discussion,
+        "history": history,
         "board": board,
         "consensus_matrix": matrix,
         "features": features,
