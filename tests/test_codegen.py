@@ -137,6 +137,10 @@ class CodegenGateTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"IDE_FLOW_CODEGEN": "0"}):
             self.assertFalse(self._applicable(task(), mock=False))
 
+    def test_single_run_can_disable_codegen(self):
+        with mock.patch.dict(os.environ, {"IDE_FLOW_CODEGEN": "1"}):
+            self.assertFalse(self._applicable(task(), mock=False, codegen=False))
+
 
 class CodegenExecutionTest(unittest.TestCase):
     """接入编排器后：code 任务生成代码，证据记 codegen 且不算 passed。"""
@@ -181,6 +185,50 @@ class CodegenExecutionTest(unittest.TestCase):
         self.assertIn("arith.py", evidence["stdout_tail"])
         task["status"] = "done"
         self.assertEqual(agent._acceptance_for_task(task), "unverified")
+
+    def test_passing_downstream_command_covers_generated_code(self):
+        agent = self._agent()
+        code_task = {**self._task(), "status": "done"}
+        test_task = {**self._task(), "task_id": "T1T", "name": "测试：四则运算",
+                     "kind": "test", "deliverable": "测试记录", "write_paths": [],
+                     "depends_on": ["T1"], "status": "done"}
+        agent.tasks = {"T1": code_task, "T1T": test_task}
+        agent.order = ["T1", "T1T"]
+        evidence = {
+            "T1": {"command": "codegen:stub", "exit_code": 0},
+            "T1T": {"command": "python -B arith_check.py --target arith.py --count 300",
+                    "exit_code": 0},
+        }
+        agent._latest_evidence = lambda item: evidence.get(item["task_id"])
+
+        self.assertEqual(agent._own_acceptance(code_task), "unverified")
+        self.assertEqual(agent._acceptance_verifier(code_task), "T1T")
+        self.assertEqual(agent._acceptance_for_task(code_task), "passed")
+
+        agent._write_delivery = lambda: None
+        agent._gate_start = lambda *args, **kwargs: None
+        agent.emit = lambda *args, **kwargs: {"ts": "2026-12-01T00:00:00+08:00"}
+        agent._create_delivery()
+        self.assertEqual(agent.delivery["items"][0]["acceptance"], "passed")
+        self.assertEqual(agent.delivery["items"][0]["note"], "由 T1T 的验收命令验证")
+
+    def test_failing_downstream_command_does_not_cover(self):
+        agent = self._agent()
+        code_task = {**self._task(), "status": "done"}
+        test_task = {**self._task(), "task_id": "T1T", "kind": "test",
+                     "deliverable": "测试记录", "write_paths": [],
+                     "depends_on": ["T1"], "status": "done"}
+        agent.tasks = {"T1": code_task, "T1T": test_task}
+        agent.order = ["T1", "T1T"]
+        evidence = {
+            "T1": {"command": "codegen:stub", "exit_code": 0},
+            "T1T": {"command": "python -B arith_check.py --target arith.py --count 300",
+                    "exit_code": 1},
+        }
+        agent._latest_evidence = lambda item: evidence.get(item["task_id"])
+
+        self.assertIsNone(agent._acceptance_verifier(code_task))
+        self.assertEqual(agent._acceptance_for_task(code_task), "unverified")
 
     def test_codegen_failure_records_minus_one(self):
         import agent as agent_module

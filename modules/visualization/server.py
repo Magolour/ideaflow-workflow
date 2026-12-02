@@ -57,6 +57,7 @@ ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/run", "requirements"),
     ("/api/progress", "orchestrator"),
     ("/api/start", "orchestrator"),
+    ("/api/reset", "orchestrator"),
     ("/api/import", "orchestrator"),
     ("/api/workspace", "orchestrator"),
     ("/api/file", "orchestrator"),
@@ -218,9 +219,13 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "SPEC_NOT_FOUND", "找不到该运行的规格", run_id=run_id)
             return
         body = json.dumps(spec, ensure_ascii=False).encode("utf-8")
+        codegen = ((query.get("codegen") or ["on"])[0] or "on").strip().lower()
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if codegen in ("0", "off", "false", "no"):
+            headers["X-IdeFlow-Codegen"] = "off"
         request = urllib.request.Request(
             Config.upstream("orchestrator") + "/api/start", data=body, method="POST",
-            headers={"Content-Type": "application/json; charset=utf-8"})
+            headers=headers)
         try:
             with _NO_PROXY_OPENER.open(request, timeout=Config.timeout) as response:
                 self._send(response.status, response.read(),

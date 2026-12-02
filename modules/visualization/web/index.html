@@ -144,6 +144,7 @@
         <button class="chip on" role="tab" data-nr-tab="idea" id="nrTabIdea">入口 1 · 需求文本</button>
         <button class="chip" role="tab" data-nr-tab="spec" id="nrTabSpec">入口 2 · 导入规格</button>
       </div>
+      <p class="muted" id="nrInstance"></p>
 
       <div id="nrPaneIdea">
         <label class="field">
@@ -152,7 +153,7 @@
         </label>
         <label class="field field-inline">
           <input type="checkbox" id="nrLive" checked />
-          <span>走真实模型（讨论 → 规格，真模型一轮约 6–14 分钟）</span>
+          <span>走真实模型（讨论 → 规格，约 6–14 分钟；不勾用离线模板，执行阶段也不调模型）</span>
         </label>
         <div class="field-row" id="nrLlmFields">
           <label class="field"><span>Base URL</span>
@@ -168,6 +169,11 @@
         <label class="field">
           <span>规格 JSON（必须是过了规格门禁的 spec.json）</span>
           <textarea id="nrSpec" rows="8" placeholder='{"spec_id": "...", "modules": [...]}'></textarea>
+        </label>
+        <label class="file-pick">
+          <input type="file" id="nrSpecFile" accept=".json,application/json" hidden />
+          <button class="btn ghost" id="nrSpecPick" type="button">选择 spec.json 文件</button>
+          <span class="muted" id="nrSpecName">没有选择文件</span>
         </label>
       </div>
 

@@ -108,13 +108,13 @@ def _codegen_enabled() -> bool:
 
 
 def _codegen_applicable(task: dict, *, mock: bool = False,
-                        manual_failure: bool = False) -> bool:
+                        manual_failure: bool = False, codegen: bool = True) -> bool:
     """只有写了命令才执行；没命令的 code 任务走生成，其余仍记人工证据。
 
     落点定不下来（多个 .py、非 Python 产物）时不生成，退回人工证据，
     避免"生成不了"被当成"任务失败"卡住整条链。
     """
-    if manual_failure or mock:
+    if manual_failure or mock or not codegen:
         return False
     if str(task.get("kind") or "") != "code":
         return False
@@ -535,6 +535,7 @@ class RealtimeAgent:
         self.state_path = out_dir / "runtime_state.json"
         self.mock = mock
         self.auto_exec = auto_exec
+        self.codegen = True  # 每次运行可按请求头关掉模型生成（离线演示）
         self.instance_id = "INST-2026-0001"
         self.spec_version = "v1.0"
         self.list_version = "v1.0"
@@ -1452,7 +1453,8 @@ class RealtimeAgent:
         command = _task_command(task)
         if command and not manual_failure:
             evidence = self._execute_command(task, command)
-        elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure):
+        elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure,
+                                codegen=self.codegen):
             evidence = self._execute_codegen(task)
         else:
             evidence = self._manual_evidence(task, failed=manual_failure, detail=detail)
@@ -1526,7 +1528,8 @@ class RealtimeAgent:
         return {"artifact_id": latest.get("artifact_id"), "command": "manual",
                 "exit_code": int(latest.get("exit_code", 0))}
 
-    def _acceptance_for_task(self, task: dict) -> str:
+    def _own_acceptance(self, task: dict) -> str:
+        """只看本任务自己的证据，不借用下游验证。"""
         if task["status"] == "skipped":
             return "skipped"
         if task["status"] == "failed":
@@ -1542,17 +1545,48 @@ class RealtimeAgent:
             return "failed"
         return "passed"
 
+    def _acceptance_verifier(self, task: dict) -> str | None:
+        """下游任务跑过指向本任务产物的命令并取得退出码 0，返回该任务号。"""
+        names = {Path(str(path)).name for path in (task.get("write_paths") or []) if path}
+        deliverable = Path(str(task.get("deliverable") or "").strip()).name
+        if deliverable and "." in deliverable:
+            names.add(deliverable)
+        if not names:
+            return None
+        for other_id in self.order or list(self.tasks):
+            other = self.tasks.get(other_id) or {}
+            if task["task_id"] not in (other.get("depends_on") or []):
+                continue
+            if other.get("status") != "done" or self._own_acceptance(other) != "passed":
+                continue
+            command = str((self._latest_evidence(other) or {}).get("command") or "")
+            if any(name in command for name in names):
+                return other_id
+        return None
+
+    def _acceptance_for_task(self, task: dict) -> str:
+        own = self._own_acceptance(task)
+        if own != "unverified":
+            return own
+        return "passed" if self._acceptance_verifier(task) else "unverified"
+
     def _create_delivery(self) -> None:
         items = []
         for task_id in self.order or list(self.tasks):
             task = self.tasks[task_id]
             if task["status"] not in TERMINAL:
                 continue
-            items.append({
+            acceptance = self._acceptance_for_task(task)
+            item = {
                 "task_id": task_id,
                 "artifact_ids": list(task.get("artifact_ids") or []),
-                "acceptance": self._acceptance_for_task(task),
-            })
+                "acceptance": acceptance,
+            }
+            if acceptance == "passed" and self._own_acceptance(task) != "passed":
+                verifier = self._acceptance_verifier(task)
+                if verifier:
+                    item["note"] = f"由 {verifier} 的验收命令验证"
+            items.append(item)
         delivery = {
             "delivery_id": "DLV-0001",
             "instance_id": self.instance_id,
@@ -2066,6 +2100,71 @@ class RealtimeAgent:
                 pass
         return self._write_summary()
 
+    def reset(self) -> dict:
+        """清空当前实例并把本次输出归档，供同一进程反复演示。"""
+        with self.lock:
+            if not self.started:
+                return {"reset": False, "status": "created",
+                        "message": "当前没有运行实例"}
+            previous = {"instance_id": self.instance_id, "status": self.status,
+                        "plan_id": self.plan_id, "total": len(self.tasks)}
+            self.status = "aborted"  # 先让自动执行线程退出
+            self.started = False
+            archived = self._archive_outputs(previous["instance_id"])
+            self.spec = None
+            self.plan = None
+            self.plan_id = None
+            self.plan_review = None
+            self.auto_execute = False
+            self.analysis_summary = ""
+            self.tasks = {}
+            self.edges = []
+            self.layers = []
+            self.order = []
+            self.waiting_on = None
+            self.last_error = ""
+            self.log = []
+            self.decisions = []
+            self.delivery = None
+            self.paused = set()
+            self.gate_log = []
+            self.artifact_seq = 0
+            self.spec_version = "v1.0"
+            self.list_version = "v1.0"
+            self.graph_id = "G-v1.0"
+            self.seq = 0
+            self.status = "created"
+            # 注意：不能换队列对象——工作线程阻塞在 queue.get() 上，换掉后新队列没人消费
+            while True:
+                try:
+                    self.queue.get_nowait()
+                except queuelib.Empty:
+                    break
+            self.replay_dir.mkdir(parents=True, exist_ok=True)
+            for path in (self.summary_path,):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            return {"reset": True, "previous": previous, "archived_to": str(archived)}
+
+    def _archive_outputs(self, instance_id: str) -> Path:
+        """把上一轮运行文件挪进 archive/，保留非运行文件（如验收脚本）。"""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        target = self.out_dir / "archive" / f"{stamp}-{instance_id}"
+        keep = {"arith_check.py"}
+        moved = False
+        for entry in list(self.out_dir.iterdir()):
+            if entry.name in {"archive", *keep}:
+                continue
+            target.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.move(str(entry), str(target / entry.name))
+                moved = True
+            except OSError:
+                continue
+        return target if moved else self.out_dir
+
     def save(self, update_graph: bool = False) -> None:
         with self.lock:
             payload = {"state": self.enrich_progress(self.snapshot()), "edges": self.edges,
@@ -2249,8 +2348,13 @@ class AgentHandler(BaseHTTPRequestHandler):
         try:
             data, raw = self._body()
             if parsed.path == "/api/start":
+                flag = (self.headers.get("X-IdeFlow-Codegen") or "").strip().lower()
+                if flag in {"0", "false", "off", "no"}:
+                    self.agent.codegen = False
                 progress = self.agent.start(data, raw)
                 self._send(200, {"accepted": True, "progress": progress})
+            elif parsed.path == "/api/reset":
+                self._send(200, self.agent.reset())
             elif parsed.path == "/api/graph/edit":
                 result = self.agent.edit_graph(data if isinstance(data, dict) else {})
                 self._send(200, result)

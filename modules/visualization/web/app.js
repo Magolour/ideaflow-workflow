@@ -21,6 +21,13 @@ const STATUS = {
   skipped: { label: "skipped", text: "已跳过", color: "#9AA4B2", icon: "⊘⊘" },
 };
 
+/* 实例状态文案（Progress.status） */
+const INSTANCE_LABEL = {
+  created: "未启动", waiting_human: "等待人工", running: "执行中",
+  delivery_pending: "待确认交付", completed: "已完成", blocked: "阻塞",
+  aborted: "已中止", error: "出错",
+};
+
 /* 立场四态（contracts.py 的 STANCES）与共识状态（CONSENSUS_STATES） */
 const STANCE_LABEL = { agree: "赞同", conditional: "有条件", oppose: "反对", disagree: "反对", unreviewed: "未评审" };
 const STANCE_CLASS = { agree: "passed", conditional: "blocked", oppose: "failed", disagree: "failed", unreviewed: "unverified" };
@@ -185,6 +192,9 @@ async function api(path, options) {
 }
 const postJson = (path, payload) => api(path, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+});
+const postRawJson = (path, text) => api(path, {
+  method: "POST", headers: { "Content-Type": "application/json; charset=utf-8" }, body: text,
 });
 const patchJson = (path, payload) => api(path, {
   method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
@@ -364,7 +374,7 @@ function totalSeconds() {
 function computeStages() {
   const result = getResult() || {};
   const jobState = S.job ? S.job.state : (Object.keys(result).length ? "done" : "");
-  const jobMissing = !getResult();
+  const jobMissing = !S.job && !S.runDetail;
   const events = (S.mode === "replay" && S.replay)
     ? S.events.filter((row) => row.seq <= S.replay.seq) : S.events;
   const seen = (action) => events.some((e) => e.action === action);
@@ -428,7 +438,7 @@ function computeStages() {
   /* ---- 后四阶段：编排器 ---- */
   const status = progress.status;
   const term = tasks().length > 0 && tasks().every((t) => ["done", "skipped"].includes(t.status));
-  const graphBuilt = !!progress.graph_id || seeAction("graph_built");
+  const graphBuilt = seeAction("graph_built") || (!!progress.graph_id && tasks().length > 0);
   const planDone = !!planReview || seeAction("plan_validated") || seeAction("plan_confirmed")
     || !!progress.plan_id;
   const planMeta = planDone
@@ -775,13 +785,23 @@ function renderStageHead() {
   const stage = stages.find((row) => row.key === S.stage) || stages[0];
   const labels = { done: "已完成", running: "进行中", waiting: "等待人工",
     failed: "失败", blocked: "阻塞", pending: "未开始" };
+  const wait = (viewState() || {}).waiting_on;
+  const waitStage = { plan_approval: "plan", task_execution: "execution",
+    task_failed: "execution", delivery_confirm: "delivery" }[wait && wait.gate_type] || "plan";
+  const waitName = (STAGES.find((row) => row.key === waitStage) || {}).name || "任务计划";
+  const banner = wait ? `<div class="gate-banner">${icon("alert")}
+      <span>流程停在人工门：<b>${esc(GATE_LABEL[wait.gate_type] || wait.gate_type)}</b>（${esc(wait.object_id || "")}），系统不会自己继续。</span>
+      <button class="btn primary small" data-goto-wait="${waitStage}">去「${esc(waitName)}」处理</button></div>` : "";
   $("#stageHead").innerHTML = `
     <div class="sh-main">
       <span class="sh-icon">${icon(STAGE_ICON[stage.key] || "file")}</span>
       <div class="sh-text"><h2>${esc(stage.name)}</h2><p>${esc(stage.meta || "")}${S.editing ? " · 编辑中：只能改未开始的任务，已开始的任务请用变更重新入队" : ""}</p></div>
       <span class="pill ${stage.state}">${labels[stage.state] || stage.state}</span>
     </div>
-    <div class="sh-actions">${stageActions(stage.key)}</div>`;
+    <div class="sh-actions">${stageActions(stage.key)}</div>
+    ${banner}`;
+  const go = $("#stageHead [data-goto-wait]");
+  if (go) go.addEventListener("click", () => selectStage(go.dataset.gotoWait));
 }
 
 async function reopenTask(taskId) {
@@ -846,7 +866,8 @@ function stageActions(key) {
       `<button class="btn ghost" data-task-op="retry" data-task-id="${id}">重试</button>`,
       `<button class="btn ghost" data-task-op="skip" data-task-id="${id}">跳过</button>`);
   }
-  if ((key === "plan" || key === "execution") && !instanceDone && S.mode === "live") {
+  const hasRun = !!(viewState() && viewState().total);
+  if ((key === "plan" || key === "execution") && hasRun && !instanceDone && S.mode === "live") {
     buttons.push(`<button class="btn ghost" data-change="1">变更</button>`);
   }
   return buttons.join("");
@@ -889,11 +910,35 @@ function reqMissing() {
   return !S.job && !S.runDetail;
 }
 
+function jobLogs() {
+  return (S.job && Array.isArray(S.job.logs)) ? S.job.logs : [];
+}
+
+function jobRunning() {
+  return !!(S.job && ["running", "queued", "pending", "starting"].includes(S.job.state));
+}
+
+/* 需求分析进行中：把 job 日志当实时进度，别让页面看起来卡死 */
+function stageRunning(title) {
+  const logs = jobLogs();
+  const rows = logs.slice(-40).reverse().map((row) => `
+    <li><span class="mono">${row.at != null ? `${Math.round(row.at)}s` : ""}</span><span>${esc(row.text || "")}</span></li>`).join("");
+  return `<div class="page">
+    ${pageHero(title, "需求分析进行中 · 模型单轮约 10–60 秒，页面每 2 秒刷新", "")}
+    <div class="card"><h4>${icon("clock")}实时进度<span class="count">${logs.length} 条</span></h4>
+      ${rows ? `<ul class="claim-list">${rows}</ul>` : '<p class="muted">正在提交任务，等待第一条进度…</p>'}
+      <p class="muted">每个阶段结束会写进运行目录；全部完成后这里自动换成结果。</p>
+    </div></div>`;
+}
+
 function pageDiscussion() {
   if (reqMissing()) return stageEmpty("本次没有走需求分析", "从规格入口进入时，讨论、快照、草案、评审这四步不参与；用需求文本运行入口 1 才能看到六角色讨论。", runNewIdeaBtn() + runNewSpecBtn());
   const res = getResult() || {};
   const disc = res.discussion;
-  if (!disc) return stageEmpty("讨论数据没有被保存", "这次运行可能是在旧版本需求模块上跑的；重新跑一次入口 1 即可看到角色发言。", runNewIdeaBtn());
+  if (!disc) {
+    if (jobRunning()) return stageRunning("六角色讨论");
+    return stageEmpty("讨论数据没有被保存", "这次运行可能是在旧版本需求模块上跑的；重新跑一次入口 1 即可看到角色发言。", runNewIdeaBtn());
+  }
   const roles = (disc.roles || []).map((role, i) => `
     <div class="role-card">
       <span class="avatar" style="background:${AVATAR_COLORS[i % 6]};color:${AVATAR_INK[i % 6]}">${esc((role.name || "?").slice(0, 1))}</span>
@@ -974,7 +1019,7 @@ async function answerEscalation(option) {
 function pageSnapshot() {
   if (reqMissing()) return stageEmpty("本次没有需求快照", "规格入口直接带着已审定的规格进入，跳过了快照确认。", runNewIdeaBtn());
   const snap = (getResult() || {}).snapshot;
-  if (!snap) return stageEmpty("快照没有被保存", "重新跑一次入口 1，快照会写入运行目录。", runNewIdeaBtn());
+  if (!snap) return jobRunning() ? stageRunning("需求快照") : stageEmpty("快照没有被保存", "重新跑一次入口 1，快照会写入运行目录。", runNewIdeaBtn());
   const groups = [["requirement", "明确要求"], ["constraint", "约束"], ["open", "待澄清"]];
   const body = groups.map(([type, label]) => {
     const rows = (snap.items || []).filter((item) => item.type === type);
@@ -994,7 +1039,7 @@ function pageDraft() {
   if (reqMissing()) return stageEmpty("本次没有方案草案", "规格入口直接导入成品规格，A/B 出案没有参与。", runNewIdeaBtn());
   const res = getResult() || {};
   const drafts = res.drafts || [];
-  if (!drafts.length) return stageEmpty("草案没有被保存", "重新跑一次入口 1，草案会写入运行目录的 drafts/。", runNewIdeaBtn());
+  if (!drafts.length) return jobRunning() ? stageRunning("方案草案") : stageEmpty("草案没有被保存", "重新跑一次入口 1，草案会写入运行目录的 drafts/。", runNewIdeaBtn());
   const base = (res.spec && res.spec.base_draft) || "";
   const cards = drafts.map((draft) => `
     <div class="card draft-card ${draft.group === base ? "base" : ""}">
@@ -1016,7 +1061,7 @@ function pageReview() {
     <tr><td class="mono">${esc(group)}</td><td>${row.weighted != null ? row.weighted : "—"}</td>
       <td>${(row.disagreements || []).length}</td>
       <td>${esc(row.summary || "")}</td></tr>`).join("");
-  if (!rows) return stageEmpty("没有评审记录", "这次运行的评审文件为空；重新跑一次入口 1。", runNewIdeaBtn());
+  if (!rows) return jobRunning() ? stageRunning("评审整合") : stageEmpty("没有评审记录", "这次运行的评审文件为空；重新跑一次入口 1。", runNewIdeaBtn());
   const verdict = reviews.verdict;
   const verdictText = typeof verdict === "string"
     ? verdict
@@ -1036,7 +1081,7 @@ function pageReview() {
 function pageSpec() {
   const res = getResult() || {};
   const spec = res.spec;
-  if (!spec) return stageEmpty("还没有设计规格", "先跑需求分析拿到规格，或从入口 2 导入一份已审定的规格。", runNewIdeaBtn() + runNewSpecBtn());
+  if (!spec) return jobRunning() ? stageRunning("设计规格") : stageEmpty("还没有设计规格", "先跑需求分析拿到规格，或从入口 2 导入一份已审定的规格。", runNewIdeaBtn() + runNewSpecBtn());
   const modules = spec.modules || [];
   const rows = modules.map((m) => `
     <tr><td class="mono">${esc(m.id)}</td><td>${esc(m.name)}</td>
@@ -1084,7 +1129,9 @@ function pagePlan() {
   const issues = review && Array.isArray(review.issues) ? review.issues : [];
   const issueRows = issues.map((i) => `<li><span class="mono">${esc(i.code)}</span> ${esc(i.task_id || "")} ${esc(i.message || "")}</li>`).join("");
   return `<div class="page">
-    ${pageHero("任务计划", `${p.plan_id || "计划未生成"} v${p.plan_version || ""} · ${tasks().length} 个任务`, "")}
+    ${pageHero("任务计划", p.plan_id
+      ? `${p.plan_id} v${p.plan_version || ""} · ${tasks().length} 个任务`
+      : "还没有计划：先导入规格或提交需求", "")}
     <div class="card"><table class="grid"><thead><tr><th>ID</th><th>任务</th><th>状态</th><th>kind</th><th>依赖</th><th>估时</th><th>验收</th></tr></thead><tbody>${rows || "<tr><td colspan=7 class=muted>没有任务</td></tr>"}</tbody></table></div>
     ${issues.length ? `<div class="card"><h4>${icon("alert")}计划评审问题</h4><ul class="claim-list">${issueRows}</ul></div>` : ""}
   </div>`;
@@ -1145,7 +1192,7 @@ function pageDelivery() {
     const ev = (task && task.evidence) || [];
     return `<tr class="clickable" data-task-row="${esc(item.task_id)}">
       <td class="mono">${esc(item.task_id)}</td><td>${esc(task ? task.name : "")}</td>
-      <td>${acceptanceBadge(item.acceptance || acceptanceOf(item, task))}</td>
+      <td>${acceptanceBadge(item.acceptance || acceptanceOf(item, task))}${item.note ? `<div class="muted note">${esc(item.note)}</div>` : ""}</td>
       <td class="mono">${esc((item.artifact_ids || []).join(", "))}</td>
       <td>${ev.length ? `1 条证据` : "—"}</td></tr>`;
   }).join("");
@@ -1162,12 +1209,22 @@ function pageDelivery() {
 function renderOverlay() {
   const overlay = $("#overlay");
   const hasRun = !!(S.progress && S.progress.total);
+  const job = S.job || null;
+  const jobRunning = !!(job && ["running", "queued", "pending", "starting"].includes(job.state));
   let show = false, title = "", text = "", retry = false;
   if (S.errors.progress && !S.progress) {
     show = true;
     title = "编排器不可用";
     text = `${S.errors.progress.message}。请确认编排器已启动（python modules/orchestrator/python/agent.py serve）。`;
     retry = true;
+  } else if (job && job.state === "error") {
+    show = true;
+    title = "需求分析失败";
+    text = `${(job.error && job.error.message) || "需求模块报错"}。可以点重试重新跑；也可以取消勾选「走真实模型」用离线模板。`;
+    retry = true;
+  } else if (jobRunning || (job && job.state === "done" && !hasRun)) {
+    /* 需求分析进行中/刚完成待提交：空态会盖住进度，别显示 */
+    show = false;
   } else if (!hasRun && S.mode === "live") {
     show = true;
     title = "从一句话或规格开始";
@@ -1272,6 +1329,7 @@ function renderGraph() {
   const matches = (task) => (!S.statusFilter || task.status === S.statusFilter)
     && (!S.onlyCritical || crit.nodes.has(task.task_id));
   const shown = tasks().filter(matches).length;
+  const filtered = !!S.statusFilter;
   const parts = [];
   /* 层头 */
   L.forEach((layer, li) => {
@@ -1360,12 +1418,14 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
           ${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${S.statusFilter === k ? "selected" : ""}>${v.text}</option>`).join("")}
         </select>
         <span class="tool-count">显示 ${shown}/${tasks().length}</span>
+        ${filtered ? `<button class="tool on" data-clear-filter="1">只看 ${esc((STATUS[S.statusFilter] || {}).text || S.statusFilter)} · 清除</button>` : ""}
         <button class="tool" id="zoomOut">−</button>
         <button class="tool" id="zoomReset">${Math.round(zoom * 100)}%</button>
         <button class="tool" id="zoomIn">+</button>
       </div>
       <div class="graph-canvas" data-editing="${editing ? "true" : "false"}">
         <svg width="${svgW}" height="${svgH}" viewBox="0 0 ${width} ${height}">${parts.join("")}</svg>
+        ${shown === 0 ? `<div class="graph-empty">没有匹配的任务：调整状态筛选或「仅关键路径」开关即可恢复</div>` : ""}
       </div>
       <div class="graph-legend">
         ${Object.values(EDGE_STYLE).map((s) => `<span class="legend-item"><span class="legend-swatch" style="border-top-color:${s.color};border-top-style:${s.dash ? "dashed" : "solid"};${s.dash === "1 5" ? "border-top-style:dotted" : ""}"></span>${s.label}</span>`).join("")}
@@ -1414,6 +1474,8 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
   $("#zoomIn").addEventListener("click", () => nudge(0.1));
   $("#zoomOut").addEventListener("click", () => nudge(-0.1));
   $("#zoomReset").addEventListener("click", () => { S.zoom = "fit"; render(); });
+  const clearFilter = $("#view-graph [data-clear-filter]");
+  if (clearFilter) clearFilter.addEventListener("click", () => { S.statusFilter = ""; render(); });
 }
 
 function fallbackLayers() {
@@ -2633,7 +2695,7 @@ function readHash() {
 }
 
 /* ---------------------------------------------------------------- 新建运行：入口 1 / 入口 2 */
-const NR = { jobId: "", tab: "idea", busy: false };
+const NR = { jobId: "", tab: "idea", busy: false, fileRead: null };
 
 function setNrTab(tab) {
   NR.tab = tab === "spec" ? "spec" : "idea";
@@ -2649,6 +2711,13 @@ function setNrTab(tab) {
 function openNewRun(tab) {
   if (NR.busy) return;
   setNrTab(tab || "idea");
+  NR.fileRead = null;
+  $("#nrSpecName").textContent = "没有选择文件";
+  const st = viewState() || {};
+  const running = st.status && st.status !== "created";
+  $("#nrInstance").textContent = running
+    ? `当前实例 ${st.instance_id || ""} · ${INSTANCE_LABEL[st.status] || st.status}。开始新运行会先重置这一轮，旧记录归档到 output/archive/。`
+    : "当前没有运行实例，本次会创建新实例。";
   $("#nrIdea").value = "";
   $("#nrSpec").value = "";
   $("#nrLive").checked = true;
@@ -2677,24 +2746,42 @@ function newRunError(message) {
   box.hidden = false;
 }
 
+async function resetPreviousRun(status) {
+  const st = viewState() || {};
+  if (!st.status || st.status === "created") return;
+  status.textContent = `重置上一轮（${INSTANCE_LABEL[st.status] || st.status}）…`;
+  await postJson("/api/reset", {});
+  S.progress = null;
+  S.events = [];
+  S.replay = null;
+  const url = new URL(location.href);
+  url.searchParams.delete("job");
+  url.searchParams.delete("run");
+  history.replaceState(null, "", url);
+  render();
+}
+
 async function startNewRun() {
   if (NR.busy) return;
-  const live = $("#nrLive").checked;
-  const idea = $("#nrIdea").value.trim();
-  const specText = $("#nrSpec").value.trim();
-  const base = $("#nrBase").value.trim();
-  const model = $("#nrModel").value.trim();
-  const key = $("#nrKey").value.trim();
-  $("#nrError").hidden = true;
-  const status = $("#nrStatus");
   NR.busy = true;
   $("#nrStart").disabled = true;
+  $("#nrError").hidden = true;
+  const status = $("#nrStatus");
   try {
+    // 文件读取是异步的：等它落地，否则点太快会提交空文本
+    if (NR.fileRead) { try { await NR.fileRead; } catch { /* 失败已在弹窗提示 */ } NR.fileRead = null; }
+    const live = $("#nrLive").checked;
+    const idea = $("#nrIdea").value.trim();
+    const specText = $("#nrSpec").value.trim();
+    const base = $("#nrBase").value.trim();
+    const model = $("#nrModel").value.trim();
+    const key = $("#nrKey").value.trim();
     if (NR.tab === "spec" || (!idea && specText)) {
-      let spec;
-      try { spec = JSON.parse(specText); } catch { throw new Error("规格 JSON 解析失败"); }
+      try { JSON.parse(specText); } catch (error) { throw new Error(`规格 JSON 解析失败：${error.message}`); }
+      // 原样发送粘贴/读到的文本：JSON 往返会把 0.0 变成 0，正文哈希就对不上了
+      await resetPreviousRun(status);
       status.textContent = "提交规格到编排器…";
-      await postJson("/api/start", spec);
+      await postRawJson("/api/start", specText);
       NR.busy = false;
       closeNewRun();
       await refreshAfterStart();
@@ -2702,6 +2789,7 @@ async function startNewRun() {
     }
     if (!idea) throw new Error("请输入需求文本，或切到入口 2 粘贴规格");
     if (live && !key) throw new Error("走真实模型要填 API Key；也可以取消“走真实模型”用离线模板");
+    await resetPreviousRun(status);
     localStorage.setItem("if5.llm.base", base);
     localStorage.setItem("if5.llm.model", model);
     status.textContent = "需求分析中：讨论 → 快照 → 草案 → 评审 → 规格…";
@@ -2711,18 +2799,34 @@ async function startNewRun() {
     const jobId = created && created.job_id;
     if (!jobId) throw new Error("需求模块没有返回 job_id");
     NR.jobId = jobId;
-    await waitJobThenStart(jobId);
+    // 立刻把 job 写进地址栏：左侧阶段就能显示“需求分析进行中”，刷新也不丢
+    const url = new URL(location.href);
+    url.searchParams.set("job", jobId);
+    history.replaceState(null, "", url);
+    await loadJob();
+    await waitJobThenStart(jobId, live);
   } catch (error) {
     const code = error.code || (error.body && error.body.error) || "";
     const http = error.status ? `HTTP ${error.status}` : "";
-    newRunError([error.message || "启动失败", http, code].filter(Boolean).join(" · "));
+    const details = (error.body && error.body.details) || {};
+    let text = [error.message || "启动失败", http, code].filter(Boolean).join(" · ");
+    if (code === "SPEC_AUDIT_MISMATCH") {
+      if (details.reason === "body_hash" && details.computed_hash) {
+        text += `｜正文算出的 hash 是 ${String(details.computed_hash).slice(0, 12)}…，`
+          + `文件里写的是 ${String(details.expected && details.expected.hash || "").slice(0, 12)}…`
+          + "，说明正文被改过。请用「选择 spec.json 文件」导入原始文件，或回需求分析重新出品。";
+      } else {
+        text += "｜规格被改过或不是原始文件，建议用「选择 spec.json 文件」重新导入。";
+      }
+    }
+    newRunError(text);
     status.textContent = "";
     NR.busy = false;
     $("#nrStart").disabled = false;
   }
 }
 
-async function waitJobThenStart(jobId) {
+async function waitJobThenStart(jobId, live) {
   const status = $("#nrStatus");
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -2737,7 +2841,8 @@ async function waitJobThenStart(jobId) {
       const runId = job.result && job.result.run_id;
       if (!runId) throw new Error("需求分析完成但没有 run_id");
       status.textContent = "规格已生成，提交编排器…";
-      await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}`);
+      await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}`
+        + `&codegen=${live ? "on" : "off"}`);
       NR.busy = false;
       closeNewRun();
       const url = new URL(location.href);
@@ -2840,6 +2945,21 @@ function bindStaticEvents() {
   $("#overlayNewRun").addEventListener("click", () => openNewRun("idea"));
   $("#nrCancel").addEventListener("click", closeNewRun);
   $("#nrStart").addEventListener("click", startNewRun);
+  $("#nrSpecPick").addEventListener("click", () => $("#nrSpecFile").click());
+  $("#nrSpecFile").addEventListener("change", (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    $("#nrSpecName").textContent = `${file.name}（读取中…）`;
+    NR.fileRead = (async () => {
+      const text = await file.text();
+      $("#nrSpec").value = text;
+      $("#nrSpecName").textContent = `${file.name} · ${text.length} 字符`;
+    })().catch((error) => {
+      $("#nrSpecName").textContent = `${file.name}（读取失败）`;
+      toast(`读取文件失败：${error.message}`, "error");
+      throw error;
+    });
+  });
   $("#nrTabIdea").addEventListener("click", () => setNrTab("idea"));
   $("#nrTabSpec").addEventListener("click", () => setNrTab("spec"));
   $("#nrLive").addEventListener("change", () => {

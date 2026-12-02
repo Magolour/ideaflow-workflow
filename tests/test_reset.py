@@ -1,0 +1,35 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "modules" / "orchestrator" / "python"))
+
+
+class ResetKeepsWorkerTest(unittest.TestCase):
+    """重置不能替换队列对象：工作线程阻塞在旧 queue.get() 上，换了就没人消费。"""
+
+    def test_reset_reuses_the_same_queue(self):
+        from agent import RealtimeAgent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = RealtimeAgent(out_dir=Path(tmp), mock=True)
+            agent.started = True
+            queue_before = agent.queue
+            result = agent.reset()
+            self.assertTrue(result["reset"])
+            self.assertIs(agent.queue, queue_before)
+            self.assertFalse(agent.started)
+
+    def test_reset_without_instance_is_noop(self):
+        from agent import RealtimeAgent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = RealtimeAgent(out_dir=Path(tmp), mock=True)
+            result = agent.reset()
+            self.assertFalse(result["reset"])
+
+
+if __name__ == "__main__":
+    unittest.main()
