@@ -381,11 +381,48 @@ def planned_edges(tasks: list[dict]) -> list[dict]:
     return edges
 
 
-def analyze(tasks: list[dict], mock: bool) -> tuple[list[dict], str]:
+def model_dependency_edges(tasks: list[dict], existing: list[dict]) -> tuple[list[dict], str]:
+    """让模型补充缺失的跨模块依赖；只返回候选边，校验交给调用方。"""
+    task_ids = [task["task_id"] for task in tasks]
+    present = {(edge["from"], edge["to"]) for edge in existing}
+    payload = [{"task_id": task["task_id"], "name": task["name"],
+                "kind": task.get("kind"), "deliverable": task.get("deliverable")}
+               for task in tasks]
+    user = json.dumps({"tasks": payload,
+                       "existing_edges": [{"from": f, "to": t} for f, t in sorted(present)]},
+                      ensure_ascii=False)
+    data = chat_json(DEP_ANALYZE_PROMPT, user)
+    proposed = []
+    for row in data.get("edges") or []:
+        source = str(row.get("from") or "").strip()
+        target = str(row.get("to") or "").strip()
+        if source not in task_ids or target not in task_ids or source == target:
+            continue
+        if (source, target) in present:
+            continue
+        proposed.append({"from": source, "to": target, "type": "force",
+                         "reason": str(row.get("reason") or "")[:80]})
+    if proposed:
+        topo_layers(task_ids, list(existing) + proposed)  # 有环会抛 ValueError
+    return proposed, str(data.get("summary") or "")
+
+
+def analyze(tasks: list[dict], mock: bool, use_model: bool = True) -> tuple[list[dict], str]:
     if any(task.get("depends_on") for task in tasks):
         edges = planned_edges(tasks)
-        topo_layers([task["task_id"] for task in tasks], edges)
-        return edges, "采用计划自带依赖（未调用模型）"
+        task_ids = [task["task_id"] for task in tasks]
+        topo_layers(task_ids, edges)
+        if (not use_model or mock
+                or os.getenv("IDE_FLOW_DEPS", "1").strip().lower() in {"0", "false", "off", "no"}):
+            return edges, "采用计划自带依赖（未调用模型）"
+        try:
+            extra, summary = model_dependency_edges(tasks, edges)
+        except (SystemExit, ValueError, KeyError, TypeError) as exc:
+            print(f"  模型依赖分析跳过：{exc}")
+            return edges, "采用计划自带依赖（模型依赖分析不可用）"
+        if not extra:
+            return edges, "采用计划自带依赖（模型未补充跨模块依赖）"
+        return edges + extra, f"计划自带依赖 + 模型补充 {len(extra)} 条跨模块依赖"
     if mock:
         edges = [{"from": tasks[i]["task_id"], "to": tasks[i + 1]["task_id"],
                   "type": "force", "reason": "mock 模式按清单顺序串行"}
@@ -408,6 +445,9 @@ def analyze(tasks: list[dict], mock: bool) -> tuple[list[dict], str]:
 
 
 # ---------- 可视化 ----------
+
+DEP_ANALYZE_PROMPT = """你是研发计划的依赖审查者。给定任务清单和已有依赖边，请只补充“模块之间”的前置依赖（例如持久化应先于依赖它的功能），不要重复已有边，不要自环，不要制造环。最多给 6 条，宁缺毋滥。只输出 JSON：{"edges":[{"from":"T1","to":"T2","reason":"一句话依据"}],"summary":"整体判断"}。"""
+
 
 def draw_graph(tasks, edges, layers, out_path: Path, summary: str) -> None:
     import matplotlib
@@ -536,6 +576,7 @@ class RealtimeAgent:
         self.mock = mock
         self.auto_exec = auto_exec
         self.codegen = True  # 每次运行可按请求头关掉模型生成（离线演示）
+        self.auto_deps = True  # 入口 1 离线模式下同时关掉依赖分析，保证整轮不调模型
         self.instance_id = "INST-2026-0001"
         self.spec_version = "v1.0"
         self.list_version = "v1.0"
@@ -733,7 +774,7 @@ class RealtimeAgent:
 
     def _build_plan_graph(self, tasks):
         try:
-            edges, summary = analyze(tasks, self.mock)
+            edges, summary = analyze(tasks, self.mock, use_model=self.auto_deps)
         except SystemExit as exc:
             raise RuntimeError(str(exc)) from None
         layers, order = topo_layers([task["task_id"] for task in tasks], edges)
@@ -2132,6 +2173,8 @@ class RealtimeAgent:
             self.spec_version = "v1.0"
             self.list_version = "v1.0"
             self.graph_id = "G-v1.0"
+            self.codegen = True      # 新的一轮恢复默认：允许生成与依赖分析
+            self.auto_deps = True
             self.seq = 0
             self.status = "created"
             # 注意：不能换队列对象——工作线程阻塞在 queue.get() 上，换掉后新队列没人消费
@@ -2351,6 +2394,9 @@ class AgentHandler(BaseHTTPRequestHandler):
                 flag = (self.headers.get("X-IdeFlow-Codegen") or "").strip().lower()
                 if flag in {"0", "false", "off", "no"}:
                     self.agent.codegen = False
+                deps = (self.headers.get("X-IdeFlow-Deps") or "").strip().lower()
+                if deps in {"0", "false", "off", "no"}:
+                    self.agent.auto_deps = False
                 progress = self.agent.start(data, raw)
                 self._send(200, {"accepted": True, "progress": progress})
             elif parsed.path == "/api/reset":
@@ -2374,6 +2420,8 @@ class AgentHandler(BaseHTTPRequestHandler):
                                     "details": exc.details})
         except RequirementsUnavailable as exc:
             self._send(503, {"error": str(exc)})
+        except SystemExit as exc:
+            self._send(503, {"error": "LLM_NOT_CONFIGURED", "message": str(exc)})
         except RuntimeError as exc:
             self._send(409, {"error": str(exc)})
         except (ValueError, json.JSONDecodeError) as exc:

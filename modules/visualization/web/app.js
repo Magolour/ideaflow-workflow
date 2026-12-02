@@ -360,6 +360,44 @@ const discussion = () => {
 const taskById = (id) => tasks().find((t) => t.task_id === id) || null;
 const sourceEdges = () => edges();
 
+/* 评审任务折叠（方案 1）：图只画开发/测试，评审作为测试节点上的徽章；
+   计划表、事件流、回放仍保留 T{n}R，数据不删。 */
+const isReviewTask = (t) => !!t && (t.kind === "review" || /R\d*$/.test(String(t.task_id || "")));
+const isTestTask = (t) => !!t && (t.kind === "test" || /T\d+T\d*$/.test(String(t.task_id || "")));
+const graphTasks = () => tasks().filter((t) => !isReviewTask(t) && !isTestTask(t));
+const graphEdges = () => {
+  const ids = new Set(graphTasks().map((t) => t.task_id));
+  return sourceEdges().filter((e) => ids.has(e.from) && ids.has(e.to));
+};
+const reviewsFor = (taskId) => tasks().filter(
+  (t) => isReviewTask(t) && (t.depends_on || []).includes(taskId));
+const testsFor = (taskId) => tasks().filter(
+  (t) => isTestTask(t) && (t.depends_on || []).includes(taskId));
+const graphLayers = () => {
+  const ids = graphTasks().map((t) => t.task_id);
+  const visible = new Set(ids);
+  /* 事件里没有边时（旧实例/回放缺 edges）回退服务端分层，剔除已折叠的评审 */
+  const fromServer = layers().map((layer) => layer.filter((id) => visible.has(id))).filter((l) => l.length);
+  if (!graphEdges().length && fromServer.length) return fromServer;
+  const level = new Map(ids.map((id) => [id, 0]));
+  const ins = new Map();
+  graphEdges().filter((e) => e.type !== "resource").forEach((e) => {
+    if (!ins.has(e.to)) ins.set(e.to, []);
+    ins.get(e.to).push(e.from);
+  });
+  for (let i = 0; i < ids.length; i += 1) {
+    ids.forEach((id) => {
+      (ins.get(id) || []).forEach((pre) => {
+        level.set(id, Math.max(level.get(id), (level.get(pre) || 0) + 1));
+      });
+    });
+  }
+  const max = Math.max(0, ...level.values());
+  const out = [];
+  for (let i = 0; i <= max; i += 1) out.push(ids.filter((id) => level.get(id) === i));
+  return out.filter((l) => l.length);
+};
+
 function totalSeconds() {
   const started = S.progress && S.progress.started_at;
   if (!started) return null;
@@ -455,7 +493,12 @@ function computeStages() {
   });
   Object.assign(by("graph"), {
     state: graphBuilt ? "done" : (planDone ? "running" : "pending"),
-    meta: graphBuilt ? `${edges().length} 边 · ${layers().length} 层` : "未开始",
+    meta: graphBuilt
+      ? `${graphEdges().length} 边 · ${graphLayers().length} 层`
+        + ` · 测试 ${tasks().filter(isTestTask).length}`
+        + (tasks().filter(isReviewTask).length
+          ? ` · 评审 ${tasks().filter(isReviewTask).length} 折叠` : "")
+      : "未开始",
     at: lastAt("graph_built"),
   });
   const started = tasks().some((t) => ["running", "review", "done", "failed", "blocked"].includes(t.status));
@@ -529,13 +572,13 @@ function gateSummary() {
 
 /* 关键路径：按估时求最长路径（resource 边不参与，文档 4.2 / 5.4） */
 function criticalPath() {
-  const byId = new Map(tasks().map((t) => [t.task_id, t]));
+  const byId = new Map(graphTasks().map((t) => [t.task_id, t]));
   const weight = (id) => {
     const t = byId.get(id);
     return t && typeof t.estimate_days === "number" ? t.estimate_days : 1;
   };
   const inbound = new Map();
-  sourceEdges().filter((e) => e.type !== "resource").forEach((e) => {
+  graphEdges().filter((e) => e.type !== "resource").forEach((e) => {
     if (!inbound.has(e.to)) inbound.set(e.to, []);
     inbound.get(e.to).push(e.from);
   });
@@ -555,7 +598,7 @@ function criticalPath() {
     return out;
   };
   let top = { total: 0, path: [] };
-  tasks().forEach((t) => { const cand = best(t.task_id); if (cand.total > top.total) top = cand; });
+  graphTasks().forEach((t) => { const cand = best(t.task_id); if (cand.total > top.total) top = cand; });
   return { nodes: new Set(top.path), edges: new Set(top.path.slice(1).map((id, i) => `${top.path[i]}->${id}`)), total: top.total };
 }
 
@@ -1304,8 +1347,8 @@ const NODE_W = 152, NODE_H = 64, GAP_X = 96, GAP_Y = 22, PAD = 24;
 
 function renderGraph() {
   const host = $("#view-graph");
-  if (!edges().length && !tasks().length) { host.innerHTML = ""; return; }
-  const L = layers().length ? layers() : fallbackLayers();
+  if (!graphEdges().length && !graphTasks().length) { host.innerHTML = ""; return; }
+  const L = graphLayers();
   const crit = criticalPath();
   const editing = S.editing;
   const maxRows = Math.max(1, ...L.map((l) => l.length));
@@ -1328,8 +1371,10 @@ function renderGraph() {
   const compact = zoom < 0.6;
   const matches = (task) => (!S.statusFilter || task.status === S.statusFilter)
     && (!S.onlyCritical || crit.nodes.has(task.task_id));
-  const shown = tasks().filter(matches).length;
+  const shown = graphTasks().filter(matches).length;
   const filtered = !!S.statusFilter;
+  const testCount = tasks().filter(isTestTask).length;
+  const reviewCount = tasks().filter(isReviewTask).length;
   const parts = [];
   /* 层头 */
   L.forEach((layer, li) => {
@@ -1340,8 +1385,8 @@ function renderGraph() {
     }
   });
 
-  /* 边 */
-  sourceEdges().forEach((edge, index) => {
+  /* 边（评审节点的边已折叠，不出现在图里） */
+  graphEdges().forEach((edge, index) => {
     const from = pos.get(edge.from);
     const to = pos.get(edge.to);
     if (!from || !to) return;
@@ -1364,8 +1409,8 @@ function renderGraph() {
     }
   });
 
-  /* 节点 */
-  tasks().forEach((task) => {
+  /* 节点（评审任务折叠成测试节点上的徽章） */
+  graphTasks().forEach((task) => {
     const at = pos.get(task.task_id);
     if (!at) return;
     const meta = STATUS[task.status] || STATUS.pending;
@@ -1377,6 +1422,16 @@ function renderGraph() {
     const evidenceState = acceptanceOf(null, task);
     const kindTag = kind !== "code" ? ` · ${esc(kind)}` : "";
     const dim = !matches(task);
+    const test = testsFor(task.task_id)[0] || null;
+    const review = test ? (reviewsFor(test.task_id)[0] || null) : null;
+    const badgeOf = (item, prefix) => {
+      if (!item) return null;
+      const meta = STATUS[item.status] || STATUS.pending;
+      const mark = item.status === "done" ? "✓" : (item.status === "failed" ? "✕"
+        : (item.status === "running" ? "中" : "待"));
+      return { task: item, meta, text: `${prefix}${mark}` };
+    };
+    const badges = [badgeOf(test, "测试"), badgeOf(review, "评审")].filter(Boolean);
     parts.push(`<g class="node-card${dim ? " node-dim" : ""}" data-task="${esc(task.task_id)}" data-selected="${selected}"
         transform="translate(${at.x},${at.y})">
       <title>${esc(task.task_id)} ${esc(task.name)}
@@ -1390,9 +1445,14 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
       ${compact ? "" : `<text x="12" y="38" font-size="11.5" fill="#6B7280">${esc((task.design_refs || [])[0] || "M-未提供")} · ${task.estimate_days != null ? esc(task.estimate_days) + " 天" : "估时未提供"}${kindTag}</text>`}
       <g transform="translate(12,${compact ? 30 : 44})">
         <rect width="${NODE_W - 24}" height="14" rx="3" fill="${meta.color}" opacity="0.12" />
-        <text x="5" y="11" font-size="10.5" fill="${meta.color}">${esc(meta.text)} · ${esc(role)}${coarse && !compact ? " · 粒度偏粗" : ""}${task.artifact_ids && task.artifact_ids.length ? " · ART" : ""}</text>
+        <text x="5" y="11" font-size="10.5" fill="${meta.color}">${esc(meta.text)}${badges.length ? "" : ` · ${esc(role)}${coarse && !compact ? " · 粒度偏粗" : ""}${task.artifact_ids && task.artifact_ids.length ? " · ART" : ""}`}</text>
       </g>
       ${task.evidence && task.evidence.length ? `<circle cx="${NODE_W - 12}" cy="12" r="4" fill="${evidenceState === "failed" ? "#D64545" : (evidenceState === "passed" ? "#1F9D63" : "#9AA4B2")}" />` : ""}
+      ${badges.map((badge, index) => `<g class="task-badge" data-badge-task="${esc(badge.task.task_id)}" style="cursor:pointer">
+        <rect x="${NODE_W - 50 - (badges.length - 1 - index) * 48}" y="${NODE_H - 17}" width="44" height="12" rx="3" fill="${badge.meta.color}" opacity="0.16" />
+        <text x="${NODE_W - 46 - (badges.length - 1 - index) * 48}" y="${NODE_H - 8}" font-size="9.5" fill="${badge.meta.color}">${badge.text}</text>
+        <title>${esc(badge.task.task_id)} ${esc(badge.task.name)} · ${esc(badge.meta.text)}</title>
+      </g>`).join("")}
     </g>`);
   });
 
@@ -1417,12 +1477,13 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
           <option value="">全部状态</option>
           ${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${S.statusFilter === k ? "selected" : ""}>${v.text}</option>`).join("")}
         </select>
-        <span class="tool-count">显示 ${shown}/${tasks().length}</span>
+        <span class="tool-count">显示 ${shown}/${graphTasks().length} · 测试 ${testCount}${reviewCount ? ` · 评审 ${reviewCount} 折叠` : ""}</span>
         ${filtered ? `<button class="tool on" data-clear-filter="1">只看 ${esc((STATUS[S.statusFilter] || {}).text || S.statusFilter)} · 清除</button>` : ""}
         <button class="tool" id="zoomOut">−</button>
         <button class="tool" id="zoomReset">${Math.round(zoom * 100)}%</button>
         <button class="tool" id="zoomIn">+</button>
       </div>
+      ${!graphEdges().length && graphTasks().length > 1 ? `<div class="graph-hint">计划里没有任务间依赖，所有任务都在同一层。需要先后关系请在「编辑」里加边，或退回计划重新拆分。</div>` : ""}
       <div class="graph-canvas" data-editing="${editing ? "true" : "false"}">
         <svg width="${svgW}" height="${svgH}" viewBox="0 0 ${width} ${height}">${parts.join("")}</svg>
         ${shown === 0 ? `<div class="graph-empty">没有匹配的任务：调整状态筛选或「仅关键路径」开关即可恢复</div>` : ""}
@@ -1441,6 +1502,12 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
   /* 交互：节点 / 边 / 工具 */
   $$("#view-graph .node-card").forEach((node) => {
     node.addEventListener("click", () => onNodeClick(node.dataset.task));
+  });
+  $$("#view-graph .task-badge").forEach((badge) => {
+    badge.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      selectTask(badge.dataset.badgeTask);
+    });
   });
   $$("#view-graph .edge").forEach((path) => {
     path.addEventListener("click", (ev) => {
@@ -1476,28 +1543,6 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
   $("#zoomReset").addEventListener("click", () => { S.zoom = "fit"; render(); });
   const clearFilter = $("#view-graph [data-clear-filter]");
   if (clearFilter) clearFilter.addEventListener("click", () => { S.statusFilter = ""; render(); });
-}
-
-function fallbackLayers() {
-  /* 后端没给 layers 时的兜底：按 edges 求最长路径（resource 不参与） */
-  const ids = tasks().map((t) => t.task_id);
-  const level = new Map(ids.map((id) => [id, 0]));
-  const ins = new Map();
-  sourceEdges().filter((e) => e.type !== "resource").forEach((e) => {
-    if (!ins.has(e.to)) ins.set(e.to, []);
-    ins.get(e.to).push(e.from);
-  });
-  for (let i = 0; i < ids.length; i += 1) {
-    ids.forEach((id) => {
-      (ins.get(id) || []).forEach((pre) => {
-        level.set(id, Math.max(level.get(id), (level.get(pre) || 0) + 1));
-      });
-    });
-  }
-  const max = Math.max(0, ...level.values());
-  const out = [];
-  for (let i = 0; i <= max; i += 1) out.push(ids.filter((id) => level.get(id) === i));
-  return out.filter((l) => l.length);
 }
 
 /* ---------- 看板 ----------
@@ -2297,7 +2342,7 @@ function selectStage(stageKey) {
 }
 function toggleEditMode() {
   if (S.editing) { S.editing = null; render(); return; }
-  if (!edges().length) { toast("没有依赖边可编辑", "error"); return; }
+  if (!graphEdges().length) { toast("没有依赖边可编辑", "error"); return; }
   if (S.mode === "replay") { toast("回放只读", "error"); return; }
   S.editing = { mode: "add", from: null, type: "force" };
   render();

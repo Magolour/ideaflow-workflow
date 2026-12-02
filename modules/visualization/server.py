@@ -182,8 +182,9 @@ class Handler(BaseHTTPRequestHandler):
                                        or "application/json; charset=utf-8")
         request = urllib.request.Request(url, data=body or None, headers=headers,
                                          method=method)
+        timeout = 180.0 if parsed.path == "/api/start" else Config.timeout
         try:
-            with _NO_PROXY_OPENER.open(request, timeout=Config.timeout) as response:
+            with _NO_PROXY_OPENER.open(request, timeout=timeout) as response:
                 raw = response.read()
                 content_type = (response.headers.get("Content-Type")
                                 or "application/json; charset=utf-8")
@@ -223,11 +224,12 @@ class Handler(BaseHTTPRequestHandler):
         headers = {"Content-Type": "application/json; charset=utf-8"}
         if codegen in ("0", "off", "false", "no"):
             headers["X-IdeFlow-Codegen"] = "off"
+            headers["X-IdeFlow-Deps"] = "off"  # 离线模式整轮不调模型
         request = urllib.request.Request(
             Config.upstream("orchestrator") + "/api/start", data=body, method="POST",
             headers=headers)
         try:
-            with _NO_PROXY_OPENER.open(request, timeout=Config.timeout) as response:
+            with _NO_PROXY_OPENER.open(request, timeout=180.0) as response:
                 self._send(response.status, response.read(),
                            response.headers.get("Content-Type") or "application/json")
         except urllib.error.HTTPError as error:

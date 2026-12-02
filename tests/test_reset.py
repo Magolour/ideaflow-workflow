@@ -16,11 +16,15 @@ class ResetKeepsWorkerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             agent = RealtimeAgent(out_dir=Path(tmp), mock=True)
             agent.started = True
+            agent.codegen = False
+            agent.auto_deps = False
             queue_before = agent.queue
             result = agent.reset()
             self.assertTrue(result["reset"])
             self.assertIs(agent.queue, queue_before)
             self.assertFalse(agent.started)
+            self.assertTrue(agent.codegen)
+            self.assertTrue(agent.auto_deps)
 
     def test_reset_without_instance_is_noop(self):
         from agent import RealtimeAgent
