@@ -1677,7 +1677,7 @@ class RealtimeAgent:
 
     def _start_auto_executor(self) -> None:
         """自动执行器：把 running 的 AI 任务逐个收尾，仅在 --auto-exec 时启用。"""
-        if self._auto_thread is not None:
+        if self._auto_thread is not None and self._auto_thread.is_alive():
             return
 
         def run() -> None:
@@ -2182,6 +2182,7 @@ class RealtimeAgent:
             self.codegen = True      # 新的一轮恢复默认：允许生成与依赖分析
             self.auto_deps = True
             self.run_files_from = 0.0
+            self._auto_thread = None  # 上一轮的自动执行线程已退出，新一轮要能重新启动
             self.seq = 0
             self.status = "created"
             # 注意：不能换队列对象——工作线程阻塞在 queue.get() 上，换掉后新队列没人消费

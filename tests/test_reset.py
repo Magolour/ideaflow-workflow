@@ -25,6 +25,7 @@ class ResetKeepsWorkerTest(unittest.TestCase):
             self.assertFalse(agent.started)
             self.assertTrue(agent.codegen)
             self.assertTrue(agent.auto_deps)
+            self.assertIsNone(agent._auto_thread, "重置后必须允许下一轮重新启动自动执行器")
 
     def test_reset_without_instance_is_noop(self):
         from agent import RealtimeAgent
