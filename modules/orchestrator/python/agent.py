@@ -577,6 +577,7 @@ class RealtimeAgent:
         self.auto_exec = auto_exec
         self.codegen = True  # 每次运行可按请求头关掉模型生成（离线演示）
         self.auto_deps = True  # 入口 1 离线模式下同时关掉依赖分析，保证整轮不调模型
+        self.run_files_from = 0.0  # 0 表示还没开始运行
         self.instance_id = "INST-2026-0001"
         self.spec_version = "v1.0"
         self.list_version = "v1.0"
@@ -678,10 +679,12 @@ class RealtimeAgent:
                 if relative.suffix in {".png", ".pyc"}:
                     continue
                 try:
-                    size = path.stat().st_size
+                    stat = path.stat()
                 except OSError:
                     continue
-                rows.append({"path": relative.as_posix(), "size": size})
+                if self.run_files_from and stat.st_mtime + 1 < self.run_files_from:
+                    continue  # 运行开始前就存在的文件不是本次产物（例如预置的校验脚本）
+                rows.append({"path": relative.as_posix(), "size": stat.st_size})
         rows.sort(key=lambda row: row["path"])
         return {"root": str(root), "files": rows[:limit], "total": len(rows)}
 
@@ -723,6 +726,7 @@ class RealtimeAgent:
         with self.lock:
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
+            self.run_files_from = time.time()  # 产物列表只认这之后写入的文件
             use_llm = (not self.mock
                        and os.getenv("IDE_FLOW_LLM", "1").strip().lower()
                        not in {"0", "false", "off", "no"})
@@ -2175,6 +2179,7 @@ class RealtimeAgent:
             self.graph_id = "G-v1.0"
             self.codegen = True      # 新的一轮恢复默认：允许生成与依赖分析
             self.auto_deps = True
+            self.run_files_from = 0.0
             self.seq = 0
             self.status = "created"
             # 注意：不能换队列对象——工作线程阻塞在 queue.get() 上，换掉后新队列没人消费
