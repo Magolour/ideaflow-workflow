@@ -58,6 +58,8 @@ ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/progress", "orchestrator"),
     ("/api/start", "orchestrator"),
     ("/api/import", "orchestrator"),
+    ("/api/workspace", "orchestrator"),
+    ("/api/file", "orchestrator"),
     ("/api/events", "orchestrator"),
     ("/api/graph/edit", "orchestrator"),
     ("/api/replay", "orchestrator"),
@@ -198,6 +200,37 @@ class Handler(BaseHTTPRequestHandler):
                         upstream=upstream, path=parsed.path,
                         reason=str(getattr(error, "reason", error)))
 
+    # ---------------------------------------------------------------- 需求规格直接启动编排
+    def _start_from_run(self, query: dict[str, list[str]]) -> None:
+        """把需求模块某个 run 的 spec 直接提交给编排器。
+
+        规格在服务端取、服务端提交，避免浏览器来回序列化后再算哈希导致门禁误判。
+        """
+        run_id = (query.get("run_id") or [""])[0]
+        if not run_id:
+            self._error(400, "MISSING_RUN_ID", "需要 run_id")
+            return
+        url = (Config.upstream("requirements")
+               + "/api/download?run_id=" + urllib.parse.quote(run_id)
+               + "&artifact=spec-input")
+        status, spec = _http_json("GET", url)
+        if not status or not isinstance(spec, dict) or not spec.get("spec_id"):
+            self._error(404, "SPEC_NOT_FOUND", "找不到该运行的规格", run_id=run_id)
+            return
+        body = json.dumps(spec, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            Config.upstream("orchestrator") + "/api/start", data=body, method="POST",
+            headers={"Content-Type": "application/json; charset=utf-8"})
+        try:
+            with _NO_PROXY_OPENER.open(request, timeout=Config.timeout) as response:
+                self._send(response.status, response.read(),
+                           response.headers.get("Content-Type") or "application/json")
+        except urllib.error.HTTPError as error:
+            self._send(error.code, error.read() or b"", "application/json")
+        except (urllib.error.URLError, socket.timeout, ConnectionError) as error:
+            self._error(502, "UPSTREAM_UNAVAILABLE", "编排器不可用",
+                        reason=str(getattr(error, "reason", error)))
+
     # ---------------------------------------------------------------- 聚合健康
     def _agg_health(self) -> None:
         result = {}
@@ -222,6 +255,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path == "/api/agg/health":
             self._agg_health()
+        elif path == "/api/start-from-run":
+            self._start_from_run(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
         elif path.startswith("/api/"):
             self._proxy("GET")
         else:

@@ -183,6 +183,7 @@
     <span>已选 <b id="selectedCount">0</b> 项</span>
     <button type="button" id="downloadMd" disabled>下载选中 Markdown</button>
     <button type="button" id="downloadJson" disabled>下载选中 JSON</button>
+    <button type="button" id="downloadPrd" disabled>下载选中 PRD</button>
   </div>
   <div class="drop" id="drop">
     <div><strong>拖入运行产物</strong><div class="sub">可多选；只拖 blackboard 也能看讨论</div></div>
@@ -527,7 +528,7 @@ function updateDownloadButtons(){
   const specs=selectedSpecIds();
   const count=$("selectedCount");
   if(count) count.textContent=String(ids.length);
-  ["downloadMd","downloadJson"].forEach(key=>{
+  ["downloadMd","downloadJson","downloadPrd"].forEach(key=>{
     const button=$(key);
     if(button) button.disabled=!specs.length;
   });
@@ -610,6 +611,7 @@ $("selectAll")?.addEventListener("change",event=>{
 $("deleteSelected")?.addEventListener("click",deleteSelectedRuns);
 $("downloadMd")?.addEventListener("click",()=>downloadSelected("spec-md"));
 $("downloadJson")?.addEventListener("click",()=>downloadSelected("spec-input"));
+$("downloadPrd")?.addEventListener("click",()=>downloadSelected("prd"));
 
 $("newRun").addEventListener("submit",async event=>{
   event.preventDefault();

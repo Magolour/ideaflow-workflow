@@ -366,6 +366,12 @@ components:
         kind: { $ref: "enums.schema.json#/$defs/taskKind" }
         exit_code: { type: integer }
         duration_ms: { type: integer, minimum: 0 }
+        command:
+          type: string
+          description: 实际执行的命令；只生成时写 codegen:<model>，人工确认写 manual；回放同样返回
+        stdout_tail:
+          type: string
+          description: 输出末尾若干行，供前端展开证据；回放同样返回
     PlanReview:
       type: object
       additionalProperties: false

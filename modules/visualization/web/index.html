@@ -30,6 +30,7 @@
     <i></i><span id="healthText">连接中</span>
     <em id="syncAge">同步 —</em>
   </div>
+  <button class="chip warn" id="todoChip" hidden title="当前等待人工处理"></button>
   <button class="btn ghost" id="btnExport" title="导出当前运行摘要（JSON）">导出报告</button>
   <button class="btn primary" id="btnNewRun">新建运行</button>
 </header>
@@ -59,11 +60,7 @@
       <div class="gates-mini" id="gatesMini"><span class="muted">质量门禁：—</span></div>
     </div>
 
-    <div class="viewtabs" id="viewTabs" role="tablist" aria-label="视图">
-      <button data-view="process" role="tab">流程</button>
-      <button data-view="graph" role="tab" class="on">依赖图</button>
-      <button data-view="board" role="tab">看板</button>
-    </div>
+    <div class="stage-head" id="stageHead"></div>
 
     <div class="viewport">
       <div class="view" id="view-process" hidden></div>
@@ -77,6 +74,7 @@
           <p id="overlayText">—</p>
           <div class="overlay-actions">
             <button class="btn ghost" id="overlayRetry">重试</button>
+            <button class="btn primary" id="overlayNewRun" hidden>新建运行</button>
           </div>
         </div>
       </div>
@@ -85,9 +83,12 @@
     <!-- 回放条（文档 4.7：底部显示回放位置） -->
     <div class="replay-bar" id="replayBar" hidden>
       <span class="replay-tag">回放（只读）</span>
+      <button class="btn ghost small" id="replayPrev" title="上一个事件">◀</button>
       <input type="range" id="replayRange" min="0" max="0" value="0" />
+      <button class="btn ghost small" id="replayNext" title="下一个事件">▶</button>
+      <button class="btn ghost small" id="replayJump" title="回到计划批准前">跳到开始</button>
       <span class="mono" id="replayPos">seq — / —</span>
-      <button class="btn ghost small" id="btnReplayExit">返回实时</button>
+      <button class="btn primary small" id="btnReplayExit">返回实时</button>
     </div>
   </section>
 
@@ -131,8 +132,81 @@
   </div>
 </div>
 
+<div class="modal" id="newRunModal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="newRunTitle">
+    <header>
+      <h3 id="newRunTitle">新建运行</h3>
+      <p class="muted" id="newRunHint">入口 1：需求文本 → 讨论 → 规格 → 计划；入口 2：粘贴已审定的规格。两者都在本页展示。</p>
+    </header>
+    <div class="modal-body">
+      <div class="nr-tabs" role="tablist">
+        <button class="chip on" role="tab" data-nr-tab="idea" id="nrTabIdea">入口 1 · 需求文本</button>
+        <button class="chip" role="tab" data-nr-tab="spec" id="nrTabSpec">入口 2 · 导入规格</button>
+      </div>
+
+      <div id="nrPaneIdea">
+        <label class="field">
+          <span>需求文本</span>
+          <textarea id="nrIdea" rows="6" placeholder="一句话想法，或整段需求文档"></textarea>
+        </label>
+        <label class="field field-inline">
+          <input type="checkbox" id="nrLive" checked />
+          <span>走真实模型（讨论 → 规格，真模型一轮约 6–14 分钟）</span>
+        </label>
+        <div class="field-row" id="nrLlmFields">
+          <label class="field"><span>Base URL</span>
+            <input id="nrBase" type="text" placeholder="OpenAI 兼容地址，例如 …/compatible-mode/v1" /></label>
+          <label class="field"><span>模型</span>
+            <input id="nrModel" type="text" placeholder="deepseek-v4.1-flash" /></label>
+        </div>
+        <label class="field" id="nrKeyField"><span>API Key（不保存）</span>
+          <input id="nrKey" type="password" placeholder="sk-..." /></label>
+      </div>
+
+      <div id="nrPaneSpec" hidden>
+        <label class="field">
+          <span>规格 JSON（必须是过了规格门禁的 spec.json）</span>
+          <textarea id="nrSpec" rows="8" placeholder='{"spec_id": "...", "modules": [...]}'></textarea>
+        </label>
+      </div>
+
+      <p class="modal-error" id="nrError" hidden></p>
+      <p class="muted" id="nrStatus"></p>
+    </div>
+    <footer>
+      <button class="btn ghost" id="nrCancel">取消</button>
+      <button class="btn primary" id="nrStart">开始</button>
+    </footer>
+  </div>
+</div>
+
+<div class="modal" id="fileModal" hidden>
+  <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="fileTitle">
+    <header>
+      <h3 id="fileTitle">文件</h3>
+      <p class="muted" id="fileMeta"></p>
+    </header>
+    <div class="modal-body">
+      <pre class="code-view" id="fileBody">加载中…</pre>
+    </div>
+    <footer>
+      <button class="btn ghost" id="fileClose">关闭</button>
+      <button class="btn primary" id="fileDownload">下载文件</button>
+    </footer>
+  </div>
+</div>
+
 <div class="toast" id="toast" hidden></div>
 
+<script>
+window.addEventListener("error", function (event) {
+  var box = document.getElementById("toast");
+  if (box) {
+    box.hidden = false;
+    box.textContent = "页面脚本错误：" + (event.message || "未知错误");
+  }
+});
+</script>
 <script src="/app.js"></script>
 </body>
 </html>

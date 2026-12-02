@@ -615,6 +615,49 @@ class RealtimeAgent:
         self._replay_path(seq).write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    WORKSPACE_SKIP_DIRS = {"artifacts", "replay", "requirements", "json", "__pycache__", ".git"}
+    WORKSPACE_SKIP_FILES = {"events.jsonl", "runtime_state.json", "event_stream_example.json",
+                            "decisions.jsonl", "delivery.json", "summary.json",
+                            "plan.json", "plan.md", "uploaded.json", "uploaded_tasks.json"}
+
+    def workspace_files(self, limit: int = 200) -> dict:
+        """列出运行工作区里的产物文件（生成代码、校验脚本等），供前端预览/下载。"""
+        root = self.out_dir.resolve()
+        rows = []
+        if root.is_dir():
+            for path in sorted(root.rglob("*")):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(root)
+                if any(part in self.WORKSPACE_SKIP_DIRS for part in relative.parts):
+                    continue
+                if relative.name in self.WORKSPACE_SKIP_FILES or relative.name.startswith("plan-"):
+                    continue
+                if relative.suffix in {".png", ".pyc"}:
+                    continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                rows.append({"path": relative.as_posix(), "size": size})
+        rows.sort(key=lambda row: row["path"])
+        return {"root": str(root), "files": rows[:limit], "total": len(rows)}
+
+    def read_workspace_file(self, relative: str, limit: int = 200_000) -> dict:
+        """读取工作区内的文本文件；越界或不存在都拒绝。"""
+        root = self.out_dir.resolve()
+        target = (root / relative).resolve()
+        if root not in target.parents or not target.is_file():
+            raise ValueError(f"文件不存在或不在工作区内：{relative}")
+        data = target.read_bytes()
+        if len(data) > limit:
+            raise ValueError(f"文件过大（{len(data)} 字节），请用下载")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("不是 UTF-8 文本文件") from None
+        return {"path": relative, "size": len(data), "content": text}
+
     def replay(self, seq: int) -> dict:
         if type(seq) is not int or seq < 0 or seq > self.seq:
             raise ReplayError("事件序号超出范围",
@@ -629,8 +672,8 @@ class RealtimeAgent:
         else:
             raise ReplayError("该序号没有可回放的状态快照",
                               {"seq": seq, "max_seq": self.seq})
-        return {"state": payload["state"], "edges": payload["edges"],
-                "at": payload["at"]}
+        return {"state": self.enrich_progress(payload["state"]),
+                "edges": payload["edges"], "at": payload["at"]}
 
     # ----- 启动 -----
 
@@ -2025,7 +2068,7 @@ class RealtimeAgent:
 
     def save(self, update_graph: bool = False) -> None:
         with self.lock:
-            payload = {"state": self.snapshot(), "edges": self.edges,
+            payload = {"state": self.enrich_progress(self.snapshot()), "edges": self.edges,
                        "updated_at": now_iso()}
             self.state_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2177,6 +2220,19 @@ class AgentHandler(BaseHTTPRequestHandler):
                 self._send_error(400, exc.code, exc.message, exc.details)
                 return
             self._send(200, result)
+        elif parsed.path == "/api/workspace":
+            with self.agent.lock:
+                payload = self.agent.workspace_files()
+            self._send(200, payload)
+        elif parsed.path == "/api/file":
+            relative = (parse_qs(parsed.query).get("path") or [""])[0]
+            try:
+                with self.agent.lock:
+                    payload = self.agent.read_workspace_file(relative)
+            except ValueError as exc:
+                self._send_error(404, "FILE_NOT_FOUND", str(exc))
+                return
+            self._send(200, payload)
         elif parsed.path == "/api/summary":
             try:
                 with self.agent.lock:

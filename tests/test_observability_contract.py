@@ -95,6 +95,10 @@ class ArtifactContractTest(unittest.TestCase):
 
         self.assertEqual([], validate("summary.schema.json", summary))
         self.assertEqual([], validate("Progress", replay["state"]))
+        # 回放也要带命令原文，否则前端只能显示“无命令”，复盘会失真
+        replay_evidence = replay["state"]["tasks"][0]["evidence"][0]
+        self.assertIn("print(42)", replay_evidence["command"])
+        self.assertIn("42", replay_evidence["stdout_tail"])
 
 
 class ReplayBoundaryTest(unittest.TestCase):

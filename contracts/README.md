@@ -60,6 +60,8 @@
     移到测试任务（留在 code 任务上会先跑命令、文件还没生成）。命令取规格原文，
     不取模型规划改写后的文案；规格没写命令时对唯一的 `.py` 产物默认 `python -m py_compile <路径>`，
     `human` 角色与非 Python 产物不给默认命令。
+24. `TaskState.evidence[]` 增加可选 `command` / `stdout_tail`：`/api/progress` 和 `/api/replay`
+    都返回，前端展开证据要显示命令原文；缺这两个字段时前端显示“无命令”，不得兜底成 `manual`。
 
 ## 校验
 
