@@ -3073,6 +3073,12 @@ async function init() {
     pollProgress();
     if (Date.now() - (S.jobLoadedAt || 0) > 2000) { S.jobLoadedAt = Date.now(); loadJob(); }
   }, 1000);
+  /* 浏览器会把后台标签的定时器冻结：切回本页时立刻补一次，避免日志停在旧位置 */
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    pollProgress();
+    loadJob();
+  });
   setInterval(loadHealth, 5000);
   setInterval(() => {
     const age = $("#syncAge");
