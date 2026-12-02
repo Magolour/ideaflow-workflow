@@ -922,6 +922,7 @@ function stageActions(key) {
   const p = viewState() || {};
   const waiting = p.waiting_on || null;
   const instanceDone = ["completed", "blocked", "aborted"].includes(p.status || "");
+  const hasRun = !!(p && p.total);
   const buttons = [];
   if (key === "plan" && !hasRun && S.job && S.job.state === "done"
       && S.jobResult && S.jobResult.run_id && S.mode !== "replay") {
@@ -944,7 +945,6 @@ function stageActions(key) {
       `<button class="btn ghost" data-task-op="retry" data-task-id="${id}">重试</button>`,
       `<button class="btn ghost" data-task-op="skip" data-task-id="${id}">跳过</button>`);
   }
-  const hasRun = !!(viewState() && viewState().total);
   if ((key === "plan" || key === "execution") && hasRun && !instanceDone && S.mode === "live") {
     buttons.push(`<button class="btn ghost" data-change="1">变更</button>`);
   }
