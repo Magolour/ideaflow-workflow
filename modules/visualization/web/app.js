@@ -3050,6 +3050,8 @@ function exportReport() {
 }
 
 async function init() {
+  const pageTitle = new URLSearchParams(location.search).get("title");
+  if (pageTitle) document.title = `IdeaFlow · ${pageTitle}`;
   bindStaticEvents();
   const replayAt = readHash();
   await loadHealth();
