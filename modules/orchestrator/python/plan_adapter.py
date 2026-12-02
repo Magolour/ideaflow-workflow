@@ -21,6 +21,22 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import llm_profiles
+
+_runtime_models = {"default": {}, "roles": {}}
+
+
+def configure_models(payload):
+    global _runtime_models
+    _runtime_models = llm_profiles.runtime(payload, "orchestrator")
+
+
+def role_config(role):
+    config = _runtime_models
+    return config["roles"].get(role) or config["default"]
+
+
 FALLBACK_STATUS = {401, 403, 404, 408, 409, 429}
 
 
@@ -45,16 +61,31 @@ def _model_candidates() -> list[str]:
     return models
 
 
+def resolve_connection(role, fallback_url, candidates):
+    configured = role_config(role)
+    if configured:
+        return dict(configured, candidates=[configured["model"]])
+    return {
+        "base_url": os.getenv("AI_BASE_URL", fallback_url).rstrip("/"),
+        "api_key": os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY") or "",
+        "model": candidates[0] if candidates else "",
+        "candidates": candidates,
+        "timeout": float(os.getenv("AI_TIMEOUT", "90")),
+        "extra_body": {},
+    }
+
+
 def chat_json(system: str, user: str) -> dict:
     """调用 OpenAI 兼容接口，返回 JSON；主模型不可用时按 AI_MODELS 切换。"""
     _load_env()
-    api_key = os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY") or ""
+    config = resolve_connection("spec_parse", "https://api.openai.com/v1", _model_candidates())
+    api_key = config["api_key"]
     if not api_key:
         raise RuntimeError("未配置 AI_API_KEY，无法调用模型")
-    base_url = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-    timeout = float(os.getenv("AI_TIMEOUT", "90"))
+    base_url = config["base_url"]
+    timeout = config["timeout"]
     errors: list[str] = []
-    for model in _model_candidates():
+    for model in config["candidates"]:
         payload = {
             "model": model,
             "messages": [
@@ -64,6 +95,7 @@ def chat_json(system: str, user: str) -> dict:
             "temperature": 0.2,
             "response_format": {"type": "json_object"},
         }
+        payload.update(config.get("extra_body", {}))
         request = urllib.request.Request(
             f"{base_url}/chat/completions",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -75,7 +107,7 @@ def chat_json(system: str, user: str) -> dict:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 body = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:200]
+            detail = exc.read().decode("utf-8", "replace").replace(api_key, "••••")[:200]
             if exc.code in FALLBACK_STATUS or exc.code >= 500:
                 errors.append(f"{model} HTTP {exc.code}: {detail}")
                 continue

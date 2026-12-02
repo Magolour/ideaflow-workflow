@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
+import time
 import mimetypes
 import socket
 import sys
@@ -43,6 +45,72 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
+
+sys.path.insert(0, str(ROOT.parent))
+import llm_profiles
+
+CONFIG_PATH = ROOT.parents[1] / "output" / ".llm_config.json"
+SEED_PATH = ROOT.parent / "orchestrator/python/.env"
+CONFIG_LOCK = threading.RLock()
+SYNC = {}
+
+
+def model_config(update=None):
+    with CONFIG_LOCK:
+        data = llm_profiles.load(CONFIG_PATH, SEED_PATH)
+        if update is not None:
+            data = llm_profiles.normalize(update, data["profiles"])
+            llm_profiles.persist(CONFIG_PATH, data)
+            SYNC.clear()
+        for module in llm_profiles.ROLES:
+            if SYNC.get(module) is True:
+                continue
+            status, _ = _http_json("POST", Config.upstream(module) + "/api/llm/config",
+                                   llm_profiles.resolve(data, module))
+            SYNC[module] = status == 200
+        return dict(llm_profiles.public(data), sync=dict(SYNC))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def probe(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("探针参数必须为对象")
+    if payload.get("profile_id"):
+        with CONFIG_LOCK:
+            data = llm_profiles.load(CONFIG_PATH, SEED_PATH)
+        profile = next((p for p in data["profiles"] if p["id"] == payload["profile_id"]), None)
+        if not profile:
+            raise ValueError("配置不存在")
+        if str(payload.get("base_url", profile["base_url"])).rstrip("/") != profile["base_url"]:
+            raise ValueError("更换地址后请重新输入 Key")
+        profile = llm_profiles.connection(dict(profile, **{k: payload[k] for k in
+            ("model", "timeout", "extra_body") if k in payload}))
+    else:
+        profile = llm_profiles.connection(payload.get("llm", payload))
+    model = profile["model"]
+    body = dict(profile["extra_body"], model=model, max_tokens=5,
+                messages=[{"role": "user", "content": "Reply OK"}])
+    req = urllib.request.Request(profile["base_url"] + "/chat/completions",
+                                 data=json.dumps(body).encode(), headers={
+                                     "Content-Type": "application/json",
+                                     "Authorization": "Bearer " + profile["api_key"]})
+    started = time.monotonic()
+    reply = error = ""
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=profile["timeout"]) as resp:
+            reply = json.load(resp)["choices"][0]["message"]["content"] or ""
+            reply = str(reply).replace(profile["api_key"], "••••")[:200]
+    except urllib.error.HTTPError as exc:
+        error = f"模型服务返回 HTTP {exc.code}"
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        error = "连接失败、超时或响应格式错误"
+    return dict(ok=not error, latency_ms=round((time.monotonic()-started)*1000),
+                model=model, reply=reply, error=error)
+
 
 # 路径前缀 → 上游名。顺序敏感：长的放前面。
 ROUTES: tuple[tuple[str, str], ...] = (
@@ -127,7 +195,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        if not self.path.startswith("/api/llm/"):
+            self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
@@ -153,7 +222,7 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_static(self, path: str) -> None:
         rel = "index.html" if path in ("/", "") else path.lstrip("/")
         target = (WEB / rel).resolve()
-        if not str(target).startswith(str(WEB.resolve())) or not target.is_file():
+        if WEB.resolve() not in target.parents or not target.is_file():
             self._error(404, "NOT_FOUND", f"找不到 {path}")
             return
         suffix = target.suffix.lower()
@@ -260,7 +329,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urllib.parse.urlsplit(self.path).path
-        if path == "/api/agg/health":
+        if path == "/api/llm/config":
+            self._models()
+        elif path == "/api/agg/health":
+            if not all(SYNC.get(m) for m in llm_profiles.ROLES):
+                model_config()
             self._agg_health()
         elif path == "/api/start-from-run":
             self._start_from_run(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
@@ -270,7 +343,33 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_static(path)
 
     def do_POST(self) -> None:  # noqa: N802
-        self._proxy("POST")
+        if urllib.parse.urlsplit(self.path).path in ("/api/llm/config", "/api/llm/test"):
+            self._models()
+        else:
+            self._proxy("POST")
+
+    def do_PUT(self):
+        if urllib.parse.urlsplit(self.path).path == "/api/llm/config":
+            self._models()
+        else:
+            self._error(404, "NOT_FOUND", "未知接口")
+
+    def _models(self):
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"):
+            self._error(403, "ORIGIN_DENIED", "请通过本机工作台管理模型")
+            return
+        try:
+            if self.command in ("GET", "HEAD"):
+                result = model_config()
+            else:
+                payload = _read_json(self._body())
+                if not isinstance(payload, dict):
+                    raise ValueError("需要 JSON 对象")
+                result = probe(payload) if self.path.split("?")[0].endswith("/test") else model_config(payload)
+            self._json(200, result)
+        except (ValueError, OSError) as exc:
+            self._error(400, "INVALID_CONFIG", str(exc))
 
     def do_PATCH(self) -> None:  # noqa: N802
         self._proxy("PATCH")
@@ -294,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
+    model_config()
     print(f"工作台：http://{args.host}:{args.port}/")
     print(f"  编排器   → {Config.orchestrator}")
     print(f"  需求模块 → {Config.requirements}")

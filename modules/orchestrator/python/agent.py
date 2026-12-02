@@ -30,7 +30,7 @@ from urllib.parse import urlsplit, parse_qs
 
 from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
 from entry import RequirementsUnavailable, normalize_tasks, parse_start, reviewed_replacement
-from plan_adapter import plan_from_spec
+from plan_adapter import configure_models, plan_from_spec, resolve_connection, role_config
 from plan_review import review_plan
 from spec_gate import SpecGateError
 
@@ -104,7 +104,7 @@ def _codegen_enabled() -> bool:
     flag = os.getenv("IDE_FLOW_CODEGEN")
     if flag is not None:
         return flag.strip().lower() not in {"0", "false", "off", "no"}
-    return bool(os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY"))
+    return bool(role_config("codegen") or os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY"))
 
 
 def _codegen_applicable(task: dict, *, mock: bool = False,
@@ -273,13 +273,14 @@ def _model_candidates() -> list[str]:
     return models or [DEFAULT_MODEL]
 
 
-def chat_json(system: str, user: str) -> dict:
-    api_key = os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY") or ""
+def chat_json(system: str, user: str, config=None) -> dict:
+    config = config or resolve_connection("deps", DEFAULT_BASE_URL, _model_candidates())
+    api_key = config["api_key"]
     if not api_key:
         raise SystemExit("未找到 AI_API_KEY，请写入 .env 或使用 --mock")
-    base_url = os.getenv("AI_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
+    base_url = config["base_url"]
     errors: list[str] = []
-    for model in _model_candidates():
+    for model in config["candidates"]:
         payload = {
             "model": model,
             "messages": [
@@ -289,6 +290,7 @@ def chat_json(system: str, user: str) -> dict:
             "temperature": 0.2,
             "response_format": {"type": "json_object"},
         }
+        payload.update(config.get("extra_body", {}))
         request = urllib.request.Request(
             f"{base_url}/chat/completions",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -297,10 +299,10 @@ def chat_json(system: str, user: str) -> dict:
                      "Authorization": f"Bearer {api_key}"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=float(os.getenv("AI_TIMEOUT", "90"))) as response:
+            with urllib.request.urlopen(request, timeout=config["timeout"]) as response:
                 data = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:300]
+            detail = exc.read().decode("utf-8", "replace").replace(api_key, "••••")[:300]
             if exc.code in {401, 403, 404, 408, 409, 429} or exc.code >= 500:
                 errors.append(f"{model} HTTP {exc.code}: {detail}")
                 continue
@@ -423,6 +425,8 @@ def analyze(tasks: list[dict], mock: bool, use_model: bool = True) -> tuple[list
         if not extra:
             return edges, "采用计划自带依赖（模型未补充跨模块依赖）"
         return edges + extra, f"计划自带依赖 + 模型补充 {len(extra)} 条跨模块依赖"
+    if not use_model:
+        return planned_edges(tasks), "采用计划自带依赖（未调用模型）"
     if mock:
         edges = [{"from": tasks[i]["task_id"], "to": tasks[i + 1]["task_id"],
                   "type": "force", "reason": "mock 模式按清单顺序串行"}
@@ -676,7 +680,7 @@ class RealtimeAgent:
                 relative = path.relative_to(root)
                 if any(part in self.WORKSPACE_SKIP_DIRS for part in relative.parts):
                     continue
-                if relative.name in self.WORKSPACE_SKIP_FILES or relative.name.startswith("plan-"):
+                if relative.name.lower() in {".env", ".llm_config.json"} or relative.name in self.WORKSPACE_SKIP_FILES or relative.name.startswith("plan-"):
                     continue
                 if relative.suffix in {".png", ".pyc"}:
                     continue
@@ -694,7 +698,7 @@ class RealtimeAgent:
         """读取工作区内的文本文件；越界或不存在都拒绝。"""
         root = self.out_dir.resolve()
         target = (root / relative).resolve()
-        if root not in target.parents or not target.is_file():
+        if target.name.lower() in {".env", ".llm_config.json"} or root not in target.parents or not target.is_file():
             raise ValueError(f"文件不存在或不在工作区内：{relative}")
         data = target.read_bytes()
         if len(data) > limit:
@@ -729,7 +733,7 @@ class RealtimeAgent:
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
             self.run_files_from = time.time()  # 产物列表只认这之后写入的文件
-            use_llm = (not self.mock
+            use_llm = (not self.mock and self.auto_deps
                        and os.getenv("IDE_FLOW_LLM", "1").strip().lower()
                        not in {"0", "false", "off", "no"})
             entry = parse_start(data, self.out_dir / "requirements", self.list_version,
@@ -1461,13 +1465,15 @@ class RealtimeAgent:
 
     def _execute_codegen(self, task: dict) -> dict:
         """T-19：调用模型生成单文件代码；生成成功也只记 unverified。"""
-        model = _model_candidates()[0]
+        config = resolve_connection("codegen", DEFAULT_BASE_URL, _model_candidates())
+        model = config["model"]
         started = time.perf_counter()
         generated = None
         released = self._release_lock_if_owned(self.lock)
         try:
             try:
-                generated = generate_code(task, self.out_dir, chat=chat_json, model=model)
+                generated = generate_code(task, self.out_dir, model=model,
+                                          chat=lambda system, user: chat_json(system, user, config))
             except CodegenError as exc:
                 output = f"CODEGEN_FAILED: {exc}"
             except SystemExit as exc:  # 未配置模型 key
@@ -2203,7 +2209,7 @@ class RealtimeAgent:
         """把上一轮运行文件挪进 archive/，保留非运行文件（如验收脚本）。"""
         stamp = time.strftime("%Y%m%d-%H%M%S")
         target = self.out_dir / "archive" / f"{stamp}-{instance_id}"
-        keep = {"arith_check.py"}
+        keep = {"arith_check.py", ".llm_config.json", ".env"}
         moved = False
         for entry in list(self.out_dir.iterdir()):
             if entry.name in {"archive", *keep}:
@@ -2398,7 +2404,13 @@ class AgentHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         try:
             data, raw = self._body()
-            if parsed.path == "/api/start":
+            if parsed.path == "/api/llm/config":
+                if self.headers.get("Origin"):
+                    self._send(403, {"error": "ORIGIN_DENIED"})
+                    return
+                configure_models(data)
+                self._send(200, {"ok": True})
+            elif parsed.path == "/api/start":
                 flag = (self.headers.get("X-IdeFlow-Codegen") or "").strip().lower()
                 if flag in {"0", "false", "off", "no"}:
                     self.agent.codegen = False

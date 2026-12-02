@@ -17,3 +17,4 @@ eval/report.md
 
 # local run artifacts
 runs/
+**/.llm_config.json

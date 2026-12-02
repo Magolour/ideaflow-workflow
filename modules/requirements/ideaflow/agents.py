@@ -524,6 +524,7 @@ class LLMAgent:
     def __init__(self, *, base_url: str | None = None, api_key: str | None = None,
                  model: str | None = None, timeout: float = 60.0, retries: int = 2,
                  audit_path: str | Path | None = None,
+                 role_configs=None, extra_body=None,
                  transport: Callable[[list[dict[str, str]], float, bool],
                                      tuple[str, dict[str, Any]]] | None = None) -> None:
         self.base_url = (base_url or os.getenv("AI_BASE_URL")
@@ -540,7 +541,8 @@ class LLMAgent:
         self.audit_path = Path(audit_path) if audit_path else None
         self.transport = transport
         self.json_mode = os.getenv("AI_JSON_MODE", "1").lower() not in ("0", "false")
-        self.extra_body = self._load_extra_body()
+        self.extra_body = self._load_extra_body() if extra_body is None else extra_body
+        self.role_configs = role_configs or {}
         self._lock = threading.Lock()
 
     @staticmethod
@@ -565,6 +567,12 @@ class LLMAgent:
     def respond(self, stage: str, role: Role, context: dict[str, Any]) -> dict[str, Any]:
         if stage not in STAGE_HINTS:
             raise ContractError("UNKNOWN_STAGE", f"LLMAgent 不支持阶段：{stage}", "stage")
+        config = self.role_configs.get(role.id)
+        if config:
+            client = LLMAgent(**config, retries=self.retries, transport=self.transport,
+                              audit_path=self.audit_path)
+            client._lock = self._lock
+            return client.respond(stage, role, context)
         messages = [
             {"role": "system", "content": self._system_prompt(stage, role)},
             {"role": "user", "content": json.dumps(
@@ -637,7 +645,7 @@ class LLMAgent:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 body = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", "ignore")[:300]
+            detail = error.read().decode("utf-8", "ignore").replace(self.api_key, "••••")[:300]
             if error.code in (408, 409, 429) or error.code >= 500:
                 raise urllib.error.URLError(f"HTTP {error.code}: {detail}") from None
             raise ContractError("LLM_REQUEST_FAILED",

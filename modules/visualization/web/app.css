@@ -512,3 +512,97 @@ body[data-mode="replay"] .main { background: repeating-linear-gradient(45deg, tr
 .gate-banner .icon { flex: none; }
 .gate-banner span { flex: 1; }
 .graph-hint { margin: 8px 16px 0; padding: 8px 12px; border: 1px solid #F3D7A6; background: #FFF8EC; color: #8A5B00; border-radius: 8px; font-size: 12px; }
+#modelsDialog {
+  width:min(920px,94vw);
+  max-height:88vh;
+  padding:22px;
+  border:1px solid #cbd5df;
+  border-radius:14px;
+  color:#253345;
+  background:#fff}
+#modelsDialog::backdrop {
+  background:#15223577}
+#modelsDialog header,#modelsDialog footer,#modelsDialog nav,.model-bulk {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px}
+#modelsDialog nav {
+  justify-content:flex-start;
+  margin:14px 0}
+#modelsDialog footer {
+  margin-top:16px}
+#modelsPanel {
+  overflow:auto;
+  max-height:58vh}
+#modelsPanel section,.model-bulk {
+  padding:14px;
+  border:1px solid #d9e1e8;
+  border-radius:10px;
+  margin-bottom:10px}
+.profile-fields,.binding-grid {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(215px,1fr));
+  gap:12px}
+.profile-fields {
+  margin-bottom:12px}
+#modelsPanel label {
+  display:grid;
+  gap:4px;
+  margin-bottom:5px}
+#modelsPanel input,#modelsPanel select {
+  width:100%;
+  padding:6px;
+  border:1px solid #b7c4d0;
+  border-radius:5px}
+.model-ready::before {
+  content:"● ";
+  color:#168951}
+.pan-scroll {
+  overflow-x:auto}
+.pan-flow {
+  width:100%;
+  min-width:780px;
+  font:14px system-ui}
+.pan-flow g {
+  cursor:pointer}
+.pan-flow g text {
+  text-anchor:middle;
+  fill:#243549}
+.pan-flow .metric {
+  font-size:10px}
+.pan-flow g rect,.pan-flow polygon {
+  fill:#eef1f5;
+  stroke:#9aa4b2;
+  stroke-width:2}
+.pan-flow [data-state=done] :is(rect,polygon) {
+  fill:#d9f3e6;
+  stroke:#1f9d63}
+.pan-flow [data-state=waiting] :is(rect,polygon) {
+  fill:#fff1cd;
+  stroke:#c58208}
+.pan-flow [data-state=running] :is(rect,polygon) {
+  fill:#dceaff;
+  stroke:#3271c8;
+  animation:pan-pulse 1.6s ease-in-out infinite alternate}
+.pan-flow :is([data-state=failed],[data-state=blocked]) :is(rect,polygon) {
+  fill:#ffe0df;
+  stroke:#cc4545}
+.pan-flow .flow-link {
+  fill:none;
+  stroke:#788b9c;
+  stroke-width:2;
+  marker-end:url(#panArrow)}
+.pan-flow marker path {
+  fill:#788b9c}
+.pan-flow .bridge {
+  fill:white;
+  stroke:#b4c3cf}
+@keyframes pan-pulse {
+  to {
+  stroke-width:4}
+}
+@media(prefers-reduced-motion:reduce) {
+  .pan-flow [data-state=running] rect {
+  animation:none}
+}

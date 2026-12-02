@@ -32,6 +32,7 @@
   </div>
   <button class="chip warn" id="todoChip" hidden title="当前等待人工处理"></button>
   <button class="btn ghost" id="btnExport" title="导出当前运行摘要（JSON）">导出报告</button>
+  <button class="btn" id="btnModels">模型配置 · 0</button>
   <button class="btn primary" id="btnNewRun">新建运行</button>
 </header>
 
@@ -41,6 +42,7 @@
   <!-- 左：阶段导航 + 观测 -->
   <aside class="rail" aria-label="阶段导航">
     <div class="rail-title">阶段</div>
+    <button class="btn" id="btnPanorama">全景流程图</button>
     <ol class="stage-list" id="stageList"></ol>
     <div class="rail-title">观测</div>
     <button class="rail-entry" data-obs="gates">
@@ -155,14 +157,8 @@
           <input type="checkbox" id="nrLive" checked />
           <span>走真实模型（讨论 → 规格，约 6–14 分钟；不勾用离线模板，执行阶段也不调模型）</span>
         </label>
-        <div class="field-row" id="nrLlmFields">
-          <label class="field"><span>Base URL</span>
-            <input id="nrBase" type="text" placeholder="OpenAI 兼容地址，例如 …/compatible-mode/v1" /></label>
-          <label class="field"><span>模型</span>
-            <input id="nrModel" type="text" placeholder="deepseek-v4.1-flash" /></label>
-        </div>
-        <label class="field" id="nrKeyField"><span>API Key（不保存）</span>
-          <input id="nrKey" type="password" placeholder="sk-..." /></label>
+        <div id="nrBindings"><span id="bindingSummary"></span> <button class="btn small" id="editBindings">去修改模型配置</button></div>
+
       </div>
 
       <div id="nrPaneSpec" hidden>
@@ -205,6 +201,13 @@
 
 <div class="toast" id="toast" hidden></div>
 
+<dialog id="modelsDialog" aria-labelledby="modelsTitle">
+  <header><h2 id="modelsTitle">模型配置中心</h2><button class="btn" id="closeModels">关闭</button></header>
+  <nav><button class="btn" data-model-step="1">第一步 · 管理模型与 Key</button>
+    <button class="btn" data-model-step="2">第二步 · 分配角色</button></nav>
+  <section id="modelsPanel"></section>
+  <footer><span id="modelFeedback" role="status"></span><button class="btn primary" id="saveModels">保存并同步到全部模块</button></footer>
+</dialog>
 <script>
 window.addEventListener("error", function (event) {
   var box = document.getElementById("toast");

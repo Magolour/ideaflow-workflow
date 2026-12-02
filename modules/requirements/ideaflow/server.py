@@ -25,6 +25,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import llm_profiles
 from .agents import LLMAgent
 from .confirm import confirm_spec
 from .contracts import (CONSENSUS_LABEL, DIVERGENCE_LABEL, SEVERITY_LABEL,
@@ -226,11 +229,7 @@ class JobStore:
     @staticmethod
     def _agent(job: Job) -> "LLMAgent":
         config = job.llm or {}
-        return LLMAgent(
-            base_url=config.get("base_url") or None,
-            api_key=config.get("api_key") or None,
-            model=config.get("model") or None,
-        )
+        return LLMAgent(**config)
 
     def _fail(self, job: Job, code: str, message: str, path: str) -> None:
         job.log(f"失败：{code} {message}", self)
@@ -382,15 +381,21 @@ def _llm_options(payload: dict[str, Any]) -> dict[str, str]:
             raise ApiError(400, "INVALID_FIELD", f"llm.{key} 过长")
         if value:
             options[key] = value
+    if options.get("base_url") and not options.get("api_key") and options["base_url"].rstrip("/") != os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/"):
+        raise ApiError(400, "INVALID_FIELD", "更换模型服务地址需提供对应的 Key")
     return options
 
 
-def _parse_generate(payload: Any) -> dict[str, Any]:
+def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ApiError(400, "INVALID_BODY", "请求体必须是 JSON 对象")
 
     live = bool(payload.get("live"))
     llm_config = _llm_options(payload)
+    if live and runtime is not None and not payload.get("llm"):
+        if not runtime["default"]:
+            raise ApiError(400, "LLM_NOT_CONFIGURED", "请先分配需求模块的默认模型")
+        llm_config = dict(runtime["default"], role_configs=runtime["roles"])
     if live and not (llm_config.get("api_key")
                      or os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY")):
         raise ApiError(400, "LLM_NOT_CONFIGURED",
@@ -616,6 +621,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
     base = Path(runs_dir).resolve()
     base.mkdir(parents=True, exist_ok=True)
     store = JobStore(base)
+    runtime = None
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "IdeaFlow/0.1"
@@ -633,8 +639,17 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 elif route.path.startswith("/static/"):
                     self._send_static(route.path[len("/static/"):])
                 elif route.path == "/api/health":
-                    self._send_json(HTTPStatus.OK, {"ok": True, "mode": "mock",
-                                                    "runs_dir": str(base)})
+                    config = runtime
+                    default = config["default"] if config is not None else {}
+                    has_llm = bool(default) if config is not None else bool(
+                        os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY"))
+                    self._send_json(HTTPStatus.OK, {
+                        "ok": True,
+                        "mode": "mock",
+                        "llm_configured": has_llm,
+                        "llm_model": default.get("model") or os.getenv("AI_MODEL", "") if has_llm else "",
+                        "runs_dir": str(base),
+                    })
                 elif route.path == "/api/case":
                     self._handle_case(parse_qs(route.query))
                 elif route.path == "/api/job":
@@ -658,12 +673,22 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 self._send_error(error)
 
         def do_POST(self) -> None:  # noqa: N802
+            nonlocal runtime
             route = urlparse(self.path)
             try:
                 if route.path not in ("/api/generate", "/api/spec/answer", "/api/clarify",
-                                      "/api/spec/confirm", "/api/llm/test"):
+                                      "/api/spec/confirm", "/api/llm/config", "/api/llm/test"):
                     raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
                 payload = self._read_json()
+                if route.path == "/api/llm/config":
+                    if self.headers.get("Origin"):
+                        raise ApiError(403, "ORIGIN_DENIED", "通过聚合工作台同步配置")
+                    try:
+                        runtime = llm_profiles.runtime(payload, "requirements")
+                    except ValueError as exc:
+                        raise ApiError(400, "INVALID_CONFIG", str(exc)) from exc
+                    self._send_json(200, {"ok": True})
+                    return
                 if route.path == "/api/spec/answer":
                     self._handle_spec_answer(payload)
                     return
@@ -676,7 +701,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 if route.path == "/api/spec/confirm":
                     self._handle_spec_confirm(payload)
                     return
-                options = _parse_generate(payload)
+                options = _parse_generate(payload, runtime)
                 job = store.create(**options)
                 store.submit(job)
                 self._send_json(HTTPStatus.ACCEPTED, {"job_id": job.id,

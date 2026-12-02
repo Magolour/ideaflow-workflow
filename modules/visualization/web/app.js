@@ -214,6 +214,11 @@ async function pollProgress() {
     S.lastSync = Date.now();
     S.staleMs = 0;
     setError("progress", null);
+    const doneCount = Array.isArray(data.tasks) ? data.tasks.filter((t) => t.status === "done").length : 0;
+    if (doneCount !== (S.lastDoneCount || 0)) {
+      S.lastDoneCount = doneCount;
+      S.workspaceLoaded = false;
+    }
     if (Array.isArray(data.event_log)) {
       const known = new Set(S.events.map((e) => e.seq));
       data.event_log.forEach((e) => { if (!known.has(e.seq)) S.events.push(e); });
@@ -229,54 +234,85 @@ async function pollProgress() {
   }
 }
 
-async function loadJob() {
+let jobLoading = false;
+async function loadJob(force = true) {
+  if (jobLoading && !force) return;
   const runId = runIdFromUrl();
   const jobId = jobIdFromUrl();
   if (runId) {
+    if (!force && S.runDetail && S.runDetail.id === runId) return;
     /* 历史运行：/api/run 返回 {id, flow, board, consensus_matrix, spec, audit, snapshot, features, events} */
+    jobLoading = true;
     try {
       S.runDetail = await getJson(`/api/run?id=${encodeURIComponent(runId)}`);
       setError("job", null);
     } catch (error) {
       setError("job", error);
+    } finally {
+      jobLoading = false;
     }
     render();
     return;
   }
   if (!jobId) { S.job = null; S.jobResult = null; render(); return; }
+  /* 定时轮询在 job 已终态且 runDetail 已就绪时不再重复拉取，避免刷屏与竞态；
+     仍检查是否需要补提交编排器。 */
+  const alreadyTerminal = S.job && S.job.id === jobId
+    && ["done", "error"].includes(S.job.state)
+    && (S.job.state === "error" || (S.jobResult && S.jobResult.run_id && S.runDetail && S.runDetail.id === S.jobResult.run_id));
+  if (!force && alreadyTerminal) {
+    if (S.job.state === "done" && S.jobResult && S.jobResult.run_id) {
+      maybeAutoStart(S.jobResult.run_id, S.job && S.job.live);
+    }
+    return;
+  }
+  jobLoading = true;
   try {
     const data = await getJson(`/api/job?id=${encodeURIComponent(jobId)}`);
     S.job = (data && data.job) || null;
     S.jobResult = (S.job && S.job.result) || null;
     setError("job", null);
     /* /api/job 的 result 不含 consensus_matrix；按契约补一次 /api/run 拿矩阵与完整规格 */
-    const runId = S.jobResult && S.jobResult.run_id;
-    if (runId) {
+    const doneRunId = S.jobResult && S.jobResult.run_id;
+    if (doneRunId) {
       try {
-        S.runDetail = await getJson(`/api/run?id=${encodeURIComponent(runId)}`);
+        S.runDetail = await getJson(`/api/run?id=${encodeURIComponent(doneRunId)}`);
       } catch (error) {
         setError("run", error);
       }
-      maybeAutoStart(runId, S.job && S.job.live);
+      render();
+      maybeAutoStart(doneRunId, S.job && S.job.live);
+      return;
     }
   } catch (error) {
     setError("job", error);
+  } finally {
+    jobLoading = false;
   }
   render();
 }
 
-/* 需求分析完成但页面刷新/标签被冻结时，waitJobThenStart 不会跑：这里补一次自动提交 */
+/* 需求分析完成后统一由这里自动提交编排器（去重防竞态，不再依赖弹窗轮询或整页刷新） */
 async function maybeAutoStart(runId, live) {
   const p = S.progress || {};
   if (!runId || p.total) return;
   if (autoStartFor === runId || S.mode === "replay") return;
   autoStartFor = runId;
+  S.handoffError = "";
   try {
+    toast("规格已生成，正在提交编排器…", "ok");
     await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}`
       + `&codegen=${live ? "on" : "off"}`);
     toast("规格已生成，已提交编排器", "ok");
     await pollProgress();
+    if (S.view !== "panorama" && ["discussion", "snapshot", "draft", "review", "spec"].includes(S.stage)
+        && S.progress && S.progress.total) {
+      selectStage("plan");
+    } else {
+      render(true);
+    }
   } catch (error) {
+    S.handoffError = error.code; render();
     toast(`自动提交失败：${error.message}（可在任务计划页手动提交）`, "error");
   }
 }
@@ -788,12 +824,27 @@ function renderMainHead() {
 function renderSignature() {
   const p = viewState() || {};
   const rows = (p.tasks || []).map((t) => `${t.task_id}:${t.status}:${(t.evidence || []).length}`).join(",");
-  return [S.stage, S.mode, S.replay ? S.replay.seq : "",
+  const logs = S.job && Array.isArray(S.job.logs) ? S.job.logs : [];
+  const lastLog = logs.length ? logs[logs.length - 1] : null;
+  const jobSig = S.job
+    ? `${S.job.id || ""}:${S.job.state || ""}:${logs.length}:${lastLog ? (lastLog.at + ":" + (lastLog.text || "").slice(0, 40)) : ""}:${S.job.error ? (S.job.error.code || S.job.error.message || "") : ""}`
+    : "";
+  const sigOf = (obj) => obj ? [
+    obj.run_id || obj.id || "",
+    obj.snapshot ? `${obj.snapshot.version || ""}:${(obj.snapshot.items || []).length}` : "",
+    obj.spec ? `${obj.spec.version || ""}:${obj.spec.status || ""}:${obj.spec.escalation ? obj.spec.escalation.id : ""}` : "",
+    Array.isArray(obj.events) ? obj.events.length : "",
+  ].join(":") : "";
+  const resSig = `${sigOf(S.jobResult)}/${sigOf(S.runDetail)}`;
+  const wsSig = S.workspace && Array.isArray(S.workspace.files) ? S.workspace.files.length : "";
+  const errSig = `${S.errors.progress ? S.errors.progress.message : ""}:${S.errors.job ? S.errors.job.message : ""}`;
+  const healthSig = `${S.health && S.health.orchestrator ? (S.health.orchestrator.ok ? 1 : 0) : ""}:${S.health && S.health.requirements ? (S.health.requirements.ok ? 1 : 0) : ""}`;
+  return [S.stage, S.view, S.handoffError, JSON.stringify(models), S.mode, S.replay ? S.replay.seq : "",
     p.status, p.waiting_on ? p.waiting_on.object_id : "",
     p.delivery ? p.delivery.status : "", rows,
     S.editing ? S.editing.mode : "", S.onlyCritical, S.statusFilter, S.zoom,
     S.selected ? S.selected.id : "", S.events.length,
-    S.job ? S.job.state : "", S.summary ? "1" : "0"].join("|");
+    jobSig, resSig, wsSig, errSig, healthSig, S.summary ? "1" : "0"].join("|");
 }
 
 function render(force) {
@@ -840,6 +891,16 @@ const AVATAR_INK = ["#2f5fd0", "#1f7a4d", "#b0611a", "#6b3fbf", "#1b6f8a", "#b13
 
 /* ---------- 阶段页：每页只放该阶段的内容 ---------- */
 function renderView() {
+  if (S.view === "panorama") {
+    $("#view-graph").hidden = $("#view-board").hidden = $("#overlay").hidden = true;
+    $("#view-process").hidden = false;
+    $("#view-process").innerHTML = panorama();
+    $("#view-process").querySelectorAll("[data-jump]").forEach(node => {
+      node.onclick = () => selectStage(node.dataset.jump);
+      node.onkeydown = e => { if (["Enter"," "].includes(e.key)) { e.preventDefault(); node.onclick(); } };
+    });
+    return;
+  }
   const graphStage = S.stage === "graph";
   const stageHost = $("#view-process");
   const graphHost = $("#view-graph");
@@ -855,6 +916,7 @@ function renderView() {
 }
 
 function renderStageHead() {
+  if (S.view === "panorama") { $("#stageHead").innerHTML = "<h2>全景流程图</h2>"; return; }
   const stages = computeStages();
   const stage = stages.find((row) => row.key === S.stage) || stages[0];
   const labels = { done: "已完成", running: "进行中", waiting: "等待人工",
@@ -1042,8 +1104,23 @@ function pageDiscussion() {
 function runIdOf() {
   return (S.jobResult && S.jobResult.run_id) || (S.runDetail && S.runDetail.id) || "";
 }
+function currentSpecOf() {
+  const rdSpec = S.runDetail && S.runDetail.spec;
+  const jrSpec = S.jobResult && S.jobResult.spec;
+  if (rdSpec && jrSpec) {
+    return Number(rdSpec.version || 0) >= Number(jrSpec.version || 0) ? rdSpec : jrSpec;
+  }
+  return rdSpec || jrSpec || null;
+}
+function escalationOf() {
+  const spec = currentSpecOf();
+  if (spec && spec.escalation) return spec.escalation;
+  if (S.runDetail && S.runDetail.spec && S.runDetail.spec.escalation) return S.runDetail.spec.escalation;
+  if (S.jobResult && S.jobResult.question) return S.jobResult.question;
+  return null;
+}
 function specRefOf() {
-  const spec = (getResult() || {}).spec || {};
+  const spec = currentSpecOf() || {};
   return { spec_id: spec.spec_id || spec.id || "", version: spec.version, hash: spec.hash || "" };
 }
 async function editSnapshotItem(itemId) {
@@ -1072,15 +1149,13 @@ async function editSnapshotItem(itemId) {
   });
 }
 async function answerEscalation(option) {
-  const res = getResult() || {};
-  const spec = res.spec || {};
-  const question = spec.escalation;
+  const question = escalationOf();
   if (!question) { toast("当前没有待回答的问题", "error"); return; }
   openModal({
     title: `处理 ${question.id}`,
     hint: question.question || "",
     needReason: false,
-    textLabel: "补充说明（写入决策记录）",
+    textLabel: "补充说明 / 自定义决策内容（写入决策记录）",
     textValue: option,
     requireText: true,
     onOk: async (reason, text) => {
@@ -1089,7 +1164,7 @@ async function answerEscalation(option) {
         option, answer: text, actor: "human:web",
       });
       toast("已回答人工问题", "ok");
-      await loadJob();
+      await loadJob(true);
     },
   });
 }
@@ -1157,9 +1232,11 @@ function pageReview() {
 }
 
 function pageSpec() {
-  const res = getResult() || {};
-  const spec = res.spec;
+  const spec = currentSpecOf();
   if (!spec) return jobRunning() ? stageRunning("设计规格") : stageEmpty("还没有设计规格", "先跑需求分析拿到规格，或从入口 2 导入一份已审定的规格。", runNewIdeaBtn() + runNewSpecBtn());
+  const escalation = escalationOf();
+  const affectedReqs = (escalation && escalation.affected && Array.isArray(escalation.affected.requirements))
+    ? escalation.affected.requirements : [];
   const modules = spec.modules || [];
   const rows = modules.map((m) => `
     <tr><td class="mono">${esc(m.id)}</td><td>${esc(m.name)}</td>
@@ -1183,9 +1260,12 @@ function pageSpec() {
   return `<div class="page">
     ${pageHero("设计规格", `${spec.id || ""} v${spec.version || ""} · ${modules.length} 个模块 · ${esc(spec.status || "")}${versionsText}`, exports)}
     ${prdCard}
-    ${spec.escalation ? `<div class="card prd-card"><h4>${icon("alert")}待人工决策 · ${esc(spec.escalation.id)}</h4>
-      <p>${esc(spec.escalation.question || "")}</p>
-      <div class="row-actions">${(spec.escalation.options || []).map((row) => `<button class="btn primary" data-answer="${esc(row.key)}">${esc(row.key)} · ${esc(row.label || row.text || "")}</button>`).join("")}</div></div>` : ""}
+    ${escalation ? `<div class="card prd-card"><h4>${icon("alert")}待人工决策 · ${esc(escalation.id)}（${esc(escalation.type || "")}）</h4>
+      <p>${esc(escalation.question || "")}</p>
+      ${Array.isArray(escalation.background) && escalation.background.length ? `<ul class="claim-list">${escalation.background.map((b) => `<li><span>${esc(b)}</span></li>`).join("")}</ul>` : ""}
+      <div class="row-actions">${(escalation.options || []).map((row) => `<button class="btn ${row.key === escalation.recommended ? "primary" : "ghost"}" data-answer="${esc(row.key)}">${esc(row.key)} · ${esc(row.label || row.text || "")}</button>`).join("")}
+      ${affectedReqs.map((rid) => `<button class="btn primary" data-edit-item="${esc(rid)}">自定义修订需求 ${esc(rid)}</button>`).join("")}</div>
+      ${escalation.type && escalation.type !== "SCHEDULE_CONFLICT" ? `<p class="muted">提示：当前为范围/价值冲突（${esc(escalation.type)}），后端要求人工修订需求条目后重审，请直接点上方「自定义修订需求」按钮自由修改。</p>` : ""}</div>` : ""}
     <div class="card"><table class="grid"><thead><tr><th>模块</th><th>名称</th><th>接口</th><th>估时</th><th>写路径</th><th>验收</th></tr></thead><tbody>${rows}</tbody></table></div>
     ${(spec.decisions || []).length ? `<div class="card"><h4>${icon("layers")}关键决策<span class="count">${spec.decisions.length}</span></h4>
       <ul class="claim-list">${spec.decisions.slice(0, 8).map((d) => `<li><span class="mono">${esc(d.id || "")}</span><span>${esc(d.choice || d.scope || "")}</span></li>`).join("")}</ul></div>` : ""}
@@ -2718,7 +2798,7 @@ function openModal(opts) {
     const reason = $("#modalReason").value.trim();
     const textEl = $("#modalText");
     const text = textEl ? textEl.value.trim() : undefined;
-    if (requireText && !reason) { showModalError("理由必填"); return; }
+    if (requireText && needReason !== false && !reason) { showModalError("理由必填"); return; }
     if (textEl && !text) { showModalError("文本不能为空"); return; }
     $("#modalOk").disabled = true;
     try {
@@ -2770,7 +2850,7 @@ function readHash() {
     S.stage = stage;
     S.selected = { type: "stage", id: stage };
   }
-  if (view && ["process", "graph", "board"].includes(view)) S.view = view;
+  if (view && ["process", "graph", "board", "panorama"].includes(view)) S.view = view;
   return replay;
 }
 
@@ -2789,6 +2869,11 @@ function setNrTab(tab) {
     : "入口 2：粘贴已审定的 spec.json，直接生成计划并执行。";
 }
 
+function serverHasLlmConfig() {
+  const payload = S.health && S.health.requirements && S.health.requirements.payload;
+  return !!(payload && (payload.llm_configured || payload.mode === "live"));
+}
+
 function openNewRun(tab) {
   if (NR.busy) return;
   setNrTab(tab || "idea");
@@ -2802,14 +2887,11 @@ function openNewRun(tab) {
   $("#nrIdea").value = "";
   $("#nrSpec").value = "";
   $("#nrLive").checked = true;
-  $("#nrBase").value = localStorage.getItem("if5.llm.base") || "";
-  $("#nrModel").value = localStorage.getItem("if5.llm.model") || "";
-  $("#nrKey").value = "";
+  updateModelSummary();
   $("#nrError").hidden = true;
   $("#nrStatus").textContent = "";
   $("#nrStart").disabled = false;
-  $("#nrLlmFields").hidden = false;
-  $("#nrKeyField").hidden = false;
+  $("#nrBindings").hidden = false;
   $("#newRunModal").hidden = false;
   setTimeout(() => {
     const box = NR.tab === "idea" ? $("#nrIdea") : $("#nrSpec");
@@ -2834,12 +2916,23 @@ async function resetPreviousRun(status) {
   await postJson("/api/reset", {});
   S.progress = null;
   S.events = [];
+  S.cursor = 0;
   S.replay = null;
+  S.job = null;
+  S.jobResult = null;
+  S.runDetail = null;
+  S.workspace = null;
+  S.workspaceLoaded = false;
+  S.lastDoneCount = 0;
+  S.summary = null;
+  S.summaryState = "";
+  autoStartFor = "";
+  S.handoffError = "";
   const url = new URL(location.href);
   url.searchParams.delete("job");
   url.searchParams.delete("run");
   history.replaceState(null, "", url);
-  render();
+  render(true);
 }
 
 async function startNewRun() {
@@ -2854,44 +2947,50 @@ async function startNewRun() {
     const live = $("#nrLive").checked;
     const idea = $("#nrIdea").value.trim();
     const specText = $("#nrSpec").value.trim();
-    const base = $("#nrBase").value.trim();
-    const model = $("#nrModel").value.trim();
-    const key = $("#nrKey").value.trim();
     if (NR.tab === "spec" || (!idea && specText)) {
       try { JSON.parse(specText); } catch (error) { throw new Error(`规格 JSON 解析失败：${error.message}`); }
       // 原样发送粘贴/读到的文本：JSON 往返会把 0.0 变成 0，正文哈希就对不上了
       await resetPreviousRun(status);
       status.textContent = "提交规格到编排器…";
       await postRawJson("/api/start", specText);
+      S.handoffError = "";
       NR.busy = false;
       closeNewRun();
       await refreshAfterStart();
       return;
     }
     if (!idea) throw new Error("请输入需求文本，或切到入口 2 粘贴规格");
-    if (live && !key) throw new Error("走真实模型要填 API Key；也可以取消“走真实模型”用离线模板");
+    if (live && !models.bindings.requirements?.default && !serverHasLlmConfig())
+      throw new Error("请在模型配置中心绑定需求模块的默认模型");
     await resetPreviousRun(status);
-    localStorage.setItem("if5.llm.base", base);
-    localStorage.setItem("if5.llm.model", model);
     status.textContent = "需求分析中：讨论 → 快照 → 草案 → 评审 → 规格…";
     const payload = { idea, flow: "spec", live };
-    if (live) payload.llm = { base_url: base, model, api_key: key };
     const created = await postJson("/api/generate", payload);
     const jobId = created && created.job_id;
     if (!jobId) throw new Error("需求模块没有返回 job_id");
     NR.jobId = jobId;
-    // 立刻把 job 写进地址栏：左侧阶段就能显示“需求分析进行中”，刷新也不丢
+    autoStartFor = "";
+    S.job = { id: jobId, state: "queued", live, logs: [] };
+    S.jobResult = null;
+    S.runDetail = null;
+    // 立刻把 job 写进地址栏并关闭弹窗，切到「讨论」阶段由统一轮询实时展示进度与自动提交
     const url = new URL(location.href);
     url.searchParams.set("job", jobId);
+    url.searchParams.delete("run");
     history.replaceState(null, "", url);
-    await loadJob();
-    await waitJobThenStart(jobId, live);
+    NR.busy = false;
+    $("#nrStart").disabled = false;
+    closeNewRun();
+    selectStage("discussion");
+    toast("需求分析已启动，正在实时刷新进度", "ok");
+    await loadJob(true);
   } catch (error) {
     const code = error.code || (error.body && error.body.error) || "";
     const http = error.status ? `HTTP ${error.status}` : "";
     const details = (error.body && error.body.details) || {};
     let text = [error.message || "启动失败", http, code].filter(Boolean).join(" · ");
     if (code === "SPEC_AUDIT_MISMATCH") {
+      S.handoffError = code; render();
       if (details.reason === "body_hash" && details.computed_hash) {
         text += `｜正文算出的 hash 是 ${String(details.computed_hash).slice(0, 12)}…，`
           + `文件里写的是 ${String(details.expected && details.expected.hash || "").slice(0, 12)}…`
@@ -2904,33 +3003,6 @@ async function startNewRun() {
     status.textContent = "";
     NR.busy = false;
     $("#nrStart").disabled = false;
-  }
-}
-
-async function waitJobThenStart(jobId, live) {
-  const status = $("#nrStatus");
-  for (;;) {
-    await new Promise((resolve) => setTimeout(resolve, 3000));
-    const payload = await getJson(`/api/job?id=${encodeURIComponent(jobId)}`);
-    const job = payload.job || payload;
-    const logs = Array.isArray(job.logs) ? job.logs : [];
-    if (logs.length) status.textContent = `需求分析（${job.state}）：${logs[logs.length - 1].text || ""}`;
-    if (job.state === "error") {
-      throw new Error((job.error && job.error.message) || "需求分析失败");
-    }
-    if (job.state === "done") {
-      const runId = job.result && job.result.run_id;
-      if (!runId) throw new Error("需求分析完成但没有 run_id");
-      status.textContent = "规格已生成，提交编排器…";
-      await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}`
-        + `&codegen=${live ? "on" : "off"}`);
-      NR.busy = false;
-      closeNewRun();
-      const url = new URL(location.href);
-      url.searchParams.set("job", jobId);
-      location.href = url.toString();
-      return;
-    }
   }
 }
 
@@ -3046,8 +3118,7 @@ function bindStaticEvents() {
   $("#nrTabIdea").addEventListener("click", () => setNrTab("idea"));
   $("#nrTabSpec").addEventListener("click", () => setNrTab("spec"));
   $("#nrLive").addEventListener("change", () => {
-    $("#nrLlmFields").hidden = !$("#nrLive").checked;
-    $("#nrKeyField").hidden = !$("#nrLive").checked;
+    $("#nrBindings").hidden = !$("#nrLive").checked;
   });
   $("#newRunModal").addEventListener("click", (ev) => {
     if (ev.target.id === "newRunModal") closeNewRun();
@@ -3091,6 +3162,8 @@ async function init() {
   const pageTitle = new URLSearchParams(location.search).get("title");
   if (pageTitle) document.title = `IdeaFlow · ${pageTitle}`;
   bindStaticEvents();
+  bindModelControls();
+  await refreshModels();
   const replayAt = readHash();
   await loadHealth();
   await pollProgress();
@@ -3109,13 +3182,13 @@ async function init() {
   if (replayAt) await enterReplay(Number(replayAt));
   setInterval(() => {
     pollProgress();
-    if (Date.now() - (S.jobLoadedAt || 0) > 2000) { S.jobLoadedAt = Date.now(); loadJob(); }
+    if (Date.now() - (S.jobLoadedAt || 0) > 2000) { S.jobLoadedAt = Date.now(); loadJob(false); }
   }, 1000);
   /* 浏览器会把后台标签的定时器冻结：切回本页时立刻补一次，避免日志停在旧位置 */
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     pollProgress();
-    loadJob();
+    loadJob(false);
   });
   setInterval(loadHealth, 5000);
   setInterval(() => {
@@ -3124,4 +3197,123 @@ async function init() {
     age.textContent = `同步 ${((Date.now() - S.lastSync) / 1000).toFixed(1)}s 前`;
   }, 1000);
 }
+const modelRoles = {
+  requirements: { default: "模块默认", ba: "业务分析", user: "用户代表", tech: "技术架构", innovation: "创新视角", risk: "风险控制", skeptic: "质疑者", synthesizer: "综合评审" },
+  orchestrator: { default: "模块默认", codegen: "代码生成", deps: "依赖分析", spec_parse: "规格解析" }
+};
+let models = { profiles: [], bindings: {}, sync: {} };
+let draftModels, modelStep = 1;
+const probeResults = new Map();
+function boundModel(module, role="default") {
+  const group = models.bindings[module] || {};
+  return models.profiles.find(p => p.id === (group[role] || group.default));
+}
+function updateModelSummary() {
+  const button = $("#btnModels");
+  button.textContent = "模型配置 · " + models.profiles.length;
+  button.classList.toggle("model-ready", !!boundModel("requirements") && !!boundModel("orchestrator") && Object.values(models.sync).every(Boolean));
+  $("#bindingSummary").textContent = ["需求默认：" + (boundModel("requirements")?.name || "未分配"),
+    "编排默认：" + (boundModel("orchestrator")?.name || "未分配")].join(" · ");
+}
+async function refreshModels() {
+  try { models = await getJson("/api/llm/config"); updateModelSummary(); }
+  catch (e) { toast("读取模型配置失败：" + e.message, "error"); }
+}
+function profileOptions(current, empty) {
+  return '<option value="">' + empty + '</option>' + draftModels.profiles.map(p =>
+    `<option value="${esc(p.id)}" ${p.id===current?"selected":""}>${esc(p.name || "新模型")}</option>`).join("");
+}
+function renderModelPanel() {
+  const panel = $("#modelsPanel");
+  $("#modelsDialog").querySelectorAll("[data-model-step]").forEach(b=>b.classList.toggle("primary",Number(b.dataset.modelStep)===modelStep));
+  if (modelStep === 2) {
+    panel.innerHTML = `<div class="model-bulk"><label>一键全部设为 <select id="bulkProfile">${profileOptions("", "选择配置")}</select></label> <button id="applyBulk" class="btn">应用</button></div><div class="binding-grid">` +
+      Object.entries(modelRoles).map(([m, roles])=>`<section><h3>${m==="requirements"?"需求模块（产品与架构部）":"编排器（研发与测试部）"}</h3>`+
+      Object.entries(roles).map(([r,label])=>`<label>${label}<select data-module="${m}" data-role="${r}">${profileOptions(draftModels.bindings[m]?.[r],r==="default"?"未分配":"跟随模块默认")}</select></label>`).join("")+"</section>").join("")+"</div>";
+    panel.querySelectorAll("[data-module]").forEach(el=>el.onchange=()=>{draftModels.bindings[el.dataset.module][el.dataset.role]=el.value;});
+    $("#applyBulk").onclick=()=>{
+      const pid=$("#bulkProfile").value;
+      if (!pid) return;
+      for (const [m,roles] of Object.entries(modelRoles)) for (const r of Object.keys(roles)) draftModels.bindings[m][r]=r==="default"?pid:"";
+      renderModelPanel();
+    };
+    return;
+  }
+  panel.innerHTML = draftModels.profiles.map((p,i)=>`<section class="profile-row" data-profile="${i}"><div class="profile-fields">`+
+    [["name","配置名称"],["model","模型"],["base_url","Base URL"],["api_key","API Key"],["timeout","超时（秒）"],["extra_body","额外请求参数（JSON）"]].map(([key,label])=>
+    `<label>${label}<input data-field="${key}" type="${key==="api_key"?"password":key==="timeout"?"number":"text"}" autocomplete="off" placeholder="${key==="api_key"?esc(p.api_key_masked||"输入 Key"):""}" value="${esc(key==="extra_body"?JSON.stringify(p.extra_body||{}):p[key]??"")}"></label>`).join("")+
+    `</div><button class="btn probe">测试连通</button> <span class="probe-result">${esc(probeResults.get(p.id)||"未测试")}</span> <button class="btn remove">删除</button></section>`).join("")+'<button id="addProfile" class="btn">新增配置</button>';
+  panel.querySelectorAll("[data-profile]").forEach(row=>{
+    const p=draftModels.profiles[Number(row.dataset.profile)];
+    row.querySelectorAll("input").forEach(el=>el.oninput=()=>{
+      const k=el.dataset.field;
+      if(k==="extra_body"){try{p[k]=JSON.parse(el.value);el.setCustomValidity("");}catch{el.setCustomValidity("请输入 JSON 对象");}}
+      else p[k]=k==="timeout"?Number(el.value):el.value;
+      probeResults.delete(p.id);row.querySelector(".probe-result").textContent="未测试";
+    });
+    row.querySelector(".remove").onclick=()=>{
+      draftModels.profiles=draftModels.profiles.filter(x=>x.id!==p.id);
+      for(const group of Object.values(draftModels.bindings)) for(const r in group) if(group[r]===p.id)group[r]="";
+      renderModelPanel();
+    };
+    row.querySelector(".probe").onclick=async()=>{
+      const out=row.querySelector(".probe-result");out.textContent="测试中…";
+      try {
+        const data=await postJson("/api/llm/test",p.api_key?p:{profile_id:p.id, model:p.model, base_url:p.base_url, timeout:p.timeout, extra_body:p.extra_body});
+        out.textContent=data.ok?`已连通 · ${data.latency_ms} ms`:data.error;
+      } catch(e){out.textContent=e.message;}
+      probeResults.set(p.id,out.textContent);
+    };
+  });
+  $("#addProfile").onclick=()=>{draftModels.profiles.push({id:"p-"+crypto.randomUUID(),name:"",model:"",base_url:"",timeout:120,extra_body:{}});renderModelPanel();};
+}
+function bindModelControls(){
+  const dialog=$("#modelsDialog");
+  const open=async()=>{await refreshModels();draftModels=structuredClone(models);
+    for(const m of Object.keys(modelRoles)) draftModels.bindings[m] ||= {};
+    modelStep=1;$("#modelFeedback").textContent="";renderModelPanel();dialog.showModal();};
+  $("#btnModels").onclick=$("#editBindings").onclick=open;
+  $("#closeModels").onclick=()=>dialog.close();
+  dialog.onclose=()=>{draftModels=null;$("#modelsPanel").replaceChildren();};
+  dialog.querySelectorAll("[data-model-step]").forEach(b=>b.onclick=()=>{
+    if(dialog.querySelector("input:invalid"))return dialog.querySelector("input:invalid").reportValidity();
+    modelStep=Number(b.dataset.modelStep);renderModelPanel();});
+  $("#saveModels").onclick=async()=>{
+    if(dialog.querySelector("input:invalid"))return dialog.querySelector("input:invalid").reportValidity();
+    const button=$("#saveModels");button.disabled=true;
+    try {
+      models=await postJson("/api/llm/config",draftModels);
+      const msg=["需求模块"+(models.sync.requirements?"已同步":"同步失败"),"编排器"+(models.sync.orchestrator?"已同步":"同步失败")].join(" · ");
+      updateModelSummary();dialog.close();toast(msg,Object.values(models.sync).every(Boolean)?"ok":"error");render(true);
+    } catch(e){$("#modelFeedback").textContent=e.message;}finally{button.disabled=false;}
+  };
+  $("#btnPanorama").onclick=()=>{S.view="panorama";history.replaceState(null,"","#stage="+S.stage+"&view=panorama");render(true);};
+}
+function panorama(){
+  const stages=Object.fromEntries(computeStages().map(s=>[s.key,s]));
+  const p=viewState()||{}, gate=p.waiting_on?.gate_type;
+  const total=p.total??p.tasks?.length??0, done=p.done??(p.tasks||[]).filter(t=>t.status==="done").length;
+  const labels={discussion:"① 六角色讨论",snapshot:"② 需求快照",draft:"③ A/B 方案草案",review:"④ 评审整合 & PRD",spec:"⑤ 设计规格 & 自审查",plan:"⑥ 任务计划",graph:"⑦ 依赖编排 (DAG)",execution:"⑧ 执行 · 编码 / 验证",delivery:"⑨ 交付确认 & 总结"};
+  function node(key,x,y,type="stage"){
+    const st=stages[key], isGate=type==="gate", input=type==="input";
+    const wait=key==="plan"?"plan_approval":"delivery_confirm";
+    const failedTask = key==="execution" && (p.tasks||[]).some(t=>["failed","blocked"].includes(t.status));
+    const failedJob = key==="discussion" && S.job?.state==="error";
+    const state=failedTask || failedJob ? "failed" : isGate?(gate===wait || (key==="delivery" && p.status==="delivery_pending")?"waiting":st.state==="done"?"done":"pending"):st.state;
+    const title=isGate?(key==="plan"?"计划审批":"交付确认"):input?"想法输入":labels[key];
+    const model=boundModel(st.src==="req"?"requirements":"orchestrator",({execution:"codegen",graph:"deps",plan:"spec_parse",review:"synthesizer"})[key]);
+    const metric=key==="discussion"?(S.job?.logs?.length||0)+" 条日志":key==="execution"?done+"/"+total:st.meta;
+    return `<g role="button" tabindex="0" data-jump="${key}" data-kind="${type}" data-state="${state}" transform="translate(${x},${y})"><title>${esc(title+" · "+metric+" · "+(model?.model||"未分配模型"))}</title>${isGate?'<polygon points="0,37 75,0 150,37 75,74"/>':'<rect width="150" height="74" rx="9"/>'}<text x="75" y="${isGate?34:23}">${esc(title)}</text><text class="metric" x="75" y="${isGate?49:44}">${esc(isGate?(state==="waiting"?"等待人工":"人工门"):metric.slice(0,19))}</text>${isGate?"":`<text class="metric" x="75" y="63">${esc((model?.model||"未分配模型").slice(0,22))}</text>`}</g>`;
+  }
+  const upper=["discussion","discussion","snapshot","draft","review","spec"],lower=["plan","plan","graph","execution","delivery","delivery"];
+  const failed=S.mode!=="replay" && S.handoffError==="SPEC_AUDIT_MISMATCH";
+  const handedOff=Boolean(p.spec && total);
+  const bridge=handedOff?"已通过":failed?"校验失败":"未交接";
+  return `<div class="pan-scroll"><svg class="pan-flow" viewBox="0 0 1080 360" aria-label="全景流程图"><defs><marker id="panArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10z"/></marker></defs>
+  <text x="16" y="27">需求模块 · ${esc(portOf("requirements",8011))}</text><text x="16" y="237">编排器 · ${esc(portOf("orchestrator",8012))}</text>
+  ${[65,270].map(y=>[0,1,2,3,4].map(i=>`<path class="flow-link" d="M${166+i*178} ${y+37}h26"/>`).join("")).join("")}
+  <path class="flow-link" d="M981 139 V181 H91 V268"/><rect class="bridge" x="410" y="164" width="265" height="32" rx="16"/><text x="542" y="185" text-anchor="middle">规格 SHA-256 哈希门禁 · ${bridge}</text><circle cx="425" cy="180" r="5" fill="${handedOff?"#1f9d63":failed?"#d64545":"#9aa4b2"}"/>
+  ${upper.map((k,i)=>node(k,16+i*178,65,i===0?"input":"stage")).join("")}${lower.map((k,i)=>node(k,16+i*178,270,i===1||i===4?"gate":"stage")).join("")}</svg></div>`;
+}
+function portOf(module,fallback){try{return new URL(S.health[module].upstream).port||fallback;}catch{return fallback;}}
 init();
