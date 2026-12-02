@@ -99,7 +99,8 @@ class RunStore:
         return directory
 
     def load(self, run_id: str) -> dict:
-        data = self.read_json(self.run_dir(run_id) / "run.json")
+        with self._lock(run_id):
+            data = self.read_json(self.run_dir(run_id) / "run.json")
         if not data:
             raise StoreError(f"运行不存在：{run_id}")
         return data
@@ -123,10 +124,10 @@ class RunStore:
     def list(self) -> list[dict]:
         runs = []
         for child in sorted(self.root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-            if not child.is_dir():
+            if not child.is_dir() or not RUN_ID_RE.fullmatch(child.name):
                 continue
             try:
-                data = self.read_json(child / "run.json")
+                data = self.load(child.name)
             except StoreError:
                 continue
             if data:

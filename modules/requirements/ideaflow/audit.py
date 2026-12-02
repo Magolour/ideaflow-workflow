@@ -241,14 +241,18 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
             continue
         if subjects:
             verified += 1
-            hits = [row for row in spec.decisions
-                    if row["satisfies"] != "declined"
-                    and not any(word in row["choice"] for word in NEGATIONS)
-                    and any(shares_topic(subject, row["choice"]) for subject in subjects)]
-            if hits:
+            hit = next(
+                ((row, subject) for row in spec.decisions if row["satisfies"] != "declined"
+                 for clause in re.split(r"[，。；,;]", row["choice"])
+                 if not any(word in clause for word in NEGATIONS) and not forbidden_subjects(clause)
+                 for subject in subjects if shares_topic(subject, clause)),
+                None,
+            )
+            if hit:
+                decision, subject = hit
                 _issue(issues, "CONSTRAINT_VIOLATION",
-                       f"{hits[0]['id']} 包含被约束排除的内容：{subjects[0]}",
-                       requirement_ids=hits[0]["requirement_ids"],
+                       f"{decision['id']} 包含被约束排除的内容：{subject}",
+                       requirement_ids=decision["requirement_ids"],
                        constraint_ids=[cid],
                        fix_hint="删除相关模块，或由人确认放宽该约束")
             continue

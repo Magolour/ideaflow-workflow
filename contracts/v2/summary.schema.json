@@ -49,7 +49,9 @@
           "seconds": { "type": "number", "minimum": 0 },
           "actor": { "type": "string" },
           "decision_id": { "type": "string" },
-          "pending": { "type": "boolean" }
+          "pending": { "type": "boolean" },
+          "entered_at": { "$ref": "enums.schema.json#/$defs/timestamp" },
+          "exited_at": { "$ref": "enums.schema.json#/$defs/timestamp" }
         }
       }
     },

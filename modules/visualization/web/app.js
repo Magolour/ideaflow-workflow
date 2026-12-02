@@ -35,6 +35,67 @@ const CONSENSUS_CLASS = {
   consensus: "passed", conditional: "blocked", pending_verification: "unverified", no_consensus: "failed",
 };
 
+/* 原始英文枚举中文化映射与语义色（仅优化展示，不改内部数据） */
+const SEVERITY_META = {
+  blocking: { text: "阻断", cls: "sev-blocking" },
+  major: { text: "重要", cls: "sev-major" },
+  minor: { text: "轻微", cls: "sev-minor" },
+  error: { text: "错误", cls: "sev-blocking" },
+  warn: { text: "警告", cls: "tone-amber" },
+  warning: { text: "警告", cls: "tone-amber" },
+  info: { text: "提示", cls: "sev-minor" },
+};
+const ENUM_BADGE_META = {
+  resolved: { text: "已解决", cls: "tone-green" },
+  open: { text: "未解决", cls: "tone-amber" },
+  accept: { text: "已接受", cls: "tone-green" },
+  refute: { text: "已反驳", cls: "tone-orange" },
+  accurate: { text: "准确", cls: "tone-green" },
+  conditional: { text: "有条件接受", cls: "tone-amber" },
+  preserved: { text: "已保留", cls: "tone-green" },
+  deferred: { text: "已顺延", cls: "tone-slate" },
+  omitted: { text: "已遗漏", cls: "tone-amber" },
+  distorted: { text: "有偏差", cls: "sev-blocking" },
+  ok: { text: "通过", cls: "tone-green" },
+  passed: { text: "已通过", cls: "tone-green" },
+  unverified: { text: "待验证", cls: "tone-slate" },
+  verified: { text: "已验证", cls: "tone-green" },
+  answered: { text: "已回答", cls: "tone-green" },
+  full: { text: "完全满足", cls: "tone-green" },
+  partial: { text: "部分满足", cls: "tone-amber" },
+  declined: { text: "不纳入", cls: "tone-slate" },
+};
+const EVIDENCE_TYPE_LABEL = {
+  fact: "事实依据",
+  inference: "推论",
+  assumption: "假设",
+  risk: "风险判断",
+  rule: "规则推演",
+  value: "价值判断",
+};
+const PRIORITY_LABEL = { high: "高优", medium: "中优", low: "低优" };
+const SPEC_STATUS_LABEL = { confirmed: "已确认", awaiting_human: "待人工确认", blocked: "有阻断", draft: "草稿" };
+const DLV_STATUS_LABEL = { draft: "待确认", confirmed: "已确认", rejected: "已退回" };
+const STAGE_STATE_LABEL = {
+  done: "已完成", running: "进行中", waiting: "等待人工",
+  failed: "失败", blocked: "阻塞", pending: "未开始", skipped: "已跳过",
+};
+const INSPECT_TYPE_LABEL = {
+  stage: "阶段概览",
+  task: "任务详情",
+  role: "讨论角色",
+  substep: "子阶段节点",
+  claim: "讨论主张",
+  objection: "异议与回应",
+  snap_group: "快照分类",
+  snap_item: "快照条目",
+  draft: "方案草案",
+  review_group: "方案评审",
+  edge: "依赖连线",
+  module: "规格模块",
+  delivery_bucket: "交付统计",
+};
+
 /* 九个阶段：key / 名称 / 数据来源（req = 需求模块，orch = 编排器） */
 const STAGES = [
   { key: "discussion", name: "讨论", src: "req" },
@@ -139,6 +200,30 @@ function badge(status) {
   const meta = STATUS[status] || { text: status || "未知", color: "#9AA4B2" };
   return `<span class="badge ${esc(status || "")}">${esc(meta.text)}</span>`;
 }
+function severityBadge(val) {
+  if (isBlank(val)) return MISSING;
+  const key = String(val).trim().toLowerCase();
+  const meta = SEVERITY_META[key] || { text: String(val), cls: "tone-slate" };
+  return `<span class="badge ${meta.cls}">${esc(meta.text)}</span>`;
+}
+function enumBadge(val) {
+  if (isBlank(val)) return MISSING;
+  const key = String(val).trim().toLowerCase();
+  const meta = ENUM_BADGE_META[key] || SEVERITY_META[key] || { text: String(val), cls: "tone-slate" };
+  return `<span class="badge ${meta.cls}">${esc(meta.text)}</span>`;
+}
+function evidenceTypeBadge(val) {
+  if (isBlank(val)) return MISSING;
+  const key = String(val).trim().toLowerCase();
+  const text = EVIDENCE_TYPE_LABEL[key] || String(val);
+  return `<span class="badge tone-slate">${esc(text)}</span>`;
+}
+function priorityText(val) {
+  if (isBlank(val)) return "";
+  return PRIORITY_LABEL[String(val).trim().toLowerCase()] || String(val);
+}
+function htmlVal(html) { return { __html: html }; }
+function quoteVal(val) { return isBlank(val) ? null : { __quote: String(Array.isArray(val) ? val.join("\n") : val) }; }
 function kpi(title, value, sub, tone) {
   return `<div class="kpi"><h4>${esc(title)}</h4>
     <div class="value">${value}</div>
@@ -168,6 +253,9 @@ const S = {
   workspace: null,         // /api/workspace 产物列表
   workspaceLoaded: false,
   zoom: "fit",             // "fit" 或数字
+  overviewMode: "compact", // "compact" | "expanded" | "drill:<stage>"
+  panZoom: "fit",          // 全景图缩放："fit" 或数字
+  panOffset: { x: 0, y: 0 }, // 全景图拖拽偏移
   onlyCritical: false,
   statusFilter: "",
   planVersion: null,
@@ -206,11 +294,18 @@ function setError(channel, error) {
     code: error.code || "", message: error.message } : null;
 }
 
+let workspaceGeneration = 0;
+let switchingSave = false;
+
 async function pollProgress() {
+  if (switchingSave) return;
+  const generation = workspaceGeneration;
   if (S.mode === "replay") return;   // 回放时暂停实时轮询，退出后从最后 seq 继续增量（文档 5.2）
   try {
     const data = await getJson(`/api/progress?since=${S.cursor}&limit=200`);
+    if (generation !== workspaceGeneration) return;
     S.progress = data;
+    if (["completed", "blocked", "aborted"].includes(data.status)) void loadSummary();
     S.lastSync = Date.now();
     S.staleMs = 0;
     setError("progress", null);
@@ -229,6 +324,7 @@ async function pollProgress() {
     }
     render();
   } catch (error) {
+    if (generation !== workspaceGeneration) return;
     setError("progress", error);
     render();
   }
@@ -236,7 +332,8 @@ async function pollProgress() {
 
 let jobLoading = false;
 async function loadJob(force = true) {
-  if (jobLoading && !force) return;
+  if (switchingSave || (jobLoading && !force)) return;
+  const generation = workspaceGeneration;
   const runId = runIdFromUrl();
   const jobId = jobIdFromUrl();
   if (runId) {
@@ -244,31 +341,29 @@ async function loadJob(force = true) {
     /* 历史运行：/api/run 返回 {id, flow, board, consensus_matrix, spec, audit, snapshot, features, events} */
     jobLoading = true;
     try {
-      S.runDetail = await getJson(`/api/run?id=${encodeURIComponent(runId)}`);
+      const detail = await getJson(`/api/run?id=${encodeURIComponent(runId)}`);
+      if (generation !== workspaceGeneration) return;
+      S.runDetail = detail;
       setError("job", null);
     } catch (error) {
-      setError("job", error);
+      if (generation === workspaceGeneration) setError("job", error);
     } finally {
-      jobLoading = false;
+      if (generation === workspaceGeneration) jobLoading = false;
     }
     render();
     return;
   }
   if (!jobId) { S.job = null; S.jobResult = null; render(); return; }
-  /* 定时轮询在 job 已终态且 runDetail 已就绪时不再重复拉取，避免刷屏与竞态；
-     仍检查是否需要补提交编排器。 */
+  /* Job 终态且运行详情已就绪后停止重复读取。 */
   const alreadyTerminal = S.job && S.job.id === jobId
     && ["done", "error"].includes(S.job.state)
     && (S.job.state === "error" || (S.jobResult && S.jobResult.run_id && S.runDetail && S.runDetail.id === S.jobResult.run_id));
-  if (!force && alreadyTerminal) {
-    if (S.job.state === "done" && S.jobResult && S.jobResult.run_id) {
-      maybeAutoStart(S.jobResult.run_id, S.job && S.job.live);
-    }
-    return;
-  }
+  if (!force && (S.job?.detached || alreadyTerminal)) return;
+  const wasDone = S.job?.id === jobId && S.job.state === "done";
   jobLoading = true;
   try {
     const data = await getJson(`/api/job?id=${encodeURIComponent(jobId)}`);
+    if (generation !== workspaceGeneration) return;
     S.job = (data && data.job) || null;
     S.jobResult = (S.job && S.job.result) || null;
     setError("job", null);
@@ -276,59 +371,71 @@ async function loadJob(force = true) {
     const doneRunId = S.jobResult && S.jobResult.run_id;
     if (doneRunId) {
       try {
-        S.runDetail = await getJson(`/api/run?id=${encodeURIComponent(doneRunId)}`);
+        const detail = await getJson(`/api/run?id=${encodeURIComponent(doneRunId)}`);
+        if (generation !== workspaceGeneration) return;
+        S.runDetail = detail;
       } catch (error) {
         setError("run", error);
       }
-      render();
-      maybeAutoStart(doneRunId, S.job && S.job.live);
+      if (!wasDone && S.job.state === "done" && !S.progress?.total &&
+          S.mode === "live" && S.view !== "panorama") selectStage("spec");
+      else render();
       return;
     }
   } catch (error) {
-    setError("job", error);
+    if (generation === workspaceGeneration) {
+      if (error.status === 404 && S.job?.restored_snapshot) {
+        S.job.detached = true;
+        toast("当前需求任务已不在服务中，已显示存档时的需求进度", "warn");
+      }
+      setError("job", error);
+    }
   } finally {
-    jobLoading = false;
+    if (generation === workspaceGeneration) jobLoading = false;
   }
   render();
 }
 
-/* 需求分析完成后统一由这里自动提交编排器（去重防竞态，不再依赖弹窗轮询或整页刷新） */
-async function maybeAutoStart(runId, live) {
-  const p = S.progress || {};
-  if (!runId || p.total) return;
-  if (autoStartFor === runId || S.mode === "replay") return;
-  autoStartFor = runId;
-  S.handoffError = "";
-  try {
-    toast("规格已生成，正在提交编排器…", "ok");
-    await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}`
-      + `&codegen=${live ? "on" : "off"}`);
-    toast("规格已生成，已提交编排器", "ok");
-    await pollProgress();
-    if (S.view !== "panorama" && ["discussion", "snapshot", "draft", "review", "spec"].includes(S.stage)
-        && S.progress && S.progress.total) {
-      selectStage("plan");
-    } else {
-      render(true);
+function confirmSpecAndSubmit() {
+  if (S.mode !== "live" || specHandoffBusy || !specHumanGate().ready) return;
+  const runId = runIdOf();
+  const spec = currentSpecOf();
+  const generation = workspaceGeneration;
+  openModal({
+    title: "确认规格并提交编排器",
+    hint: "请核对当前规格、验收项与未决事项。提交后仍需单独批准任务计划。",
+    reasonLabel: "备注（可选）",
+    onOk: async reason => {
+      if (specHandoffBusy || generation !== workspaceGeneration || runId !== runIdOf() ||
+          S.mode !== "live" || !specHumanGate().ready || spec.hash !== currentSpecOf()?.hash)
+        throw new Error("当前规格已变化，请重新核对");
+      specHandoffBusy = true;
+      S.handoffError = "";
+      try {
+        if (currentSpecOf().status !== "confirmed") {
+          const confirmed = await postJson("/api/spec/confirm", {
+            run_id: runId, actor: "human:web", reason: reason || "人工核对确认"
+          });
+          if (S.runDetail?.spec) Object.assign(S.runDetail.spec, {
+            status: confirmed.status, version: confirmed.version, hash: confirmed.hash || spec.hash
+          });
+        }
+        if (generation !== workspaceGeneration || runId !== runIdOf())
+          throw new Error("当前运行已切换，请重新核对");
+        const useLiveModel = S.job ? Boolean(S.job.live) : Number(S.runDetail?.flow?.ai_calls || 0) > 0;
+        await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`);
+        await pollProgress();
+        selectStage("plan");
+        toast("规格已确认，任务计划等待审批", "ok");
+      } catch (error) {
+        S.handoffError = typeof error.code === "string" ? error.code : error.code?.code;
+        render(true);
+        throw error;
+      } finally {
+        specHandoffBusy = false;
+      }
     }
-  } catch (error) {
-    S.handoffError = error.code; render();
-    toast(`自动提交失败：${error.message}（可在任务计划页手动提交）`, "error");
-  }
-}
-
-async function submitJobRun() {
-  const runId = S.jobResult && S.jobResult.run_id;
-  if (!runId) { toast("没有可提交的规格", "error"); return; }
-  try {
-    await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}`
-      + `&codegen=${S.job && S.job.live ? "on" : "off"}`);
-    toast("已提交编排器", "ok");
-    await pollProgress();
-    selectStage("plan");
-  } catch (error) {
-    toast(`提交失败：${error.message}`, "error");
-  }
+  });
 }
 
 async function loadHealth() {
@@ -340,23 +447,31 @@ async function loadHealth() {
   render();
 }
 
+let summaryRequestGeneration = null;
 async function loadSummary() {
-  if (S.summary) return;
+  const generation = workspaceGeneration;
+  if (switchingSave || S.summary || summaryRequestGeneration === generation) return;
+  summaryRequestGeneration = generation;
   try {
-    S.summary = await getJson("/api/summary");
+    const summary = await getJson("/api/summary");
+    if (generation !== workspaceGeneration) return;
+    S.summary = summary;
     S.summaryState = "";
     setError("summary", null);
   } catch (error) {
+    if (generation !== workspaceGeneration) return;
     S.summary = null;
     const code = (error.body && error.body.error) || error.code;
     /* 未终态是正常状态，不是错误（409 NOT_TERMINAL） */
     S.summaryState = code === "NOT_TERMINAL" ? "pending" : "error";
     setError("summary", code === "NOT_TERMINAL" ? null : error);
+  } finally {
+    if (summaryRequestGeneration === generation) summaryRequestGeneration = null;
   }
   render();
 }
 
-async function enterReplay(seq) {
+async function enterReplay(seq, fallback = null) {
   try {
     let data = null;
     let target = seq;
@@ -366,6 +481,11 @@ async function enterReplay(seq) {
         break;
       } catch (error) {
         const missing = (error.body && error.body.error) || error.code;
+        if (target === 0 && fallback === 1 && (error.status === 404 || (error.status === 400 && missing === "SEQ_OUT_OF_RANGE"))) {
+          target = fallback;
+          fallback = null;
+          continue;
+        }
         if (error.status !== 404 || step === 8) throw error;
         target -= 1;
       }
@@ -476,6 +596,60 @@ function totalSeconds() {
 }
 
 /* 阶段状态：需求侧取 job，编排侧取事件与快照（文档 3.4：由事件驱动，不猜状态） */
+function isPlanReviewHandled(progress) {
+  return Boolean(progress.plan_id && progress.waiting_on?.gate_type !== "plan_approval" &&
+    (["running", "delivery_pending", "completed"].includes(progress.status) ||
+      (progress.tasks || []).some(task => task.status !== "pending")));
+}
+
+function planReviewText(progress, count) {
+  return isPlanReviewHandled(progress) ? `已处理（${count} 项）` : `${count} 项待处理`;
+}
+
+const PAUSED_TEXT = "已暂停（可观察当前状态与产物）";
+let pauseBusy = false;
+
+function pauseTargets() {
+  const p = S.progress || {};
+  const j = S.job;
+  return {
+    job: j && !j.detached && ["queued", "running"].includes(j.state) ? j : null,
+    orch: p.total && !["completed", "blocked", "aborted", "error"].includes(p.status) ? p : null
+  };
+}
+
+function isPaused() {
+  if (S.mode === "replay") return Boolean(viewState()?.paused);
+  const { job, orch } = pauseTargets();
+  return Boolean(job?.paused || orch?.paused);
+}
+
+async function toggleGlobalPause() {
+  if (pauseBusy || S.mode !== "live") return;
+  const { job, orch } = pauseTargets();
+  if (!job && !orch) return;
+  const resume = isPaused();
+  pauseBusy = true;
+  renderTopbar();
+  try {
+    const results = await Promise.allSettled([
+      ...(job && Boolean(job.paused) === resume ? [
+        postJson("/api/job/" + (resume ? "resume" : "pause"), { job_id: job.id })
+      ] : []),
+      ...(orch && Boolean(orch.paused) === resume ? [
+        postJson("/api/events", { type: "human_op", action: resume ? "resume_all" : "pause_all", operator: "web" })
+      ] : [])
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") toast(result.reason.message, "error");
+    }
+    await Promise.all([pollProgress(), loadJob(false)]);
+  } finally {
+    pauseBusy = false;
+    render(true);
+  }
+}
+
 function computeStages() {
   const result = getResult() || {};
   const jobState = S.job ? S.job.state : (Object.keys(result).length ? "done" : "");
@@ -502,26 +676,44 @@ function computeStages() {
   if (jobMissing) {
     stages.slice(0, 5).forEach((s) => { s.state = "pending"; s.meta = "本次未参与（规格入口）"; });
   } else {
+    const lp = (S.job && S.job.live_progress) || null;
+    const lpDoneSteps = new Set((lp && lp.completed_spec_steps) || []);
+    const lpStep = (lp && lp.spec_step) || "";
+    const lpActiveRoles = (lp && Array.isArray(lp.active_roles)) ? lp.active_roles : [];
+    const lpRunning = jobState === "running";
     const snapshotDone = !!result.snapshot;
     const snapConfirmed = seeAction("snapshot_confirmed") || (spec && spec.snapshot_confirmed);
+    const discDone = snapshotDone || lpDoneSteps.has("discussion");
+    const discRunning = !discDone && lpRunning && (lpStep === "discussion" || !lpStep || (lp && lp.phase === "discussion"));
+    const discMeta = discDone
+      ? "已生成快照"
+      : (discRunning
+        ? ([lp && lp.substage, lpActiveRoles.length ? lpActiveRoles.join(",") : ""].filter(Boolean).join(" · ") || "进行中")
+        : "未开始");
     Object.assign(by("discussion"), {
-      state: snapshotDone ? "done" : (jobState === "running" ? "running" : "pending"),
-      meta: snapshotDone ? "已生成快照" : (jobState === "running" ? "进行中" : "未开始"),
+      state: jobState === "error" && !discDone ? "failed" : (discDone ? "done" : (discRunning ? "running" : "pending")),
+      meta: discMeta,
       at: firstAt("snapshot_created"),
     });
+    const snapStepDone = snapshotDone || lpDoneSteps.has("snapshot");
+    const snapStepRunning = !snapStepDone && lpRunning && (lpStep === "snapshot" || lpStep === "features" || (!lp && jobState === "running"));
     Object.assign(by("snapshot"), {
-      state: snapshotDone ? "done" : (jobState === "running" ? "running" : "pending"),
-      meta: snapshotDone ? `${items.length} 条目` : (jobState === "running" ? "解析中" : "未开始"),
+      state: snapStepDone ? "done" : (snapStepRunning ? "running" : "pending"),
+      meta: snapshotDone ? `${items.length} 条目` : (snapStepRunning ? "解析中" : "未开始"),
       count: items.length, at: firstAt("snapshot_created"),
     });
+    const draftDone = drafts.length >= 2 || lpDoneSteps.has("drafts");
+    const draftRunning = !draftDone && (lpStep === "drafts" || (snapshotDone && lpRunning));
     Object.assign(by("draft"), {
-      state: drafts.length >= 2 ? "done" : (snapshotDone ? "running" : "pending"),
-      meta: drafts.length ? `${drafts.length} 组 · ${drafts.reduce((n, d) => n + (d.attempts || 0), 0)} 次重试` : "未开始",
+      state: draftDone ? "done" : (draftRunning ? "running" : "pending"),
+      meta: drafts.length ? `${drafts.length} 组 · ${drafts.reduce((n, d) => n + (d.attempts || 0), 0)} 次重试` : (draftRunning ? "出案中" : "未开始"),
       at: null,
     });
+    const reviewDone = !!result.reviews || lpDoneSteps.has("review");
+    const reviewRunning = !reviewDone && (lpStep === "review" || (drafts.length >= 2 && lpRunning));
     Object.assign(by("review"), {
-      state: result.reviews ? "done" : (drafts.length >= 2 ? "running" : "pending"),
-      meta: result.reviews ? "已评审" : "未开始",
+      state: reviewDone ? "done" : (reviewRunning ? "running" : "pending"),
+      meta: result.reviews ? "已评审" : (reviewRunning ? "评审中" : "未开始"),
     });
     /* 规格状态以 Progress.spec 为准（编排器按当前 spec.json 装配），缺失时才回落到需求模块 */
     const liveSpec = progress.spec || null;
@@ -531,35 +723,39 @@ function computeStages() {
     const specLabel = {
       confirmed: "已确认", awaiting_human: "待确认", blocked: "有阻断", draft: "草稿",
     }[specStatus] || specStatus;
+    const specStepRunning = !specStatus && lpRunning && (lpStep === "spec" || lpStep === "audit");
     Object.assign(by("spec"), {
       state: specStatus ? (specStatus === "awaiting_human" ? "waiting"
         : (specStatus === "confirmed" ? "done" : (specStatus === "blocked" ? "failed" : "running")))
-        : "pending",
-      meta: specVersion != null ? `v${specVersion} · ${specLabel || specStatus}` : "未开始",
+        : (specStepRunning ? "running" : "pending"),
+      meta: specVersion != null ? `v${specVersion} · ${specLabel || specStatus}` : (specStepRunning ? (lpStep === "audit" ? "自审查中" : "生成中") : "未开始"),
       at: firstAt("spec_generated"),
     });
   }
 
+  const specGate = specHumanGate();
+  if (specGate.ready) Object.assign(by("spec"), {state: "waiting", meta: "待人工核对确认"});
+
   /* ---- 后四阶段：编排器 ---- */
   const status = progress.status;
   const term = tasks().length > 0 && tasks().every((t) => ["done", "skipped"].includes(t.status));
-  const graphBuilt = seeAction("graph_built") || (!!progress.graph_id && tasks().length > 0);
+  const graphBuilt = seeAction("graph_built") || (!!progress.graph_id && tasks().length > 0 && seeAction("dependency_confirmed"));
   const planDone = !!planReview || seeAction("plan_validated") || seeAction("plan_confirmed")
     || !!progress.plan_id;
   const planMeta = planDone
     ? ([progress.plan_version != null ? `v${progress.plan_version}` : null,
-        waiting && waiting.gate_type === "plan_approval" ? "待批" : null].filter(Boolean).join(" · ") || "已生成")
+        waiting && waiting.gate_type === "plan_approval" ? "已生成 · 可审阅" : null].filter(Boolean).join(" · ") || "已生成")
     : "未开始";
   Object.assign(by("plan"), {
-    state: planDone ? (waiting && waiting.gate_type === "plan_approval" ? "waiting" : "done")
+    state: planDone ? "done"
       : (seeAction("spec_confirmed") || (spec && spec.status === "confirmed") ? "running" : "pending"),
     meta: planMeta,
     at: lastAt("plan_validated"),
-    blocked: planReview && planReview.issues && planReview.issues.length
+    blocked: !isPlanReviewHandled(progress) && planReview?.issues?.length
       ? `计划评审 ${planReview.issues.length} 项待处理` : null,
   });
   Object.assign(by("graph"), {
-    state: graphBuilt ? "done" : (planDone ? "running" : "pending"),
+    state: graphBuilt ? "done" : "pending",
     meta: graphBuilt
       ? `${graphEdges().length} 边 · ${graphLayers().length} 层`
         + ` · 测试 ${tasks().filter(isTestTask).length}`
@@ -568,9 +764,10 @@ function computeStages() {
       : "未开始",
     at: lastAt("graph_built"),
   });
-  const started = tasks().some((t) => ["running", "review", "done", "failed", "blocked"].includes(t.status));
+  const started = waiting?.gate_type !== "plan_approval" &&
+    (tasks().some(t => t.status !== "pending") || seen("plan_confirmed") || seen("task_dispatched"));
   Object.assign(by("execution"), {
-    state: started ? (term ? "done" : (waiting ? "waiting" : "running")) : (graphBuilt ? "running" : "pending"),
+    state: started ? (term ? "done" : (waiting ? "waiting" : "running")) : "pending",
     meta: waiting && ["task_execution", "task_failed"].includes(waiting.gate_type)
       ? `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成`
       : (started ? `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成` : "未开始"),
@@ -595,7 +792,7 @@ function computeStages() {
   const phase = progress.phase;
   if (phase && STAGE_INDEX[phase] != null) {
     const target = stages[STAGE_INDEX[phase]];
-    if (target.state === "pending") target.state = "running";
+    if (target.state === "pending" && !["graph", "execution"].includes(phase)) target.state = "running";
     target.phaseHint = true;
   }
   function seeAction(action) { return seen(action); }
@@ -604,8 +801,7 @@ function computeStages() {
 
 /* 质量门禁汇总（表 2 / 7.3）：契约、规格自审查、计划评审 */
 function gateSummary() {
-  const result = getResult() || {};
-  const audits = Array.isArray(result.audits) ? result.audits : null;
+  const audit = specHumanGate().audit;
   const planReview = viewState().plan_review || null;
   const rows = [];
   rows.push({
@@ -619,20 +815,20 @@ function gateSummary() {
     const blocking = Number(liveSpec.audit_counts.blocking || 0);
     rows.push({ key: "audit", label: "自审查", state: blocking ? "warn" : "ok",
       detail: blocking ? `${blocking} 阻断` : "通过" });
-  } else if (!audits) {
+  } else if (!audit) {
     rows.push({ key: "audit", label: "自审查", state: "unknown", detail: "未提供" });
   } else {
-    const blocking = audits.reduce((n, a) => n + ((a.counts && a.counts.blocking) || 0), 0);
-    const failed = audits.filter((a) => a.passed === false).length;
-    rows.push({ key: "audit", label: "自审查", state: failed || blocking ? "warn" : "ok",
-      detail: failed ? `${blocking} 阻断` : (audits.length ? "通过" : "无记录") });
+    const blocking = audit.counts?.blocking || 0;
+    rows.push({ key: "audit", label: "自审查", state: blocking || audit.passed === false ? "warn" : "ok",
+      detail: blocking ? `${blocking} 阻断` : (audit.passed === false ? "未通过" : "通过") });
   }
   if (!planReview) {
     rows.push({ key: "plan", label: "计划评审", state: "unknown", detail: "未提供" });
   } else {
     const n = (planReview.issues || []).length;
-    rows.push({ key: "plan", label: "计划评审", state: n ? "warn" : "ok",
-      detail: n ? `${n} 项待处理` : "无问题" });
+    const handled = isPlanReviewHandled(viewState() || {});
+    rows.push({ key: "plan", label: "计划评审", state: n && !handled ? "warn" : "ok",
+      detail: n ? (handled ? `已处理（${n} 项已放行）` : planReviewText(viewState(), n)) : "无问题" });
   }
   return rows;
 }
@@ -727,6 +923,11 @@ function acceptanceBadge(state) {
 
 /* ---------------------------------------------------------------- 5. 渲染：顶栏与左栏 */
 function renderTopbar() {
+  const targets = pauseTargets();
+  const button = $("#btnGlobalPause");
+  button.disabled = pauseBusy || S.mode !== "live" || (!targets.job && !targets.orch);
+  button.textContent = isPaused() ? "继续运行" : "全局暂停";
+  $("#topPaused").hidden = !isPaused();
   const p = viewState() || {};
   const mode = p.mode;
   const badgeEl = $("#modeBadge");
@@ -763,11 +964,14 @@ function renderTopbar() {
       ? `<option value="${esc(instance)}">${esc(instance)}${p.plan_id ? " · " + esc(p.plan_id) : ""}</option>`
       : '<option value="">—</option>';
   }
-  const waiting = p.waiting_on || null;
+  const waiting = stageWaitingGate();
   const todo = $("#todoChip");
   if (todo) {
-    if (waiting) {
-      const label = { plan_approval: "计划待批准", task_failed: "任务失败待处理",
+    if (S.mode === "live" && specHumanGate().ready) {
+      todo.textContent = "待处理：规格待确认";
+      todo.hidden = false;
+    } else if (waiting) {
+      const label = { plan_approval: "执行前待审批", task_failed: "任务失败待处理",
         task_execution: "人工节点待处理", delivery_confirm: "交付待确认" }[waiting.gate_type] || waiting.gate_type;
       todo.textContent = `待处理：${label} · ${waiting.object_id}`;
       todo.hidden = false;
@@ -787,11 +991,13 @@ function renderTopbar() {
 
 function renderRail() {
   const stages = computeStages();
+  const panBtn = $("#btnPanorama");
+  if (panBtn) panBtn.setAttribute("aria-current", S.view === "panorama" ? "true" : "false");
   const list = $("#stageList");
   list.innerHTML = stages.map((stage) => `
     <li>
       <button class="stage-item" data-stage="${stage.key}"
-              aria-current="${S.stage === stage.key ? "true" : "false"}">
+              aria-current="${S.view !== "panorama" && S.stage === stage.key ? "true" : "false"}">
         <span class="dot ${stage.state}"></span>
         <span class="stage-main">
           <span class="stage-name">${esc(stage.name)}</span>
@@ -826,8 +1032,20 @@ function renderSignature() {
   const rows = (p.tasks || []).map((t) => `${t.task_id}:${t.status}:${(t.evidence || []).length}`).join(",");
   const logs = S.job && Array.isArray(S.job.logs) ? S.job.logs : [];
   const lastLog = logs.length ? logs[logs.length - 1] : null;
+  const lp = S.job && S.job.live_progress;
+  const lpSig = lp
+    ? [
+        lp.phase || "", lp.substage || "",
+        (lp.completed_substages || []).join(","),
+        (lp.active_roles || []).join(","),
+        (lp.done_roles || []).join(","),
+        (lp.failed_roles || []).join(","),
+        lp.round || 0, lp.spec_step || "",
+        (lp.completed_spec_steps || []).join(","),
+      ].join(";")
+    : "";
   const jobSig = S.job
-    ? `${S.job.id || ""}:${S.job.state || ""}:${logs.length}:${lastLog ? (lastLog.at + ":" + (lastLog.text || "").slice(0, 40)) : ""}:${S.job.error ? (S.job.error.code || S.job.error.message || "") : ""}`
+    ? `${S.job.id || ""}:${S.job.state || ""}:${logs.length}:${lastLog ? (lastLog.at + ":" + (lastLog.text || "").slice(0, 40)) : ""}:${S.job.error ? (S.job.error.code || S.job.error.message || "") : ""}:${lpSig}`
     : "";
   const sigOf = (obj) => obj ? [
     obj.run_id || obj.id || "",
@@ -839,11 +1057,11 @@ function renderSignature() {
   const wsSig = S.workspace && Array.isArray(S.workspace.files) ? S.workspace.files.length : "";
   const errSig = `${S.errors.progress ? S.errors.progress.message : ""}:${S.errors.job ? S.errors.job.message : ""}`;
   const healthSig = `${S.health && S.health.orchestrator ? (S.health.orchestrator.ok ? 1 : 0) : ""}:${S.health && S.health.requirements ? (S.health.requirements.ok ? 1 : 0) : ""}`;
-  return [S.stage, S.view, S.handoffError, JSON.stringify(models), S.mode, S.replay ? S.replay.seq : "",
+  return [S.stage, S.view, p.paused, p.paused_tasks?.join(","), S.job?.paused, S.overviewMode, S.panZoom, S.handoffError, JSON.stringify(models), S.mode, S.replay ? S.replay.seq : "",
     p.status, p.waiting_on ? p.waiting_on.object_id : "",
     p.delivery ? p.delivery.status : "", rows,
     S.editing ? S.editing.mode : "", S.onlyCritical, S.statusFilter, S.zoom,
-    S.selected ? S.selected.id : "", S.events.length,
+    S.selected ? `${S.selected.type}:${S.selected.id}` : "", S.events.length,
     jobSig, resSig, wsSig, errSig, healthSig, S.summary ? "1" : "0"].join("|");
 }
 
@@ -893,12 +1111,10 @@ const AVATAR_INK = ["#2f5fd0", "#1f7a4d", "#b0611a", "#6b3fbf", "#1b6f8a", "#b13
 function renderView() {
   if (S.view === "panorama") {
     $("#view-graph").hidden = $("#view-board").hidden = $("#overlay").hidden = true;
-    $("#view-process").hidden = false;
-    $("#view-process").innerHTML = panorama();
-    $("#view-process").querySelectorAll("[data-jump]").forEach(node => {
-      node.onclick = () => selectStage(node.dataset.jump);
-      node.onkeydown = e => { if (["Enter"," "].includes(e.key)) { e.preventDefault(); node.onclick(); } };
-    });
+    const host = $("#view-process");
+    host.hidden = false;
+    host.innerHTML = panorama();
+    bindPanorama(host);
     return;
   }
   const graphStage = S.stage === "graph";
@@ -910,23 +1126,48 @@ function renderView() {
   if (graphStage) {
     renderGraph();
   } else {
+    const opened = new Set(Array.from(stageHost.querySelectorAll("details[open][data-detail-key]"),
+      el => el.dataset.detailKey));
     stageHost.innerHTML = stagePage(S.stage);
+    stageHost.querySelectorAll("details[data-detail-key]").forEach(el => { el.open = opened.has(el.dataset.detailKey); });
   }
   renderOverlay();
 }
 
 function renderStageHead() {
-  if (S.view === "panorama") { $("#stageHead").innerHTML = "<h2>全景流程图</h2>"; return; }
+  if (S.view === "panorama") {
+    const modeLabel = S.overviewMode === "expanded"
+      ? "全部展开 · 9 阶段子图同屏"
+      : (S.overviewMode.startsWith("drill:")
+        ? `阶段子图 · ${(STAGES.find((s) => s.key === S.overviewMode.slice(6)) || {}).name || S.overviewMode.slice(6)}`
+        : "精简总览 · 双泳道全景与人工门");
+    const wait = stageWaitingGate();
+    const waitStage = { plan_approval: "graph", task_execution: "execution",
+      task_failed: "execution", delivery_confirm: "delivery" }[wait && wait.gate_type] || "plan";
+    const waitName = (STAGES.find((row) => row.key === waitStage) || {}).name || "任务计划";
+    const banner = wait ? `<div class="gate-banner">${icon("alert")}
+        <span>流程停在人工门：<b>${esc(humanGateTitle(wait.gate_type))}</b>（${esc(wait.object_id || "")}），系统不会自己继续。</span>
+        <button class="btn primary small" data-goto-wait="${waitStage}">去「${esc(waitName)}」处理</button></div>` : "";
+    $("#stageHead").innerHTML = `
+      <div class="sh-main">
+        <span class="sh-icon">${icon("layers")}</span>
+        <div class="sh-text"><h2>全景流程图</h2><p>${esc(modeLabel)}${S.mode === "replay" && S.replay ? ` · 回放 seq ${S.replay.seq}` : ""}</p></div>
+      </div>
+      ${banner || specGateBanner(true)}`;
+    const go = $("#stageHead [data-goto-wait]");
+    if (go) go.addEventListener("click", () => selectStage(go.dataset.gotoWait));
+    return;
+  }
   const stages = computeStages();
   const stage = stages.find((row) => row.key === S.stage) || stages[0];
   const labels = { done: "已完成", running: "进行中", waiting: "等待人工",
     failed: "失败", blocked: "阻塞", pending: "未开始" };
-  const wait = (viewState() || {}).waiting_on;
-  const waitStage = { plan_approval: "plan", task_execution: "execution",
+  const wait = stageWaitingGate();
+  const waitStage = { plan_approval: "graph", task_execution: "execution",
     task_failed: "execution", delivery_confirm: "delivery" }[wait && wait.gate_type] || "plan";
   const waitName = (STAGES.find((row) => row.key === waitStage) || {}).name || "任务计划";
   const banner = wait ? `<div class="gate-banner">${icon("alert")}
-      <span>流程停在人工门：<b>${esc(GATE_LABEL[wait.gate_type] || wait.gate_type)}</b>（${esc(wait.object_id || "")}），系统不会自己继续。</span>
+      <span>流程停在人工门：<b>${esc(humanGateTitle(wait.gate_type))}</b>（${esc(wait.object_id || "")}），系统不会自己继续。</span>
       <button class="btn primary small" data-goto-wait="${waitStage}">去「${esc(waitName)}」处理</button></div>` : "";
   $("#stageHead").innerHTML = `
     <div class="sh-main">
@@ -935,7 +1176,7 @@ function renderStageHead() {
       <span class="pill ${stage.state}">${labels[stage.state] || stage.state}</span>
     </div>
     <div class="sh-actions">${stageActions(stage.key)}</div>
-    ${banner}`;
+    ${banner || specGateBanner()}`;
   const go = $("#stageHead [data-goto-wait]");
   if (go) go.addEventListener("click", () => selectStage(go.dataset.gotoWait));
 }
@@ -986,12 +1227,11 @@ function stageActions(key) {
   const instanceDone = ["completed", "blocked", "aborted"].includes(p.status || "");
   const hasRun = !!(p && p.total);
   const buttons = [];
-  if (key === "plan" && !hasRun && S.job && S.job.state === "done"
-      && S.jobResult && S.jobResult.run_id && S.mode !== "replay") {
-    buttons.push(`<button class="btn primary" data-submit-run="1">提交规格到编排器</button>`);
+  if (key === "spec" && S.mode === "live" && specHumanGate().ready) {
+    buttons.push(specHandoffButton());
   }
-  if (key === "plan" && waiting && waiting.gate_type === "plan_approval") {
-    buttons.push(`<button class="btn primary" data-plan-op="approve">批准计划</button>`,
+  if (["plan", "graph"].includes(key) && S.mode === "live" && waiting?.gate_type === "plan_approval") {
+    buttons.push(`<button class="btn primary" data-plan-op="approve">批准并开始执行</button>`,
       `<button class="btn ghost" data-plan-op="plan">退回计划</button>`);
   }
   if (key === "delivery") {
@@ -1071,6 +1311,205 @@ function stageRunning(title) {
     </div></div>`;
 }
 
+function pageDetails(key, label, body) {
+  return `<details class="stage-details" data-detail-key="${esc(key)}">
+    <summary>${esc(label)}</summary><div class="stage-details-body">${body}</div></details>`;
+}
+
+function stageDataCard(title, body, actionsHtml = "") {
+  return `<div class="card stage-data"><h4><span>${esc(title)}</span>${actionsHtml ? `<span class="acc-actions">${actionsHtml}</span>` : ""}</h4>${body}</div>`;
+}
+
+function collapsibleCard(groupKey, title, rows, renderSummary, renderBody, emptyText = "无记录", opts = {}) {
+  const { embedded = false } = opts;
+  if (!rows?.length) {
+    const emptyHtml = `<p class="muted">${rows ? emptyText : "未提供"}</p>`;
+    return embedded
+      ? `<div class="sub-card stage-data"><div class="sub-card-head"><h5>${esc(title)}</h5></div>${emptyHtml}</div>`
+      : stageDataCard(title, emptyHtml);
+  }
+  const actions = `<span class="count">${rows.length} 条</span>`
+    + `<button type="button" class="btn ghost small" data-toggle-all="${esc(groupKey)}" data-expand="1">全部展开</button>`
+    + `<button type="button" class="btn ghost small" data-toggle-all="${esc(groupKey)}" data-expand="0">全部收起</button>`;
+  const items = rows.map((row, idx) => `<details class="acc-item" data-detail-key="${esc(groupKey)}:${idx}" data-acc-group="${esc(groupKey)}">
+    <summary class="acc-head">${renderSummary(row, idx)}</summary>
+    <div class="acc-body">${renderBody(row, idx)}</div>
+  </details>`).join("");
+  if (embedded) {
+    return `<div class="sub-card stage-data"><div class="sub-card-head"><h5>${esc(title)}</h5><span class="acc-actions">${actions}</span></div><div class="acc-list">${items}</div></div>`;
+  }
+  return stageDataCard(title, `<div class="acc-list">${items}</div>`, actions);
+}
+
+function optionDetail(row) {
+  return detailFields([
+    ["方案", [row.id, row.name].filter(Boolean)],
+    ["范围", row.scope],
+    ["估时（天）", row.cost_days],
+    ["风险", row.risk],
+    ["权衡", quoteVal(row.tradeoffs)],
+    ["依据主张", row.based_on],
+  ]);
+}
+
+function featureDetail(row) {
+  const fields = [
+    ["编号", row.id || row.feature_id],
+    ["名称", row.name],
+    ...(row.priority ? [["优先级", priorityText(row.priority)]] : []),
+    ...(row.inferred != null ? [["来源性质", row.inferred ? "讨论推断补全" : "原始需求明确提及"]] : []),
+    ["描述", quoteVal(row.description)],
+    ["关联需求 / 来源", row.requirement_refs ?? row.requirement_ids ?? row.source_refs],
+  ];
+  return detailFields(fields);
+}
+
+function draftDeclineItems(draft) {
+  if (Array.isArray(draft.declined) && draft.declined.some(row => typeof row === "object" && row)) {
+    return {
+      rows: draft.declined,
+      summary: row => typeof row === "object"
+        ? `<span class="mono acc-id">${esc(detailText(row.requirement_id || row.id || "舍弃项"))}</span>`
+          + `<span class="acc-preview">${esc(panClip(row.reason || row.note || row.scope || row.item || "", 52))}</span>`
+        : `<span class="acc-preview">${esc(panClip(detailText(row), 60))}</span>`,
+      body: row => typeof row === "object"
+        ? detailFields([["条目", row.requirement_id || row.id || row.scope || row.item], ["原因", quoteVal(row.reason || row.note)]])
+        : `<div class="field-quote">${esc(detailText(row))}</div>`,
+    };
+  }
+  const refs = Array.isArray(draft.declined) ? draft.declined : draft.declined_requirements;
+  const decisions = (draft.decisions || []).filter(row => row.satisfies === "declined" ||
+    row.requirement_ids?.some(id => refs?.includes(id)));
+  const covered = new Set(decisions.flatMap(row => row.requirement_ids || []));
+  const remaining = refs?.filter(id => !covered.has(id)) || [];
+  const rows = decisions.length || remaining.length || refs || Array.isArray(draft.decisions)
+    ? [...decisions, ...remaining.map(id => ({ requirement_ids: [id] }))] : undefined;
+  return {
+    rows,
+    summary: row => `<span class="mono acc-id">${esc(detailText(row.id || row.requirement_ids))}</span>`
+      + (row.satisfies ? enumBadge(row.satisfies) : `<span class="badge tone-slate">不纳入</span>`)
+      + `<span class="acc-preview">${esc(panClip(row.reason || row.choice || "已从此草案舍弃", 48))}</span>`,
+    body: row => detailFields([
+      ["关联需求", row.requirement_ids],
+      ["方案决定", row.choice],
+      ["原因", quoteVal(row.reason)],
+    ]),
+  };
+}
+
+function draftDeclines(draft) {
+  const { rows, body } = draftDeclineItems(draft);
+  return detailList("舍弃项及原因", rows, body, "无舍弃项");
+}
+
+function tradeoffTable(tradeoffs) {
+  const rows = tradeoffs?.items;
+  if (!rows?.length) return `<p class="muted">${rows ? "无记录" : "未提供"}</p>`;
+  return `<div class="stage-table-scroll"><table class="grid"><thead><tr><th>议题</th>
+    <th>方案 A</th><th>方案 B</th><th>工期差（天）与取舍</th></tr></thead><tbody>${rows.map(row =>
+      `<tr><td><span class="mono">${esc(detailText(row.requirement_id))}</span><br>${esc(detailText(row.requirement))}</td>
+        ${[row.a, row.b].map(side => `<td>${detailFields([["选择", side?.choice], ["理由", side?.reason],
+          ["投入（天）", side?.cost_days], ["满足程度", side?.satisfies ? htmlVal(enumBadge(side.satisfies)) : null]])}</td>`).join("")}
+        <td>${detailFields([["差值", row.delta_days], ["取舍", row.summary]])}</td></tr>`).join("")}
+    </tbody></table></div>`;
+}
+
+function disagreementBody(row) {
+  return detailFields([
+    ["编号", row.id],
+    ["评审人", row.reviewer],
+    ["严重度", htmlVal(severityBadge(row.severity))],
+    ["分歧内容", quoteVal(row.issue)],
+    ["关联主张", row.claim_id],
+    ["关联需求", row.requirement_ids],
+    ["关联约束", row.constraint_ids],
+  ]);
+}
+
+function disagreementDetails(rows) {
+  return detailList("分歧明细", rows, disagreementBody, "无分歧");
+}
+
+function collapsibleDisagreements(group, rows) {
+  return collapsibleCard(
+    `review-disagreements-${group}`,
+    "分歧明细",
+    rows,
+    row => (row.id ? `<span class="mono acc-id">${esc(row.id)}</span>` : "")
+      + severityBadge(row.severity)
+      + (row.reviewer ? `<span class="acc-meta">${esc(row.reviewer)}</span>` : "")
+      + `<span class="acc-preview">${esc(panClip(row.issue || row.message || "", 58))}</span>`,
+    disagreementBody,
+    "无分歧",
+    { embedded: true }
+  );
+}
+
+function currentAudits() {
+  const byVersion = new Map();
+  const spec = currentSpecOf();
+  for (const audit of [...(S.jobResult?.audits || []), ...(S.runDetail?.audits || []),
+    spec?.review?.audit, S.runDetail?.audit]) {
+    if (!audit) continue;
+    const version = audit.spec_version ?? audit.spec_ref?.version;
+    if (version == null && byVersion.has("unknown")) continue;
+    byVersion.set(version ?? "unknown", audit);
+  }
+  return [...byVersion.entries()].sort(([a], [b]) => (Number(a) || 0) - (Number(b) || 0));
+}
+
+function auditIssueBody(row) {
+  return detailFields([
+    ...(row.id ? [["编号", row.id]] : []),
+    ["类型", row.label ? `${row.label}（${row.type || "—"}）` : row.type],
+    ["严重度", htmlVal(severityBadge(row.severity))],
+    ...(row.status ? [["状态", htmlVal(enumBadge(row.status))]] : []),
+    ["说明", quoteVal(row.message)],
+    ["修复建议", row.fix_hint],
+    ...(row.requirement_ids?.length ? [["关联需求", row.requirement_ids]] : []),
+    ...(row.constraint_ids?.length ? [["关联约束", row.constraint_ids]] : []),
+  ]);
+}
+
+function auditDetails({ collapsible = true } = {}) {
+  const audits = currentAudits();
+  if (!audits.length) return '<p class="muted">未提供</p>';
+  return audits.map(([version, audit]) => {
+    const passBadge = audit.passed === true
+      ? `<span class="badge tone-green">审查通过</span>`
+      : (audit.passed === false ? `<span class="badge sev-blocking">审查未通过</span>` : `<span class="badge tone-slate">未提供</span>`);
+    const counts = audit.counts || {};
+    const countsHtml = `<span class="audit-counts">`
+      + `<span class="badge ${counts.blocking ? "sev-blocking" : "tone-slate"}">阻断 ${esc(counts.blocking ?? 0)}</span>`
+      + `<span class="badge ${counts.major ? "sev-major" : "tone-slate"}">重要 ${esc(counts.major ?? 0)}</span>`
+      + `<span class="badge sev-minor">轻微 ${esc(counts.minor ?? 0)}</span>`
+      + `</span>`;
+    const issuesBlock = collapsible
+      ? collapsibleCard(
+          `spec-audit-issues-v${version}`,
+          "逐项审查问题",
+          audit.issues,
+          row => (row.id ? `<span class="mono acc-id">${esc(row.id)}</span>` : "")
+            + severityBadge(row.severity)
+            + `<strong class="acc-title">${esc(row.label || row.type || "审查项")}</strong>`
+            + `<span class="acc-preview">${esc(panClip(row.message || "", 52))}</span>`
+            + (row.status ? `<span class="acc-tail">${enumBadge(row.status)}</span>` : ""),
+          auditIssueBody,
+          "无审查问题",
+          { embedded: true }
+        )
+      : detailList("审查问题", audit.issues, auditIssueBody, "无审查问题");
+    return `<div class="audit-version">
+      <div class="audit-version-head">
+        <h5>${version === "unknown" ? "版本未提供" : `规格 v${esc(version)}`}</h5>
+        ${passBadge}
+        ${countsHtml}
+      </div>
+      ${issuesBlock}
+    </div>`;
+  }).join("");
+}
+
 function pageDiscussion() {
   if (reqMissing()) return stageEmpty("本次没有走需求分析", "从规格入口进入时，讨论、快照、草案、评审这四步不参与；用需求文本运行入口 1 才能看到六角色讨论。", runNewIdeaBtn() + runNewSpecBtn());
   const res = getResult() || {};
@@ -1079,23 +1518,97 @@ function pageDiscussion() {
     if (jobRunning()) return stageRunning("六角色讨论");
     return stageEmpty("讨论数据没有被保存", "这次运行可能是在旧版本需求模块上跑的；重新跑一次入口 1 即可看到角色发言。", runNewIdeaBtn());
   }
+  const data = discussionData();
   const roles = (disc.roles || []).map((role, i) => `
-    <div class="role-card">
+    <div class="role-card" ${inspectItem("role", role.id)}>
       <span class="avatar" style="background:${AVATAR_COLORS[i % 6]};color:${AVATAR_INK[i % 6]}">${esc((role.name || "?").slice(0, 1))}</span>
-      <div class="role-main"><b>${esc(role.name || role.id)}</b><p>${esc(role.focus || "")}</p></div>
-      <div class="role-meta"><span>${role.claims || 0} 主张</span><span>${role.objections || 0} 异议</span></div>
+      <div class="role-main"><b>${esc(role.name || role.id)}</b><p title="${esc(role.focus || "")}">${esc(role.focus || "")}</p></div>
+      <div class="role-meta"><span>${esc(detailText(role.claims))} 主张</span><span>${esc(detailText(role.objections))} 异议</span></div>
     </div>`).join("");
-  const steps = (disc.stages || []).map((row) => `<span class="step ${row.done ? "done" : ""}">${row.done ? icon("check") : ""}${esc(row.label)}</span>`).join("");
-  const claims = (disc.claims || []).slice(0, 8).map((row) => `
-    <li><span class="mono">${esc(row.id || "")}</span><span>${esc(row.text || "")}</span></li>`).join("");
+  const synthCard = `
+    <div class="role-card" ${inspectItem("role", "synthesizer")}>
+      <span class="avatar" style="background:#EEF2FF;color:#4338CA">综</span>
+      <div class="role-main"><b>综合者</b><p title="整合主张并产出候选方案">整合主张并产出候选方案</p></div>
+      <div class="role-meta"><span>${(data.options || []).length} 方案</span><span>${(data.decisions || []).length} 决策</span></div>
+    </div>`;
+  const steps = (disc.stages || []).map((row) => `<span class="step ${row.done ? "done" : ""}" ${inspectItem("substep", row.key === "review" ? "guard" : row.key)}>${row.done ? icon("check") : ""}${esc(row.label)}</span>`).join("");
+  const claims = collapsibleCard(
+    "discussion-claims",
+    "主要主张",
+    data.claims,
+    row => `<span class="mono acc-id">${esc(detailText(row.id))}</span>`
+      + `<span class="acc-meta">${esc(discussionRoleName(row.role, data))}</span>`
+      + (row.evidence ? evidenceTypeBadge(row.evidence) : "")
+      + `<span class="acc-preview">${esc(panClip(row.text || "", 58))}</span>`,
+    row => `<div ${inspectItem("claim", row.id)}>${claimDetail(row, data, false)}</div>`,
+    "无主张记录"
+  );
+  const objections = collapsibleCard(
+    "discussion-objections",
+    "异议与风险",
+    data.objections,
+    row => {
+      const out = row.response?.position || row.response?.outcome || row.outcome || row.status || "";
+      return `<span class="mono acc-id">${esc(detailText(row.id))}</span>`
+        + severityBadge(row.severity)
+        + `<span class="acc-meta">${esc(discussionRoleName(row.role, data))} → ${esc(detailText(row.target))}</span>`
+        + `<span class="acc-preview">${esc(panClip(row.text || "", 54))}</span>`
+        + (out ? `<span class="acc-tail">${enumBadge(out)}</span>` : "");
+    },
+    row => `<div ${inspectItem("objection", row.id)}>${objectionDetail(row, data, false)}</div>`
+  );
+  const optionsCard = data.options?.length ? collapsibleCard(
+    "discussion-options",
+    "候选方案",
+    data.options,
+    row => `<span class="mono acc-id">${esc(detailText(row.id))}</span>`
+      + `<strong class="acc-title">${esc(detailText(row.name))}</strong>`
+      + (row.cost_days != null ? `<span class="badge kind">${esc(row.cost_days)} 天</span>` : "")
+      + `<span class="acc-preview">${esc(panClip(Array.isArray(row.scope) ? row.scope.join("；") : (row.scope || ""), 50))}</span>`,
+    row => optionDetail(row)
+  ) : "";
+  const assumptions = data.board?.assumptions ?? disc.assumptions;
+  const assumptionsCard = assumptions?.length ? collapsibleCard(
+    "discussion-assumptions",
+    "关键假设",
+    assumptions,
+    row => `<span class="mono acc-id">${esc(detailText(row.id))}</span>`
+      + `<span class="acc-meta">${esc(discussionRoleName(row.role, data))}</span>`
+      + `<span class="acc-preview">${esc(panClip(row.text || "", 62))}</span>`
+      + (row.status ? `<span class="acc-tail">${enumBadge(row.status)}</span>` : ""),
+    row => detailFields([
+      ["编号", row.id],
+      ["来源角色", discussionRoleName(row.role, data)],
+      ...(row.status ? [["状态", htmlVal(enumBadge(row.status))]] : []),
+      ["假设内容", quoteVal(row.text)],
+      ["验证方式", row.verify_by || row.verification || row.validation],
+    ])
+  ) : "";
+  const reviews = data.board?.reviews ?? disc.reviews;
+  const reviewsCard = reviews?.length ? collapsibleCard(
+    "discussion-reviews",
+    "整合复核",
+    reviews,
+    row => `<span class="acc-meta">${esc(discussionRoleName(row.role, data))}</span>`
+      + `<span class="mono acc-id">${esc(detailText(row.claim))}</span>`
+      + enumBadge(row.verdict)
+      + `<span class="acc-preview">${esc(panClip(row.note || "", 56))}</span>`,
+    row => detailFields([
+      ["复核角色", discussionRoleName(row.role, data)],
+      ["关联主张", row.claim],
+      ["复核结论", htmlVal(enumBadge(row.verdict))],
+      ["说明", quoteVal(row.note)],
+    ])
+  ) : "";
   return `<div class="page">
-    ${pageHero("六角色讨论", `第 ${disc.round || 1} 轮 · ${(disc.claims || []).length} 条主张 · ${(disc.objections || []).length} 条异议`, `<div class="steps">${steps}</div>`)}
-    <div class="role-grid">${roles}</div>
-    <div class="card"><h4>${icon("chat")}主要主张</h4>
-      ${claims ? `<ul class="claim-list">${claims}</ul>` : `<p class="muted">没有主张记录。</p>`}
-    </div>
-    ${(disc.objections || []).length ? `<div class="card"><h4>${icon("alert")}异议与风险<span class="count">${disc.objections.length}</span></h4>
-      <ul class="claim-list">${disc.objections.slice(0, 8).map((row) => `<li><span class="mono">${esc(row.id || "")}</span><span>${esc(row.text || "")}</span></li>`).join("")}</ul></div>` : ""}
+    ${pageHero("六角色讨论", `第 ${detailText(disc.round)} 轮`, `<div class="steps">${steps}</div>`)}
+    <div class="role-grid">${roles}${synthCard}</div>
+    ${claims}
+    ${objections}
+    ${optionsCard}
+    ${stanceMatrixBlock()}
+    ${assumptionsCard}
+    ${reviewsCard}
     ${(res.events || []).length ? `<div class="card"><h4>${icon("clock")}讨论时间线<span class="count">${(res.events || []).length} 条</span></h4>
       <ul class="claim-list">${(res.events || []).slice(-16).reverse().map((row) => `<li><span class="mono">#${row.seq}</span><span>${esc(row.action)} · ${esc(row.detail || "")}</span></li>`).join("")}</ul></div>` : ""}
   </div>`;
@@ -1116,9 +1629,50 @@ function escalationOf() {
   const spec = currentSpecOf();
   if (spec && spec.escalation) return spec.escalation;
   if (S.runDetail && S.runDetail.spec && S.runDetail.spec.escalation) return S.runDetail.spec.escalation;
-  if (S.jobResult && S.jobResult.question) return S.jobResult.question;
+  if (!S.runDetail?.spec && S.jobResult?.question?.status !== "answered") return S.jobResult?.question || null;
   return null;
 }
+const SPEC_HUMAN_GATE = "硬门 1 · 规格人工核对确认";
+
+function specHumanGate() {
+  const p = viewState();
+  const spec = currentSpecOf();
+  const audits = S.jobResult?.audits || [];
+  const audit = S.runDetail?.audit || audits[audits.length - 1];
+  if (p.total && p.spec) return {state: "done", ready: false, audit, text: "已确认并提交"};
+  if (!spec || !runIdOf() || (S.job && S.job.state !== "done")) return {state: "pending", ready: false, audit, text: "待审查"};
+  if (escalationOf()) return {state: "waiting", ready: false, audit, text: "请先处理冲突或修订需求"};
+  if (audit?.counts?.blocking > 0 || audit?.passed === false || spec.status === "blocked")
+    return {state: "failed", ready: false, audit, text: "自审查仍有阻断，请先修订需求"};
+  if (audit?.passed === true || spec.status === "confirmed")
+    return {state: "waiting", ready: true, audit, text: "自审查已通过，等待人工核对后提交"};
+  return {state: "pending", ready: false, audit, text: "等待自审查"};
+}
+
+function specHandoffButton() {
+  return '<button class="btn primary small" data-confirm-spec-handoff>确认规格并提交编排器</button>';
+}
+
+function specGateBanner(withButton = false) {
+  const gate = specHumanGate();
+  if (S.mode !== "live" || !["waiting", "failed"].includes(gate.state)) return "";
+  return `<div class="gate-banner">${icon("alert")}<span><b>${SPEC_HUMAN_GATE}</b> · ${gate.text}</span>
+    ${gate.ready && withButton ? specHandoffButton() : ""}</div>`;
+}
+
+function stageWaitingGate() {
+  const p = viewState();
+  if (p.waiting_on) return p.waiting_on;
+  if (p.status === "delivery_pending")
+    return {gate_type: "delivery_confirm", object_id: p.delivery?.delivery_id};
+  return null;
+}
+
+function humanGateTitle(gateType) {
+  return {plan_approval: "硬门 2 · 执行前审批", delivery_confirm: "硬门 3 · 交付确认"}[gateType]
+    || GATE_LABEL[gateType] || gateType;
+}
+
 function specRefOf() {
   const spec = currentSpecOf() || {};
   return { spec_id: spec.spec_id || spec.id || "", version: spec.version, hash: spec.hash || "" };
@@ -1171,21 +1725,39 @@ async function answerEscalation(option) {
 
 function pageSnapshot() {
   if (reqMissing()) return stageEmpty("本次没有需求快照", "规格入口直接带着已审定的规格进入，跳过了快照确认。", runNewIdeaBtn());
-  const snap = (getResult() || {}).snapshot;
+  const snap = S.runDetail?.snapshot ?? S.jobResult?.snapshot;
+  const features = S.runDetail?.features ?? S.jobResult?.features;
   if (!snap) return jobRunning() ? stageRunning("需求快照") : stageEmpty("快照没有被保存", "重新跑一次入口 1，快照会写入运行目录。", runNewIdeaBtn());
   const groups = [["requirement", "明确要求"], ["constraint", "约束"], ["open", "待澄清"]];
   const body = groups.map(([type, label]) => {
     const rows = (snap.items || []).filter((item) => item.type === type);
     if (!rows.length) return "";
-    return `<div class="card"><h4>${icon("list")}${label}<span class="count">${rows.length}</span></h4>
+    return `<div class="card"><h4 ${inspectItem("snap_group", type)}>${icon("list")}${label}<span class="count">${rows.length}</span></h4>
       <ul class="claim-list">${rows.map((item) => `
-        <li><span class="mono">${esc(item.id)}</span><span>${esc(item.text || "")}</span>
-        <span class="tag">${esc(item.priority || "")}</span>
+        <li ${inspectItem("snap_item", item.id)}><span class="mono">${esc(item.id)}</span><span>${esc(detailText(item.text))}<small class="stage-source">溯源 · ${esc(detailText(item.source?.section))}${item.source?.excerpt ? " · " + esc(item.source.excerpt) : ""}</small></span>
+        ${item.priority ? `<span class="tag">${esc(priorityText(item.priority))}</span>` : ""}
         ${item.type === "requirement" ? `<button class="btn ghost small" data-edit-item="${esc(item.id)}">编辑</button>` : ""}</li>`).join("")}</ul></div>`;
   }).join("");
   const versions = ((getResult() || {}).history || {}).snapshot || [];
   const chip = versions.length > 1 ? ` · 版本 ${versions.map((v) => `v${v}`).join(" → ")}` : "";
-  return `<div class="page">${pageHero("需求快照", `${snap.snapshot_id || snap.id || ""} v${snap.version}${chip}`)}${body}</div>`;
+  const featuresCard = features ? collapsibleCard(
+    "snapshot-features",
+    "功能清单（快照 → 模块桥梁）",
+    features.features,
+    row => {
+      const fid = row.id || row.feature_id || "";
+      const refs = row.requirement_refs ?? row.requirement_ids ?? row.source_refs;
+      const refList = Array.isArray(refs) ? refs : (refs ? [refs] : []);
+      return (fid ? `<span class="mono acc-id">${esc(fid)}</span>` : "")
+        + `<strong class="acc-title">${esc(detailText(row.name))}</strong>`
+        + (row.priority ? `<span class="badge tone-slate">${esc(priorityText(row.priority))}</span>` : "")
+        + `<span class="acc-preview">${esc(panClip(row.description || "", 54))}</span>`
+        + (refList.length ? `<span class="badge kind acc-tail">${esc(refList.join(", "))}</span>` : "");
+    },
+    row => featureDetail(row),
+    "无功能条目"
+  ) : "";
+  return `<div class="page">${pageHero("需求快照", `${snap.snapshot_id || snap.id || ""} v${snap.version}${chip}`)}${body}${featuresCard}</div>`;
 }
 
 function pageDraft() {
@@ -1193,17 +1765,46 @@ function pageDraft() {
   const res = getResult() || {};
   const drafts = res.drafts || [];
   if (!drafts.length) return jobRunning() ? stageRunning("方案草案") : stageEmpty("草案没有被保存", "重新跑一次入口 1，草案会写入运行目录的 drafts/。", runNewIdeaBtn());
-  const base = (res.spec && res.spec.base_draft) || "";
-  const cards = drafts.map((draft) => `
-    <div class="card draft-card ${draft.group === base ? "base" : ""}">
+  const base = currentSpecOf()?.base_draft || "";
+  const tradeoffs = S.jobResult?.tradeoffs ?? S.runDetail?.tradeoffs;
+  const cards = drafts.map((draft) => {
+    const isBase = draft.group === base || draft.draft_id === base;
+    const decsCard = collapsibleCard(
+      `draft-decisions-${draft.group}`,
+      "方案决策与理由",
+      draft.decisions,
+      row => `<span class="mono acc-id">${esc(detailText(row.id))}</span>`
+        + (row.satisfies ? enumBadge(row.satisfies) : "")
+        + (row.cost_days != null ? `<span class="badge kind">${esc(row.cost_days)} 天</span>` : "")
+        + `<span class="acc-preview">${esc(panClip(row.choice || row.scope || "", 44))}</span>`,
+      decisionDetail,
+      "无决策记录",
+      { embedded: true }
+    );
+    const decInfo = draftDeclineItems(draft);
+    const declinesCard = collapsibleCard(
+      `draft-declines-${draft.group}`,
+      "舍弃项及原因",
+      decInfo.rows,
+      decInfo.summary,
+      decInfo.body,
+      "无舍弃项",
+      { embedded: true }
+    );
+    const days = draft.commit_days ?? draft.estimate?.commit_days;
+    return `
+    <div class="card draft-card ${isBase ? "base" : ""}" ${inspectItem("draft", draft.group)}>
       <div class="draft-head"><b>${esc(draft.group)} · ${esc(draft.group_name || "")}</b>
-        ${draft.group === base ? `<span class="badge passed">基线</span>` : ""}</div>
+        ${isBase ? `<span class="badge tone-green">推荐基线</span>` : ""}</div>
       <p>${esc(draft.summary || draft.objective || "")}</p>
-      <div class="draft-meta"><span>${icon("clock")}${draft.commit_days} 天</span>
+      <div class="draft-meta"><span>${icon("clock")}${days != null ? `${esc(days)} 天` : "工期见摘要"}</span>
         <span>${(draft.decisions || []).length} 条决策</span>
-        ${draft.declined ? `<span class="tag">被否</span>` : ""}</div>
-    </div>`).join("");
-  return `<div class="page">${pageHero("方案草案", "两组独立出案，取其一作为规格基线")}<div class="draft-grid">${cards}</div></div>`;
+        ${decInfo.rows?.length ? `<span class="badge tone-slate">舍弃 ${decInfo.rows.length} 项</span>` : ""}</div>
+      ${decsCard}
+      ${declinesCard}
+    </div>`;
+  }).join("");
+  return `<div class="page">${pageHero("方案草案", "两组独立出案，取其一作为规格基线")}<div class="draft-grid">${cards}</div>${tradeoffs ? stageDataCard("A / B 权衡对比", tradeoffTable(tradeoffs)) : ""}</div>`;
 }
 
 function pageReview() {
@@ -1211,7 +1812,7 @@ function pageReview() {
   const res = getResult() || {};
   const reviews = res.reviews || {};
   const rows = Object.entries(reviews.drafts || {}).map(([group, row]) => `
-    <tr><td class="mono">${esc(group)}</td><td>${row.weighted != null ? row.weighted : "—"}</td>
+    <tr class="clickable" ${inspectItem("review_group", group)}><td class="mono">${esc(group)}</td><td><b>${row.weighted != null ? row.weighted : "—"}</b></td>
       <td>${(row.disagreements || []).length}</td>
       <td>${esc(row.summary || "")}</td></tr>`).join("");
   if (!rows) return jobRunning() ? stageRunning("评审整合") : stageEmpty("没有评审记录", "这次运行的评审文件为空；重新跑一次入口 1。", runNewIdeaBtn());
@@ -1221,12 +1822,12 @@ function pageReview() {
     : (verdict && (verdict.reason || (verdict.base_draft ? `基线 ${verdict.base_draft}，加权 ${verdict.weighted}` : ""))) || "按评分排序后选基线";
   const detail = Object.entries(reviews.drafts || {}).map(([group, row]) => `
     <div class="card"><h4>${icon("check")}${esc(group)} 评分明细</h4>
-      <table class="grid"><thead><tr><th>维度</th><th>评审人</th><th>权重</th><th>得分</th><th>理由</th></tr></thead><tbody>
+      <div class="stage-table-scroll"><table class="grid"><thead><tr><th>维度</th><th>评审人</th><th>权重</th><th>得分</th><th>理由</th></tr></thead><tbody>
       ${(row.criteria || []).map((c) => `<tr><td>${esc(c.label || c.key)}</td><td>${esc(c.reviewer || "")}</td>
-        <td>${c.weight != null ? c.weight : "—"}</td><td>${c.score != null ? c.score : "—"}</td><td>${esc(c.reason || "")}</td></tr>`).join("")}
-      </tbody></table></div>`).join("");
+        <td class="mono">${c.weight != null ? c.weight : "—"}</td><td class="mono">${c.score != null ? c.score : "—"}</td><td>${esc(c.reason || "")}</td></tr>`).join("")}
+      </tbody></table></div>${collapsibleDisagreements(group, row.disagreements)}</div>`).join("");
   return `<div class="page">${pageHero("评审整合", verdictText)}
-    <div class="card"><table class="grid"><thead><tr><th>组</th><th>加权分</th><th>分歧</th><th>结论</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="card"><div class="stage-table-scroll"><table class="grid"><thead><tr><th>组</th><th>加权分</th><th>分歧</th><th>结论</th></tr></thead><tbody>${rows}</tbody></table></div></div>
     ${detail}
   </div>`;
 }
@@ -1239,8 +1840,8 @@ function pageSpec() {
     ? escalation.affected.requirements : [];
   const modules = spec.modules || [];
   const rows = modules.map((m) => `
-    <tr><td class="mono">${esc(m.id)}</td><td>${esc(m.name)}</td>
-      <td>${(m.interfaces || []).length}</td><td>${esc(m.estimate_days)} 天</td>
+    <tr class="clickable" ${inspectItem("module", m.id)}><td class="mono">${esc(m.id)}</td><td><b>${esc(m.name)}</b></td>
+      <td class="mono">${(m.interfaces || []).length}</td><td class="mono">${esc(m.estimate_days)} 天</td>
       <td class="mono">${esc((m.write_paths || []).join(" ")) || "—"}</td>
       <td>${esc((m.acceptance_items || [])[0] || "")}</td></tr>`).join("");
   const runId = (S.jobResult && S.jobResult.run_id) || (S.runDetail && S.runDetail.id);
@@ -1257,8 +1858,50 @@ function pageSpec() {
       <a class="btn ghost" href="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=spec-md" download>导出规格 Markdown</a>
       <a class="btn ghost" href="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=spec-input" download>导出 JSON</a>
     </div>` : "";
+  const specStatusText = SPEC_STATUS_LABEL[spec.status] || spec.status || "";
+  const decisionsCard = collapsibleCard(
+    "spec-decisions",
+    "关键决策",
+    spec.decisions,
+    row => (row.id ? `<span class="mono acc-id">${esc(row.id)}</span>` : "")
+      + (row.satisfies ? enumBadge(row.satisfies) : "")
+      + (row.cost_days != null ? `<span class="badge kind">${esc(row.cost_days)} 天</span>` : "")
+      + `<span class="acc-preview">${esc(panClip(row.choice || row.scope || "", 56))}</span>`
+      + (row.requirement_ids?.length ? `<span class="badge tone-slate acc-tail">${esc(row.requirement_ids.join(", "))}</span>` : ""),
+    row => detailFields([
+      ["决策编号", row.id],
+      ["范围", row.scope],
+      ["决策内容", quoteVal(row.choice || row.text)],
+      ["理由", row.reason],
+      ...(row.satisfies ? [["满足程度", htmlVal(enumBadge(row.satisfies))]] : []),
+      ...(row.cost_days != null ? [["预估工期", `${row.cost_days} 天`]] : []),
+      ["关联需求", row.requirement_ids],
+      ...(row.draft_ids?.length ? [["来源草案", row.draft_ids]] : []),
+      ...(row.claim_ids?.length ? [["关联主张", row.claim_ids]] : []),
+    ]),
+    "无关键决策记录"
+  );
+  const notAdoptedCard = collapsibleCard(
+    "spec-not-adopted",
+    "未采纳意见",
+    spec.not_adopted,
+    row => typeof row === "string"
+      ? `<span class="acc-preview">${esc(panClip(row, 68))}</span>`
+      : `<span class="mono acc-id">${esc(detailText(row.id || row.claim || row.claim_id || "未采纳"))}</span>`
+        + `<span class="acc-preview">${esc(panClip(row.reason || row.text || row.item || "", 60))}</span>`,
+    row => typeof row === "string"
+      ? `<div class="field-quote">${esc(row)}</div>`
+      : detailFields([
+          ["主张 / 意见", row.claim || row.claim_id || row.text || row.item],
+          ["未采纳原因", quoteVal(row.reason)],
+        ]),
+    "无未采纳记录"
+  );
   return `<div class="page">
-    ${pageHero("设计规格", `${spec.id || ""} v${spec.version || ""} · ${modules.length} 个模块 · ${esc(spec.status || "")}${versionsText}`, exports)}
+    ${pageHero("设计规格", `${spec.spec_id || spec.id || ""} v${spec.version || ""} · ${modules.length} 个模块 · ${specStatusText}${versionsText}`, exports)}
+    ${specGateBanner()}
+    ${stageDataCard("整体架构", `<p class="stage-prose">${esc(detailText(spec.architecture))}</p>`)}
+    ${stageDataCard("自审查明细", auditDetails({ collapsible: true }))}
     ${prdCard}
     ${escalation ? `<div class="card prd-card"><h4>${icon("alert")}待人工决策 · ${esc(escalation.id)}（${esc(escalation.type || "")}）</h4>
       <p>${esc(escalation.question || "")}</p>
@@ -1266,32 +1909,36 @@ function pageSpec() {
       <div class="row-actions">${(escalation.options || []).map((row) => `<button class="btn ${row.key === escalation.recommended ? "primary" : "ghost"}" data-answer="${esc(row.key)}">${esc(row.key)} · ${esc(row.label || row.text || "")}</button>`).join("")}
       ${affectedReqs.map((rid) => `<button class="btn primary" data-edit-item="${esc(rid)}">自定义修订需求 ${esc(rid)}</button>`).join("")}</div>
       ${escalation.type && escalation.type !== "SCHEDULE_CONFLICT" ? `<p class="muted">提示：当前为范围/价值冲突（${esc(escalation.type)}），后端要求人工修订需求条目后重审，请直接点上方「自定义修订需求」按钮自由修改。</p>` : ""}</div>` : ""}
-    <div class="card"><table class="grid"><thead><tr><th>模块</th><th>名称</th><th>接口</th><th>估时</th><th>写路径</th><th>验收</th></tr></thead><tbody>${rows}</tbody></table></div>
-    ${(spec.decisions || []).length ? `<div class="card"><h4>${icon("layers")}关键决策<span class="count">${spec.decisions.length}</span></h4>
-      <ul class="claim-list">${spec.decisions.slice(0, 8).map((d) => `<li><span class="mono">${esc(d.id || "")}</span><span>${esc(d.choice || d.scope || "")}</span></li>`).join("")}</ul></div>` : ""}
+    <div class="card"><h4>${icon("box")}模块清单<span class="count">${modules.length} 个</span></h4><div class="stage-table-scroll"><table class="grid"><thead><tr><th>模块</th><th>名称</th><th>接口</th><th>估时</th><th>写路径</th><th>验收</th></tr></thead><tbody>${rows}</tbody></table></div></div>
+    ${decisionsCard}
+    ${notAdoptedCard}
+    ${stageDataCard("明确非目标", detailList("范围边界", spec.non_goals, row =>
+      typeof row === "string" ? esc(row) : detailFields([["事项", row.item || row.text || row.scope], ["原因", row.reason]]), "无非目标记录"))}
     ${(spec.open_items || []).length ? `<div class="card"><h4>${icon("alert")}未决项<span class="count">${spec.open_items.length}</span></h4>
-      <ul class="claim-list">${spec.open_items.map((o) => `<li><span class="mono">${esc(o.id || "")}</span><span>${esc(o.question || "")}</span>${o.blocking ? `<span class="pill failed">阻断</span>` : ""}</li>`).join("")}</ul></div>` : ""}
+      <ul class="claim-list">${spec.open_items.map((o) => `<li><span class="mono">${esc(o.id || "")}</span><span>${esc(o.question || "")}</span>${o.blocking ? `<span class="badge sev-blocking">阻断</span>` : `<span class="badge sev-minor">非阻断</span>`}</li>`).join("")}</ul></div>` : ""}
   </div>`;
 }
 
 function pagePlan() {
   const p = viewState() || {};
   const rows = tasks().map((t) => `
-    <tr class="clickable" data-task-row="${esc(t.task_id)}">
-      <td class="mono">${esc(t.task_id)}</td><td>${esc(t.name)}</td>
-      <td>${badge(t.status)}</td><td>${esc(t.kind || "code")}</td>
+    <tr class="clickable" data-task-row="${esc(t.task_id)}" tabindex="0">
+      <td class="mono">${esc(t.task_id)}</td><td><b>${esc(t.name)}</b></td>
+      <td>${badge(t.status)}</td><td class="mono">${esc(t.kind || "code")}</td>
       <td class="mono">${esc((t.depends_on || []).join(", ") || "—")}</td>
-      <td>${t.estimate_days != null ? esc(t.estimate_days) + " 天" : "—"}</td>
-      <td>${(t.acceptance_items || []).length} 项</td></tr>`).join("");
+      <td class="mono">${t.estimate_days != null ? esc(t.estimate_days) + " 天" : "—"}</td>
+      <td class="mono">${(t.acceptance_items || []).length} 项</td></tr>`).join("");
   const review = p.plan_review;
   const issues = review && Array.isArray(review.issues) ? review.issues : [];
-  const issueRows = issues.map((i) => `<li><span class="mono">${esc(i.code)}</span> ${esc(i.task_id || "")} ${esc(i.message || "")}</li>`).join("");
+  const issueRows = issues.map((i) => `<li><span class="mono">${esc(i.code)}</span>${i.severity ? severityBadge(i.severity) : ""}${i.task_id ? `<span class="mono">${esc(i.task_id)}</span>` : ""}<span>${esc(i.message || "")}</span></li>`).join("");
   return `<div class="page">
     ${pageHero("任务计划", p.plan_id
       ? `${p.plan_id} v${p.plan_version || ""} · ${tasks().length} 个任务`
-      : "还没有计划：先导入规格或提交需求", "")}
-    <div class="card"><table class="grid"><thead><tr><th>ID</th><th>任务</th><th>状态</th><th>kind</th><th>依赖</th><th>估时</th><th>验收</th></tr></thead><tbody>${rows || "<tr><td colspan=7 class=muted>没有任务</td></tr>"}</tbody></table></div>
-    ${issues.length ? `<div class="card"><h4>${icon("alert")}计划评审问题</h4><ul class="claim-list">${issueRows}</ul></div>` : ""}
+      : "还没有计划：先导入规格或提交需求", arrangementButtons())}
+    ${p.analysis_summary || p.analysis ? stageDataCard("AI 拆解与依赖分析说明",
+      `<p class="stage-prose">${esc(detailText(p.analysis_summary || p.analysis))}</p>`) : ""}
+    <div class="card"><div class="stage-table-scroll"><table class="grid"><thead><tr><th>ID</th><th>任务</th><th>状态</th><th>kind</th><th>依赖</th><th>估时</th><th>验收</th></tr></thead><tbody>${rows || "<tr><td colspan=7 class=muted>没有任务</td></tr>"}</tbody></table></div></div>
+    ${issues.length ? `<div class="card"><h4>${icon("alert")}计划评审 <span class="pill ${isPlanReviewHandled(p) ? "done" : "waiting"}">${planReviewText(p, issues.length)}</span></h4><ul class="claim-list">${issueRows}</ul></div>` : ""}
   </div>`;
 }
 
@@ -1307,25 +1954,39 @@ function fileRows(files) {
     </div>`).join("");
 }
 
+function commandEvidenceDetail(entry) {
+  return `<div class="command-evidence">
+    ${detailFields([["产物编号", entry.artifact_id], ["命令", entry.command], ["退出码", entry.exit_code],
+      ["耗时（ms）", entry.duration_ms], ["环境", entry.environment], ["SHA-256", entry.content_hash]])}
+    <b>命令输出尾段</b><pre>${esc(entry.stdout_tail === "" ? "无输出" : detailText(entry.stdout_tail))}</pre>
+  </div>`;
+}
+
 function pageExecution() {
   const rows = tasks().map((t) => {
-    const ev = (t.evidence || [])[0];
+    const ev = t.evidence?.at(-1);
     const kind = ev ? (ev.command || "").startsWith("codegen") ? "已生成" : (ev.command === "manual" ? "人工" : "命令") : "无";
     const codePath = ev && ev.stdout_tail ? (ev.stdout_tail.match(/^CODEGEN\s+(\S+)/) || [])[1] : "";
     const ops = [];
-    if (t.status === "running") ops.push(`<button class="btn ghost small" data-task-op="pause" data-task-id="${esc(t.task_id)}">暂停</button>`);
+    if (S.mode === "live" && ["pending", "running"].includes(t.status)) {
+      const paused = (viewState()?.paused_tasks || []).includes(t.task_id);
+      ops.push(`<button class="btn ghost small" data-task-op="${paused ? "resume" : "pause"}" data-task-id="${esc(t.task_id)}">${paused ? "恢复" : "暂停"}</button>`);
+    }
     if (t.status === "failed") ops.push(`<button class="btn ghost small" data-task-op="retry" data-task-id="${esc(t.task_id)}">重试</button>`);
     const instanceDone = ["completed", "blocked", "aborted"].includes((viewState() || {}).status);
     if (["done", "failed", "blocked", "skipped"].includes(t.status)) {
       ops.push(`<button class="btn ghost small${instanceDone ? " is-disabled" : ""}" data-reopen="${esc(t.task_id)}"
         title="${instanceDone ? "实例已交付，返工请重新发起运行" : "回到 pending 重新执行"}">重新打开</button>`);
     }
-    return `<div class="exec-row">
-      <span class="pill ${t.status === "done" ? "ok" : t.status === "failed" ? "bad" : ""}">${esc(t.status)}</span>
+    return `<div class="exec-item"><div class="exec-row clickable" data-task-row="${esc(t.task_id)}" tabindex="0">
+      ${badge(t.status)}
       <div class="exec-main"><b>${esc(t.task_id)} ${esc(t.name)}</b>
         <span>${esc(kind)} · ${ev && ev.exit_code != null ? "exit " + ev.exit_code : "—"} · ${ev && ev.duration_ms != null ? ev.duration_ms + " ms" : ""}</span></div>
       ${codePath ? `<button class="btn ghost small" data-file="${esc(codePath)}">查看代码</button>` : ""}
       ${ops.join("")}
+    </div>
+    ${ev && (ev.command != null || ev.stdout_tail != null) ?
+      pageDetails("execution-evidence-" + t.task_id, "查看最新命令与输出", commandEvidenceDetail(ev)) : ""}
     </div>`;
   }).join("");
   if (!S.workspace && !S.workspaceLoaded) loadWorkspace();
@@ -1344,23 +2005,23 @@ function pageExecution() {
 
 function pageDelivery() {
   const dlv = delivery();
-  if (!dlv) return stageEmpty("还没有交付记录", "计划批准、全部任务终态后才会生成交付清单。", "");
+  if (!dlv) return stageEmpty("还没有交付记录", "计划批准、全部任务终态后才会生成交付清单。", "")
+    + (S.summary ? summaryBlock() : "");
   const rows = (dlv.items || []).map((item) => {
     const task = taskById(item.task_id);
-    const ev = (task && task.evidence) || [];
-    return `<tr class="clickable" data-task-row="${esc(item.task_id)}">
+    const ev = task?.evidence;
+    return `<tr class="clickable" data-task-row="${esc(item.task_id)}" tabindex="0">
       <td class="mono">${esc(item.task_id)}</td><td>${esc(task ? task.name : "")}</td>
       <td>${acceptanceBadge(item.acceptance || acceptanceOf(item, task))}${item.note ? `<div class="muted note">${esc(item.note)}</div>` : ""}</td>
       <td class="mono">${esc((item.artifact_ids || []).join(", "))}</td>
-      <td>${ev.length ? `1 条证据` : "—"}</td></tr>`;
+      <td>${ev?.length ? pageDetails("delivery-evidence-" + item.task_id, `${ev.length} 条证据`,
+        ev.map(commandEvidenceDetail).join("")) : ev ? "0 条证据" : "未提供"}</td></tr>`;
   }).join("");
-  const summary = S.summary && S.summary.duration ? `
-    <div class="card"><h4>${icon("clock")}运行总结</h4>
-      <div class="kv-grid"><div><b>${S.summary.duration.seconds}</b><span>秒</span></div>
-        <div><b>${(S.summary.gate_waits || []).length}</b><span>次人工门</span></div></div></div>` : "";
-  return `<div class="page">${pageHero("交付", `${dlv.delivery_id} · ${dlv.status}`, "")}
-    <div class="card"><table class="grid"><thead><tr><th>任务</th><th>名称</th><th>结论</th><th>产物</th><th>证据</th></tr></thead><tbody>${rows}</tbody></table></div>
-    ${summary}</div>`;
+  return `<div class="page">${pageHero("交付", `${dlv.delivery_id} · ${DLV_STATUS_LABEL[dlv.status] || dlv.status}`,
+      ["passed", "unverified", "failed"].map(value => detailButton("delivery_bucket", value,
+        {passed: "通过", unverified: "未验证", failed: "失败"}[value])).join(""))}
+    <div class="card"><div class="stage-table-scroll"><table class="grid"><thead><tr><th>任务</th><th>名称</th><th>结论</th><th>产物</th><th>证据</th></tr></thead><tbody>${rows}</tbody></table></div></div>
+    ${summaryBlock()}</div>`;
 }
 
 /* 空 / 加载 / 错误三态 */
@@ -1380,8 +2041,8 @@ function renderOverlay() {
     title = "需求分析失败";
     text = `${(job.error && job.error.message) || "需求模块报错"}。可以点重试重新跑；也可以取消勾选「走真实模型」用离线模板。`;
     retry = true;
-  } else if (jobRunning || (job && job.state === "done" && !hasRun)) {
-    /* 需求分析进行中/刚完成待提交：空态会盖住进度，别显示 */
+  } else if (jobRunning || (job && job.state === "done" && !hasRun) || Boolean(getResult())) {
+    /* 需求分析进行中/刚完成待提交/已读档历史需求运行：空态会盖住进度，别显示 */
     show = false;
   } else if (!hasRun && S.mode === "live") {
     show = true;
@@ -1428,10 +2089,15 @@ function downloadFileView() {
   setTimeout(() => { URL.revokeObjectURL(link.href); link.remove(); }, 0);
 }
 async function loadWorkspace() {
+  if (switchingSave) return;
+  const generation = workspaceGeneration;
   S.workspaceLoaded = true;
   try {
-    S.workspace = await getJson("/api/workspace");
+    const workspace = await getJson("/api/workspace");
+    if (generation !== workspaceGeneration) return;
+    S.workspace = workspace;
   } catch (error) {
+    if (generation !== workspaceGeneration) return;
     S.workspace = null;
   }
   render();
@@ -1501,7 +2167,8 @@ function renderGraph() {
   });
 
   /* 边（评审节点的边已折叠，不出现在图里） */
-  graphEdges().forEach((edge, index) => {
+  const visibleEdges = graphEdges();
+  visibleEdges.forEach((edge, index) => {
     const from = pos.get(edge.from);
     const to = pos.get(edge.to);
     if (!from || !to) return;
@@ -1516,12 +2183,14 @@ function renderGraph() {
     const targetStatus = (taskById(edge.to) || {}).status;
     const bad = targetStatus === "failed" || targetStatus === "blocked";
     const color = bad ? "#D64545" : (onCrit && !compact ? "#2F6FED" : style.color);
-    parts.push(`<path class="edge${dim ? " edge-dim" : ""}" data-edge="${index}" d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"
-      fill="none" stroke="${color}" stroke-width="${onCrit && !compact ? 2.4 : 1.6}"
-      stroke-dasharray="${style.dash}" ${editing && editing.mode === "del" ? 'style="cursor:pointer"' : ""} />`);
-    if (!compact) {
-      parts.push(`<circle cx="${x2}" cy="${y2}" r="2.5" fill="${color}" />`);
-    }
+    const path = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+    const tip = `${edge.from} → ${edge.to}（${detailText(edge.type)}）：${detailText(edge.reason)}`;
+    parts.push(`<g class="edge${dim ? " edge-dim" : ""}" data-edge="${index}" role="button" tabindex="0" aria-label="${esc(tip)}">
+      <title>${esc(tip)}</title>
+      <path class="edge-line" d="${path}" fill="none" stroke="${color}" stroke-width="${onCrit && !compact ? 2.4 : 1.6}" stroke-dasharray="${style.dash}" />
+      ${compact ? "" : `<circle cx="${x2}" cy="${y2}" r="2.5" fill="${color}" />`}
+      <path class="edge-hit" d="${path}" fill="none" stroke="transparent" stroke-width="14" />
+    </g>`);
   });
 
   /* 节点（评审任务折叠成测试节点上的徽章） */
@@ -1577,6 +2246,7 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
     <div class="graph-shell">
       <div class="graph-toolbar">
         <span class="title">依赖图 · 按层并排</span>
+        ${arrangementButtons()}
         ${S.mode === "replay" ? '<span class="edit-hint">回放只读</span>' : ""}
         ${editing ? `<span class="edit-hint">${editing.mode === "add" ? `加边：先点起点，再点终点（类型 ${editing.type}）` : (editing.mode === "del" ? "删边：点击要删除的连线" : `改类型：点击连线，改为 ${editing.type}`)}</span>` : ""}
         ${editing ? `<button class="tool ${editing.mode === "add" ? "on" : ""}" data-editmode="add">加边</button>
@@ -1624,14 +2294,21 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
       selectTask(badge.dataset.badgeTask);
     });
   });
-  $$("#view-graph .edge").forEach((path) => {
-    path.addEventListener("click", (ev) => {
-      if (!S.editing) return;
+  $$("#view-graph [data-edge]").forEach((node) => {
+    const activate = (ev) => {
       ev.stopPropagation();
-      const edge = sourceEdges()[Number(path.dataset.edge)];
+      const edge = visibleEdges[Number(node.dataset.edge)];
       if (!edge) return;
-      if (S.editing.mode === "del") askDeleteEdge(edge);
+      if (!S.editing) {
+        S.selected = {type: "edge", id: JSON.stringify([edge.from, edge.to, edge.type]),
+          from: edge.from, to: edge.to, edgeType: edge.type};
+        renderInspector();
+      } else if (S.editing.mode === "del") askDeleteEdge(edge);
       else if (S.editing.mode === "type") askChangeEdgeType(edge);
+    };
+    node.addEventListener("click", activate);
+    node.addEventListener("keydown", ev => {
+      if (["Enter", " "].includes(ev.key)) { ev.preventDefault(); activate(ev); }
     });
   });
   $("#toolEdit").addEventListener("click", toggleEditMode);
@@ -1686,20 +2363,31 @@ function renderBoard() {
 }
 
 /* 终态总结卡（文档 6.3 / 4.10 第 5 条）：coverage 可能是对象，也可能是 "not_applicable" 字符串 */
+function gateWaitTable(rows) {
+  if (!rows?.length) return `<p class="insp-empty">${rows ? "无记录" : "未提供"}</p>`;
+  return `<div class="stage-table-scroll"><table class="grid gate-waits-table"><thead><tr>
+      <th>门禁类型</th><th>对象</th><th>操作人</th><th>进入时间</th><th>退出时间</th><th>等待秒数</th>
+    </tr></thead><tbody>${rows.map(row => `<tr>${[
+      humanGateTitle(row.gate_type), row.object_id, row.actor, row.entered_at, row.exited_at, row.seconds
+    ].map(value => `<td>${esc(detailText(value))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+
 function summaryBlock() {
   const p = viewState() || {};
   if (S.summaryState === "pending") {
     return `<section class="section"><header><h3>运行总结</h3></header>
       <div class="body"><p class="insp-empty">运行尚未进入终态（409 NOT_TERMINAL），总结要等全部任务结束或交付确认后生成。</p></div></section>`;
   }
-  const s = S.summary;
+  const s = S.mode === "replay" && !["completed", "blocked", "aborted"].includes(p.status) ? null : S.summary;
   if (!s) {
     return `<section class="section"><header><h3>运行总结</h3></header>
       <div class="body"><p class="insp-empty">未提供：GET /api/summary 未返回${S.summaryState === "error" ? "（接口报错，见顶栏健康状态）" : ""}。</p></div></section>`;
   }
   const cov = s.coverage;
   let coverageText;
-  if (cov === "not_applicable" || cov == null) {
+  if (cov == null) {
+    coverageText = "未提供";
+  } else if (cov === "not_applicable") {
     coverageText = `<span class="badge unverified">not_applicable（没有绑定需求）</span>`;
   } else if (typeof cov === "object") {
     coverageText = `需求 ${esc(cov.requirements ?? "—")} · 有模块 ${esc(cov.with_module ?? "—")} · 有验收 ${esc(cov.with_acceptance ?? "—")} · 有证据 ${esc(cov.with_evidence ?? "—")}`;
@@ -1712,23 +2400,24 @@ function summaryBlock() {
   const failures = Array.isArray(s.failures) ? s.failures : [];
   const openItems = Array.isArray(s.open_items) ? s.open_items : [];
   return `<section class="section"><header><h3>运行总结</h3><span class="grow"></span>
-      <span class="badge ${s.status === "completed" ? "passed" : "blocked"}">${esc(s.status || "—")}</span>
+      <span class="badge ${s.status === "completed" ? "passed" : "blocked"}">${esc(INSTANCE_LABEL[s.status] || s.status || "—")}</span>
       <span class="muted mono">${fmtDur(duration.seconds)}</span></header>
     <div class="body">
       <div class="board-cards" style="grid-template-columns:repeat(3,minmax(0,1fr))">
         ${kpi("周期", fmtDur(duration.seconds), `${fmtClock(duration.start)} → ${fmtClock(duration.end)}`)}
-        ${kpi("返工", `${rework.returns ?? 0} 退回 / ${rework.retries ?? 0} 重试`, `变更 ${rework.changes ?? 0} 次`)}
-        ${kpi("门禁等待", `${gateWaits.length} 次`, gateWaits.length ? `最长 ${fmtDur(Math.max(...gateWaits.map((g) => g.seconds || 0)))}` : "无")}
+        ${kpi("返工", `${detailText(rework.returns)} 退回 / ${detailText(rework.retries)} 重试`, `变更 ${detailText(rework.changes)} 次`)}
+        ${kpi("门禁等待", Array.isArray(s.gate_waits) ? `${gateWaits.length} 次` : "未提供", gateWaits.length ? `最长 ${fmtDur(Math.max(...gateWaits.map((g) => g.seconds || 0)))}` : "无")}
       </div>
+      <div class="sect summary-gates"><h4>人工门审批留痕</h4>${gateWaitTable(s.gate_waits)}</div>
       <div class="sect" style="margin-top:16px"><div class="st">覆盖</div><p style="margin:4px 0 0">${coverageText}</p></div>
       <div class="sect" style="margin-top:12px"><div class="st">失败</div>
         ${failures.length ? `<table class="grid"><thead><tr><th>任务</th><th>code</th><th>说明</th></tr></thead><tbody>
           ${failures.map((f) => `<tr><td class="mono">${esc(f.task_id)}</td><td class="mono">${esc(f.code || "—")}</td><td>${esc(f.detail || "")}</td></tr>`).join("")}
-        </tbody></table>` : `<p class="insp-empty">无失败记录</p>`}</div>
+        </tbody></table>` : `<p class="insp-empty">${Array.isArray(s.failures) ? "无失败记录" : "未提供"}</p>`}</div>
       <div class="sect" style="margin-top:12px"><div class="st">未决项</div>
         ${openItems.length ? `<ul class="insp-list">${openItems.map((o) => `<li><span class="mono">${esc(o.id || "—")}</span>
-          ${esc(o.question || textOf(o))}${o.blocking ? ' <span class="badge failed">blocking</span>' : ""}</li>`).join("")}</ul>`
-          : `<p class="insp-empty">无未决项</p>`}</div>
+          ${esc(o.question || textOf(o))}${o.blocking ? ' <span class="badge sev-blocking">阻断</span>' : ""}</li>`).join("")}</ul>`
+          : `<p class="insp-empty">${Array.isArray(s.open_items) ? "无未决项" : "未提供"}</p>`}</div>
     </div></section>`;
 }
 
@@ -1833,7 +2522,7 @@ function consensusMatrix() {
 function stanceMatrixBlock() {
   const matrix = consensusMatrix();
   if (!matrix || !Array.isArray(matrix.cells) || !matrix.cells.length) {
-    return `<section class="section"><header><h3>共识 / 分歧矩阵</h3></header>
+    return `<section class="section"><header><h3>角色 × 方案立场矩阵</h3></header>
       <div class="body"><p class="insp-empty">未提供：该运行没有 consensus_matrix（讨论矩阵只在启用讨论的运行里生成，proposal 流程与 /api/run 历史运行才有）。</p></div></section>`;
   }
   const options = Array.isArray(matrix.options) ? matrix.options : [];
@@ -1846,13 +2535,13 @@ function stanceMatrixBlock() {
       <td>${esc(role.name || role.id)}</td>
       ${options.map((option) => {
         const cell = cellOf(role.id, option.id);
-        if (!cell) return `<td><span class="badge unverified">无记录</span></td>`;
-        const stance = cell.stance || "unreviewed";
+        if (!cell) return `<td><span class="badge unverified">未提供</span></td>`;
+        const stance = cell.stance;
         const tip = [cell.reason, cell.condition ? `条件：${cell.condition}` : ""].filter(Boolean).join("；");
         return `<td title="${esc(tip)}">
-          <span class="badge ${STANCE_CLASS[stance] || "unverified"}">${esc(STANCE_LABEL[stance] || stance)}</span>
-          ${cell.condition ? `<div class="muted" style="font-size:11px">条件：${esc(cell.condition).slice(0, 24)}</div>` : ""}
-          ${cell.reason ? `<div class="muted" style="font-size:11px">${esc(cell.reason).slice(0, 28)}</div>` : ""}
+          <span class="badge ${STANCE_CLASS[stance] || "unverified"}">${esc(STANCE_LABEL[stance] || stance || "未提供")}</span>
+          <div class="muted stance-text">理由 · ${esc(detailText(cell.reason))}</div>
+          <div class="muted stance-text">条件 · ${esc(detailText(cell.condition))}</div>
         </td>`;
       }).join("")}
     </tr>`).join("");
@@ -1866,11 +2555,11 @@ function stanceMatrixBlock() {
     return `<tr><td>${esc(labelOf(option))}</td><td class="mono">${esc(ratio || "—")}</td><td class="muted">${esc(counts || "—")}</td></tr>`;
   }).join("");
   const consensus = (discussion() || {}).consensus || null;
-  return `<section class="section"><header><h3>共识 / 分歧矩阵</h3><span class="grow"></span>
+  return `<section class="section"><header><h3>角色 × 方案立场矩阵</h3><span class="grow"></span>
       ${consensus ? `<span class="badge ${CONSENSUS_CLASS[consensus.state] || "unverified"}"
         title="${esc(consensus.reason || "")}">${esc(consensus.label || consensus.state)}</span>` : ""}
       <span class="muted">${roles.length} 个角色 × ${options.length} 个方案 · 四态</span></header>
-    <div class="body flush">
+    <div class="body flush stage-table-scroll">
       <table class="grid">
         <thead><tr><th>角色</th>${options.map((o) => `<th>${esc(labelOf(o))}</th>`).join("")}</tr></thead>
         <tbody>${rows}</tbody></table>
@@ -1896,7 +2585,7 @@ function objectionBlock() {
         ${openQuestions.map((o) => `<tr><td class="mono">${esc(o.id || "—")}</td><td>讨论未决</td>
           <td>—</td><td>${esc(textOf(o))}</td></tr>`).join("")}
         ${specOpen.map((o) => `<tr><td class="mono">${esc(o.id || "—")}</td><td>规格未决</td>
-          <td>${o.blocking ? "blocking" : "非阻断"}</td><td>${esc(textOf(o))}</td></tr>`).join("")}
+          <td>${o.blocking ? '<span class="badge sev-blocking">阻断</span>' : "非阻断"}</td><td>${esc(textOf(o))}</td></tr>`).join("")}
         ${notAdopted.map((o) => `<tr><td class="mono">${esc(o.id || "—")}</td><td>未采纳</td>
           <td>—</td><td>${esc(textOf(o))}</td></tr>`).join("")}
        </tbody></table>`
@@ -1916,7 +2605,7 @@ function questionBlock() {
   const options = Array.isArray(question.options) ? question.options : [];
   const opened = question.status === "open";
   return `<section class="section"><header><h3>人工问答 · ${esc(question.id || "")}</h3><span class="grow"></span>
-      <span class="badge ${opened ? "blocked" : "passed"}">${esc(question.status || "未提供")}</span>
+      ${enumBadge(question.status)}
       ${question.recommended ? `<span class="muted">建议 ${esc(question.recommended)}</span>` : ""}</header>
     <div class="body">
       <p style="margin:0 0 8px;font-weight:600">${esc(question.question || "")}</p>
@@ -1991,11 +2680,10 @@ function specBlock() {
       <td>${esc((m.responsibilities || m.responsibility || "未提供")).toString().slice(0, 120)}</td>
       <td>${esc((m.acceptance || m.acceptance_items || []).length)} 项</td>
     </tr>`).join("");
-  const canConfirm = spec.status !== "confirmed" && S.mode === "live";
   return `<section class="section"><header><h3>设计规格与审查</h3><span class="grow"></span>
       <span class="muted">${esc(spec.id)} v${esc(spec.version)} · ${esc(spec.status)}</span>
       ${auditRows}
-      ${canConfirm ? `<button class="btn primary small" id="btnSpecConfirm">批准规格</button>` : ""}</header>
+      ${S.mode === "live" && specHumanGate().ready ? specHandoffButton() : ""}</header>
     <div class="body${moduleRows ? " flush" : ""}">
       ${moduleRows ? `<table class="grid"><thead><tr><th>模块</th><th>名称</th><th>职责</th><th>验收</th></tr></thead><tbody>${moduleRows}</tbody></table>`
         : `<p class="insp-empty">未提供：spec.modules 为空。</p>`}
@@ -2017,8 +2705,8 @@ function planBlock() {
       <td>${esc((t.acceptance_items || []).length)} 项</td>
     </tr>`).join("");
   const issueRows = issues && issues.length
-    ? `<table class="grid"><thead><tr><th>code</th><th>severity</th><th>任务</th><th>说明</th></tr></thead><tbody>
-        ${issues.map((i) => `<tr><td class="mono">${esc(i.code)}</td><td>${esc(i.severity || "—")}</td>
+    ? `<table class="grid"><thead><tr><th>规则</th><th>严重度</th><th>任务</th><th>说明</th></tr></thead><tbody>
+        ${issues.map((i) => `<tr><td class="mono">${esc(i.code)}</td><td>${i.severity ? severityBadge(i.severity) : "—"}</td>
           <td class="mono">${esc(i.task_id || "—")}</td><td>${esc(i.message || "")}</td></tr>`).join("")}
        </tbody></table>`
     : (issues ? `<p class="insp-empty">计划评审无问题。</p>`
@@ -2026,7 +2714,7 @@ function planBlock() {
   return `<section class="section"><header><h3>任务计划</h3><span class="grow"></span>
       <span class="muted">${state.plan_id ? esc(state.plan_id) : "计划号未提供"}</span></header>
     <div class="body${rows ? " flush" : ""}">${rows ? `<table class="grid"><thead><tr><th>ID</th><th>任务</th><th>状态</th><th>kind</th><th>依赖</th><th>估时</th><th>验收</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="insp-empty">未提供：Progress.tasks 为空。</p>`}</div></section>
-    <section class="section"><header><h3>计划评审问题</h3></header>
+    <section class="section"><header><h3>计划评审${issues?.length ? " · " + planReviewText(state, issues.length) : ""}</h3></header>
     <div class="body${issues && issues.length ? " flush" : ""}">${issueRows}</div></section>`;
 }
 
@@ -2104,8 +2792,6 @@ function bindBoard() {
   if (ret) ret.addEventListener("click", () => confirmDelivery(false));
   const answer = $("#btnAnswer");
   if (answer) answer.addEventListener("click", submitAnswer);
-  const confirmSpec = $("#btnSpecConfirm");
-  if (confirmSpec) confirmSpec.addEventListener("click", approveSpec);
   const pa = $("#btnPlanApprove");
   if (pa) pa.addEventListener("click", () => planOp("approve"));
   const prp = $("#btnPlanReturnPlan");
@@ -2137,37 +2823,330 @@ function submitAnswer() {
   });
 }
 
-/* 批准规格（POST /api/spec/confirm）：规格门禁，批准后才允许生成计划 */
-function approveSpec() {
-  const spec = (getResult() && getResult().spec) || null;
-  const runId = (getResult() && (getResult().run_id || getResult().id)) || (S.job && S.job.id) || runIdFromUrl();
-  if (!spec) return toast("没有可批准的规格", "error");
-  openModal({
-    title: `批准规格 ${spec.id} v${spec.version}`,
-    hint: "批准后规格冻结；有阻断项或未决问题时接口会拒绝（AUDIT_BLOCKED / UNRESOLVED_QUESTION）。",
-    needReason: false, reasonLabel: "备注（可选）",
-    onOk: async (reason) => {
-      try {
-        await postJson("/api/spec/confirm", { run_id: runId, actor: "human:web", reason });
-        toast("规格已批准", "ok");
-        await loadJob();
-      } catch (error) {
-        const code = (error.body && (error.body.error || (error.body.error || {}).code)) || "";
-        const label = { AUDIT_BLOCKED: "自审查有阻断，不能批准",
-          UNRESOLVED_QUESTION: "还有未回答的人工问题" }[code];
-        toast(label ? `${label}（${code}）` : `批准失败：${error.message}`, "error");
-      }
-    },
+/* ---------------------------------------------------------------- 7. 渲染：检查器 */
+function inspectAttrs(type, id) {
+  return `data-inspect-type="${esc(type)}" data-inspect-id="${esc(id)}"`;
+}
+
+function inspectItem(type, id) {
+  return `${inspectAttrs(type, id)} tabindex="0" role="button"`;
+}
+
+function discussionData() {
+  const detail = S.runDetail;
+  const result = S.jobResult || detail;
+  const disc = result?.discussion || detail?.discussion;
+  const board = detail?.board || result?.board;
+  return {
+    disc, board,
+    claims: board?.claims || disc?.claims,
+    objections: board?.objections || disc?.objections,
+    responses: board?.responses || disc?.responses,
+    options: board?.options || disc?.options,
+    decisions: board?.decisions || disc?.decisions,
+    events: detail?.events?.length ? detail.events : disc?.events,
+    matrix: detail?.consensus_matrix || result?.consensus_matrix
+  };
+}
+
+function detailText(value) {
+  if (value == null || value === "") return "未提供";
+  if (Array.isArray(value)) return value.length ? value.map(detailText).join("、") : "无";
+  if (typeof value === "object") return Object.values(value).map(detailText).join(" · ") || "未提供";
+  return String(value);
+}
+
+function stanceDetail(row) {
+  return detailFields([
+    ["候选方案", row.option],
+    ["立场", htmlVal(`<span class="badge ${STANCE_CLASS[row.stance] || "unverified"}">${esc(STANCE_LABEL[row.stance] || row.stance || "未提供")}</span>`)],
+    ["理由", row.reason],
+    ["前提条件", row.condition],
+  ]);
+}
+
+function renderFieldDd(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    if (typeof value.__html === "string") return value.__html;
+    if (typeof value.__quote === "string") return `<div class="field-quote">${esc(value.__quote)}</div>`;
+  }
+  if (isBlank(value)) return `<span class="muted">未提供</span>`;
+  const text = detailText(value);
+  if (typeof value === "string" && (text.length >= 48 || text.includes("\n"))) {
+    return `<div class="field-quote">${esc(text)}</div>`;
+  }
+  return esc(text);
+}
+
+function detailFields(fields) {
+  return `<dl class="inspect-fields">${fields.map(([label, value]) =>
+    `<dt>${esc(label)}</dt><dd>${renderFieldDd(value)}</dd>`).join("")}</dl>`;
+}
+
+function detailList(title, rows, renderRow, empty = "无记录") {
+  return `<section class="insp-section"><h4>${esc(title)}</h4>${rows?.length
+    ? `<ul class="inspect-list">${rows.map(row => `<li>${renderRow(row)}</li>`).join("")}</ul>`
+    : `<p class="insp-empty">${rows ? empty : "未提供"}</p>`}</section>`;
+}
+
+function detailButton(type, id, label) {
+  return `<button type="button" class="btn ghost small inspect-link" ${inspectAttrs(type, id)}>${esc(label)}</button>`;
+}
+
+function discussionRoleName(id, data) {
+  if (id === "synthesizer") return "综合者";
+  return data.disc?.roles?.find(role => role.id === id)?.name
+    || data.matrix?.roles?.find(role => role.id === id)?.name || id;
+}
+
+function claimDetail(row, data, linked = true) {
+  return (linked ? detailButton("claim", row.id, row.id) : "") +
+    detailFields([
+      ["角色", discussionRoleName(row.role, data)],
+      ["原文", quoteVal(row.text)],
+      ["依据类型", htmlVal(evidenceTypeBadge(row.evidence))],
+      ["理由", row.reason],
+      ["关联假设", row.assumes],
+    ]);
+}
+
+function objectionDetail(row, data, linked = true) {
+  const target = data.claims?.find(claim => claim.id === row.target);
+  const response = row.response || data.responses?.find(item => item.objection === row.id);
+  const resOutcome = response?.position || response?.outcome || row.outcome;
+  return (linked ? detailButton("objection", row.id, row.id) : "") +
+    detailFields([
+      ["提出人", discussionRoleName(row.role, data)],
+      ["指向主张", row.target],
+      ["主张作者", discussionRoleName(target?.role, data)],
+      ["异议原文", quoteVal(row.text)],
+      ["严重度", htmlVal(severityBadge(row.severity))],
+      ["影响", row.consequence],
+      ["状态", htmlVal(enumBadge(row.status))],
+      ["回应方", discussionRoleName(response?.role, data)],
+      ["回应结论", htmlVal(enumBadge(resOutcome))],
+      ["回应原文", quoteVal(response?.argument || row.resolution)],
+      ["回应依据", htmlVal(evidenceTypeBadge(response?.evidence))],
+    ]);
+}
+
+function decisionDetail(row) {
+  return detailFields([
+    ["决策", row.id || row.scope],
+    ["选择", quoteVal(row.choice || row.text)],
+    ["范围", row.scope],
+    ["理由", row.reason],
+    ...(row.based_on?.length ? [["关联主张", row.based_on]] : []),
+    ["关联需求", row.requirement_ids],
+    ...(row.satisfies ? [["满足程度", htmlVal(enumBadge(row.satisfies))]] : []),
+    ...(row.cost_days != null ? [["成本（天）", `${row.cost_days} 天`]] : []),
+    ...(row.risk ? [["风险", row.risk]] : []),
+    ...(row.tradeoffs ? [["取舍", row.tradeoffs]] : []),
+  ]);
+}
+
+function roleStances(data, id) {
+  const cells = data.matrix?.cells?.filter(row => row.role === id);
+  if (cells?.length) return cells;
+  const stances = (data.board?.stances || data.disc?.stances)?.[id];
+  return stances ? Object.entries(stances).map(([option, stance]) => {
+    const reasons = data.options?.find(row => row.id === option)?.stance_reasons?.[id];
+    return {option, stance, ...reasons};
+  }) : cells;
+}
+
+function roleDetail(id, data) {
+  const role = data.disc?.roles?.find(row => row.id === id);
+  const config = boundModel("requirements", id);
+  const focusText = role?.focus || (id === "synthesizer" ? "整合主张并产出候选方案" : null);
+  const overview = detailFields([["职责", focusText], ["绑定模型", config?.model || config?.name]]);
+  if (id === "synthesizer") {
+    return overview + detailList("候选方案", data.options, optionDetail)
+      + detailList("关键决策", data.decisions, decisionDetail)
+      + detailList("工作包", data.board?.work_packages || data.disc?.work_packages, row =>
+        detailFields([["名称", row.name], ["交付物", row.deliverable],
+          ["乐观 / 最可能 / 悲观工期", [row.optimistic, row.likely, row.pessimistic]]]))
+      + detailList("未采纳主张", data.board?.not_adopted || data.disc?.not_adopted, row =>
+        detailButton("claim", row.claim, row.claim) + detailFields([["理由", row.reason]]));
+  }
+  const claims = data.claims?.filter(row => row.role === id);
+  const own = new Set(claims?.map(row => row.id));
+  const objections = data.objections?.filter(row => row.role === id || own.has(row.target));
+  return overview
+    + detailList("提出的主张", claims, row => claimDetail(row, data))
+    + detailList("提出或收到的异议与回应", objections, row => objectionDetail(row, data))
+    + detailList("候选方案立场", roleStances(data, id), stanceDetail);
+}
+
+const SNAPSHOT_GROUP_LABEL = {requirement: "明确要求", constraint: "约束", open: "待澄清"};
+const SUBSTEP_ALIASES = {guard: ["guard", "review"], critique: ["critique", "cross_review"]};
+
+function substepDetail(id, data, result) {
+  if (id === "snapshot-hash") {
+    const snap = result.snapshot;
+    return detailFields([["快照", snap?.snapshot_id || snap?.id], ["版本", snap?.version], ["SHA-256", snap?.hash]]);
+  }
+  if (id === "spec-input") return detailFields([["基线", currentSpecOf()?.base_draft]]) +
+    detailList("功能清单", result.features?.features, featureDetail);
+  if (id === "spec-audit") return auditDetails({ collapsible: false });
+  if (id === "plan-hash") {
+    const ref = viewState().spec_ref || viewState().spec;
+    return detailFields([["规格编号", ref?.spec_id], ["版本", ref?.version], ["SHA-256", ref?.hash]]);
+  }
+  if (id === "plan-split") return detailList("已拆分任务", viewState().tasks, row =>
+    detailButton("task", row.task_id, `${row.task_id} ${row.name}`) +
+    detailFields([["类型", row.kind], ["交付物", row.deliverable], ["验收项", row.acceptance_items]]));
+  if (id === "plan-review") return detailList("计划评审项", viewState().plan_review?.issues, row =>
+    detailFields([["类型", row.code], ["严重度", htmlVal(severityBadge(row.severity))], ["任务", row.task_id], ["说明", row.message]]));
+  const accepted = SUBSTEP_ALIASES[id] || [id];
+  const events = data.events?.filter(event => accepted.includes(event.stage || event.substage));
+  const logs = detailList("真实阶段事件", events, row =>
+    detailFields([["事件", row.action], ["来源角色", discussionRoleName(row.actor, data)], ["详情", row.detail], ["时间", row.ts]]));
+  if (id === "diverge") return logs + detailList("共享主张池", data.claims, row => claimDetail(row, data));
+  if (id === "critique" || id === "respond") return logs + detailList("异议与回应",
+    id === "respond" ? data.objections?.filter(row => row.response || data.responses?.some(response => response.objection === row.id)) : data.objections,
+    row => objectionDetail(row, data));
+  if (id === "synthesize") return logs + roleDetail("synthesizer", data);
+  if (id === "sign") {
+    const signers = data.matrix?.roles || data.disc?.roles;
+    return logs + detailList("六角色签署立场", signers, role =>
+      detailButton("role", role.id, discussionRoleName(role.id, data)) +
+      detailList("候选方案立场", roleStances(data, role.id), stanceDetail));
+  }
+  if (id === "guard") {
+    const consensus = data.board?.consensus || data.disc?.consensus;
+    return logs + detailFields([["伪共识检查", data.board?.pseudo_check?.note],
+      ["共识结论", consensus?.label || consensus?.state], ["结论依据", consensus?.reason]])
+      + detailList("整合复核", data.board?.reviews || data.disc?.reviews, row =>
+        detailFields([["复核人", discussionRoleName(row.role, data)], ["主张", row.claim], ["结论", htmlVal(enumBadge(row.verdict))], ["说明", row.note]]))
+      + (runIdOf() ? `<button class="btn ghost small" data-file-url="/api/download?run_id=${encodeURIComponent(runIdOf())}&amp;artifact=prd">查看同源 PRD</button>` : "");
+  }
+  return logs;
+}
+
+function inspectorHeader(type, title, subHtml = "") {
+  const typeLabel = INSPECT_TYPE_LABEL[type] || "对象详情";
+  return `<div class="insp-topbar">
+      <span class="badge insp-type-badge">${esc(typeLabel)}</span>
+      <button type="button" class="btn ghost small insp-back-btn" data-insp-reset="1">← 返回运行概览</button>
+    </div>
+    <div class="insp-title">${esc(title)}</div>
+    ${subHtml ? `<div class="insp-sub">${subHtml}</div>` : ""}`;
+}
+
+function renderContentInspector(sel) {
+  const {type, id} = sel;
+  const result = {...S.jobResult, ...S.runDetail};
+  const data = discussionData();
+  let title = id, body;
+  switch (type) {
+    case "role":
+      title = id === "synthesizer" ? "综合者 · synthesizer" : `${discussionRoleName(id, data)} · ${id}`;
+      body = roleDetail(id, data);
+      break;
+    case "substep":
+      title = PAN_SUBSTEPS.find(step => step.key === id)?.label ||
+        ({"spec-input":"基线与功能清单", "spec-audit":"确定性自审查", "snapshot-hash":"SHA-256 快照签发",
+          "plan-hash":"规格 SHA-256 校验", "plan-split":"任务拆分", "plan-review":"计划评审"}[id] || id);
+      body = substepDetail(id, data, result);
+      break;
+    case "claim": {
+      const row = data.claims?.find(item => item.id === id);
+      if (row) body = claimDetail(row, data, false)
+        + detailList("关联异议", data.objections?.filter(item => item.target === id), item => objectionDetail(item, data))
+        + detailList("关联决策", data.decisions?.filter(item => (item.based_on || []).includes(id)), decisionDetail);
+      break;
+    }
+    case "objection": {
+      const row = data.objections?.find(item => item.id === id);
+      if (row) body = objectionDetail(row, data, false)
+        + (row.target ? detailButton("claim", row.target, `查看 ${row.target}`) : "")
+        + detailList("关联决策", data.decisions?.filter(item => (item.based_on || []).some(ref => ref === id || ref === row.target)), decisionDetail);
+      break;
+    }
+    case "snap_group":
+    case "snap_item": {
+      const snap = result.snapshot;
+      const items = snap?.items?.filter(item => type === "snap_group" ? item.type === id : item.id === id);
+      title = SNAPSHOT_GROUP_LABEL[id] || id;
+      body = detailList("快照条目", items, row => detailFields([["编号", row.id], ["条目原文", quoteVal(row.text)],
+        ["优先级", priorityText(row.priority) || row.priority], ["来源", row.source?.section], ["来源摘录", row.source?.excerpt], ["验收", row.acceptance]]));
+      break;
+    }
+    case "draft": {
+      const drafts = result.drafts?.filter(row => id === "all" || row.group === id || row.draft_id === id);
+      title = id === "all" ? "方案草案" : `方案草案 · ${id}`;
+      body = drafts?.map(row => detailFields([["方案", row.group], ["目标", row.objective], ["摘要", row.summary],
+        ["承诺工期（天）", row.commit_days ?? row.estimate?.commit_days], ["被否需求", row.declined_requirements]])
+        + detailList("全部决策", row.decisions, decisionDetail) + draftDeclines(row)).join("");
+      body = (body || "") + detailList("A/B 取舍", result.tradeoffs?.items, row =>
+        detailFields([["关联需求", row.requirement_id], ["A 的选择", row.a?.choice], ["B 的选择", row.b?.choice],
+          ["工期差（天）", row.delta_days], ["取舍说明", row.summary]]));
+      break;
+    }
+    case "review_group": {
+      const groups = Object.entries(result.reviews?.drafts || {}).filter(([group]) => id === "all" || group === id);
+      title = id === "all" ? "多维加权评分" : `${id} · 评分明细`;
+      const verdict = result.reviews?.verdict;
+      body = detailFields([["基线选择", verdict?.base_draft], ["裁决理由", verdict?.reason]]) + groups.map(([group, row]) => detailFields([["评审方案", group], ["加权总分", row.weighted], ["结论", row.summary]])
+        + detailList("评分维度", row.criteria, criterion => detailFields([
+          ["维度", criterion.label || criterion.key], ["评审人", criterion.reviewer], ["权重", criterion.weight],
+          ["得分", criterion.score], ["理由", criterion.reason]])) + disagreementDetails(row.disagreements)).join("");
+      break;
+    }
+    case "edge": {
+      const edge = edges().find(row => row.from === sel.from && row.to === sel.to && row.type === sel.edgeType);
+      title = edge ? `${edge.from} → ${edge.to}` : "依赖边";
+      if (edge) body = detailFields([
+        ["起点编号", edge.from], ["起点任务", taskById(edge.from)?.name],
+        ["终点编号", edge.to], ["终点任务", taskById(edge.to)?.name],
+        ["依赖类型", EDGE_STYLE[edge.type]?.label || edge.type], ["依赖理由", edge.reason]
+      ]);
+      break;
+    }
+    case "module": {
+      const modules = currentSpecOf()?.modules?.filter(row => id === "all" || row.id === id);
+      title = id === "all" ? "设计规格 · 模块拆解" : modules?.[0]?.name || id;
+      body = detailList("模块详情", modules, row => detailFields([["模块", row.id], ["名称", row.name],
+        ["职责", row.responsibility], ["写路径", row.write_paths], ["估时（天）", row.estimate_days], ["关联需求", row.requirement_ids]])
+        + detailList("完整接口", row.interfaces, iface => typeof iface === "string" ?
+          detailFields([["名称", iface], ["输入", null], ["输出", null]]) :
+          detailFields([["名称", iface.name], ["输入", iface.input ?? iface.inputs], ["输出", iface.output ?? iface.outputs]]))
+        + detailList("全部验收项", row.acceptance_items, item => esc(detailText(item))));
+      break;
+    }
+    case "delivery_bucket": {
+      const matches = delivery()?.items?.filter(row => (row.acceptance || acceptanceOf(row, taskById(row.task_id))) === id);
+      title = {passed: "已通过", unverified: "未验证", failed: "失败"}[id] || id;
+      body = detailList("交付任务", matches, row => {
+        const task = taskById(row.task_id);
+        return detailButton("task", row.task_id, `${row.task_id} ${task?.name || ""}`)
+          + detailFields([["交付备注", row.note], ["产物编号", row.artifact_ids]])
+          + detailList("命令证据", task?.evidence, evidence => detailFields([
+            ["命令", evidence.command], ["退出码", evidence.exit_code], ["耗时（ms）", evidence.duration_ms], ["输出摘要", evidence.stdout_tail]]));
+      });
+      break;
+    }
+  }
+  $("#inspector").innerHTML = `${inspectorHeader(type, title)}${body || '<p class="insp-empty">未提供</p>'}`;
+}
+
+function selectInspection(el) {
+  const {inspectType: type, inspectId: id} = el.dataset;
+  if (type === "task") { selectTask(id); return; }
+  S.selected = {type, id};
+  renderInspector();
+  document.querySelectorAll("[data-inspect-type]").forEach(node => {
+    node.classList.toggle("inspect-selected", node.dataset.inspectType === type && node.dataset.inspectId === id);
   });
 }
 
-/* ---------------------------------------------------------------- 7. 渲染：检查器 */
 function renderInspector() {
-  const host = $("#inspector");
   const sel = S.selected;
   if (!sel) { renderRunOverview(); return; }
   if (sel.type === "stage") { renderStageInspector(sel.id); return; }
   if (sel.type === "task") { renderTaskInspector(sel.id); return; }
+  renderContentInspector(sel);
 }
 
 /* 默认检查器：运行概览（不选对象时也有信息，不显示空框） */
@@ -2180,8 +3159,9 @@ function renderRunOverview() {
     ? S.events.filter((e) => e.seq <= S.replay.seq) : S.events;
   const recent = visibleEvents.slice(-5).reverse();
   $("#inspector").innerHTML = `
+    <div class="insp-topbar"><span class="badge kind">运行概览</span></div>
     <div class="insp-title">${esc(p.instance_id || "未绑定运行")}</div>
-    <div class="insp-sub">${esc(p.status || "—")} · ${done}/9 阶段完成</div>
+    <div class="insp-sub">${esc(INSTANCE_LABEL[p.status] || p.status || "—")} · ${done}/9 阶段完成</div>
     <div class="insp-section"><h4>运行</h4>
       <dl class="insp-kv">
         <dt>计划</dt><dd class="mono">${esc(p.plan_id || "未提供")}${p.plan_version != null ? " v" + esc(p.plan_version) : ""}</dd>
@@ -2229,8 +3209,7 @@ function renderStageInspector(stageKey) {
     ? (S.job ? "数据来自 /api/job（需求模块）" : "本次从规格入口进入，需求分析未参与（无 /api/job）")
     : "数据来自 /api/progress（编排器）";
   host.innerHTML = `
-    <div class="insp-title">${esc(stage.name)}</div>
-    <div class="insp-sub">${esc(stage.state)} · ${esc(stage.meta)}</div>
+    ${inspectorHeader("stage", stage.name, `${esc(STAGE_STATE_LABEL[stage.state] || stage.state)} · ${esc(stage.meta)}`)}
 
     ${stage.blocked ? `<div class="insp-section"><h4>阻塞原因</h4>
       <p class="insp-hint" style="color:var(--red)">${esc(stage.blocked)}</p></div>` : ""}
@@ -2250,7 +3229,7 @@ function renderStageInspector(stageKey) {
       ${related.length
         ? `<ul class="insp-list">${related.map((e) => `<li>
             <span class="mono">#${e.seq} ${fmtClock(e.ts)}</span> ${esc(e.action)}
-            <div class="muted">${esc(e.detail || "").slice(0, 120)}</div></li>`).join("")}</ul>`
+            <div class="muted">${esc(detailText(e.detail))}</div></li>`).join("")}</ul>`
         : `<p class="insp-empty">未提供：事件流中还没有该阶段的事件。</p>`}
     </div>`;
 }
@@ -2273,25 +3252,24 @@ function renderTaskInspector(taskId) {
   const host = $("#inspector");
   const task = taskById(taskId);
   if (!task) {
-    host.innerHTML = `<div class="insp-title">${esc(taskId)}</div>
-      <div class="insp-sub">任务不在当前快照中</div>
+    host.innerHTML = `${inspectorHeader("task", taskId, "任务不在当前快照中")}
       <div class="insp-section"><p class="insp-hint">可能已被变更删除，或当前阶段尚未生成任务。</p></div>`;
     return;
   }
   const evidence = Array.isArray(task.evidence) ? task.evidence : null;
   const related = (S.mode === "replay" && S.replay ? S.events.filter((e) => e.seq <= S.replay.seq) : S.events)
-    .filter((e) => e.object_id === task.task_id).slice(-6).reverse();
+    .filter((e) => e.object_id === task.task_id || task.artifact_ids?.includes(e.object_id)).reverse();
   const relatedDecisions = (decisions() || []).filter((d) => d.target_id === task.task_id);
   const ops = OP_MATRIX[task.status] || [];
   const liveState = viewState() || {};
   const isGateObject = liveState.waiting_on
     && liveState.waiting_on.object_id === task.task_id;
-  const canPause = task.status === "running" && S.mode === "live";
-  const canResume = task.status === "blocked" && S.mode === "live";
+  const paused = (liveState.paused_tasks || []).includes(task.task_id);
+  const canPause = !paused && ["pending", "running"].includes(task.status) && S.mode === "live";
+  const canResume = paused && S.mode === "live";
 
   host.innerHTML = `
-    <div class="insp-title">${esc(task.name)}</div>
-    <div class="insp-sub">${esc(task.task_id)} · ${esc((task.design_refs || [])[0] || "M-未提供")} · ${badge(task.status)}</div>
+    ${inspectorHeader("task", task.name, `${esc(task.task_id)} · ${esc((task.design_refs || [])[0] || "M-未提供")} · ${badge(task.status)}`)}
 
     <div class="insp-section"><h4>决策溯源</h4>
       <div class="chain">
@@ -2325,14 +3303,7 @@ function renderTaskInspector(taskId) {
         ? `<ul class="insp-list">${task.artifact_ids.map((id) => `<li class="mono">${esc(id)}</li>`).join("")}</ul>`
         : `<p class="insp-empty">产物未提供</p>`}
       ${evidence && evidence.length
-        ? evidence.map((e) => `<div class="evidence">
-            <div class="row1"><span class="badge ${evidenceRowState(e)}">${evidenceBadge(e)}</span>
-            <span class="cmd">${evidenceCommandText(e)}</span>
-            ${e.duration_ms != null ? `<span class="muted">${esc(e.duration_ms)} ms</span>` : ""}</div>
-            ${e.environment ? `<div class="muted mono">${esc(e.environment)}</div>` : ""}
-            ${e.content_hash ? `<div class="muted mono">${esc(e.content_hash).slice(0, 24)}…</div>` : ""}
-            ${e.stdout_tail ? `<pre>${esc(e.stdout_tail)}</pre>` : ""}
-          </div>`).join("")
+        ? evidence.map(commandEvidenceDetail).join("")
         : `<p class="insp-empty">证据未提供（无证据记 unverified，不按 passed）</p>`}
     </div>
 
@@ -2347,7 +3318,7 @@ function renderTaskInspector(taskId) {
     <div class="insp-section"><h4>事件</h4>
       ${related.length
         ? `<ul class="insp-list">${related.map((e) => `<li><span class="mono">#${e.seq} ${fmtClock(e.ts)}</span>
-            ${esc(e.action)}<div class="muted">${esc(e.detail || "").slice(0, 120)}</div></li>`).join("")}</ul>`
+            ${esc(e.action)}<div class="muted">${esc(detailText(e.detail))}</div></li>`).join("")}</ul>`
         : `<p class="insp-empty">无该任务事件</p>`}
     </div>
 
@@ -2382,6 +3353,7 @@ function opReason(task, op) {
 
 /* ---------------------------------------------------------------- 8. 渲染：状态栏与回放条 */
 function renderStatusbar() {
+  $("#statusPaused").hidden = !isPaused();
   const p = viewState() || {};
   const req = (S.health && S.health.requirements) || null;
   const orch = (S.health && S.health.orchestrator) || null;
@@ -2440,7 +3412,9 @@ function renderReplayBar() {
   const range = $("#replayRange");
   range.max = String(maxSeq);
   range.value = String(S.replay ? S.replay.seq : 0);
-  $("#replayPos").textContent = `seq ${S.replay ? S.replay.seq : "—"} / ${maxSeq}`;
+  const seq = S.replay?.seq;
+  const action = seq === 0 ? "初始态" : S.events.find(event => event.seq === seq)?.action;
+  $("#replayPos").textContent = `seq ${seq ?? "—"}${action ? " · " + action : ""} / ${maxSeq}`;
 }
 
 /* ---------------------------------------------------------------- 9. 交互 */
@@ -2605,13 +3579,13 @@ function planApprovalBlock() {
   const canApprove = isPlanGate && S.mode === "live";
   const canReturnSpec = !!p.can_return_spec;
   const body = issues.length
-    ? `<table class="grid"><thead><tr><th>code</th><th>severity</th><th>任务</th><th>说明</th></tr></thead><tbody>
-        ${issues.map((i) => `<tr><td class="mono">${esc(i.code)}</td><td>${esc(i.severity || "—")}</td>
+    ? `<table class="grid"><thead><tr><th>规则</th><th>严重度</th><th>任务</th><th>说明</th></tr></thead><tbody>
+        ${issues.map((i) => `<tr><td class="mono">${esc(i.code)}</td><td>${i.severity ? severityBadge(i.severity) : "—"}</td>
           <td class="mono">${esc(i.task_id || "—")}</td><td>${esc(i.message || "")}</td></tr>`).join("")}
        </tbody></table>`
     : `<p class="insp-empty">计划评审无问题${review ? "" : "（Progress.plan_review 未提供）"}。</p>`;
   return `<section class="section"><header>
-      <h3>计划审批${isPlanGate ? " · 等待批准" : ""}</h3><span class="grow"></span>
+      <h3>计划审批${isPlanGate ? " · 等待批准" : ""}</h3>${issues.length ? `<span class="pill ${isPlanReviewHandled(p) ? "done" : "waiting"}">计划评审 · ${planReviewText(p, issues.length)}</span>` : ""}<span class="grow"></span>
       <span class="muted mono">${esc(p.plan_id || "计划号未提供")}${p.plan_version != null ? " v" + esc(p.plan_version) : ""}</span>
       ${canApprove ? `<button class="btn primary small" id="btnPlanApprove">批准计划</button>
         <button class="btn ghost small" id="btnPlanReturnPlan">退回计划</button>
@@ -2669,7 +3643,9 @@ function onTaskOp(op, task) {
     hint: op === "approve" ? "批准后该任务进入 done，下游解锁。"
       : op === "return" ? "退回会把任务置为 blocked，并级联阻塞下游。"
         : op === "terminate" ? "终止后该任务不再推进；已产生的产物保留。"
-          : op === "retry" ? "重试会把任务重新入队。" : "跳过会阻塞其下游。",
+          : op === "retry" ? "重试会把任务重新入队。"
+          : op === "pause" ? "暂停后等待恢复，已经开始的命令会自然收尾。"
+            : op === "resume" ? "允许该任务继续推进。" : "跳过会阻塞其下游。",
     needReason,
     reasonLabel: needReason ? "理由（必填）" : "理由（可选）",
     requireText: needReason,
@@ -2856,7 +3832,7 @@ function readHash() {
 
 /* ---------------------------------------------------------------- 新建运行：入口 1 / 入口 2 */
 const NR = { jobId: "", tab: "idea", busy: false, fileRead: null };
-let autoStartFor = "";
+let specHandoffBusy = false;
 
 function setNrTab(tab) {
   NR.tab = tab === "spec" ? "spec" : "idea";
@@ -2914,6 +3890,8 @@ async function resetPreviousRun(status) {
   if (!st.status || st.status === "created") return;
   status.textContent = `重置上一轮（${INSTANCE_LABEL[st.status] || st.status}）…`;
   await postJson("/api/reset", {});
+  workspaceGeneration++;
+  jobLoading = false;
   S.progress = null;
   S.events = [];
   S.cursor = 0;
@@ -2926,7 +3904,6 @@ async function resetPreviousRun(status) {
   S.lastDoneCount = 0;
   S.summary = null;
   S.summaryState = "";
-  autoStartFor = "";
   S.handoffError = "";
   const url = new URL(location.href);
   url.searchParams.delete("job");
@@ -2969,7 +3946,6 @@ async function startNewRun() {
     const jobId = created && created.job_id;
     if (!jobId) throw new Error("需求模块没有返回 job_id");
     NR.jobId = jobId;
-    autoStartFor = "";
     S.job = { id: jobId, state: "queued", live, logs: [] };
     S.jobResult = null;
     S.runDetail = null;
@@ -3014,6 +3990,24 @@ async function refreshAfterStart() {
 }
 
 function bindStaticEvents() {
+  document.addEventListener("keydown", ev => {
+    const taskRow = ev.target.closest("#view-process [data-task-row]");
+    if (taskRow && ev.target === taskRow && ["Enter", " "].includes(ev.key)) {
+      ev.preventDefault();
+      selectTask(taskRow.dataset.taskRow);
+      return;
+    }
+    const item = ev.target.closest("[data-inspect-type]");
+    if (!item || ev.target.closest("button, a, summary, input, select") || !["Enter", " "].includes(ev.key)) return;
+    ev.preventDefault();
+    selectInspection(item);
+  });
+  bindSaveControls();
+  document.addEventListener("click", event => {
+    const button = event.target.closest("[data-export-arrangement]");
+    if (button) exportArrangement(button.dataset.exportArrangement);
+  });
+  $("#btnGlobalPause").onclick = toggleGlobalPause;
   $("#btnLive").addEventListener("click", exitReplay);
   $("#btnReplayMode").addEventListener("click", () => {
     const maxSeq = S.events.length ? S.events[S.events.length - 1].seq : 0;
@@ -3031,12 +4025,34 @@ function bindStaticEvents() {
   const replayMax = () => (S.events.length ? S.events[S.events.length - 1].seq : 0);
   $("#replayPrev").addEventListener("click", () => enterReplay(Math.max(0, (S.replay ? S.replay.seq : replayMax()) - 1)));
   $("#replayNext").addEventListener("click", () => enterReplay(Math.min(replayMax(), (S.replay ? S.replay.seq : 0) + 1)));
-  $("#replayJump").addEventListener("click", () => enterReplay(1));
+  $("#replayJump").addEventListener("click", () => enterReplay(0, 1));
   $("#stageList").addEventListener("click", (ev) => {
     const btn = ev.target.closest("[data-stage]");
     if (btn) selectStage(btn.dataset.stage);
   });
   document.addEventListener("click", (ev) => {
+    const inspReset = ev.target.closest("[data-insp-reset]");
+    if (inspReset) {
+      S.selected = null;
+      document.querySelectorAll(".inspect-selected").forEach((node) => node.classList.remove("inspect-selected"));
+      render();
+      return;
+    }
+    const toggleAllBtn = ev.target.closest("[data-toggle-all]");
+    if (toggleAllBtn) {
+      const group = toggleAllBtn.dataset.toggleAll;
+      const expand = toggleAllBtn.dataset.expand === "1";
+      document.querySelectorAll(`details[data-acc-group="${CSS.escape(group)}"]`).forEach((el) => { el.open = expand; });
+      return;
+    }
+    const inspect = ev.target.closest("[data-inspect-type]");
+    if (inspect && !ev.target.closest("summary, [data-edit-item], [data-toggle-all]")) {
+      const enclosingDetails = ev.target.closest("details");
+      if (!enclosingDetails || enclosingDetails.contains(inspect)) {
+        selectInspection(inspect);
+        return;
+      }
+    }
     const planBtn = ev.target.closest("[data-plan-op]");
     if (planBtn) { planOp(planBtn.dataset.planOp); return; }
     const deliverBtn = ev.target.closest("[data-deliver]");
@@ -3059,10 +4075,12 @@ function bindStaticEvents() {
     if (reopenBtn) { reopenTask(reopenBtn.dataset.reopen); return; }
     const changeBtn = ev.target.closest("[data-change]");
     if (changeBtn) { requestChange(); return; }
-    const submitBtn = ev.target.closest("[data-submit-run]");
-    if (submitBtn) { submitJobRun(); return; }
+    const submitBtn = ev.target.closest("[data-confirm-spec-handoff]");
+    if (submitBtn) { confirmSpecAndSubmit(); return; }
     const nrBtn = ev.target.closest("[data-nr]");
     if (nrBtn) { openNewRun(nrBtn.dataset.nr); return; }
+    const taskRow = ev.target.closest("#view-process [data-task-row]");
+    if (taskRow && !ev.target.closest("button, a, summary, details, input, select")) selectTask(taskRow.dataset.taskRow);
   });
   $("#fileClose").addEventListener("click", closeFileView);
   $("#fileDownload").addEventListener("click", downloadFileView);
@@ -3089,9 +4107,10 @@ function bindStaticEvents() {
   $("#modalOk").addEventListener("click", () => { if (modalHandler) modalHandler(); });
   $("#modal").addEventListener("click", (ev) => { if (ev.target.id === "modal") closeModal(); });
   $("#todoChip").addEventListener("click", () => {
+    if (S.mode === "live" && specHumanGate().ready) { selectStage("spec"); return; }
     const waiting = (viewState() || {}).waiting_on;
-    if (!waiting) return;
-    const target = { plan_approval: "plan", task_failed: "execution",
+    if (!waiting) { if (viewState().status === "delivery_pending") selectStage("delivery"); return; }
+    const target = { plan_approval: "graph", task_failed: "execution",
       task_execution: "execution", delivery_confirm: "delivery" }[waiting.gate_type] || "execution";
     selectStage(target);
   });
@@ -3138,7 +4157,7 @@ function bindStaticEvents() {
     const stage = new URLSearchParams(location.hash.replace(/^#/, "")).get("stage");
     if (stage && STAGE_INDEX[stage] != null && stage !== S.stage) selectStage(stage);
   });
-  window.addEventListener("resize", () => { if (S.stage === "graph") render(); });
+  window.addEventListener("resize", () => { if (S.stage === "graph" || S.view === "panorama") render(true); });
 }
 
 function exportReport() {
@@ -3289,31 +4308,1140 @@ function bindModelControls(){
   };
   $("#btnPanorama").onclick=()=>{S.view="panorama";history.replaceState(null,"","#stage="+S.stage+"&view=panorama");render(true);};
 }
-function panorama(){
-  const stages=Object.fromEntries(computeStages().map(s=>[s.key,s]));
-  const p=viewState()||{}, gate=p.waiting_on?.gate_type;
-  const total=p.total??p.tasks?.length??0, done=p.done??(p.tasks||[]).filter(t=>t.status==="done").length;
-  const labels={discussion:"① 六角色讨论",snapshot:"② 需求快照",draft:"③ A/B 方案草案",review:"④ 评审整合 & PRD",spec:"⑤ 设计规格 & 自审查",plan:"⑥ 任务计划",graph:"⑦ 依赖编排 (DAG)",execution:"⑧ 执行 · 编码 / 验证",delivery:"⑨ 交付确认 & 总结"};
-  function node(key,x,y,type="stage"){
-    const st=stages[key], isGate=type==="gate", input=type==="input";
-    const wait=key==="plan"?"plan_approval":"delivery_confirm";
-    const failedTask = key==="execution" && (p.tasks||[]).some(t=>["failed","blocked"].includes(t.status));
-    const failedJob = key==="discussion" && S.job?.state==="error";
-    const state=failedTask || failedJob ? "failed" : isGate?(gate===wait || (key==="delivery" && p.status==="delivery_pending")?"waiting":st.state==="done"?"done":"pending"):st.state;
-    const title=isGate?(key==="plan"?"计划审批":"交付确认"):input?"想法输入":labels[key];
-    const model=boundModel(st.src==="req"?"requirements":"orchestrator",({execution:"codegen",graph:"deps",plan:"spec_parse",review:"synthesizer"})[key]);
-    const metric=key==="discussion"?(S.job?.logs?.length||0)+" 条日志":key==="execution"?done+"/"+total:st.meta;
-    return `<g role="button" tabindex="0" data-jump="${key}" data-kind="${type}" data-state="${state}" transform="translate(${x},${y})"><title>${esc(title+" · "+metric+" · "+(model?.model||"未分配模型"))}</title>${isGate?'<polygon points="0,37 75,0 150,37 75,74"/>':'<rect width="150" height="74" rx="9"/>'}<text x="75" y="${isGate?34:23}">${esc(title)}</text><text class="metric" x="75" y="${isGate?49:44}">${esc(isGate?(state==="waiting"?"等待人工":"人工门"):metric.slice(0,19))}</text>${isGate?"":`<text class="metric" x="75" y="63">${esc((model?.model||"未分配模型").slice(0,22))}</text>`}</g>`;
+
+/* =====================================================================
+   精细全景流程图（精简总览 / 全部展开 / 9 阶段子图下钻）
+   正交视觉规范：形状表功能、颜色与流动虚线动效表实时状态
+   ===================================================================== */
+const PAN_ROLE_META = [
+  { id: "ba", name: "业务分析", color: "#2563EB" },
+  { id: "user", name: "用户代表", color: "#059669" },
+  { id: "tech", name: "技术架构", color: "#7C3AED" },
+  { id: "innovation", name: "创新视角", color: "#EA580C" },
+  { id: "risk", name: "风险控制", color: "#DC2626" },
+  { id: "skeptic", name: "质疑者", color: "#0891B2" },
+];
+const PAN_STAGE_LABELS = {
+  discussion: "① 六角色讨论",
+  snapshot: "② 需求快照",
+  draft: "③ A/B 方案草案",
+  review: "④ 评审整合 & PRD",
+  spec: "⑤ 设计规格",
+  plan: "⑥ 任务计划",
+  graph: "⑦ 依赖编排",
+  execution: "⑧ 执行",
+  delivery: "⑨ 交付确认",
+};
+const PAN_STATE_TEXT = {
+  pending: "待完成", running: "运行中", waiting: "等待人工",
+  done: "已完成", passed: "已通过", failed: "失败", blocked: "阻断", skipped: "已跳过",
+};
+const PAN_SUBSTEPS = [
+  { key: "clarify", label: "澄清" },
+  { key: "diverge", label: "发散" },
+  { key: "critique", label: "质疑" },
+  { key: "respond", label: "回应" },
+  { key: "synthesize", label: "综合" },
+  { key: "sign", label: "签署" },
+  { key: "guard", label: "守卫" },
+];
+
+function panClip(text, max) {
+  const s = String(text == null ? "" : text);
+  return s.length > max ? s.slice(0, max - 1) + "…" : s;
+}
+
+function panDefs() {
+  const mk = (id, color) => `<marker id="pan-arrow-${id}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 Z" fill="${color}"/></marker>`;
+  return `<defs>
+    ${mk("done", "#10B981")}
+    ${mk("active", "#2563EB")}
+    ${mk("pending", "#93C5FD")}
+    ${mk("failed", "#EF4444")}
+    ${mk("back", "#94A3B8")}
+    ${mk("back-hot", "#D97706")}
+    <filter id="pan-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="0" stdDeviation="3.2" flood-color="#2563EB" flood-opacity="0.34"/>
+    </filter>
+  </defs>`;
+}
+
+function panEdgeState(fromState, toState) {
+  if (["failed", "blocked"].includes(fromState) || ["failed", "blocked"].includes(toState)) return "failed";
+  if (fromState === "running" || toState === "running" || toState === "waiting") return "active";
+  if (["done", "passed"].includes(fromState) && ["done", "passed"].includes(toState)) return "done";
+  return "pending";
+}
+
+function panEdge(x1, y1, x2, y2, state = "pending", opts = {}) {
+  const { curve = "h", bend = 0, label = "", back = false, flow = "" } = opts;
+  let d = "";
+  let mx = (x1 + x2) / 2;
+  let my = (y1 + y2) / 2;
+  if (opts.path) {
+    d = opts.path;
+    mx = opts.mx ?? mx;
+    my = opts.my ?? my;
+  } else if (curve === "v") {
+    const cy = (y1 + y2) / 2;
+    d = `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}`;
+  } else if (curve === "arc") {
+    const cy = Math.max(y1, y2) + (bend || 48);
+    d = `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}`;
+    my = cy - 6;
+  } else {
+    const dx = Math.max(24, Math.abs(x2 - x1) * 0.45);
+    const c1x = x1 + (x2 >= x1 ? dx : -dx);
+    const c2x = x2 - (x2 >= x1 ? dx : -dx);
+    d = `M ${x1} ${y1} C ${c1x} ${y1 + bend}, ${c2x} ${y2 + bend}, ${x2} ${y2}`;
+    my = (y1 + y2) / 2 + bend * 0.7;
   }
-  const upper=["discussion","discussion","snapshot","draft","review","spec"],lower=["plan","plan","graph","execution","delivery","delivery"];
-  const failed=S.mode!=="replay" && S.handoffError==="SPEC_AUDIT_MISMATCH";
-  const handedOff=Boolean(p.spec && total);
-  const bridge=handedOff?"已通过":failed?"校验失败":"未交接";
-  return `<div class="pan-scroll"><svg class="pan-flow" viewBox="0 0 1080 360" aria-label="全景流程图"><defs><marker id="panArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10z"/></marker></defs>
-  <text x="16" y="27">需求模块 · ${esc(portOf("requirements",8011))}</text><text x="16" y="237">编排器 · ${esc(portOf("orchestrator",8012))}</text>
-  ${[65,270].map(y=>[0,1,2,3,4].map(i=>`<path class="flow-link" d="M${166+i*178} ${y+37}h26"/>`).join("")).join("")}
-  <path class="flow-link" d="M981 139 V181 H91 V268"/><rect class="bridge" x="410" y="164" width="265" height="32" rx="16"/><text x="542" y="185" text-anchor="middle">规格 SHA-256 哈希门禁 · ${bridge}</text><circle cx="425" cy="180" r="5" fill="${handedOff?"#1f9d63":failed?"#d64545":"#9aa4b2"}"/>
-  ${upper.map((k,i)=>node(k,16+i*178,65,i===0?"input":"stage")).join("")}${lower.map((k,i)=>node(k,16+i*178,270,i===1||i===4?"gate":"stage")).join("")}</svg></div>`;
+  const cls = back ? (state === "back-hot" ? "pan-edge-back-hot" : "pan-edge-back") : `pan-edge-${state}`;
+  const marker = back ? (state === "back-hot" ? "back-hot" : "back") : state;
+  let extra = "";
+  if (state === "failed" && !back) {
+    extra += `<g class="pan-edge-breaker"><circle cx="${mx}" cy="${my}" r="8" fill="#FEF2F2" stroke="#EF4444" stroke-width="1.8"/><path d="M ${mx - 3.5} ${my - 3.5} L ${mx + 3.5} ${my + 3.5} M ${mx + 3.5} ${my - 3.5} L ${mx - 3.5} ${my + 3.5}" stroke="#EF4444" stroke-width="1.8" stroke-linecap="round"/></g>`;
+  }
+  if (label) {
+    extra += `<text class="pan-edge-label${state === "back-hot" ? " pan-edge-label-hot" : ""}" x="${mx}" y="${my - 4}">${esc(label)}</text>`;
+  }
+  return `<path class="pan-edge ${cls}" data-edge-state="${esc(state)}"${flow ? ` data-flow="${esc(flow)}"` : ""} d="${d}" marker-end="url(#pan-arrow-${marker})"/>${extra}`;
+}
+
+function panNode(opts) {
+  const {
+    x, y, w = 152, h = 68, shape = "role", state = "pending",
+    title = "", sub = "", model = "", accent = "#2563EB",
+    drill = "", openStage = "", jump = "", taskId = "", nodeId = "", inspect = null,
+  } = opts;
+  const st = state || "pending";
+  let body = "";
+  if (shape === "capsule") {
+    const r = Math.round(h / 2);
+    body = `<rect class="pan-outline" x="0" y="0" width="${w}" height="${h}" rx="${r}" ry="${r}"/>`;
+  } else if (shape === "doc") {
+    const f = 13;
+    body = `<path class="pan-outline" d="M 8,0 H ${w - f} L ${w},${f} V ${h - 8} Q ${w},${h} ${w - 8},${h} H 8 Q 0,${h} 0,${h - 8} V 8 Q 0,0 8,0 Z"/>`
+      + `<path class="pan-fold" d="M ${w - f},0 V ${f} H ${w} Z"/>`;
+  } else if (shape === "hex") {
+    const c = Math.min(18, Math.round(h * 0.32));
+    body = `<polygon class="pan-outline" points="${c},0 ${w - c},0 ${w},${h / 2} ${w - c},${h} ${c},${h} 0,${h / 2}"/>`;
+  } else if (shape === "diamond") {
+    body = `<polygon class="pan-outline" points="${w / 2},0 ${w},${h / 2} ${w / 2},${h} 0,${h / 2}"/>`
+      + `<g transform="translate(${w / 2 - 6}, 7)" fill="none" stroke="${st === "waiting" ? "#B45309" : st === "done" ? "#047857" : "#475569"}" stroke-width="1.4"><circle cx="6" cy="3.5" r="2.6"/><path d="M1.5 11 C2.2 8.2 9.8 8.2 10.5 11" stroke-linecap="round"/></g>`;
+  } else {
+    body = `<rect class="pan-outline" x="0" y="0" width="${w}" height="${h}" rx="10" ry="10"/>`
+      + `<rect x="1.5" y="1.5" width="${w - 3}" height="5" rx="2.5" fill="${st === "skipped" ? "#CBD5E1" : accent}"/>`
+      + `<circle cx="13" cy="${Math.round(h * 0.38)}" r="4" fill="${st === "skipped" ? "#9CA3AF" : accent}"/>`;
+  }
+  const hasModel = Boolean(model) && shape !== "diamond" && shape !== "capsule";
+  const tx = shape === "role" ? w / 2 + 4 : w / 2;
+  const titleY = shape === "diamond" ? Math.round(h * 0.5) : (hasModel ? Math.round(h * 0.38) : (sub ? Math.round(h * 0.43) : Math.round(h * 0.56)));
+  const subY = shape === "diamond" ? Math.round(h * 0.7) : (hasModel ? Math.round(h * 0.63) : Math.round(h * 0.72));
+  const modelY = Math.round(h * 0.85);
+  const maxTitle = shape === "diamond" ? Math.max(11, Math.floor(w / 10)) : Math.max(10, Math.floor((w - 22) / 9));
+  const maxSub = shape === "diamond" ? 12 : Math.max(12, Math.floor((w - 18) / 7.2));
+  const actionBtn = openStage
+    ? `<g class="pan-node-action" data-open-stage="${esc(openStage)}" transform="translate(${w - 40},${h - 19})"><rect width="34" height="14" rx="4"/><text x="17" y="10" text-anchor="middle">详情↗</text></g>`
+    : "";
+  const attrs = [
+    `class="pan-node pan-shape-${esc(shape)} pan-state-${esc(st)}${inspect && S.selected?.type === inspect[0] && S.selected?.id === inspect[1] ? " inspect-selected" : ""}"`,
+    `data-shape="${esc(shape)}"`,
+    `data-state="${esc(st)}"`,
+    nodeId ? `data-node-id="${esc(nodeId)}"` : "",
+    drill ? `data-drill="${esc(drill)}"` : "",
+    jump ? `data-jump="${esc(jump)}"` : "",
+    taskId ? `data-pan-task="${esc(taskId)}"` : "",
+    inspect ? inspectAttrs(...inspect) : "",
+    `role="button" tabindex="0"`,
+    `transform="translate(${x},${y})"`,
+  ].filter(Boolean).join(" ");
+  const tip = [title, sub, model, PAN_STATE_TEXT[st] || st].filter(Boolean).join(" · ");
+  return `<g ${attrs}><title>${esc(tip)}</title>${body}`
+    + `<text class="pan-node-title" x="${tx}" y="${titleY}" text-anchor="middle">${esc(panClip(title, maxTitle))}</text>`
+    + (sub ? `<text class="pan-node-sub" x="${w / 2}" y="${subY}" text-anchor="middle">${esc(panClip(sub, maxSub))}</text>` : "")
+    + (hasModel ? `<text class="pan-node-model" x="${openStage ? w / 2 - 14 : w / 2}" y="${modelY}" text-anchor="middle">${esc(panClip(model, openStage ? 14 : 19))}</text>` : "")
+    + actionBtn + `</g>`;
+}
+
+function panContext() {
+  const stageList = computeStages();
+  const stages = Object.fromEntries(stageList.map((s) => [s.key, { ...s }]));
+  const p = viewState() || {};
+  const res = getResult() || {};
+  const lp = (S.job && S.job.live_progress) || null;
+  const visibleEvents = (S.mode === "replay" && S.replay)
+    ? S.events.filter((e) => e.seq <= S.replay.seq)
+    : S.events;
+  const hasOrch = Boolean(p.total || p.spec || p.plan_id || (p.tasks && p.tasks.length));
+  const entry1Active = Boolean(S.job || S.runDetail);
+  const entry2Active = !entry1Active && hasOrch;
+  if (entry2Active) {
+    ["discussion", "snapshot", "draft", "review", "spec"].forEach((k) => {
+      stages[k].state = "skipped";
+      stages[k].meta = "入口 2 跳过";
+    });
+  }
+  const allTasks = tasks();
+  const devTasks = graphTasks();
+  const testTasks = allTasks.filter(isTestTask);
+  const reviewTasks = allTasks.filter(isReviewTask);
+  const failedTasks = allTasks.filter((t) => ["failed", "blocked"].includes(t.status));
+  if (failedTasks.length && stages.execution.state !== "done") {
+    stages.execution.state = "failed";
+  }
+  if (S.job && S.job.state === "error" && stages.discussion.state !== "done") {
+    stages.discussion.state = "failed";
+  }
+  const waiting = p.waiting_on || null;
+  const handedOff = Boolean(p.spec && (p.total || allTasks.length));
+  const handoffFailed = S.mode !== "replay" && S.handoffError === "SPEC_AUDIT_MISMATCH";
+  const specObj = currentSpecOf() || p.spec || null;
+  const dlv = delivery();
+  const modelFor = (stageKey) => {
+    const roleMap = { execution: "codegen", graph: "deps", plan: "spec_parse", review: "synthesizer" };
+    const mod = stages[stageKey].src === "req" ? "requirements" : "orchestrator";
+    const m = boundModel(mod, roleMap[stageKey] || "default");
+    return (m && (m.model || m.name)) || "默认模型";
+  };
+  return {
+    stages, p, res, lp, visibleEvents, hasOrch, entry1Active, entry2Active,
+    allTasks, devTasks, testTasks, reviewTasks, failedTasks, waiting,
+    handedOff, handoffFailed, specObj, dlv, modelFor, specGate: specHumanGate(),
+  };
+}
+
+function buildSubgraph(stageKey, ctx, {showGraphGate = true} = {}) {
+  const st = ctx.stages[stageKey];
+  const baseState = st.state;
+  const isSkipped = baseState === "skipped";
+  const lp = ctx.lp || {};
+  const isJobRunning = jobRunning();
+  const parts = [];
+  let width = 760;
+  let height = 230;
+
+  if (stageKey === "discussion") {
+    width = 1130;
+    height = 520;
+    const data = discussionData();
+    const discStages = new Map((data.disc?.stages || []).map(step => [step.key === "review" ? "guard" : step.key, step]));
+    const doneSubs = new Set(lp.completed_substages || []);
+    const stepStates = {};
+    PAN_SUBSTEPS.forEach((step, index) => {
+      const x = 20 + index * 158;
+      const state = isSkipped ? "skipped" : doneSubs.has(step.key) || discStages.get(step.key)?.done ? "done"
+        : isJobRunning && lp.substage === step.key ? "running" : "pending";
+      stepStates[step.key] = state;
+      if (index) {
+        parts.push(panEdge(x - 34, 40, x, 40, panEdgeState(stepStates[PAN_SUBSTEPS[index - 1].key], state)));
+      }
+      parts.push(panNode({x, y: 18, w: 124, h: 44, shape: step.key === "guard" ? "hex" : "capsule",
+        state, title: step.label, sub: PAN_STATE_TEXT[state], nodeId: `sub-${step.key}`, inspect: ["substep", step.key]}));
+    });
+    const headings = [
+      [20, "角色独立发散 · 互不可见"], [335, "共享黑板 · 交叉质疑与回应"],
+      [625, "综合"], [906, "回传签署与复核"]
+    ];
+    headings.forEach(([x, title]) => parts.push(`<text class="pan-column-label" x="${x}" y="105">${esc(title)}</text>`));
+
+    const count = (rows, unit) => Array.isArray(rows) ? `${rows.length} ${unit}` : "未提供";
+    const boardNodes = [
+      {key: "diverge", y: 136, title: "CLM · 共享主张池", sub: count(data.claims, "条主张"), id: "board-claims"},
+      {key: "critique", y: 256, title: "OBJ · 角色交叉质疑", sub: count(data.objections, "条异议"), id: "board-objections"},
+      {key: "respond", y: 376, title: "点对点回应", sub: count(data.responses, "条回应"), id: "board-responses"}
+    ];
+    for (let index = 0; index < boardNodes.length; index++) {
+      const row = boardNodes[index];
+      const state = stepStates[row.key];
+      if (index > 0) {
+        const prior = boardNodes[index - 1];
+        parts.push(panEdge(430, prior.y + 70, 430, row.y, panEdgeState(stepStates[prior.key], state),
+          {curve: "v", label: index === 1 ? "读取他人主张" : "异议发送给主张作者"}));
+      }
+      parts.push(panNode({x: 335, y: row.y, w: 190, h: 70, shape: "doc", state,
+        title: row.title, sub: row.sub, nodeId: row.id, inspect: ["substep", row.key]}));
+    }
+    const active = new Set(isJobRunning ? lp.active_roles || [] : []);
+    const failed = new Set(lp.failed_roles || []);
+    const completed = new Set(lp.done_roles || []);
+    const roleState = id => isSkipped ? "skipped" : active.has(id) ? "running" : failed.has(id) ? "failed"
+      : completed.has(id) || data.claims?.some(claim => claim.role === id) ? "done" : "pending";
+    PAN_ROLE_META.forEach((role, index) => {
+      const y = 132 + index * 60;
+      const mid = y + 26;
+      const state = roleState(role.id);
+      const roleClaims = data.claims?.filter(item => item.role === role.id).length ?? lp.role_claims?.[role.id];
+      const roleObj = data.objections?.filter(item => item.role === role.id).length;
+      parts.push(panEdge(169, mid, 335, 149 + index * 8, panEdgeState(state, stepStates.diverge),
+        {flow: "role-to-board", label: index === 0 ? "各自写入主张" : ""}));
+      parts.push(panEdge(335, 266 + index * 8, 169, mid + 9, panEdgeState(stepStates.critique, state),
+        {flow: "board-to-role", label: index === 5 ? "黑板传递异议" : ""}));
+      parts.push(panNode({x: 20, y, w: 149, h: 52, shape: "role", state, accent: role.color,
+        title: `${role.name} · ${role.id}`, sub: roleClaims != null && roleObj != null ? `${roleClaims} 主张 · ${roleObj} 异议` : "未提供",
+        nodeId: `role-${role.id}`, inspect: ["role", role.id]}));
+    });
+    const synthState = active.has("synthesizer") ? "running" : failed.has("synthesizer") ? "failed" : stepStates.synthesize;
+    parts.push(panEdge(525, 411, 625, 268, panEdgeState(stepStates.respond, synthState),
+      {label: "汇总黑板与异议", flow: "board-to-synthesizer"}));
+    parts.push(panNode({x: 625, y: 218, w: 194, h: 100, shape: "role", state: synthState, accent: "#4F46E5",
+      title: "综合者 · synthesizer", sub: count(data.options, "候选方案") + " · 决策与工作包",
+      model: boundModel("requirements", "synthesizer")?.model || "未提供", nodeId: "role-synthesizer",
+      inspect: ["role", "synthesizer"]}));
+    parts.push(panEdge(819, 250, 906, 171, panEdgeState(synthState, stepStates.sign),
+      {label: "候选方案回传", flow: "synth-to-sign"}));
+    parts.push(panNode({x: 906, y: 136, w: 200, h: 70, shape: "role", state: stepStates.sign,
+      title: "回传六角色签署", sub: "赞同 / 有条件 / 反对", nodeId: "discussion-signatures", inspect: ["substep", "sign"]}));
+    parts.push(panEdge(1006, 206, 1006, 258, panEdgeState(stepStates.sign, stepStates.guard),
+      {curve: "v", label: "签署立场与理由"}));
+    parts.push(panNode({x: 906, y: 258, w: 200, h: 70, shape: "hex", state: stepStates.guard,
+      title: "伪共识守卫 / 整合复核", sub: data.board?.pseudo_check?.note || "未提供", nodeId: "discussion-guard", inspect: ["substep", "guard"]}));
+    parts.push(panEdge(1006, 328, 1006, 380, stepStates.guard, {curve: "v", label: "复核后的共识"}));
+    parts.push(panNode({x: 906, y: 380, w: 200, h: 70, shape: "doc", state: baseState,
+      title: "共识结论与 PRD", sub: data.board?.consensus?.label || data.disc?.consensus?.label || "未提供",
+      nodeId: "discussion-consensus", inspect: ["substep", "guard"]}));
+  } else if (stageKey === "snapshot") {
+    width = 740;
+    height = 240;
+    const snap = (ctx.res && ctx.res.snapshot) || null;
+    const items = (snap && snap.items) || [];
+    const reqN = items.filter((i) => i.type === "requirement").length;
+    const conN = items.filter((i) => i.type === "constraint").length;
+    const openN = items.filter((i) => i.type === "open").length;
+    const catState = isSkipped ? "skipped" : (snap ? "done" : (baseState === "running" ? "running" : "pending"));
+    const hashState = isSkipped ? "skipped" : (snap ? "done" : (baseState === "running" ? "running" : "pending"));
+    const cats = [
+      { id: "snap-r", title: `明确要求 (R)`, sub: `${reqN} 条需求`, y: 18 },
+      { id: "snap-c", title: `约束 (C)`, sub: `${conN} 条约束`, y: 92 },
+      { id: "snap-o", title: `待澄清 (OPEN)`, sub: `${openN} 项待澄清`, y: 166 },
+    ];
+    cats.forEach((c) => {
+      parts.push(panEdge(210, c.y + 30, 470, 110 + 12 * cats.indexOf(c), panEdgeState(catState, hashState), {label: ["R 明确要求", "C 约束条目", "OPEN 待澄清"][cats.indexOf(c)]}));
+      parts.push(panNode({ x: 30, y: c.y, w: 180, h: 60, shape: "doc", state: catState, title: c.title, sub: c.sub, nodeId: c.id, inspect: ["snap_group", ["requirement", "constraint", "open"][cats.indexOf(c)]] }));
+    });
+    const shortHash = snap && snap.hash ? String(snap.hash).replace(/^sha256:/, "").slice(0, 10) : "待签发";
+    parts.push(panNode({
+      x: 470, y: 86, w: 210, h: 72, shape: "hex", state: hashState,
+      title: `SHA-256 快照签发 ${snap ? "v" + snap.version : "v—"}`, sub: shortHash, nodeId: "snap-hash", inspect: ["substep", "snapshot-hash"],
+    }));
+  } else if (stageKey === "draft") {
+    width = 840;
+    height = 210;
+    const drafts = (ctx.res && Array.isArray(ctx.res.drafts)) ? ctx.res.drafts : [];
+    const baseDraft = (ctx.specObj && ctx.specObj.base_draft) || "";
+    const dA = drafts.find(d => d.group === "A" || d.draft_id === "DRAFT-A");
+    const dB = drafts.find(d => d.group === "B" || d.draft_id === "DRAFT-B");
+    const stA = isSkipped ? "skipped" : (dA ? (dA.declined ? "failed" : "done") : (baseState === "running" ? "running" : "pending"));
+    const stB = isSkipped ? "skipped" : (dB ? (dB.declined ? "failed" : "done") : (baseState === "running" ? "running" : "pending"));
+    const fmtDraft = (d) => d
+      ? `${d.commit_days ?? "—"}天 · ${(d.decisions || []).length}决策 · ${d.attempts || 0}重试${d.group === baseDraft ? " ★基线" : ""}`
+      : (baseState === "running" ? "出案中…" : "待生成");
+    const mName = ctx.modelFor("draft");
+    parts.push(panNode({
+      x: 285, y: 22, w: 235, h: 74, shape: "role", state: stA, accent: "#2563EB",
+      title: "DRAFT-A（交付优先）", sub: fmtDraft(dA), model: mName, nodeId: "draft-a", inspect: ["draft", dA?.group || "A"],
+    }));
+    parts.push(panNode({
+      x: 285, y: 116, w: 235, h: 74, shape: "role", state: stB, accent: "#7C3AED",
+      title: "DRAFT-B（体验优先）", sub: fmtDraft(dB), model: mName, nodeId: "draft-b", inspect: ["draft", dB?.group || "B"],
+    }));
+    const outState = isSkipped ? "skipped" : (dA && dB ? "done" : (baseState === "running" ? "running" : "pending"));
+    const snap = ctx.res.snapshot;
+    const snapState = snap ? "done" : baseState;
+    parts.push(panNode({x: 20, y: 71, w: 135, h: 68, shape: "doc", state: snapState,
+      title: "快照 " + (snap?.version != null ? "v" + snap.version : "未提供"), sub: "两组互不可见", nodeId: "draft-input", inspect: ["substep", "snapshot-hash"]}));
+    parts.push(panEdge(155, 94, 285, 59, panEdgeState(snapState, stA), {label: "独立出案 A"}));
+    parts.push(panEdge(155, 120, 285, 153, panEdgeState(snapState, stB), {label: "独立出案 B"}));
+    parts.push(panEdge(520, 59, 650, 93, panEdgeState(stA, outState), {label: "A 草案"}));
+    parts.push(panEdge(520, 153, 650, 118, panEdgeState(stB, outState), {label: "B 草案"}));
+    parts.push(panNode({
+      x: 650, y: 71, w: 185, h: 68, shape: "doc", state: outState,
+      title: "评审输入", sub: drafts.length ? `${drafts.length} 组就绪` : "等待两组出案", nodeId: "draft-merge", inspect: ["review_group", "all"],
+    }));
+  } else if (stageKey === "review") {
+    width = 950;
+    height = 150;
+    const rev = (ctx.res && ctx.res.reviews) || null;
+    const revDrafts = (rev && rev.drafts) || {};
+    const scoreStr = Object.entries(revDrafts).map(([k, v]) => `${k}:${v.weighted ?? "—"}`).join(" / ") || "待评分";
+    const disagN = Object.values(revDrafts).reduce((n, v) => n + ((v && v.disagreements) ? v.disagreements.length : 0), 0);
+    const s1 = isSkipped ? "skipped" : (rev ? "done" : (baseState === "running" ? "running" : "pending"));
+    const baseName = (ctx.specObj && ctx.specObj.base_draft) || (rev && rev.verdict && rev.verdict.base_draft) || "待裁决";
+    const s2 = isSkipped ? "skipped" : (rev ? "done" : (baseState === "running" ? "running" : "pending"));
+    const hasPrd = Boolean(ctx.res && (ctx.res.prd_markdown || (ctx.res.files && ctx.res.files.prd)));
+    const s3 = isSkipped ? "skipped" : (hasPrd || baseState === "done" ? "done" : (baseState === "running" ? "running" : "pending"));
+    parts.push(panNode({x: 20, y: 38, w: 130, h: 72, shape: "doc", state: ctx.res.drafts?.length ? "done" : baseState,
+      title: "DRAFT-A / B", sub: "两组评审输入", nodeId: "review-input", inspect: ["draft", "all"]}));
+    parts.push(panEdge(150, 74, 215, 74, panEdgeState(baseState, s1), {label: "草案"}));
+    parts.push(panEdge(401, 74, 487, 74, panEdgeState(s1, s2), {label: "评分与分歧"}));
+    parts.push(panEdge(673, 74, 756, 74, panEdgeState(s2, s3), {label: "基线与取舍"}));
+    parts.push(panNode({ x: 215, y: 38, w: 186, h: 72, shape: "hex", state: s1, title: "多维加权评分", sub: `${scoreStr} · ${disagN}分歧`, nodeId: "rev-score", inspect: ["review_group", "all"] }));
+    parts.push(panNode({ x: 487, y: 38, w: 186, h: 72, shape: "role", state: s2, accent: "#0D9488", title: "基线裁决", sub: `基线：${baseName}`, model: ctx.modelFor("review"), nodeId: "rev-base", inspect: ["review_group", "all"] }));
+    parts.push(panNode({ x: 756, y: 38, w: 176, h: 72, shape: "doc", state: s3, title: "同源 PRD 文档", sub: hasPrd ? "proposal.md 已生成" : "待导出", nodeId: "rev-prd", jump: "spec" }));
+  } else if (stageKey === "spec") {
+    width = 924;
+    height = 170;
+    const spec = ctx.specObj;
+    const mods = (spec && Array.isArray(spec.modules)) ? spec.modules : [];
+    const audits = (ctx.res && Array.isArray(ctx.res.audits)) ? ctx.res.audits : [];
+    const lastAudit = audits.length ? audits[audits.length - 1] : null;
+    const ac = ctx.p.spec?.audit_counts || ctx.specGate.audit?.counts || lastAudit?.counts || null;
+    const blocking = ac ? (ac.blocking || 0) : 0;
+    const major = ac ? (ac.major || 0) : 0;
+    const minor = ac ? (ac.minor || 0) : 0;
+    const s1 = isSkipped ? "skipped" : (mods.length ? "done" : (baseState === "running" ? "running" : "pending"));
+    const s2 = isSkipped ? "skipped" : (ac ? (blocking > 0 ? "failed" : "done") : (baseState === "running" ? "running" : "pending"));
+    const s3 = isSkipped ? "skipped" : ctx.specGate.state;
+    parts.push(panNode({x: 20, y: 44, w: 158, h: 72, shape: "doc", state: spec ? "done" : baseState,
+      title: "基线 + 功能清单", sub: spec?.base_draft || "未提供", nodeId: "spec-input", inspect: ["substep", "spec-input"]}));
+    parts.push(panEdge(178, 80, 235, 80, panEdgeState(baseState, s1), {label: "基线 / 功能"}));
+    parts.push(panEdge(415, 80, 490, 80, panEdgeState(s1, s2), {label: "模块与验收"}));
+    parts.push(panEdge(690, 80, 742, 80, panEdgeState(s2, s3), {label: "审查结果"}));
+    if (blocking || escalationOf() || ctx.res.revisions?.length) {
+      parts.push(panEdge(600, 116, 330, 116, "back-hot",
+        {back: true, label: "自动修订 / 人工升级", curve: "arc", bend: 42}));
+    }
+    parts.push(panNode({ x: 235, y: 44, w: 180, h: 72, shape: "doc", state: s1, title: `模块拆解 (${mods.length})`, sub: spec ? `v${spec.version ?? "—"} · ${mods.length} 模块` : "待拆解", nodeId: "spec-mod", inspect: ["module", "all"] }));
+    parts.push(panNode({ x: 490, y: 44, w: 200, h: 72, shape: "hex", state: s2, title: "确定性自审查", sub: ac ? `阻断 ${blocking} / 重要 ${major} / 轻微 ${minor}` : "待审查", nodeId: "spec-audit", inspect: ["substep", "spec-audit"] }));
+    parts.push(panNode({ x: 742, y: 38, w: 174, h: 84, shape: "diamond", state: s3, title: "硬门 1 · 规格确认", sub: ctx.specGate.text, jump: "spec", nodeId: "spec-gate" }));
+  } else if (stageKey === "plan") {
+    width = 656;
+    height = 160;
+    const sHash = ctx.handoffFailed ? "failed" : (ctx.handedOff ? "done" : (baseState === "running" ? "running" : "pending"));
+    const sSplit = ctx.allTasks.length ? "done" : (baseState === "running" ? "running" : "pending");
+    const pr = ctx.p.plan_review || null;
+    const prIssues = (pr && Array.isArray(pr.issues)) ? pr.issues.length : 0;
+    const sReview = pr ? (prIssues > 0 && !isPlanReviewHandled(ctx.p) ? "waiting" : "done") : (ctx.allTasks.length ? "done" : "pending");
+    parts.push(panEdge(190, 80, 224, 80, panEdgeState(sHash, sSplit)));
+    parts.push(panEdge(414, 80, 448, 80, panEdgeState(sSplit, sReview)));
+    parts.push(panNode({ x: 20, y: 44, w: 170, h: 72, shape: "hex", state: sHash, title: "SHA-256 门禁", sub: ctx.handedOff ? "哈希一致" : (ctx.handoffFailed ? "校验失败" : "待交接"), nodeId: "plan-hash", inspect: ["substep", "plan-hash"] }));
+    parts.push(panNode({ x: 224, y: 44, w: 190, h: 72, shape: "role", state: sSplit, accent: "#0284C7", title: "任务拆分", sub: `开发 ${ctx.devTasks.length} / 测试 ${ctx.testTasks.length} / 评审 ${ctx.reviewTasks.length}`, model: ctx.modelFor("plan"), nodeId: "plan-split", inspect: ["substep", "plan-split"] }));
+    parts.push(panNode({ x: 448, y: 44, w: 184, h: 72, shape: "hex", state: sReview, title: "计划评审", sub: pr ? (prIssues ? planReviewText(ctx.p, prIssues) : "无问题 · 通过") : "待评审", nodeId: "plan-review", inspect: ["substep", "plan-review"] }));
+  } else if (stageKey === "graph") {
+    const L = graphLayers();
+    const ge = graphEdges();
+    let outputs = [];
+    if (!L.length) {
+      width = 420;
+      height = 140;
+      parts.push(panNode({ x: 60, y: 36, w: 300, h: 68, shape: "hex", state: baseState, title: "依赖编排 (DAG)", sub: "等待任务计划生成后分层展示", nodeId: "graph-empty" }));
+      outputs = [{x: 360, y: 70}];
+    } else {
+      const nw = 134, nh = 56, gx = 62, gy = 18;
+      const maxRows = Math.max(1, ...L.map((l) => l.length));
+      width = Math.max(460, 44 + L.length * nw + Math.max(0, L.length - 1) * gx + 24);
+      height = Math.max(160, 46 + maxRows * nh + Math.max(0, maxRows - 1) * gy + 20);
+      const pos = new Map();
+      L.forEach((layer, li) => {
+        const lx = 24 + li * (nw + gx);
+        parts.push(`<text class="pan-node-model" x="${lx + nw / 2}" y="20" text-anchor="middle">Layer ${li + 1} (${layer.length})</text>`);
+        const offset = (maxRows - layer.length) / 2;
+        layer.forEach((id, ri) => {
+          pos.set(id, { x: lx, y: 34 + (ri + offset) * (nh + gy) });
+        });
+      });
+      ge.forEach((e) => {
+        const a = pos.get(e.from), b = pos.get(e.to);
+        if (!a || !b) return;
+        const ta = taskById(e.from) || {}, tb = taskById(e.to) || {};
+        parts.push(panEdge(a.x + nw, a.y + nh / 2, b.x, b.y + nh / 2, panEdgeState(ta.status || "pending", tb.status || "pending")));
+      });
+      outputs = L[L.length - 1].map(id => pos.get(id)).filter(Boolean)
+        .map(node => ({x: node.x + nw, y: node.y + nh / 2}));
+      ctx.devTasks.forEach((t) => {
+        const at = pos.get(t.task_id);
+        if (!at) return;
+        parts.push(panNode({
+          x: at.x, y: at.y, w: nw, h: nh, shape: "role", state: t.status || "pending", accent: "#7C3AED",
+          title: `${t.task_id} ${panClip(t.name, 7)}`, sub: `${(t.design_refs || [])[0] || "—"} · ${PAN_STATE_TEXT[t.status] || t.status}`,
+          taskId: t.task_id, nodeId: `dag-${t.task_id}`,
+        }));
+      });
+    }
+    if (showGraphGate) {
+      const gate = executionGate(ctx);
+      const y = Math.round(height / 2 - 41);
+      outputs.forEach((point, index) => parts.push(panEdge(point.x, point.y, width + 40, y + 41,
+        panEdgeState(baseState, gate.state), {label: index === 0 ? "校验后的 DAG" : ""})));
+      parts.push(panNode({x: width + 40, y, w: 182, h: 82, shape: "diamond",
+        ...gate, nodeId: "gate-plan"}));
+      width += 240;
+    }
+  } else if (stageKey === "execution") {
+    const devList = ctx.devTasks;
+    if (!devList.length) {
+      width = 460;
+      height = 140;
+      parts.push(panNode({ x: 60, y: 36, w: 340, h: 68, shape: "role", state: baseState, accent: "#4F46E5", title: "执行流水线", sub: "等待计划批准后派发开发 / 测试 / 评审任务", model: ctx.modelFor("execution"), nodeId: "exec-empty" }));
+    } else {
+      const rowH = 74;
+      const rows = devList.slice(0, 12);
+      width = 820;
+      height = Math.max(160, 32 + rows.length * rowH + 16);
+      const artCount = (S.workspace && Array.isArray(S.workspace.files))
+        ? S.workspace.files.length
+        : ctx.allTasks.reduce((n, t) => n + ((t.artifact_ids || []).length), 0);
+      const artState = ctx.allTasks.some((t) => ["failed", "blocked"].includes(t.status))
+        ? "failed"
+        : (ctx.allTasks.length && ctx.allTasks.every((t) => ["done", "skipped"].includes(t.status))
+          ? "done"
+          : (ctx.allTasks.some((t) => ["running", "done"].includes(t.status)) ? "running" : "pending"));
+      const artY = Math.round(height / 2 - 36);
+      rows.forEach((t, idx) => {
+        const ry = 20 + idx * rowH;
+        const testT = testsFor(t.task_id)[0] || null;
+        const revT = testT ? (reviewsFor(testT.task_id)[0] || null) : (reviewsFor(t.task_id)[0] || null);
+        const stDev = t.status || "pending";
+        const stTest = testT ? (testT.status || "pending") : "skipped";
+        const stRev = revT ? (revT.status || "pending") : "skipped";
+        parts.push(panNode({
+          x: 20, y: ry, w: 164, h: 58, shape: "role", state: stDev, accent: "#4F46E5",
+          title: `${t.task_id} 写代码`, sub: t.name,
+          taskId: t.task_id, nodeId: `exec-${t.task_id}`,
+        }));
+        parts.push(panEdge(184, ry + 29, 224, ry + 29, panEdgeState(stDev, stTest), {label: "代码"}));
+        parts.push(panNode({
+          x: 224, y: ry, w: 156, h: 58, shape: "hex", state: stTest,
+          title: testT ? `${testT.task_id} 跑测试命令` : "测试", sub: testT ? `测试 · ${PAN_STATE_TEXT[stTest] || stTest}` : "无测试节点",
+          taskId: testT ? testT.task_id : "", nodeId: `exec-${t.task_id}-t`,
+        }));
+        parts.push(panEdge(380, ry + 29, 420, ry + 29, panEdgeState(stTest, stRev), {label: "证据"}));
+        parts.push(panNode({
+          x: 420, y: ry, w: 146, h: 58, shape: "role", state: stRev, accent: "#0D9488",
+          title: revT ? `${revT.task_id} 评审` : "评审", sub: revT ? `评审 · ${PAN_STATE_TEXT[stRev] || stRev}` : "无评审节点",
+          taskId: revT ? revT.task_id : "", nodeId: `exec-${t.task_id}-r`,
+        }));
+        const tailState = revT ? stRev : (testT ? stTest : stDev);
+        parts.push(panEdge(566, ry + 29, 626, artY + 36, panEdgeState(tailState, artState), {label: idx === 0 ? "产物" : ""}));
+      });
+      parts.push(panNode({
+        x: 626, y: artY, w: 170, h: 72, shape: "doc", state: artState,
+        title: "产物文件落盘", sub: `${artCount} 份产物/文件`, nodeId: "exec-artifacts", jump: "execution",
+      }));
+    }
+  } else if (stageKey === "delivery") {
+    width = 740;
+    height = 240;
+    const dlv = ctx.dlv;
+    const items = (dlv && Array.isArray(dlv.items) && dlv.items.length)
+      ? dlv.items.map((it) => ({ acc: it.acceptance || acceptanceOf(it, taskById(it.task_id)) }))
+      : [];
+    const passedN = items.filter((i) => i.acc === "passed").length;
+    const unverN = items.filter((i) => i.acc === "unverified").length;
+    const failedN = items.filter((i) => i.acc === "failed").length;
+    const triState = (cnt, okState) => (items.length ? (cnt > 0 ? okState : "skipped") : "pending");
+    const stP = triState(passedN, "passed");
+    const stU = triState(unverN, "waiting");
+    const stF = triState(failedN, "failed");
+    const gateSt = ctx.p.status === "delivery_pending" ? "waiting" : (dlv && dlv.status === "confirmed" ? "done" : (dlv && dlv.status === "rejected" ? "failed" : "pending"));
+    const sumSt = ctx.p.status === "completed" || S.summary ? "done" : (gateSt === "waiting" ? "pending" : "pending");
+    const rows = [
+      { id: "dlv-passed", title: `passed 通过 (${passedN})`, sub: "命令验证 exit=0", state: stP, y: 18 },
+      { id: "dlv-unver", title: `unverified 未验证 (${unverN})`, sub: "无命令/生成证据", state: stU, y: 92 },
+      { id: "dlv-failed", title: `failed 失败 (${failedN})`, sub: "验证未通过", state: stF, y: 166 },
+    ];
+    rows.forEach((r) => {
+      parts.push(panEdge(206, r.y + 28, 276, 120, panEdgeState(r.state, gateSt)));
+      parts.push(panNode({ x: 20, y: r.y, w: 186, h: 56, shape: "doc", state: r.state, title: r.title, sub: r.sub, nodeId: r.id, inspect: ["delivery_bucket", {"dlv-passed":"passed", "dlv-unver":"unverified", "dlv-failed":"failed"}[r.id]] }));
+    });
+    parts.push(panEdge(454, 120, 520, 120, panEdgeState(gateSt, sumSt)));
+    parts.push(panNode({ x: 276, y: 78, w: 178, h: 84, shape: "diamond", state: gateSt, title: "硬门 3 · 交付确认", sub: gateSt === "waiting" ? "待人工确认" : (gateSt === "done" ? "已确认交付" : "未进入"), jump: "delivery", nodeId: "gate-delivery" }));
+    parts.push(panNode({ x: 520, y: 84, w: 190, h: 72, shape: "doc", state: sumSt, title: "完成归档", sub: S.summary ? "终态总结已生成" : (sumSt === "done" ? "已归档" : "待终态生成"), nodeId: "terminal-archive", jump: "delivery" }));
+  }
+
+  return {
+    width, height, svg: parts.join(""),
+    title: PAN_STAGE_LABELS[stageKey] || stageKey,
+    stageKey, state: baseState, modelName: ctx.modelFor(stageKey),
+  };
+}
+
+function executionGate(ctx) {
+  const waiting = ctx.waiting?.gate_type === "plan_approval";
+  const approved = !waiting && isPlanReviewHandled(ctx.p);
+  return {state: waiting ? "waiting" : approved ? "done" : "pending",
+    title: "硬门 2 · 执行前审批", sub: waiting ? "等待批准开始执行" : approved ? "已批准" : "待审阅", jump: "graph"};
+}
+
+function buildCompactOverview(ctx) {
+  const w = 1240, h = 580;
+  const st = ctx.stages;
+  const parts = [];
+
+  // 双泳道背景框与标题
+  parts.push(`<rect class="pan-lane-bg" x="12" y="14" width="1216" height="196" rx="14"/>`);
+  parts.push(`<text class="pan-lane-label" x="28" y="38">需求模块 · ${esc(portOf("requirements", 8011))}（产品与架构部）</text>`);
+  parts.push(`<rect class="pan-lane-bg" x="12" y="308" width="1216" height="256" rx="14"/>`);
+  parts.push(`<text class="pan-lane-label" x="28" y="332">编排器 · ${esc(portOf("orchestrator", 8012))}（研发与测试部）</text>`);
+
+  // 状态派生
+  const e1State = ctx.entry1Active ? "done" : (ctx.entry2Active ? "skipped" : "pending");
+  const e2State = ctx.entry2Active ? "done" : (ctx.entry1Active ? "skipped" : "pending");
+  const specGateState = ctx.entry2Active ? "skipped" : ctx.specGate.state;
+  const hashState = ctx.handoffFailed ? "failed" : (ctx.handedOff ? "done" : "pending");
+  const planGate = executionGate(ctx);
+  const planGateState = planGate.state;
+  const failGateWait = ctx.waiting && ["task_failed", "task_execution"].includes(ctx.waiting.gate_type);
+  const failGateState = failGateWait ? "waiting" : (ctx.failedTasks.length ? "failed" : (st.execution.state === "done" ? "done" : "pending"));
+  const dlvGateWait = ctx.p.status === "delivery_pending" || (ctx.waiting && ctx.waiting.gate_type === "delivery_confirm");
+  const dlvGateState = dlvGateWait ? "waiting" : (ctx.dlv && ctx.dlv.status === "confirmed" ? "done" : (ctx.dlv && ctx.dlv.status === "rejected" ? "failed" : "pending"));
+  const doneArchState = ctx.p.status === "completed" ? "done" : "pending";
+
+  // 节点坐标
+  const upperY = 62;
+  const N = {
+    e1: { x: 24, y: upperY + 11, w: 136, h: 52 },
+    discussion: { x: 184, y: upperY, w: 146, h: 74 },
+    snapshot: { x: 354, y: upperY, w: 136, h: 74 },
+    draft: { x: 514, y: upperY, w: 146, h: 74 },
+    review: { x: 684, y: upperY, w: 146, h: 74 },
+    spec: { x: 854, y: upperY, w: 140, h: 74 },
+    specGate: { x: 1030, y: upperY - 4, w: 158, h: 82 },
+
+    e2: { x: 24, y: 234, w: 136, h: 50 },
+    hashGate: { x: 486, y: 229, w: 230, h: 60 },
+
+    plan: { x: 24, y: 356, w: 146, h: 74 },
+    graph: { x: 196, y: 356, w: 146, h: 74 },
+    planGate: { x: 366, y: 352, w: 142, h: 82 },
+    execution: { x: 532, y: 356, w: 154, h: 74 },
+    failGate: { x: 536, y: 462, w: 146, h: 76 },
+    delivery: { x: 716, y: 356, w: 146, h: 74 },
+    dlvGate: { x: 892, y: 352, w: 138, h: 82 },
+    archive: { x: 1062, y: 366, w: 138, h: 54 },
+  };
+
+  // 正向连接线（先画线，后画节点保证清晰层级）
+  const connectH = (a, b, sA, sB) => panEdge(a.x + a.w, a.y + a.h / 2, b.x, b.y + b.h / 2, panEdgeState(sA, sB));
+  parts.push(connectH(N.e1, N.discussion, e1State, st.discussion.state));
+  parts.push(connectH(N.discussion, N.snapshot, st.discussion.state, st.snapshot.state));
+  parts.push(connectH(N.snapshot, N.draft, st.snapshot.state, st.draft.state));
+  parts.push(connectH(N.draft, N.review, st.draft.state, st.review.state));
+  parts.push(connectH(N.review, N.spec, st.review.state, st.spec.state));
+  parts.push(connectH(N.spec, N.specGate, st.spec.state, specGateState));
+
+  // 桥接连线：规格人工决策 → SHA-256 门禁，入口 2 → SHA-256 门禁，SHA-256 门禁 → 任务计划
+  parts.push(panEdge(N.specGate.x + N.specGate.w / 2, N.specGate.y + N.specGate.h, N.hashGate.x + N.hashGate.w, N.hashGate.y + N.hashGate.h / 2, panEdgeState(specGateState, hashState), {
+    path: `M ${N.specGate.x + N.specGate.w / 2} ${N.specGate.y + N.specGate.h} C ${N.specGate.x + N.specGate.w / 2} 259, ${N.hashGate.x + N.hashGate.w + 70} 259, ${N.hashGate.x + N.hashGate.w} ${N.hashGate.y + N.hashGate.h / 2}`,
+    mx: 910, my: 259,
+  }));
+  parts.push(panEdge(N.e2.x + N.e2.w, N.e2.y + N.e2.h / 2, N.hashGate.x, N.hashGate.y + N.hashGate.h / 2, panEdgeState(e2State, hashState)));
+  parts.push(panEdge(N.hashGate.x + N.hashGate.w / 2, N.hashGate.y + N.hashGate.h, N.plan.x + N.plan.w / 2, N.plan.y, panEdgeState(hashState, st.plan.state), {
+    path: `M ${N.hashGate.x + N.hashGate.w / 2} ${N.hashGate.y + N.hashGate.h} C ${N.hashGate.x + N.hashGate.w / 2} 316, ${N.plan.x + N.plan.w / 2} 312, ${N.plan.x + N.plan.w / 2} ${N.plan.y}`,
+    mx: 340, my: 314,
+  }));
+
+  // 编排泳道正向连线
+  parts.push(connectH(N.plan, N.graph, st.plan.state, st.graph.state));
+  parts.push(connectH(N.graph, N.planGate, st.graph.state, planGateState));
+  parts.push(connectH(N.planGate, N.execution, planGateState, st.execution.state));
+  parts.push(connectH(N.execution, N.delivery, st.execution.state, st.delivery.state));
+  parts.push(connectH(N.delivery, N.dlvGate, st.delivery.state, dlvGateState));
+  parts.push(connectH(N.dlvGate, N.archive, dlvGateState, doneArchState));
+  // 执行 → 失败接管人工门
+  parts.push(panEdge(N.execution.x + N.execution.w / 2, N.execution.y + N.execution.h, N.failGate.x + N.failGate.w / 2, N.failGate.y, failGateWait || ctx.failedTasks.length ? "failed" : "pending", { curve: "v" }));
+
+  // 逆向退回 / 重试回路（平时低透明虚线，真实发生时高亮）
+  const hist = (ctx.res && ctx.res.history) || {};
+  const hasSpecRev = (hist.snapshot && hist.snapshot.length > 1) || (hist.spec && hist.spec.length > 1);
+  const hasReturnSpec = ctx.visibleEvents.some((e) => e.action === "spec_reaudited" || String(e.detail || "").includes("return_to=spec"));
+  const hasPlanRev = (ctx.p.plan_version || 1) > 1 || ctx.visibleEvents.some((e) => ["plan_returned", "plan_edited"].includes(e.action));
+  const hasRetry = ctx.visibleEvents.some((e) => e.action === "task_retried");
+  const hasDlvReject = ctx.visibleEvents.some((e) => e.action === "delivery_rejected") || (ctx.dlv && ctx.dlv.status === "rejected");
+
+  // 1. 需求修订升版：设计规格 → 需求快照
+  parts.push(panEdge(N.spec.x + 40, N.spec.y + N.spec.h, N.snapshot.x + 68, N.snapshot.y + N.snapshot.h, hasSpecRev ? "back-hot" : "back", {
+    back: true, label: "需求修订升版",
+    path: `M ${N.spec.x + 40} ${N.spec.y + N.spec.h} C ${N.spec.x + 40} 196, ${N.snapshot.x + 68} 196, ${N.snapshot.x + 68} ${N.snapshot.y + N.snapshot.h}`,
+    mx: (N.spec.x + N.snapshot.x) / 2 + 54, my: 189,
+  }));
+  // 2. 退回规格：计划审批 → 设计规格
+  parts.push(panEdge(N.planGate.x + 69, N.planGate.y, N.spec.x + 70, N.spec.y + N.spec.h, hasReturnSpec ? "back-hot" : "back", {
+    back: true, label: "退回规格",
+    path: `M ${N.planGate.x + 69} ${N.planGate.y} C ${N.planGate.x + 69} 290, 924 290, ${N.spec.x + 70} ${N.spec.y + N.spec.h}`,
+    mx: 820, my: 294,
+  }));
+  // 3. 退回计划 / 图编辑升版：依赖编排 → 任务计划
+  parts.push(panEdge(N.graph.x + 73, N.graph.y + N.graph.h, N.plan.x + 73, N.plan.y + N.plan.h, hasPlanRev ? "back-hot" : "back", {
+    back: true, label: "退回计划 / 图编辑升版",
+    path: `M ${N.graph.x + 73} ${N.graph.y + N.graph.h} C ${N.graph.x + 73} 490, ${N.plan.x + 73} 490, ${N.plan.x + 73} ${N.plan.y + N.plan.h}`,
+    mx: (N.graph.x + N.plan.x) / 2 + 73, my: 486,
+  }));
+  parts.push(panEdge(N.planGate.x + 25, N.planGate.y + N.planGate.h - 16, N.plan.x + 96, N.plan.y + N.plan.h,
+    hasPlanRev ? "back-hot" : "back", {back: true, label: "退回计划", curve: "arc", bend: 83}));
+  // 4. 失败重试：任务失败接管 → 执行
+  parts.push(panEdge(N.failGate.x + N.failGate.w, N.failGate.y + 38, N.execution.x + N.execution.w - 14, N.execution.y + N.execution.h, hasRetry ? "back-hot" : "back", {
+    back: true, label: "失败重试",
+    path: `M ${N.failGate.x + N.failGate.w} ${N.failGate.y + 38} C 718 ${N.failGate.y + 38}, 714 446, ${N.execution.x + N.execution.w - 14} ${N.execution.y + N.execution.h}`,
+    mx: 726, my: 478,
+  }));
+  // 5. 交付退回：交付确认 → 执行
+  parts.push(panEdge(N.dlvGate.x + 69, N.dlvGate.y + N.dlvGate.h, N.execution.x + 120, N.execution.y + N.execution.h, hasDlvReject ? "back-hot" : "back", {
+    back: true, label: "交付退回",
+    path: `M ${N.dlvGate.x + 69} ${N.dlvGate.y + N.dlvGate.h} C ${N.dlvGate.x + 69} 550, 760 550, ${N.execution.x + 120} ${N.execution.y + N.execution.h}`,
+    mx: 840, my: 545,
+  }));
+
+  // 绘制节点
+  const total = ctx.p.total ?? ctx.allTasks.length ?? 0;
+  const done = ctx.p.done ?? ctx.allTasks.filter((t) => t.status === "done").length;
+  parts.push(panNode({ ...N.e1, shape: "capsule", state: e1State, title: "入口 1 · 一句话需求", sub: ctx.entry1Active ? "已触发" : "需求文本", jump: "discussion", nodeId: "entry-1" }));
+  parts.push(panNode({ ...N.discussion, shape: "role", state: st.discussion.state, accent: "#2563EB", title: "① 六角色讨论", sub: st.discussion.meta, model: ctx.modelFor("discussion"), drill: "discussion", openStage: "discussion", nodeId: "stage-discussion" }));
+  parts.push(panNode({ ...N.snapshot, shape: "doc", state: st.snapshot.state, title: "② 需求快照", sub: st.snapshot.meta, drill: "snapshot", openStage: "snapshot", nodeId: "stage-snapshot" }));
+  parts.push(panNode({ ...N.draft, shape: "role", state: st.draft.state, accent: "#7C3AED", title: "③ A/B 方案草案", sub: st.draft.meta, model: ctx.modelFor("draft"), drill: "draft", openStage: "draft", nodeId: "stage-draft" }));
+  parts.push(panNode({ ...N.review, shape: "doc", state: st.review.state, title: "④ 评审整合 & PRD", sub: st.review.meta, drill: "review", openStage: "review", nodeId: "stage-review" }));
+  parts.push(panNode({ ...N.spec, shape: "doc", state: st.spec.state, title: "⑤ 设计规格", sub: st.spec.meta, drill: "spec", openStage: "spec", nodeId: "stage-spec" }));
+  parts.push(panNode({ ...N.specGate, shape: "diamond", state: specGateState, title: "硬门 1 · 规格确认", sub: ctx.specGate.text, jump: "spec", nodeId: "gate-spec" }));
+
+  parts.push(panNode({ ...N.e2, shape: "capsule", state: e2State, title: "入口 2 · 导入规格", sub: ctx.entry2Active ? "已导入" : "spec.json", jump: "plan", nodeId: "entry-2" }));
+  parts.push(panNode({ ...N.hashGate, shape: "hex", state: hashState, title: "SHA-256 哈希门禁", sub: ctx.handedOff ? "已通过校验" : (ctx.handoffFailed ? "校验失败" : "待交接"), jump: "plan", nodeId: "gate-sha256" }));
+
+  parts.push(panNode({ ...N.plan, shape: "role", state: st.plan.state, accent: "#0284C7", title: "⑥ 任务计划", sub: st.plan.meta, model: ctx.modelFor("plan"), drill: "plan", openStage: "plan", nodeId: "stage-plan" }));
+  parts.push(panNode({ ...N.graph, shape: "hex", state: st.graph.state, title: "⑦ 依赖编排", sub: st.graph.meta, drill: "graph", openStage: "graph", nodeId: "stage-graph" }));
+  parts.push(panNode({ ...N.planGate, shape: "diamond", ...planGate, nodeId: "gate-plan" }));
+  parts.push(panNode({ ...N.execution, shape: "role", state: st.execution.state, accent: "#4F46E5", title: "⑧ 执行", sub: total ? `${done}/${total} 完成` : st.execution.meta, model: ctx.modelFor("execution"), drill: "execution", openStage: "execution", nodeId: "stage-execution" }));
+  parts.push(panNode({ ...N.failGate, shape: "diamond", state: failGateState, title: "任务失败接管", sub: failGateWait ? "等待人工接管" : (ctx.failedTasks.length ? `${ctx.failedTasks.length} 失败` : "人工门"), jump: "execution", nodeId: "gate-fail" }));
+  parts.push(panNode({ ...N.delivery, shape: "doc", state: st.delivery.state, title: "⑨ 交付确认", sub: st.delivery.meta, drill: "delivery", openStage: "delivery", nodeId: "stage-delivery" }));
+  parts.push(panNode({ ...N.dlvGate, shape: "diamond", state: dlvGateState, title: "硬门 3 · 交付确认", sub: dlvGateWait ? "等待确认" : (dlvGateState === "done" ? "已确认" : "人工门"), jump: "delivery", nodeId: "gate-delivery" }));
+  parts.push(panNode({ ...N.archive, shape: "capsule", state: doneArchState, title: "完成归档", sub: doneArchState === "done" ? "completed" : "终态", jump: "delivery", nodeId: "terminal-archive" }));
+
+  return { width: w, height: h, svg: parts.join("") };
+}
+
+function buildExpandedOverview(ctx) {
+  const keys = ["discussion", "snapshot", "draft", "review", "spec", "plan", "graph", "execution", "delivery"];
+  const subs = Object.fromEntries(keys.map((k) => [k, buildSubgraph(k, ctx, {showGraphGate: false})]));
+  const headH = 38;
+  const pad = 16;
+  const gap = 28;
+  const rows = [
+    ["discussion", "snapshot"],
+    ["draft", "review", "spec"],
+    ["plan", "graph"],
+    ["execution", "delivery"],
+  ];
+  const parts = [];
+  const boxes = {};
+  let curY = 20;
+  let maxW = 1000;
+
+  rows.forEach((rowKeys, rIdx) => {
+    if (rIdx === 2) {
+      // 桥接分隔：SHA-256 哈希门禁
+      const hashState = ctx.handoffFailed ? "failed" : (ctx.handedOff ? "done" : "pending");
+      parts.push(panNode({
+        x: 340, y: curY, w: 260, h: 52, shape: "hex", state: hashState,
+        title: "SHA-256 哈希门禁", sub: ctx.handedOff ? "需求模块 → 编排器 已通过" : (ctx.handoffFailed ? "校验失败" : "待交接"),
+        jump: "plan", nodeId: "exp-sha256",
+      }));
+      curY += 78;
+    }
+    if (rIdx === 3) curY += 112;
+    let curX = 20;
+    let rowMaxH = 0;
+    rowKeys.forEach((k, cIdx) => {
+      const sub = subs[k];
+      const bw = sub.width + pad;
+      const bh = sub.height + headH + pad;
+      boxes[k] = { x: curX, y: curY, w: bw, h: bh };
+      if (cIdx > 0) {
+        const prev = boxes[rowKeys[cIdx - 1]];
+        parts.push(panEdge(prev.x + prev.w, prev.y + 42, curX, curY + 42, panEdgeState(ctx.stages[rowKeys[cIdx - 1]].state, ctx.stages[k].state)));
+      }
+      const stText = PAN_STATE_TEXT[sub.state] || sub.state;
+      parts.push(`<g class="pan-group pan-state-${esc(sub.state)}" data-group="${esc(k)}" data-node-id="stage-${esc(k)}" data-state="${esc(sub.state)}" transform="translate(${curX},${curY})">`
+        + `<rect class="pan-group-box" x="0" y="0" width="${bw}" height="${bh}" rx="14"/>`
+        + `<g class="pan-group-head" data-drill="${esc(k)}">`
+        + `<text class="pan-group-title" x="16" y="25">${esc(sub.title)}</text>`
+        + `<text class="pan-group-meta" x="${bw - 64}" y="24" text-anchor="end">${esc(stText)} · ${esc(panClip(sub.modelName, 20))}</text>`
+        + `</g>`
+        + `<g class="pan-node-action" data-open-stage="${esc(k)}" transform="translate(${bw - 52},10)"><rect width="38" height="18" rx="4"/><text x="19" y="13" text-anchor="middle">详情↗</text></g>`
+        + `<g transform="translate(${pad / 2},${headH})">${sub.svg}</g>`
+        + `</g>`);
+      curX += bw + gap;
+      rowMaxH = Math.max(rowMaxH, bh);
+    });
+    maxW = Math.max(maxW, curX);
+    curY += rowMaxH + gap;
+  });
+
+  // 跨行主连接线：snapshot → draft, spec → SHA-256 → plan, graph → execution
+  if (boxes.snapshot && boxes.draft) {
+    parts.push(panEdge(boxes.snapshot.x + 80, boxes.snapshot.y + boxes.snapshot.h, boxes.draft.x + 80, boxes.draft.y, panEdgeState(ctx.stages.snapshot.state, ctx.stages.draft.state), { curve: "v" }));
+  }
+  if (boxes.spec && boxes.plan) {
+    const hashState = ctx.handoffFailed ? "failed" : (ctx.handedOff ? "done" : "pending");
+    const bridgeY = boxes.plan.y - 78;
+    parts.push(panEdge(boxes.spec.x + 80, boxes.spec.y + boxes.spec.h, 470, bridgeY, panEdgeState(ctx.stages.spec.state, hashState), { curve: "v" }));
+    parts.push(panEdge(470, bridgeY + 52, boxes.plan.x + 120, boxes.plan.y, panEdgeState(hashState, ctx.stages.plan.state), { curve: "v" }));
+  }
+  if (boxes.graph && boxes.execution) {
+    const gate = executionGate(ctx);
+    const x = boxes.graph.x + 30;
+    const y = boxes.execution.y - 105;
+    parts.push(panEdge(x + 91, boxes.graph.y + boxes.graph.h, x + 91, y,
+      panEdgeState(ctx.stages.graph.state, gate.state), {curve: "v"}));
+    parts.push(panEdge(x + 91, y + 82, boxes.execution.x + 115, boxes.execution.y,
+      panEdgeState(gate.state, ctx.stages.execution.state), {curve: "v"}));
+    parts.push(panNode({x, y, w: 182, h: 82, shape: "diamond", ...gate, nodeId: "gate-plan"}));
+    const events = ctx.visibleEvents;
+    const revised = (ctx.p.plan_version || 1) > 1;
+    parts.push(panEdge(x, y + 41, boxes.plan.x + 260, boxes.plan.y + boxes.plan.h,
+      revised ? "back-hot" : "back", {back: true, label: "退回计划", curve: "arc", bend: 12}));
+    parts.push(panEdge(boxes.graph.x + 24, boxes.graph.y + boxes.graph.h, boxes.plan.x + 420, boxes.plan.y + boxes.plan.h,
+      revised ? "back-hot" : "back", {back: true, label: "图编辑升版", curve: "arc", bend: 55}));
+    const returned = events.some(e => e.action === "spec_reaudited" || String(e.detail).includes("return_to=spec"));
+    parts.push(panEdge(x + 182, y + 41, boxes.spec.x + boxes.spec.w / 2, boxes.spec.y + boxes.spec.h,
+      returned ? "back-hot" : "back", {back: true, label: "退回规格", curve: "v"}));
+  }
+
+  return { width: maxW, height: curY + 12, svg: parts.join("") };
+}
+
+function panLegendHtml() {
+  return `<div class="pan-legend" aria-label="图例">
+    <div class="pan-legend-row">
+      <span class="pan-legend-title">功能形状：</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><rect x="1" y="1" width="22" height="12" rx="6" fill="#F0F6FF" stroke="#93C5FD" stroke-width="1.5"/></svg>胶囊（入口/终点）</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><rect x="1" y="1" width="22" height="12" rx="3" fill="#F0F6FF" stroke="#93C5FD" stroke-width="1.5"/><rect x="2" y="2" width="20" height="2.5" rx="1" fill="#2563EB"/></svg>圆角矩形（AI角色/推理）</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><path d="M2,1 H18 L23,6 V13 H2 Z" fill="#F0F6FF" stroke="#93C5FD" stroke-width="1.5"/><path d="M18,1 V6 H23 Z" fill="#DBEAFE" stroke="#93C5FD" stroke-width="1"/></svg>折角文档（产物/文档）</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><polygon points="5,1 19,1 23,7 19,13 5,13 1,7" fill="#F0F6FF" stroke="#93C5FD" stroke-width="1.5"/></svg>六边形（校验/命令）</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><polygon points="12,1 23,7 12,13 1,7" fill="#FEF3C7" stroke="#D97706" stroke-width="1.5"/></svg>菱形（人工门）</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><rect x="1" y="1" width="22" height="12" rx="3" fill="none" stroke="#93C5FD" stroke-width="1.4" stroke-dasharray="3 2"/></svg>虚框（阶段分组）</span>
+    </div>
+    <div class="pan-legend-row">
+      <span class="pan-legend-title">状态与连线：</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><rect x="2" y="2" width="20" height="10" rx="3" fill="#F0F6FF" stroke="#93C5FD" stroke-width="1.5"/></svg>待完成</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><rect x="2" y="2" width="20" height="10" rx="3" fill="#DBEAFE" stroke="#2563EB" stroke-width="2" stroke-dasharray="4 3"/></svg>运行中（流动虚线）</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><rect x="2" y="2" width="20" height="10" rx="3" fill="#FEF3C7" stroke="#D97706" stroke-width="2" stroke-dasharray="4 3"/></svg>等待人工</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><rect x="2" y="2" width="20" height="10" rx="3" fill="#ECFDF5" stroke="#10B981" stroke-width="1.8"/></svg>已完成</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><rect x="2" y="2" width="20" height="10" rx="3" fill="#FEF2F2" stroke="#EF4444" stroke-width="2.2"/></svg>阻断/失败</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><rect x="2" y="2" width="20" height="10" rx="3" fill="#F3F4F6" stroke="#9CA3AF" stroke-width="1.2" stroke-dasharray="2 2"/></svg>跳过</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><line x1="1" y1="7" x2="23" y2="7" stroke="#2563EB" stroke-width="2.2" stroke-dasharray="5 3"/></svg>流动连线</span>
+      <span class="pan-legend-item"><svg class="pan-legend-svg" viewBox="0 0 24 14"><line x1="1" y1="7" x2="23" y2="7" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="3 3"/></svg>退回/重试回路</span>
+    </div>
+  </div>`;
+}
+
+function panorama() {
+  const ctx = panContext();
+  const isDrill = S.overviewMode.startsWith("drill:");
+  const drillKey = isDrill ? S.overviewMode.slice(6) : "";
+  let content;
+  if (isDrill && STAGE_INDEX[drillKey] != null) {
+    content = buildSubgraph(drillKey, ctx);
+  } else if (S.overviewMode === "expanded") {
+    content = buildExpandedOverview(ctx);
+  } else {
+    content = buildCompactOverview(ctx);
+  }
+
+  const hostW = Math.max(600, ($("#view-process")?.clientWidth || 1040) - 36);
+  const fitScale = Math.min(1, Math.max(0.45, hostW / content.width));
+  const scale = S.panZoom === "fit" ? fitScale : Number(S.panZoom || 1);
+  const pct = Math.round(scale * 100);
+
+  const leftToolbar = isDrill
+    ? `<div class="pan-breadcrumb">
+        <button class="tool" data-pan-mode="compact" id="btnPanBack">← 返回全景</button>
+        <span class="sep">›</span>
+        <span>全景流程图</span><span class="sep">›</span>
+        <strong>${esc(PAN_STAGE_LABELS[drillKey] || drillKey)}</strong>
+        <button class="btn primary small" data-open-stage="${esc(drillKey)}" id="btnPanStageDetail">查看阶段详情</button>
+        ${["plan", "graph"].includes(drillKey) ? arrangementButtons() : ""}
+      </div>`
+    : `<div class="pan-mode-group" role="tablist" aria-label="全景模式">
+        <button class="pan-mode-btn${S.overviewMode === "compact" ? " on" : ""}" data-pan-mode="compact" role="tab">精简总览</button>
+        <button class="pan-mode-btn${S.overviewMode === "expanded" ? " on" : ""}" data-pan-mode="expanded" role="tab">全部展开</button>
+      </div>`;
+
+  const svgW = Math.round(content.width * scale);
+  const svgH = Math.round(content.height * scale);
+  const ox = S.panOffset.x || 0;
+  const oy = S.panOffset.y || 0;
+
+  return `<div class="pan-shell" data-overview-mode="${esc(S.overviewMode)}">
+    <div class="pan-toolbar">
+      ${leftToolbar}
+      ${isPaused() ? `<span class="paused-badge">${PAUSED_TEXT}</span>` : ""}
+      <div class="pan-zoom-group">
+        <button class="tool" data-pan-zoom="out" title="缩小">−</button>
+        <button class="tool" data-pan-zoom="fit" title="重置自适应">${pct}%</button>
+        <button class="tool" data-pan-zoom="in" title="放大">+</button>
+      </div>
+    </div>
+    <div class="pan-canvas" id="panCanvas">
+      <div class="pan-stage" id="panStage" style="transform:translate(${ox}px,${oy}px)">
+        <svg class="pan-flow" width="${svgW}" height="${svgH}" viewBox="0 0 ${content.width} ${content.height}" aria-label="全景流程图">
+          ${panDefs()}
+          ${content.svg}
+        </svg>
+      </div>
+    </div>
+    ${panLegendHtml()}
+  </div>`;
+}
+
+let panDragCleanup = null;
+function bindPanorama(host) {
+  if (panDragCleanup) { panDragCleanup(); panDragCleanup = null; }
+  host.querySelectorAll("[data-pan-mode]").forEach((btn) => {
+    btn.onclick = () => {
+      S.overviewMode = btn.dataset.panMode;
+      S.panZoom = "fit";
+      S.panOffset = { x: 0, y: 0 };
+      render(true);
+    };
+  });
+  host.querySelectorAll("[data-pan-zoom]").forEach((btn) => {
+    btn.onclick = () => {
+      const act = btn.dataset.panZoom;
+      if (act === "fit") {
+        S.panZoom = "fit";
+        S.panOffset = { x: 0, y: 0 };
+      } else {
+        const svg = host.querySelector(".pan-flow");
+        const cur = S.panZoom === "fit"
+          ? (svg ? (Number(svg.getAttribute("width")) / (svg.viewBox.baseVal.width || 1000)) : 1)
+          : Number(S.panZoom || 1);
+        S.panZoom = Math.min(2.2, Math.max(0.35, Number((cur + (act === "in" ? 0.15 : -0.15)).toFixed(2))));
+      }
+      render(true);
+    };
+  });
+  host.querySelectorAll("[data-open-stage]").forEach((el) => {
+    el.onclick = (ev) => {
+      ev.stopPropagation();
+      selectStage(el.dataset.openStage);
+    };
+  });
+  host.querySelectorAll("[data-drill]").forEach((el) => {
+    el.onclick = (ev) => {
+      if (ev.target.closest("[data-open-stage]")) return;
+      ev.stopPropagation();
+      S.overviewMode = `drill:${el.dataset.drill}`;
+      S.selected = {type: "stage", id: el.dataset.drill};
+      S.panZoom = "fit";
+      S.panOffset = { x: 0, y: 0 };
+      render(true);
+    };
+    el.onkeydown = (ev) => {
+      if (["Enter", " "].includes(ev.key)) { ev.preventDefault(); el.dispatchEvent(new MouseEvent("click", {bubbles: true})); }
+    };
+  });
+  host.querySelectorAll("[data-jump]").forEach((el) => {
+    el.onclick = (ev) => {
+      ev.stopPropagation();
+      selectStage(el.dataset.jump);
+    };
+    el.onkeydown = (ev) => {
+      if (["Enter", " "].includes(ev.key)) { ev.preventDefault(); el.dispatchEvent(new MouseEvent("click", {bubbles: true})); }
+    };
+  });
+  host.querySelectorAll("[data-pan-task]").forEach((el) => {
+    el.onclick = (ev) => {
+      ev.stopPropagation();
+      selectTask(el.dataset.panTask);
+    };
+  });
+  // 鼠标按住空白处拖拽平移
+  const canvas = host.querySelector("#panCanvas");
+  const stage = host.querySelector("#panStage");
+  if (canvas && stage) {
+    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    canvas.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0 || ev.target.closest(".pan-node, .pan-group-head, .pan-node-action, button")) return;
+      dragging = true;
+      sx = ev.clientX;
+      sy = ev.clientY;
+      ox = S.panOffset.x || 0;
+      oy = S.panOffset.y || 0;
+      canvas.classList.add("is-panning");
+    });
+    const onMove = (ev) => {
+      if (!dragging) return;
+      S.panOffset = { x: ox + (ev.clientX - sx), y: oy + (ev.clientY - sy) };
+      stage.style.transform = `translate(${S.panOffset.x}px,${S.panOffset.y}px)`;
+    };
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      canvas.classList.remove("is-panning");
+    };
+    window.addEventListener("mousemove", onMove, { passive: true });
+    window.addEventListener("mouseup", onUp, { passive: true });
+    panDragCleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }
 }
 function portOf(module,fallback){try{return new URL(S.health[module].upstream).port||fallback;}catch{return fallback;}}
+function arrangementButtons() {
+  if (!viewState().plan_id) return "";
+  return '<button class="btn ghost small" data-export-arrangement="json">导出编排 JSON</button>' +
+    '<button class="btn ghost small" data-export-arrangement="md">导出编排 Markdown</button>';
+}
+
+function arrangementSnapshot() {
+  const p = viewState();
+  const spec = p.spec;
+  return {
+    plan_id: p.plan_id, plan_version: p.plan_version,
+    spec_ref: p.spec_ref || (spec?.spec_id ? {spec_id: spec.spec_id, version: spec.version, hash: spec.hash} : null),
+    layers: layers(),
+    tasks: tasks().map(t => ({
+      task_id: t.task_id, name: t.name, kind: t.kind || "code",
+      depends_on: t.depends_on || [], write_paths: t.write_paths || [],
+      acceptance_items: t.acceptance_items || [], estimate_days: t.estimate_days ?? null,
+      design_refs: t.design_refs || [], requirement_refs: t.requirement_refs || []
+    })),
+    edges: edges(), plan_review: p.plan_review ?? null, exported_at: new Date().toISOString(),
+    ...(S.mode === "replay" && S.replay ? {replay_seq: S.replay.seq} : {})
+  };
+}
+
+function arrangementMarkdown(data) {
+  const cell = value => String(value ?? "—").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;").replaceAll("|", "&#124;").replace(/\r?\n/g, " ");
+  const lines = [
+    `# 任务编排 ${cell(data.plan_id)} v${cell(data.plan_version)}`, "",
+    `- 导出时间：${data.exported_at}`,
+    `- 规格引用：${data.spec_ref ? [data.spec_ref.spec_id, "v" + data.spec_ref.version, data.spec_ref.hash].map(cell).join(" · ") : "—"}`
+  ];
+  if (data.replay_seq != null) lines.push(`- 回放序号：${data.replay_seq}`);
+  lines.push("", "## 分层执行顺序", "");
+  data.layers.forEach((layer, index) => lines.push(`- 第 ${index + 1} 层：${layer.map(cell).join("、")}`));
+  lines.push("", "## 任务清单", "", "| ID | 任务 | 类型 | 前置任务 | 写入路径 | 预计天数 | 设计引用 | 需求引用 |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- |");
+  data.tasks.forEach(t => lines.push("| " + [t.task_id, t.name, t.kind, t.depends_on.join("、"),
+    t.write_paths.join("、"), t.estimate_days, t.design_refs.join("、"), t.requirement_refs.join("、")].map(cell).join(" | ") + " |"));
+  lines.push("", "## 依赖关系", "");
+  if (!data.edges.length) lines.push("无依赖边。");
+  data.edges.forEach(e => lines.push(`- ${cell(e.from)} → ${cell(e.to)}（${cell(e.type)}）${e.reason ? " · " + cell(e.reason) : ""}`));
+  lines.push("", "## 验收项", "");
+  for (const t of data.tasks) {
+    lines.push(`### ${cell(t.task_id)} ${cell(t.name)}`, "");
+    if (!t.acceptance_items.length) lines.push("未填写。");
+    t.acceptance_items.forEach(item => lines.push("- " + cell(item)));
+    lines.push("");
+  }
+  lines.push("## 计划评审", "");
+  const issues = data.plan_review?.issues;
+  if (!issues?.length) lines.push(data.plan_review ? "无问题。" : "未提供。");
+  issues?.forEach(i => lines.push(`- ${cell(i.code)} · ${cell(i.severity)} · ${cell(i.task_id)} · ${cell(i.message)}`));
+  return lines.join("\n") + "\n";
+}
+
+function exportArrangement(format) {
+  const data = arrangementSnapshot();
+  if (!data.plan_id) return;
+  const json = format === "json";
+  const blob = new Blob([json ? JSON.stringify(data, null, 2) : arrangementMarkdown(data)],
+    {type: json ? "application/json" : "text/markdown;charset=utf-8"});
+  const href = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = href;
+  const replay = data.replay_seq != null ? `-seq${data.replay_seq}` : "";
+  link.download = `${data.plan_id}-v${data.plan_version}${replay}.${format}`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
+}
+
+function saveStatus(meta) {
+  if (meta.paused) return "已暂停";
+  return {completed: "已完成", waiting_human: "等待人工", delivery_pending: "待确认交付",
+    running: "运行中", queued: "排队中", blocked: "阻塞", error: "失败"}[meta.status] || meta.status;
+}
+
+async function loadSavedWorkspace(id) {
+  switchingSave = true;
+  workspaceGeneration++;
+  jobLoading = false;
+  let loaded;
+  try {
+    loaded = await postJson("/api/saves/load", {save_id: id});
+    const {meta, progress} = loaded;
+    const url = new URL(location.href);
+    for (const key of ["job", "job_id", "run", "run_id"]) url.searchParams.delete(key);
+    if (meta.req_run_id) url.searchParams.set("run", meta.req_run_id);
+    else if (meta.req_job_id) url.searchParams.set("job", meta.req_job_id);
+    url.hash = "";
+    history.replaceState(null, "", url);
+    exitReplay();
+    Object.assign(S, {progress, job: meta.req_job ? {...meta.req_job, restored_snapshot: true} : null, jobResult: null, runDetail: null,
+      events: [], cursor: 0, workspace: null, workspaceLoaded: false, lastDoneCount: 0,
+      summary: null, summaryState: "", editing: null, statusFilter: "", onlyCritical: false,
+      errors: {}, handoffError: "", overviewMode: "compact", panOffset: {x: 0, y: 0}});
+    $("#fileModal").hidden = true;
+    selectStage(progress.waiting_on?.gate_type === "plan_approval" ? "plan" :
+      progress.status === "created" ? "discussion" : progress.phase || "plan");
+  } finally {
+    switchingSave = false;
+  }
+  if (loaded) {
+    await Promise.all([pollProgress(), loadJob(true)]);
+    toast(loaded.progress.paused ? "已读档（当前已暂停，点击顶栏「继续运行」即可恢复执行）" : "已读档", "ok");
+  }
+}
+
+function bindSaveControls() {
+  const dialog = $("#savesDialog");
+  const name = $("#saveRunName");
+  const feedback = $("#savesFeedback");
+  const list = $("#saveList");
+  let busy = false;
+  let canSave = false;
+  const saveButton = $("#saveCurrentRun");
+  const refresh = async () => {
+    const {saves} = await getJson("/api/saves");
+    list.innerHTML = saves.map(meta => `<div class="save-entry">
+      <div><strong>${esc(meta.name)}</strong><p class="muted">${esc(meta.saved_at.slice(0, 19).replace("T", " "))}
+        · <span class="pill ${meta.paused || meta.status === "waiting_human" ? "waiting" : meta.status === "completed" ? "done" : ""}">${esc(saveStatus(meta))}</span>
+        · ${meta.done}/${meta.total} · ${meta.req_run_id ? "已关联需求运行" : meta.req_job_id ? "已关联需求任务" : "无关联需求运行"}</p></div>
+      <div><button class="btn" data-load-save="${esc(meta.save_id)}">读取并恢复</button>
+        <button class="btn ghost" data-delete-save="${esc(meta.save_id)}">删除</button></div>
+    </div>`).join("") || "<p>还没有存档。</p>";
+  };
+  const act = async action => {
+    if (busy) return;
+    busy = true;
+    saveButton.disabled = true;
+    feedback.textContent = "";
+    try { await action(); }
+    catch (error) { feedback.textContent = error.message; }
+    finally { busy = false; saveButton.disabled = !canSave; }
+  };
+  $("#btnSaves").onclick = () => {
+    const p = S.progress || {};
+    const title = S.job?.idea || S.runDetail?.idea || S.runDetail?.snapshot?.idea || p.plan_id || "IdeaFlow";
+    const stage = p.waiting_on?.gate_type === "plan_approval" ? "等待计划审批" : saveStatus(p) || "需求分析";
+    name.value = (title + " · " + stage).slice(0, 160);
+    canSave = S.mode !== "replay" && Boolean(p.total || S.job || runIdOf());
+    list.replaceChildren();
+    dialog.showModal();
+    void act(refresh);
+  };
+  $("#closeSaves").onclick = () => dialog.close();
+  $("#saveRunForm").onsubmit = event => {
+    event.preventDefault();
+    void act(async () => {
+      await postJson("/api/saves", {name: name.value, req_run_id: runIdOf(),
+        req_job_id: S.job?.id || "", idea: S.job?.idea || S.runDetail?.idea || S.runDetail?.snapshot?.idea || "",
+        req_job: runIdOf() ? null : S.job});
+      feedback.textContent = "已保存";
+      await refresh();
+    });
+  };
+  list.onclick = event => {
+    const load = event.target.closest("[data-load-save]");
+    const remove = event.target.closest("[data-delete-save]");
+    if (load) void act(async () => { await loadSavedWorkspace(load.dataset.loadSave); dialog.close(); });
+    if (remove && window.confirm("删除这份存档？")) void act(async () => {
+      await api("/api/saves?id=" + encodeURIComponent(remove.dataset.deleteSave), {method: "DELETE"});
+      await refresh();
+    });
+  };
+}
+
 init();

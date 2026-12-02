@@ -82,6 +82,27 @@ class AuditTest(unittest.TestCase):
         audit = audit_spec(spec, self.snapshot)
         self.assertIn("CONSTRAINT_VIOLATION", types(audit))
 
+    def test_payment_constraint_does_not_conflict_with_expiry(self) -> None:
+        snapshot = copy.deepcopy(self.snapshot)
+        constraint = next(row for row in snapshot.items if row["type"] == "constraint").copy()
+        snapshot.items = [row for row in snapshot.items if row["id"] != "C-05"]
+        snapshot.items.append({**constraint, "id": "C-05", "text": "未确认前不默认采用微信支付"})
+        spec = self.clone()
+        decision = next(row for row in spec.decisions if row["requirement_ids"] == ["R-03"])
+        decision.update(id="DEC-05", satisfies="full", choice="超期未确认自动过期")
+
+        def payment_hits():
+            return [row for row in audit_spec(spec, snapshot)["issues"]
+                    if row["type"] == "CONSTRAINT_VIOLATION" and "C-05" in row["constraint_ids"]]
+
+        self.assertEqual(payment_hits(), [])
+        decision["choice"] = "超期未确认自动过期；接入微信支付"
+        self.assertIn("DEC-05", payment_hits()[0]["message"])
+
+        snapshot.items[-1]["text"] = "不做在线支付"
+        decision["choice"] = "接入在线支付"
+        self.assertIn("在线支付", payment_hits()[0]["message"])
+
     def test_unmeasurable_acceptance_is_flagged(self) -> None:
         spec = self.clone()
         spec.acceptance[0]["criterion"] = "体验要尽快达到预期"

@@ -211,6 +211,12 @@ components:
       additionalProperties: true
       required: ["instance_id", "status", "total", "tasks"]
       properties:
+        paused:
+          type: boolean
+          description: 是否暂停实例的后续任务派发和自动执行
+        paused_tasks:
+          type: array
+          items: {type: string}
         instance_id: { type: string }
         status:
           $ref: "enums.schema.json#/$defs/instanceStatus"

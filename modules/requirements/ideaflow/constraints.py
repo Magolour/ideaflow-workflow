@@ -14,7 +14,14 @@ _NUMBER = {
 }
 _DEADLINE = re.compile(r"(\d+|[一二两三四五六七八九十]+)\s*(天|日|周|星期|个月|月)")
 _HEADCOUNT = re.compile(r"(\d+|[一二两三四五六七八九十]+)\s*(?:名|个|位)?\s*(?:开发|工程师|人)")
-_FORBIDDEN = re.compile(r"(?:不做|不支持|禁止|不得|不引入|不接)\s*([\w\u4e00-\u9fff]{2,10})")
+_FORBIDDEN = re.compile(
+    r"(?:不(?:默认)?(?:接入|引入|支持|采用|使用|实现|做|接)|禁止|不得)"
+    r"\s*([\w]{2,})"
+)
+_GENERIC_TOPIC = re.compile(
+    r"未确认前|已确认|未确认|确认前|确认后|不默认|默认采用|自动过期|超期|"
+    r"系统|功能|支持|使用|实现|接入|引入|采用"
+)
 
 
 def to_int(token: str) -> int | None:
@@ -62,7 +69,8 @@ def headcount(text: str) -> int | None:
 
 def forbidden_subjects(text: str) -> list[str]:
     """抽取被明确排除的东西：不做在线支付 → 在线支付。"""
-    return [match.strip() for match in _FORBIDDEN.findall(text) if match.strip()]
+    subjects = (_GENERIC_TOPIC.sub("", match).strip() for match in _FORBIDDEN.findall(text))
+    return list(dict.fromkeys(subject for subject in subjects if len(subject) >= 2))
 
 
 def shares_topic(left: str, right: str, *, window: int = 2) -> bool:
@@ -75,5 +83,10 @@ def shares_topic(left: str, right: str, *, window: int = 2) -> bool:
     if not left or not right:
         return False
     size = 3 if len(left) >= 6 else window
-    grams = {left[index:index + size] for index in range(len(left) - size + 1)}
-    return any(gram in right for gram in grams if gram.strip())
+    right_parts = _GENERIC_TOPIC.split(right)
+    for part in _GENERIC_TOPIC.split(left):
+        for index in range(len(part) - size + 1):
+            gram = part[index:index + size]
+            if gram.isalnum() and any(gram in candidate for candidate in right_parts):
+                return True
+    return False

@@ -74,8 +74,27 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         out_dir: str | Path = "runs", confirm: str = "产品经理",
         case_name: str | None = None, progress: Progress | None = None,
         agent: Any | None = None, discuss: bool = False,
-        discuss_rounds: int = 2, answers: dict[str, str] | None = None) -> SpecFlowResult:
+        discuss_rounds: int = 2, answers: dict[str, str] | None = None,
+        on_progress_event: Callable[[dict[str, Any]], None] | None = None,
+        wait_if_paused: Callable[[], None] | None = None) -> SpecFlowResult:
     say = progress or (lambda message: None)
+    def emit_progress(event):
+        if wait_if_paused and event["type"] == "spec_step_start":
+            wait_if_paused()
+        if on_progress_event:
+            on_progress_event(event)
+
+    class PausableAgent:
+        def __init__(self, delegate):
+            self.delegate = delegate
+
+        def respond(self, *args):
+            wait_if_paused()
+            return self.delegate.respond(*args)
+
+    def pausable(delegate):
+        return PausableAgent(delegate) if wait_if_paused and delegate is not None else delegate
+
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     slug = slugify(raw_text, limit=16)
     run_id = f"{stamp}-spec-{slug}"
@@ -93,11 +112,13 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     discussion = None
     proposal_markdown: str | None = None
     if discuss:
+        emit_progress({"type": "spec_step_start", "phase": "discussion", "spec_step": "discussion"})
         say("先跑讨论：澄清 → 六角色发散 → 批判/回应 → 整合 → 签署")
         discussion = run_discussion(raw_text, constraints=constraints,
                                     out_dir=target / "discussion", agent=agent,
                                     max_rounds=discuss_rounds, progress=progress,
-                                    answers=answers)
+                                    answers=answers, on_progress_event=on_progress_event,
+                                    wait_if_paused=wait_if_paused)
         board = discussion.board
         _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")
         if agent is not None and hasattr(agent, "bind_run"):
@@ -108,24 +129,30 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             board, run_id=run_id, created_at=now_iso(),
             agent_name=getattr(agent, "name", "mock") if agent else "mock")
         (target / "proposal.md").write_text(proposal_markdown, encoding="utf-8")
+        emit_progress({"type": "spec_step_end", "phase": "discussion", "spec_step": "discussion"})
 
+    emit_progress({"type": "spec_step_start", "phase": "snapshot", "spec_step": "snapshot"})
     snapshot = build(raw_text, constraints=constraints, board=board).confirm(confirm)
     save(snapshot, target)
     counts = snapshot.counts()
     say(f"快照 {snapshot.snapshot_id} v{snapshot.version}："
         f"{counts['requirement']} 条要求、{counts['constraint']} 条约束、"
         f"{counts['open']} 个待澄清")
+    emit_progress({"type": "spec_step_end", "phase": "snapshot", "spec_step": "snapshot"})
 
     feature_payload = None
     claim_refs: dict[str, list[str]] = {}
     if discuss:
+        emit_progress({"type": "spec_step_start", "phase": "snapshot", "spec_step": "features"})
         feature_agent = agent or MockAgent()
-        feature_payload = synthesize(raw_text, snapshot, board, feature_agent, target)
+        feature_payload = synthesize(raw_text, snapshot, board, pausable(feature_agent), target)
         claim_refs = claim_requirements(snapshot, board)
         say(f"功能清单：{len(feature_payload['features'])} 条功能")
+        emit_progress({"type": "spec_step_end", "phase": "snapshot", "spec_step": "features"})
 
+    emit_progress({"type": "spec_step_start", "phase": "draft", "spec_step": "drafts"})
     draft_agent = None if isinstance(agent, MockAgent) else agent
-    race = run_race(snapshot, max_attempts=2, agent=draft_agent)
+    race = run_race(snapshot, max_attempts=2, agent=pausable(draft_agent))
     if race.failed_groups:
         details = []
         for group in race.failed_groups:
@@ -136,15 +163,22 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     save_race(race, target)
     say("两组草案：" + " ｜ ".join(
         f"{group} {draft.commit_days} 天" for group, draft in sorted(race.drafts.items())))
+    emit_progress({"type": "spec_step_end", "phase": "draft", "spec_step": "drafts"})
 
+    emit_progress({"type": "spec_step_start", "phase": "review", "spec_step": "review"})
     reviews = review_all(snapshot, race.drafts)
+    emit_progress({"type": "spec_step_end", "phase": "review", "spec_step": "review"})
+
+    emit_progress({"type": "spec_step_start", "phase": "spec", "spec_step": "spec"})
     spec = build_spec(snapshot, race.drafts, reviews, features=feature_payload,
                       claim_refs=claim_refs)
     write_json(target / "review.json", reviews)
     save_spec(spec, target)
     say(f"评审整合：以 {spec.base_draft} 为基线，{len(spec.decisions)} 条决策、"
         f"{len(spec.modules)} 个模块")
+    emit_progress({"type": "spec_step_end", "phase": "spec", "spec_step": "spec"})
 
+    emit_progress({"type": "spec_step_start", "phase": "spec", "spec_step": "audit"})
     audit = audit_spec(spec, snapshot)
     audit["spec_version"] = spec.version
     save_audit(audit, target, spec.version)
@@ -219,6 +253,9 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     if proposal_markdown:
         texts["proposal.md"] = proposal_markdown
     deliver(target, snapshot, race.drafts, extras=extras, texts=texts)
+    emit_progress({"type": "spec_step_end", "phase": "spec", "spec_step": "audit"})
+    emit_progress({"type": "spec_step_start", "phase": "done", "spec_step": "done"})
+    emit_progress({"type": "spec_step_end", "phase": "done", "spec_step": "done"})
 
     say(f"导出 {files['markdown']} ｜ 状态 {spec.status}")
     return SpecFlowResult(run_id=run_id, out_dir=target, snapshot=snapshot, race=race,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from ideaflow.constraints import shares_topic
+from ideaflow.constraints import forbidden_subjects, shares_topic
 
 
 class SharesTopicTest(unittest.TestCase):
@@ -16,6 +16,17 @@ class SharesTopicTest(unittest.TestCase):
 
     def test_long_subject_ignores_collection_notice(self) -> None:
         self.assertFalse(shares_topic("实现收藏后的实时通知", "支持收藏，仅前端标记"))
+
+
+    def test_conditional_prohibition_extracts_only_the_subject(self) -> None:
+        self.assertEqual(forbidden_subjects("未确认前不默认采用微信支付"), ["微信支付"])
+        self.assertFalse(shares_topic("未确认前不默认采用微信支付", "超期未确认自动过期"))
+        self.assertFalse(shares_topic("系统支持实名认证功能", "系统支持导出功能"))
+
+    def test_business_topics_still_match(self) -> None:
+        for topic in ("在线支付", "微信支付", "第三方支付", "实名认证", "跨校区自提调度"):
+            with self.subTest(topic=topic):
+                self.assertTrue(shares_topic(topic, f"系统支持{topic}功能"))
 
 
 if __name__ == "__main__":

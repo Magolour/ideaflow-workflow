@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
 
 from ideaflow.agents import MockAgent
+from ideaflow.audit import audit_hash
+from ideaflow.confirm import confirm_spec
 from ideaflow.contracts import ContractError
 from ideaflow.snapshot import build as build_snapshot
+from ideaflow.spec import load_spec, save_spec
 from ideaflow.specflow import load_case, run
 
 
@@ -65,6 +69,23 @@ class SpecFlowTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_human_confirmation_rebinds_review_to_exported_version(self) -> None:
+        result = run("做一个书目查询工具", out_dir=self.root, discuss=True)
+        path = result.out_dir
+        draft = replace(load_spec(path), status="draft")
+        save_spec(draft, path)
+
+        result = confirm_spec(path, actor="human:web", reason="人工核对确认")
+        spec = json.loads((path / "spec.json").read_text(encoding="utf-8"))
+        ref = {"spec_id": spec["spec_id"], "version": spec["version"], "hash": spec["hash"]}
+        self.assertEqual(result["version"], draft.version + 1)
+        self.assertEqual(spec["status"], "confirmed")
+        self.assertEqual(spec["review"]["status"], "approved")
+        self.assertEqual(spec["review"]["spec_ref"], ref)
+        audit = spec["review"]["audit"]
+        self.assertEqual(audit["spec_ref"], ref)
+        self.assertEqual(audit["hash"], audit_hash(audit))
 
     def test_discussion_stages_run_before_spec(self) -> None:
         agent = RecordingAgent()

@@ -6,10 +6,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from .audit import audit_spec
 from .contracts import ContractError
 from .snapshot import load as load_snapshot
-from .spec import load_spec, save_spec
-from .spec_doc import export_spec
+from .spec import load_spec
+from .spec_review import finalize_review, save_reviewed_spec
 from .storage import now_iso, read_json, write_json
 
 
@@ -35,8 +36,13 @@ def confirm_spec(run_dir: str | Path, *, actor: str, reason: str) -> dict[str, A
     snapshot = load_snapshot(root / f"snapshot.v{spec.snapshot_version}.json")
     confirmed = replace(spec, version=spec.version + 1, status="confirmed",
                         created_at=now_iso())
-    save_spec(confirmed, root)
-    export_spec(confirmed, snapshot, root)
+    confirmed_audit = audit_spec(confirmed, snapshot)
+    if not confirmed_audit["passed"]:
+        blocking = confirmed_audit["counts"]["blocking"]
+        raise ContractError("AUDIT_BLOCKED", f"仍有 {blocking} 条阻断，不能确认", "audit")
+    confirmed_audit["spec_version"] = confirmed.version
+    confirmed = finalize_review(confirmed, snapshot, confirmed_audit, root.name)
+    save_reviewed_spec(confirmed, snapshot, root)
     flow_path = root / "flow.json"
     if flow_path.exists():
         flow = read_json(flow_path)

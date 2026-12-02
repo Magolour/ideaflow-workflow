@@ -80,7 +80,9 @@ def run(idea: str, *, constraints: list[str] | None = None,
         answers: dict[str, str] | None = None,
         resolutions: dict[str, str] | None = None,
         max_rounds: int = 2, threshold: float = 0.7,
-        progress: Progress | None = None) -> RunResult:
+        progress: Progress | None = None,
+        on_progress_event: Callable[[dict[str, Any]], None] | None = None,
+        wait_if_paused: Callable[[], None] | None = None) -> RunResult:
     if not idea.strip():
         raise ContractError("EMPTY_IDEA", "想法不能为空", "idea")
     if max_rounds < 1:
@@ -88,6 +90,11 @@ def run(idea: str, *, constraints: list[str] | None = None,
 
     agent = agent or MockAgent()
     say = progress or (lambda message: None)
+    def emit_progress(event):
+        if wait_if_paused and event["type"] in {"substage_start", "role_start"}:
+            wait_if_paused()
+        if on_progress_event:
+            on_progress_event(event)
     warnings: list[dict[str, Any]] = []
 
     def warn(stage: str, role: Any, error: ContractError) -> None:
@@ -96,23 +103,64 @@ def run(idea: str, *, constraints: list[str] | None = None,
         detail = f"{error.code} {error.message}".strip()
         say(f"  ! {role.name} 在 {stage} 阶段失败，已跳过：{detail}")
 
+    def _role_claims_count(role_id: str) -> int:
+        return sum(1 for row in board.claims if row.get("role") == role_id)
+
     def safe_respond(stage: str, role: Any, context: dict[str, Any]) -> dict[str, Any] | None:
         """单个角色失败不终止整条讨论；记警告后跳过该角色。"""
+        emit_progress({
+            "type": "role_start",
+            "phase": "discussion",
+            "substage": board.stage,
+            "role": role.id,
+            "round": board.round,
+        })
         try:
-            return agent.respond(stage, role, context)
+            raw = agent.respond(stage, role, context)
         except ContractError as error:
             warn(stage, role, error)
+            emit_progress({
+                "type": "role_failed",
+                "phase": "discussion",
+                "substage": board.stage,
+                "role": role.id,
+                "round": board.round,
+            })
             return None
+        emit_progress({
+            "type": "role_done",
+            "phase": "discussion",
+            "substage": board.stage,
+            "role": role.id,
+            "round": board.round,
+        })
+        return raw
 
     def safe_output(stage: str, role: Any, raw: dict[str, Any] | None) -> dict[str, Any] | None:
         """模型输出不合契约时同样按角色隔离，不写入黑板。"""
         if raw is None:
             return None
         try:
-            return board.add_role_output(raw, role_id=role.id, stage=stage)
+            out = board.add_role_output(raw, role_id=role.id, stage=stage)
         except ContractError as error:
             warn(stage, role, error)
+            emit_progress({
+                "type": "role_failed",
+                "phase": "discussion",
+                "substage": board.stage,
+                "role": role.id,
+                "round": board.round,
+            })
             return None
+        emit_progress({
+            "type": "role_done",
+            "phase": "discussion",
+            "substage": board.stage,
+            "role": role.id,
+            "round": board.round,
+            "claims_count": _role_claims_count(role.id),
+        })
+        return out
     created_at = now_iso()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     run_id = f"{stamp}-{slugify(idea)}"
@@ -135,6 +183,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
     # ---------- 阶段 1：首轮澄清 ----------
     board.stage = "clarify"
     events.stage = "clarify"
+    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "clarify", "round": 0})
     say("阶段 1/7 首轮澄清：需求分析角色提出只能由人回答的阻断问题")
     clarify = safe_respond("clarify", role_card("ba"),
                            isolated_context(idea, board.constraints))
@@ -166,12 +215,14 @@ def run(idea: str, *, constraints: list[str] | None = None,
                         f"{row['id']} 未答复，按假设继续", object_type="question",
                         object_id=row["id"], version=board.version)
     board.checkpoint("clarify")
+    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "clarify", "round": 0})
 
     # ---------- 阶段 2：独立发散（互不可见） ----------
     board.stage = "diverge"
     board.round = 1
     events.stage = "diverge"
     events.round = 1
+    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "diverge", "round": 1})
     say("阶段 2/7 独立发散：6 个角色并行、互不可见")
     for role in DISCUSSION_ROLES:
         # 每次都给一份全新上下文，只含原始输入，杜绝互相污染
@@ -189,6 +240,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     version=board.version)
         say(f"  · {role.name}：{len(output['claim_ids'])} 条主张")
     board.checkpoint("diverge")
+    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "diverge", "round": 1})
 
     # ---------- 阶段 3—4：批判与回应（最多 max_rounds 轮） ----------
     rounds_without_new = 0
@@ -199,6 +251,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         board.round = round_no + 1
         events.stage = "critique"
         events.round = round_no + 1
+        emit_progress({"type": "substage_start", "phase": "discussion", "substage": "critique", "round": round_no})
         say(f"阶段 3/7 第 {round_no} 轮结构化批判：必须引用论点编号并表态")
         new_objections = 0
         for role in DISCUSSION_ROLES:
@@ -219,10 +272,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
         events.emit("host", "round_critique",
                     f"第 {round_no} 轮新增 {new_objections} 条异议",
                     object_type="run", object_id=run_id, version=board.version)
+        emit_progress({"type": "substage_end", "phase": "discussion", "substage": "critique", "round": round_no})
 
         board.divergence = divergence_map(board)
         board.stage = "respond"
         events.stage = "respond"
+        emit_progress({"type": "substage_start", "phase": "discussion", "substage": "respond", "round": round_no})
         pending = board.open_objections()
         for role in DISCUSSION_ROLES:
             mine = [row for row in pending
@@ -249,6 +304,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         termination = evaluate_termination(board, max_rounds=max_rounds,
                                            threshold=threshold,
                                            rounds_without_new=rounds_without_new)
+        emit_progress({"type": "substage_end", "phase": "discussion", "substage": "respond", "round": round_no})
         events.emit("host", "termination_checked", termination["label"],
                     object_type="run", object_id=run_id, version=board.version)
         say(f"  · 终止判断：{termination['label']}")
@@ -260,11 +316,18 @@ def run(idea: str, *, constraints: list[str] | None = None,
     # ---------- 阶段 5：整合 ----------
     board.stage = "synthesize"
     events.stage = "synthesize"
+    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "synthesize", "round": board.round})
     say("阶段 4/7 方案整合：保留来源与少数意见，生成候选方案与估算")
-    raw = agent.respond("synthesize", SYNTHESIZER,
-                        deepcopy({"idea": idea, "constraints": board.constraints,
-                                  "claims": view}))
-    synthesis = validate_synthesis(raw, known_claims={row["id"] for row in board.claims})
+    emit_progress({"type": "role_start", "phase": "discussion", "substage": "synthesize", "role": SYNTHESIZER.id, "round": board.round})
+    try:
+        raw = agent.respond("synthesize", SYNTHESIZER,
+                            deepcopy({"idea": idea, "constraints": board.constraints,
+                                      "claims": view}))
+        synthesis = validate_synthesis(raw, known_claims={row["id"] for row in board.claims})
+    except Exception:
+        emit_progress({"type": "role_failed", "phase": "discussion", "substage": "synthesize", "role": SYNTHESIZER.id, "round": board.round})
+        raise
+    emit_progress({"type": "role_done", "phase": "discussion", "substage": "synthesize", "role": SYNTHESIZER.id, "round": board.round})
     for row in synthesis["options"]:
         board.add_option(**row)
     for row in synthesis["decisions"]:
@@ -280,10 +343,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 f"生成 {len(synthesis['options'])} 个候选方案、"
                 f"{len(synthesis['work_packages'])} 个工作包",
                 object_type="option", object_id=run_id, version=board.version)
+    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "synthesize", "round": board.round})
 
     # ---------- 阶段 6：立场签署 ----------
     board.stage = "sign"
     events.stage = "sign"
+    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "sign", "round": board.round})
     say("阶段 5/7 立场签署：赞同／有条件赞同／反对／未评审")
     option_view = [{"id": row["id"], "key": row["key"], "name": row["name"]}
                    for row in board.options]
@@ -297,6 +362,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                                       known_options={row["id"] for row in board.options})
         except ContractError as error:
             warn("sign", role, error)
+            emit_progress({"type": "role_failed", "phase": "discussion", "substage": "sign", "role": role.id, "round": board.round})
             continue
         for item in signed["stances"]:
             board.record_stance(role.id, item["option"], item["stance"],
@@ -304,10 +370,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
         events.emit(role.id, "stances_signed",
                     f"{role.name} 签署 {len(signed['stances'])} 个方案",
                     object_type="stance", object_id=run_id, version=board.version)
+    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "sign", "round": board.round})
 
     # ---------- 阶段 7：伪共识检查与整合复核 ----------
     board.stage = "guard"
     events.stage = "review"
+    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "guard", "round": board.round})
     if needs_counterexample(board):
         say("阶段 6/7 伪共识检查：全部立场一致，要求质疑者提出反例")
         raw = safe_respond("counterexample", role_card("skeptic"),
@@ -364,6 +432,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         events.emit("system", "integrity_blocked",
                     f"{issue['claim']} 复核失真，已阻断", object_type="objection",
                     object_id=board.objections[-1]["id"], version=board.version)
+    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "guard", "round": board.round})
 
     # ---------- 人工裁决（可选） ----------
     for objection_id, decision in (resolutions or {}).items():

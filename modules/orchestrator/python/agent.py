@@ -8,6 +8,8 @@
 """
 
 import argparse
+from contextlib import contextmanager, nullcontext
+from uuid import uuid4
 import hashlib
 import itertools
 import json
@@ -142,7 +144,7 @@ def _snapshot_files(root: Path) -> dict[str, str]:
         if not path.is_file():
             continue
         relative = path.relative_to(root)
-        if any(part in EXEC_IGNORED_DIRS for part in relative.parts):
+        if any(part in EXEC_IGNORED_DIRS or part in {"saves", "archive"} for part in relative.parts):
             continue
         if relative.name in EXEC_IGNORED_FILES:
             continue
@@ -581,6 +583,7 @@ class RealtimeAgent:
         self.auto_exec = auto_exec
         self.codegen = True  # 每次运行可按请求头关掉模型生成（离线演示）
         self.auto_deps = True  # 入口 1 离线模式下同时关掉依赖分析，保证整轮不调模型
+        self.request_context = {}
         self.run_files_from = 0.0  # 0 表示还没开始运行
         self.instance_id = "INST-2026-0001"
         self.spec_version = "v1.0"
@@ -605,6 +608,8 @@ class RealtimeAgent:
         self.decisions: list[dict] = []
         self.delivery: dict | None = None
         self.paused: set[str] = set()
+        self.global_paused = False
+        self._auto_wakeup = threading.Event()
         self.artifact_seq = 0
         self.replay_dir = out_dir / REPLAY_DIR
         self.replay_dir.mkdir(parents=True, exist_ok=True)
@@ -613,6 +618,10 @@ class RealtimeAgent:
         self._auto_thread: threading.Thread | None = None
         self.queue: queuelib.PriorityQueue = queuelib.PriorityQueue()
         self._tick = itertools.count()
+        self._generation = 0
+        self._checkpointing = False
+        self._active_tasks = 0
+        self._idle = threading.Condition(self.lock)
         threading.Thread(target=self._worker, daemon=True).start()
 
     def _last_seq(self) -> int:
@@ -662,7 +671,7 @@ class RealtimeAgent:
         self._replay_path(seq).write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    WORKSPACE_SKIP_DIRS = {"artifacts", "replay", "requirements", "json", "__pycache__", ".git"}
+    WORKSPACE_SKIP_DIRS = {"saves", "archive", "artifacts", "replay", "requirements", "json", "__pycache__", ".git"}
     WORKSPACE_SKIP_FILES = {"events.jsonl", "runtime_state.json", "event_stream_example.json",
                             "decisions.jsonl", "delivery.json", "summary.json",
                             "plan.json", "plan.md", "uploaded.json", "uploaded_tasks.json"}
@@ -698,7 +707,9 @@ class RealtimeAgent:
         """读取工作区内的文本文件；越界或不存在都拒绝。"""
         root = self.out_dir.resolve()
         target = (root / relative).resolve()
-        if target.name.lower() in {".env", ".llm_config.json"} or root not in target.parents or not target.is_file():
+        if (root not in target.parents or not target.is_file()
+                or any(part.lower() in {"saves", "archive", ".env", ".llm_config.json"}
+                       for part in target.relative_to(root).parts)):
             raise ValueError(f"文件不存在或不在工作区内：{relative}")
         data = target.read_bytes()
         if len(data) > limit:
@@ -730,6 +741,8 @@ class RealtimeAgent:
 
     def start(self, data, raw: bytes) -> dict:
         with self.lock:
+            if self._checkpointing:
+                raise RuntimeError("正在处理存档")
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
             self.run_files_from = time.time()  # 产物列表只认这之后写入的文件
@@ -820,17 +833,23 @@ class RealtimeAgent:
                     packet = {**packet, "plan_id": self.plan_id,
                               "plan_version": self.plan["version"]}
         priority = PRIORITIES.get(str(packet.get("priority", "medium")), 1)
-        self.queue.put((priority, next(self._tick), packet))
+        self.queue.put((priority, next(self._tick), self._generation, packet))
         return self.queue.qsize()
 
     def _worker(self) -> None:
         while True:
-            _, _, packet = self.queue.get()
+            _, _, generation, packet = self.queue.get()
             try:
                 with self.lock:
-                    self.process(packet)
+                    self._idle.wait_for(lambda: not self._checkpointing)
+                    if generation != self._generation:
+                        continue
+                    if packet is None:
+                        self._dispatch_ready()
+                    else:
+                        self.process(packet)
                     self.last_error = ""
-                    self.save(update_graph=packet.get("type") == "change")
+                    self.save(update_graph=bool(packet and packet.get("type") == "change"))
             except Exception as exc:  # 处理失败留在 last_error，等待人工介入
                 self.last_error = str(exc)
                 print(f"数据包处理失败：{exc}")
@@ -864,7 +883,9 @@ class RealtimeAgent:
             self._finish_task(task, evidence, failure_detail=detail)
         else:
             task["attempts"] += 1
-            if task["attempts"] <= MAX_RETRY:
+            if task["attempts"] <= MAX_RETRY and (self.global_paused or task_id in self.paused):
+                task["status"] = "pending"
+            elif task["attempts"] <= MAX_RETRY:
                 self.emit("ai", "task", task_id, "task_retried",
                           f"{detail or '执行失败'}，第 {task['attempts']} 次自动重试")
                 self.emit("system", "task", task_id, "task_dispatched",
@@ -880,6 +901,20 @@ class RealtimeAgent:
 
     def _human_op(self, packet: dict) -> None:
         action = str(packet.get("action") or "")
+        if action in {"pause_all", "resume_all"}:
+            if self.status in {"completed", "blocked", "aborted", "error"}:
+                raise ValueError("实例已结束")
+            paused = action == "pause_all"
+            if self.global_paused != paused:
+                self.global_paused = paused
+                operator = packet.get("operator") or "demo"
+                self.emit(f"human:{operator}", "instance", self.instance_id,
+                          "instance_paused" if paused else "instance_resumed",
+                          "暂停实例" if paused else "继续实例")
+                if not paused:
+                    self._dispatch_ready()
+                    self._auto_wakeup.set()
+            return
         if action in {"pause", "resume"}:
             self._pause_op(packet, action)
             return
@@ -1216,10 +1251,15 @@ class RealtimeAgent:
     def _dispatch_ready(self) -> None:
         if not self.started or self._waiting_for_plan():
             return
+        if self.global_paused or self._checkpointing:
+            self._maybe_complete()
+            return
         progressed = True
         while progressed:
             progressed = False
             for task_id in self.order:
+                if self.global_paused or self._checkpointing:
+                    break
                 task = self.tasks[task_id]
                 if task["status"] != "pending" or not self._deps_done(task_id):
                     continue
@@ -1243,6 +1283,7 @@ class RealtimeAgent:
         self._maybe_complete()
 
     def _gate_start(self, gate_type: str, object_id: str) -> None:
+        self._gate_close()  # 一个实例同一时刻只保留一个进行中的人工门
         self.gate_log.append({
             "gate_type": gate_type,
             "object_id": object_id,
@@ -1257,7 +1298,7 @@ class RealtimeAgent:
                 row.update({"pending": False, "exited_at": now_iso(), "actor": actor})
                 if decision_id:
                     row["decision_id"] = decision_id
-                return
+                    decision_id = None
 
     def _open_gate(self, gate_type: str, object_id: str, detail: str) -> None:
         self._gate_start(gate_type, object_id)
@@ -1404,9 +1445,13 @@ class RealtimeAgent:
         released = self._release_lock_if_owned(self.lock)
         try:
             try:
+                shell_command = command
+                if os.name == "nt":
+                    cmd = os.environ.get("ComSpec") or str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
+                    shell_command = f'"{cmd}" /d /s /c "{command}"'
                 completed = subprocess.run(
-                    command,
-                    shell=True,
+                    shell_command,
+                    shell=os.name != "nt",
                     cwd=str(cwd),
                     capture_output=True,
                     timeout=EXEC_TIMEOUT,
@@ -1503,16 +1548,22 @@ class RealtimeAgent:
 
     def _execute_task(self, task: dict, *, manual_failure: bool = False,
                       detail: str = "") -> dict:
-        command = _task_command(task)
-        if command and not manual_failure:
-            evidence = self._execute_command(task, command)
-        elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure,
-                                codegen=self.codegen):
-            evidence = self._execute_codegen(task)
-        else:
-            evidence = self._manual_evidence(task, failed=manual_failure, detail=detail)
-        self._record_evidence(task, evidence)
-        return evidence
+        with self.lock if not self.lock._is_owned() else nullcontext():
+            self._active_tasks += 1
+            try:
+                command = _task_command(task)
+                if command and not manual_failure:
+                    evidence = self._execute_command(task, command)
+                elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure,
+                                        codegen=self.codegen):
+                    evidence = self._execute_codegen(task)
+                else:
+                    evidence = self._manual_evidence(task, failed=manual_failure, detail=detail)
+                self._record_evidence(task, evidence)
+                return evidence
+            finally:
+                self._active_tasks -= 1
+                self._idle.notify_all()
 
     def _finish_task(self, task: dict, evidence: dict, *,
                      failure_detail: str = "", manual_failure: bool = False) -> None:
@@ -1686,16 +1737,22 @@ class RealtimeAgent:
         if self._auto_thread is not None and self._auto_thread.is_alive():
             return
 
+        generation = self._generation
+
         def run() -> None:
             while True:
-                time.sleep(0.05)
+                self._auto_wakeup.wait(0.05)
+                self._auto_wakeup.clear()
                 with self.lock:
-                    if not self.started:
+                    if self._generation != generation:
+                        return
+                    if not self.started or self.global_paused or self._checkpointing:
                         continue
                     if self.status in {"delivery_pending", "completed", "blocked", "aborted"}:
                         return
                     task = next((item for item in self.tasks.values()
-                                 if item["status"] == "running"), None)
+                                 if (item["status"] == "running" and item["task_id"] not in self.paused
+                                     and not _task_command(item))), None)
                     if task is None:
                         continue
                     try:
@@ -1823,6 +1880,7 @@ class RealtimeAgent:
                       f"计划编辑 {len(ops)} 个操作，升版 v{new_version}")
             self.emit("system", "graph", self.graph_id, "graph_validated",
                       f"图校验通过：{len(edges)} 条依赖边、{len(layers)} 个并行组")
+            self._gate_close(actor=actor)
             self.waiting_on = None
             self._open_gate("plan_approval", self.plan_id,
                             f"计划 {self.plan_id} v{new_version} 待批准")
@@ -1926,9 +1984,12 @@ class RealtimeAgent:
             "plan_id": self.plan_id,
             "plan_version": self.plan["version"] if self.plan else None,
             "plan_review": self.plan_review,
+            "spec_ref": self.plan.get("spec_ref") if self.plan else None,
             "can_return_spec": self.spec is not None and self._waiting_for_plan(),
             "list_version": self.list_version,
             "graph_id": self.graph_id,
+            "paused": self.global_paused,
+            "paused_tasks": sorted(self.paused),
             "total": total,
             "done": counts["done"],
             "failed": counts["failed"],
@@ -1999,7 +2060,10 @@ class RealtimeAgent:
             seconds = max(0.0, ((end or now) - start).total_seconds())
             row = {"gate_type": gate.get("gate_type") or "task_execution",
                    "object_id": gate.get("object_id") or "",
-                   "seconds": round(seconds, 3)}
+                   "seconds": round(seconds, 3),
+                   "entered_at": gate["entered_at"]}
+            if end is not None:
+                row["exited_at"] = gate["exited_at"]
             if gate.get("actor"):
                 row["actor"] = gate["actor"]
             if gate.get("decision_id"):
@@ -2156,11 +2220,14 @@ class RealtimeAgent:
     def reset(self) -> dict:
         """清空当前实例并把本次输出归档，供同一进程反复演示。"""
         with self.lock:
+            if self._active_tasks or self._checkpointing:
+                raise RuntimeError("正在执行任务或处理存档，请稍后重置")
             if not self.started:
                 return {"reset": False, "status": "created",
                         "message": "当前没有运行实例"}
             previous = {"instance_id": self.instance_id, "status": self.status,
                         "plan_id": self.plan_id, "total": len(self.tasks)}
+            self._generation += 1
             self.status = "aborted"  # 先让自动执行线程退出
             self.started = False
             archived = self._archive_outputs(previous["instance_id"])
@@ -2180,6 +2247,8 @@ class RealtimeAgent:
             self.decisions = []
             self.delivery = None
             self.paused = set()
+            self.global_paused = False
+            self._auto_wakeup.set()
             self.gate_log = []
             self.artifact_seq = 0
             self.spec_version = "v1.0"
@@ -2188,6 +2257,7 @@ class RealtimeAgent:
             self.codegen = True      # 新的一轮恢复默认：允许生成与依赖分析
             self.auto_deps = True
             self.run_files_from = 0.0
+            self.request_context = {}
             self._auto_thread = None  # 上一轮的自动执行线程已退出，新一轮要能重新启动
             self.seq = 0
             self.status = "created"
@@ -2212,7 +2282,7 @@ class RealtimeAgent:
         keep = {"arith_check.py", ".llm_config.json", ".env"}
         moved = False
         for entry in list(self.out_dir.iterdir()):
-            if entry.name in {"archive", *keep}:
+            if entry.name in {"archive", "saves", *keep}:
                 continue
             target.mkdir(parents=True, exist_ok=True)
             try:
@@ -2221,6 +2291,170 @@ class RealtimeAgent:
             except OSError:
                 continue
         return target if moved else self.out_dir
+
+    _SAVE_FIELDS = (
+        "instance_id", "spec_version", "list_version", "graph_id", "plan_id", "plan",
+        "spec", "plan_review", "auto_execute", "analysis_summary", "tasks", "edges",
+        "layers", "order", "status", "waiting_on", "started", "last_error", "seq",
+        "log", "decisions", "delivery", "global_paused", "artifact_seq", "gate_log",
+        "codegen", "auto_deps", "run_files_from", "request_context",
+    )
+    _SAVE_EXCLUDE = {"archive", "saves", ".env", ".llm_config.json", ".git", "__pycache__"}
+
+    @contextmanager
+    def _checkpoint_boundary(self):
+        with self.lock:
+            if self._checkpointing:
+                raise RuntimeError("另一个存档操作正在进行")
+            self._checkpointing = True
+            generation = self._generation
+            was_active = self._active_tasks
+            try:
+                if not self._idle.wait_for(lambda: not self._active_tasks, timeout=45):
+                    raise RuntimeError("当前任务仍在收尾，请稍后重试")
+                yield
+            finally:
+                self._checkpointing = False
+                self._idle.notify_all()
+                if was_active and generation == self._generation and self.status == "running":
+                    self.queue.put((1, next(self._tick), generation, None))
+
+    def _save_path(self, save_id):
+        if not isinstance(save_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}", save_id):
+            raise ValueError("无效存档 ID")
+        root = self.out_dir / "saves"
+        path = root / save_id
+        if (root.is_symlink() or path.is_symlink() or root.resolve().parent != self.out_dir.resolve()
+                or path.resolve().parent != root.resolve()):
+            raise ValueError("无效存档路径")
+        return path
+
+    @classmethod
+    def _copy_run(cls, source, target):
+        def ignore(folder, names):
+            parent = Path(folder).resolve()
+            return [name for name in names if name.lower() in cls._SAVE_EXCLUDE
+                    or (parent / name).is_symlink()
+                    or (parent / name).resolve().parent != parent]
+
+        shutil.copytree(source, target, ignore=ignore, dirs_exist_ok=True)
+
+    def create_save(self, request):
+        name = request.get("name")
+        if not isinstance(name, str) or not 0 < len(name.strip()) <= 160:
+            raise ValueError("存档名称须为 1–160 个字符")
+        context = {key: str(request.get(key) or self.request_context.get(key) or "")[:4000]
+                   for key in ("req_run_id", "req_job_id", "idea")}
+        job = request.get("req_job")
+        if isinstance(job, dict):
+            context["req_job"] = {key: job[key] for key in
+                                  ("id", "idea", "constraints", "live_progress", "state", "paused", "live")
+                                  if key in job}
+        elif self.request_context.get("req_job"):
+            context["req_job"] = self.request_context["req_job"]
+        with self._checkpoint_boundary():
+            if not self.started and not context["req_job_id"] and not context["req_run_id"]:
+                raise RuntimeError("当前没有可保存的运行")
+            if self.started:
+                self.save(update_graph=True)
+            progress = self.snapshot()
+            saved_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="microseconds")
+            save_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:12]
+            path = self._save_path(save_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            staged = path.with_name("." + save_id)
+            meta = {key: progress[key] for key in
+                    ("status", "phase", "paused", "done", "total", "instance_id", "plan_id", "plan_version")}
+            meta.update(context, name=name.strip(), saved_at=saved_at, save_id=save_id)
+            if not self.started and job:
+                meta.update(status=job.get("state", "created"), paused=bool(job.get("paused")),
+                            phase=(job.get("live_progress") or {}).get("phase", "discussion"))
+            state = {key: getattr(self, key) for key in self._SAVE_FIELDS}
+            state.update(paused_tasks=sorted(self.paused), request_context=context)
+            try:
+                self._copy_run(self.out_dir, staged / "files")
+                for file, data in (("meta.json", meta), ("state.json", state)):
+                    (staged / file).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                staged.rename(path)
+            finally:
+                if staged.exists():
+                    shutil.rmtree(staged)
+            return meta
+
+    def list_saves(self):
+        with self.lock:
+            root = self.out_dir / "saves"
+            if not root.is_dir() or root.is_symlink():
+                return []
+            rows = []
+            for path in root.iterdir():
+                if path.name.startswith(".") or path.is_symlink():
+                    continue
+                try:
+                    file = self._save_path(path.name) / "meta.json"
+                    rows.append(json.loads(file.read_text(encoding="utf-8")))
+                except (OSError, ValueError):
+                    continue
+            return sorted(rows, key=lambda row: (row["saved_at"], row["save_id"]), reverse=True)
+
+    def delete_save(self, save_id):
+        with self.lock:
+            path = self._save_path(save_id)
+            if not (path / "meta.json").is_file():
+                raise FileNotFoundError("存档不存在")
+            shutil.rmtree(path)
+
+    def load_save(self, save_id):
+        with self._checkpoint_boundary():
+            path = self._save_path(save_id)
+            meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
+            data = json.loads((path / "state.json").read_text(encoding="utf-8"))
+            state = {key: data[key] for key in self._SAVE_FIELDS}
+            paused = set(data["paused_tasks"])
+            if state["status"] == "running":
+                state["global_paused"] = True
+
+            # Prepare the incoming copy before moving the active workspace.
+            stage = path.parent / (".restore-" + uuid4().hex)
+            archive = self.out_dir / "archive" / ("before-load-" + uuid4().hex)
+            moved, installed = [], []
+            try:
+                self._copy_run(path / "files", stage)
+                runtime_file = stage / self.state_path.name
+                if runtime_file.is_file():
+                    runtime = json.loads(runtime_file.read_text(encoding="utf-8"))
+                    runtime["state"]["paused"] = state["global_paused"]
+                    runtime_file.write_text(json.dumps(runtime, ensure_ascii=False, indent=2), encoding="utf-8")
+                archive.mkdir(parents=True)
+                for entry in self.out_dir.iterdir():
+                    if entry.name.lower() not in self._SAVE_EXCLUDE:
+                        entry.rename(archive / entry.name)
+                        moved.append(entry.name)
+                for entry in stage.iterdir():
+                    entry.rename(self.out_dir / entry.name)
+                    installed.append(entry.name)
+            except OSError:
+                for name in installed:
+                    (self.out_dir / name).rename(stage / name)
+                for name in moved:
+                    (archive / name).rename(self.out_dir / name)
+                raise
+            finally:
+                if stage.exists():
+                    shutil.rmtree(stage)
+                if archive.is_dir() and not any(archive.iterdir()):
+                    archive.rmdir()
+
+            self._generation += 1
+            self._auto_thread = None
+            for key, value in state.items():
+                setattr(self, key, value)
+            self.paused = paused
+            self.replay_dir.mkdir(exist_ok=True)
+            self._auto_wakeup.set()
+            if self.started and self.auto_execute and self.status not in TERMINAL_INSTANCE_STATUSES | {"delivery_pending"}:
+                self._start_auto_executor()
+            return {"meta": meta, "progress": self.enrich_progress(self.snapshot())}
 
     def save(self, update_graph: bool = False) -> None:
         with self.lock:
@@ -2304,6 +2538,8 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._send_page()
         elif parsed.path == "/favicon.ico":
             self._send_empty(204)
+        elif parsed.path == "/api/saves":
+            self._send(200, {"saves": self.agent.list_saves()})
         elif parsed.path == "/api/health":
             self._send(200, {"status": "ok", "started": self.agent.started,
                              "instance_status": self.agent.status})
@@ -2404,7 +2640,14 @@ class AgentHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         try:
             data, raw = self._body()
-            if parsed.path == "/api/llm/config":
+            if parsed.path in {"/api/saves", "/api/saves/load"}:
+                if not isinstance(data, dict):
+                    raise ValueError("需要 JSON 对象")
+                if parsed.path.endswith("/load"):
+                    self._send(200, self.agent.load_save(data.get("save_id")))
+                else:
+                    self._send(201, {"meta": self.agent.create_save(data)})
+            elif parsed.path == "/api/llm/config":
                 if self.headers.get("Origin"):
                     self._send(403, {"error": "ORIGIN_DENIED"})
                     return
@@ -2427,7 +2670,13 @@ class AgentHandler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/events":
                 packets = data.get("events") if isinstance(data, dict) and "events" in data else [data]
                 for packet in packets:
-                    self.agent.enqueue(packet)
+                    if (isinstance(packet, dict) and packet.get("type") == "human_op"
+                            and packet.get("action") == "pause_all"):
+                        with self.agent.lock:
+                            self.agent.process(packet)
+                            self.agent.save()
+                    else:
+                        self.agent.enqueue(packet)
                 # 不在这里回传 snapshot：变更/批准会触发派发，持锁取快照会把响应拖到几十秒
                 self._send(202, {"accepted": len(packets),
                                  "queue_size": self.agent.queue.qsize()})
@@ -2438,6 +2687,10 @@ class AgentHandler(BaseHTTPRequestHandler):
         except GraphEditError as exc:
             self._send(exc.status, {"error": exc.code, "message": exc.message,
                                     "details": exc.details})
+        except FileNotFoundError:
+            self._send_error(404, "SAVE_NOT_FOUND", "存档不存在")
+        except (OSError, KeyError):
+            self._send_error(500, "SAVE_IO_ERROR", "读取或写入存档失败")
         except RequirementsUnavailable as exc:
             self._send(503, {"error": str(exc)})
         except SystemExit as exc:
@@ -2446,6 +2699,22 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._send(409, {"error": str(exc)})
         except (ValueError, json.JSONDecodeError) as exc:
             self._send(400, {"error": str(exc)})
+
+    def do_DELETE(self) -> None:
+        parsed = urlsplit(self.path)
+        if parsed.path != "/api/saves":
+            self._send(404, {"error": "not found"})
+            return
+        try:
+            save_id = (parse_qs(parsed.query).get("id") or [""])[0]
+            self.agent.delete_save(save_id)
+            self._send(200, {"deleted": save_id})
+        except ValueError as exc:
+            self._send_error(400, "INVALID_SAVE_ID", str(exc))
+        except FileNotFoundError:
+            self._send_error(404, "SAVE_NOT_FOUND", "存档不存在")
+        except OSError:
+            self._send_error(500, "SAVE_IO_ERROR", "删除存档失败")
 
     def log_message(self, fmt: str, *args) -> None:
         return

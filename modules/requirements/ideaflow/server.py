@@ -70,6 +70,36 @@ class ApiError(Exception):
 # ---------------------------------------------------------------- 任务模型
 
 
+def _default_live_progress() -> dict[str, Any]:
+    return {
+        "phase": "",
+        "substage": "",
+        "completed_substages": [],
+        "active_roles": [],
+        "done_roles": [],
+        "failed_roles": [],
+        "role_claims": {},
+        "round": 0,
+        "spec_step": "",
+        "completed_spec_steps": [],
+    }
+
+
+def _copy_live_progress(lp: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "phase": lp.get("phase", ""),
+        "substage": lp.get("substage", ""),
+        "completed_substages": list(lp.get("completed_substages") or []),
+        "active_roles": list(lp.get("active_roles") or []),
+        "done_roles": list(lp.get("done_roles") or []),
+        "failed_roles": list(lp.get("failed_roles") or []),
+        "role_claims": dict(lp.get("role_claims") or {}),
+        "round": int(lp.get("round") or 0),
+        "spec_step": lp.get("spec_step", ""),
+        "completed_spec_steps": list(lp.get("completed_spec_steps") or []),
+    }
+
+
 @dataclass
 class Job:
     id: str
@@ -83,31 +113,122 @@ class Job:
     live: bool = False
     llm: dict[str, str] | None = None
     state: str = "queued"
+    paused: bool = False
+    pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
     logs: list[dict[str, Any]] = field(default_factory=list)
+    live_progress: dict[str, Any] = field(default_factory=_default_live_progress)
     error: dict[str, str] | None = None
     result: dict[str, Any] | None = None
     run_dir: Path | None = None
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
+    _lock: threading.Lock | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self):
+        self.pause_event.set()
+
+    def set_paused(self, paused: bool):
+        self.paused = paused
+        if paused:
+            self.pause_event.clear()
+        else:
+            self.pause_event.set()
 
     def log(self, text: str, store: "JobStore | None" = None) -> None:
         entry = {"at": round(time.time() - self.started_at, 3), "text": text}
-        if store is None:
+        lock = store.lock if store is not None else self._lock
+        if lock is None:
             self.logs.append(entry)
             return
-        with store.lock:
+        with lock:
             self.logs.append(entry)
 
-    def view(self, *, include_result: bool = True) -> dict[str, Any]:
+    def apply_progress_event(self, event: dict[str, Any], store: "JobStore | None" = None) -> None:
+        lock = store.lock if store is not None else self._lock
+
+        def _apply() -> None:
+            lp = self.live_progress
+            etype = event.get("type", "")
+            phase = event.get("phase")
+            if phase:
+                lp["phase"] = phase
+            if "round" in event and event["round"] is not None:
+                lp["round"] = int(event["round"])
+            if etype == "substage_start":
+                substage = event.get("substage", "")
+                lp["substage"] = substage
+                lp["active_roles"] = []
+                lp["done_roles"] = []
+                lp["failed_roles"] = []
+            elif etype == "substage_end":
+                substage = event.get("substage", "")
+                if substage and substage not in lp["completed_substages"]:
+                    lp["completed_substages"].append(substage)
+                lp["active_roles"] = []
+            elif etype == "role_start":
+                role = event.get("role", "")
+                if role:
+                    if role not in lp["active_roles"]:
+                        lp["active_roles"].append(role)
+                    if role in lp["done_roles"]:
+                        lp["done_roles"].remove(role)
+                    if role in lp["failed_roles"]:
+                        lp["failed_roles"].remove(role)
+            elif etype == "role_done":
+                role = event.get("role", "")
+                if role:
+                    if role in lp["active_roles"]:
+                        lp["active_roles"].remove(role)
+                    if role not in lp["done_roles"]:
+                        lp["done_roles"].append(role)
+                    if role in lp["failed_roles"]:
+                        lp["failed_roles"].remove(role)
+                    if "claims_count" in event and event["claims_count"] is not None:
+                        lp["role_claims"][role] = int(event["claims_count"])
+            elif etype == "role_failed":
+                role = event.get("role", "")
+                if role:
+                    if role in lp["active_roles"]:
+                        lp["active_roles"].remove(role)
+                    if role in lp["done_roles"]:
+                        lp["done_roles"].remove(role)
+                    if role not in lp["failed_roles"]:
+                        lp["failed_roles"].append(role)
+            elif etype == "spec_step_start":
+                lp["spec_step"] = event.get("spec_step", "")
+            elif etype == "spec_step_end":
+                step = event.get("spec_step", "")
+                if step and step not in lp["completed_spec_steps"]:
+                    lp["completed_spec_steps"].append(step)
+                if step == "done":
+                    lp["spec_step"] = "done"
+
+        if lock is None:
+            _apply()
+            return
+        with lock:
+            _apply()
+
+    def view(self, *, include_result: bool = True, store: "JobStore | None" = None) -> dict[str, Any]:
+        lock = store.lock if store is not None else self._lock
+        if lock is not None:
+            with lock:
+                logs_copy = list(self.logs)
+                lp_copy = _copy_live_progress(self.live_progress)
+        else:
+            logs_copy = list(self.logs)
+            lp_copy = _copy_live_progress(self.live_progress)
         payload = {
             "id": self.id,
             "state": self.state,
+            "paused": self.paused and self.state in {"queued", "running"},
             "flow": self.flow,
             "case": self.case,
             "live": self.live,
             "idea": self.idea,
             "constraints": list(self.constraints),
-            "logs": list(self.logs),
+            "logs": logs_copy,
+            "live_progress": lp_copy,
             "elapsed_ms": round(((self.finished_at or time.time()) - self.started_at) * 1000),
         }
         if self.error:
@@ -128,7 +249,7 @@ class JobStore:
         self._runs: dict[str, Path] = {}
 
     def create(self, **kwargs: Any) -> Job:
-        job = Job(id=uuid.uuid4().hex[:12], **kwargs)
+        job = Job(id=uuid.uuid4().hex[:12], _lock=self.lock, **kwargs)
         with self.lock:
             self._jobs[job.id] = job
             if len(self._jobs) > self.keep:
@@ -166,8 +287,11 @@ class JobStore:
         def progress(message: str) -> None:
             job.log(message, self)
 
+        def on_progress_event(event: dict[str, Any]) -> None:
+            job.apply_progress_event(event, self)
+
         if job.flow == "spec":
-            self._execute_spec(job, progress)
+            self._execute_spec(job, progress, on_progress_event)
             return
 
         agent = None
@@ -180,7 +304,8 @@ class JobStore:
         try:
             result = run(job.idea, constraints=job.constraints, out_dir=self.runs_dir,
                          answers=job.answers, max_rounds=job.max_rounds,
-                         threshold=job.threshold, progress=progress, agent=agent)
+                         threshold=job.threshold, progress=progress, agent=agent,
+                         on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait)
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)
             return
@@ -200,7 +325,8 @@ class JobStore:
         job.result = payload
         job.state = "done"
 
-    def _execute_spec(self, job: Job, progress: Any) -> None:
+    def _execute_spec(self, job: Job, progress: Any,
+                      on_progress_event: Any = None) -> None:
         agent = None
         if job.live:
             try:
@@ -212,7 +338,8 @@ class JobStore:
             raw = load_case(job.case) if job.case else job.idea
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
                               case_name=job.case, progress=progress, agent=agent,
-                              discuss=True, answers=job.answers)
+                              discuss=True, answers=job.answers,
+                              on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait)
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)
             return
@@ -677,9 +804,21 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             route = urlparse(self.path)
             try:
                 if route.path not in ("/api/generate", "/api/spec/answer", "/api/clarify",
-                                      "/api/spec/confirm", "/api/llm/config", "/api/llm/test"):
+                                      "/api/spec/confirm", "/api/llm/config", "/api/llm/test",
+                                      "/api/job/pause", "/api/job/resume"):
                     raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
                 payload = self._read_json()
+                if route.path in {"/api/job/pause", "/api/job/resume"}:
+                    job_id = payload.get("job_id") if isinstance(payload, dict) else None
+                    job = store.get(job_id) if isinstance(job_id, str) else None
+                    if job is None:
+                        raise ApiError(404, "UNKNOWN_JOB", "找不到需求任务")
+                    with store.lock:
+                        if job.state not in {"queued", "running"}:
+                            raise ApiError(409, "JOB_TERMINAL", "需求任务已结束")
+                        job.set_paused(route.path.endswith("/pause"))
+                    self._send_json(200, {"job_id": job.id, "paused": job.paused})
+                    return
                 if route.path == "/api/llm/config":
                     if self.headers.get("Origin"):
                         raise ApiError(403, "ORIGIN_DENIED", "通过聚合工作台同步配置")

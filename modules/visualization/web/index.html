@@ -10,30 +10,43 @@
 
 <!-- ============================ 顶栏 ============================ -->
 <header class="topbar">
-  <div class="brand">IdeaFlow <span>工作台</span></div>
-
-  <div class="pickers">
-    <label class="picker">
-      <span>项目</span>
-      <select id="projectSel" aria-label="项目"><option>未命名项目</option></select>
-    </label>
-    <label class="picker">
-      <span>运行</span>
-      <select id="runSel" aria-label="运行"><option value="">—</option></select>
-    </label>
-    <span class="mode-badge" id="modeBadge" title="Progress.mode">mode 未提供</span>
+  <div class="topbar-group topbar-context">
+    <div class="brand">IdeaFlow <span>工作台</span></div>
+    <span class="topbar-sep" aria-hidden="true"></span>
+    <div class="pickers">
+      <label class="picker">
+        <span>项目</span>
+        <select id="projectSel" aria-label="项目"><option>未命名项目</option></select>
+      </label>
+      <label class="picker">
+        <span>运行</span>
+        <select id="runSel" aria-label="运行"><option value="">—</option></select>
+      </label>
+      <span class="mode-badge" id="modeBadge" title="Progress.mode">mode 未提供</span>
+    </div>
   </div>
 
   <div class="grow"></div>
 
-  <div class="health" id="healthChip" data-state="unknown">
-    <i></i><span id="healthText">连接中</span>
-    <em id="syncAge">同步 —</em>
+  <div class="topbar-group topbar-ops">
+    <div class="health" id="healthChip" data-state="unknown">
+      <i></i><span id="healthText">连接中</span>
+      <em id="syncAge">同步 —</em>
+    </div>
+    <button class="chip warn" id="todoChip" hidden title="当前等待人工处理"></button>
+    <span class="paused-badge" id="topPaused" hidden>已暂停（可观察当前状态与产物）</span>
+    <span class="topbar-sep" aria-hidden="true"></span>
+    <div class="topbar-btn-cluster">
+      <button class="btn ghost" id="btnExport" title="导出当前运行摘要（JSON）">导出报告</button>
+      <button class="btn subtle" id="btnGlobalPause" disabled>全局暂停</button>
+      <button class="btn subtle" id="btnSaves">存档 / 读档</button>
+      <button class="btn subtle" id="btnModels">模型配置 · 0</button>
+    </div>
   </div>
-  <button class="chip warn" id="todoChip" hidden title="当前等待人工处理"></button>
-  <button class="btn ghost" id="btnExport" title="导出当前运行摘要（JSON）">导出报告</button>
-  <button class="btn" id="btnModels">模型配置 · 0</button>
-  <button class="btn primary" id="btnNewRun">新建运行</button>
+
+  <div class="topbar-group topbar-cta">
+    <button class="btn primary" id="btnNewRun">新建运行</button>
+  </div>
 </header>
 
 <!-- ============================ 三栏 ============================ -->
@@ -41,8 +54,18 @@
 
   <!-- 左：阶段导航 + 观测 -->
   <aside class="rail" aria-label="阶段导航">
+    <div class="rail-pan-wrap">
+      <button class="rail-panorama" id="btnPanorama" type="button" aria-current="false">
+        <span class="rail-pan-badge" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 13l9 5 9-5M3 17l9 5 9-5"/></svg>
+        </span>
+        <span class="rail-pan-copy">
+          <strong>全景流程图</strong>
+          <small>双泳道总览 · 子图下钻</small>
+        </span>
+      </button>
+    </div>
     <div class="rail-title">阶段</div>
-    <button class="btn" id="btnPanorama">全景流程图</button>
     <ol class="stage-list" id="stageList"></ol>
     <div class="rail-title">观测</div>
     <button class="rail-entry" data-obs="gates">
@@ -107,6 +130,7 @@
   <span id="sbSpec">规格 —</span>
   <div class="grow"></div>
   <span id="sbGates">质量门禁 —</span>
+  <span class="paused-badge" id="statusPaused" hidden>已暂停（可观察当前状态与产物）</span>
   <span id="sbSync">同步 —</span>
 </footer>
 
@@ -155,9 +179,12 @@
         </label>
         <label class="field field-inline">
           <input type="checkbox" id="nrLive" checked />
-          <span>走真实模型（讨论 → 规格，约 6–14 分钟；不勾用离线模板，执行阶段也不调模型）</span>
+          <span class="field-inline-text">
+            <strong>走真实模型</strong>
+            <small>讨论 → 规格约 6–14 分钟；取消勾选则使用离线模板，执行阶段不调模型</small>
+          </span>
         </label>
-        <div id="nrBindings"><span id="bindingSummary"></span> <button class="btn small" id="editBindings">去修改模型配置</button></div>
+        <div id="nrBindings" class="nr-bindings"><span id="bindingSummary"></span> <button class="btn small" id="editBindings" type="button">去修改模型配置</button></div>
 
       </div>
 
@@ -201,6 +228,15 @@
 
 <div class="toast" id="toast" hidden></div>
 
+<dialog id="savesDialog" aria-labelledby="savesTitle">
+  <header><h2 id="savesTitle">存档 / 读档</h2><button class="btn" id="closeSaves">关闭</button></header>
+  <form id="saveRunForm">
+    <label>存档名称 <input id="saveRunName" required maxlength="160" /></label>
+    <button type="submit" class="btn primary" id="saveCurrentRun">保存当前进度</button>
+  </form>
+  <p id="savesFeedback" role="status"></p>
+  <div id="saveList" aria-label="已保存存档"></div>
+</dialog>
 <dialog id="modelsDialog" aria-labelledby="modelsTitle">
   <header><h2 id="modelsTitle">模型配置中心</h2><button class="btn" id="closeModels">关闭</button></header>
   <nav><button class="btn" data-model-step="1">第一步 · 管理模型与 Key</button>
