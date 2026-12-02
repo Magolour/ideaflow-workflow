@@ -257,11 +257,42 @@ async function loadJob() {
       } catch (error) {
         setError("run", error);
       }
+      maybeAutoStart(runId, S.job && S.job.live);
     }
   } catch (error) {
     setError("job", error);
   }
   render();
+}
+
+/* 需求分析完成但页面刷新/标签被冻结时，waitJobThenStart 不会跑：这里补一次自动提交 */
+async function maybeAutoStart(runId, live) {
+  const p = S.progress || {};
+  if (!runId || p.total) return;
+  if (autoStartFor === runId || S.mode === "replay") return;
+  autoStartFor = runId;
+  try {
+    await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}`
+      + `&codegen=${live ? "on" : "off"}`);
+    toast("规格已生成，已提交编排器", "ok");
+    await pollProgress();
+  } catch (error) {
+    toast(`自动提交失败：${error.message}（可在任务计划页手动提交）`, "error");
+  }
+}
+
+async function submitJobRun() {
+  const runId = S.jobResult && S.jobResult.run_id;
+  if (!runId) { toast("没有可提交的规格", "error"); return; }
+  try {
+    await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}`
+      + `&codegen=${S.job && S.job.live ? "on" : "off"}`);
+    toast("已提交编排器", "ok");
+    await pollProgress();
+    selectStage("plan");
+  } catch (error) {
+    toast(`提交失败：${error.message}`, "error");
+  }
 }
 
 async function loadHealth() {
@@ -892,6 +923,10 @@ function stageActions(key) {
   const waiting = p.waiting_on || null;
   const instanceDone = ["completed", "blocked", "aborted"].includes(p.status || "");
   const buttons = [];
+  if (key === "plan" && !hasRun && S.job && S.job.state === "done"
+      && S.jobResult && S.jobResult.run_id && S.mode !== "replay") {
+    buttons.push(`<button class="btn primary" data-submit-run="1">提交规格到编排器</button>`);
+  }
   if (key === "plan" && waiting && waiting.gate_type === "plan_approval") {
     buttons.push(`<button class="btn primary" data-plan-op="approve">批准计划</button>`,
       `<button class="btn ghost" data-plan-op="plan">退回计划</button>`);
@@ -2741,6 +2776,7 @@ function readHash() {
 
 /* ---------------------------------------------------------------- 新建运行：入口 1 / 入口 2 */
 const NR = { jobId: "", tab: "idea", busy: false, fileRead: null };
+let autoStartFor = "";
 
 function setNrTab(tab) {
   NR.tab = tab === "spec" ? "spec" : "idea";
@@ -2951,6 +2987,8 @@ function bindStaticEvents() {
     if (reopenBtn) { reopenTask(reopenBtn.dataset.reopen); return; }
     const changeBtn = ev.target.closest("[data-change]");
     if (changeBtn) { requestChange(); return; }
+    const submitBtn = ev.target.closest("[data-submit-run]");
+    if (submitBtn) { submitJobRun(); return; }
     const nrBtn = ev.target.closest("[data-nr]");
     if (nrBtn) { openNewRun(nrBtn.dataset.nr); return; }
   });
