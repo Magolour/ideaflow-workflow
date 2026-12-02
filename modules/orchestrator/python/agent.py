@@ -1050,19 +1050,19 @@ class RealtimeAgent:
         self._dispatch_ready()
 
     def _reopen_tasks(self, task_ids: list[str], change_id: str, summary: str) -> None:
-        """把 blocked / failed 任务重置回 pending，重新进入调度。"""
+        """把已终态任务重置回 pending，重新进入调度（变更/返工入口）。"""
         reopened = []
         for task_id in task_ids:
             task = self.tasks.get(task_id)
             if not task:
                 raise ValueError(f"恢复操作引用了不存在的任务：{task_id}")
-            if task["status"] not in {"blocked", "failed"}:
+            if task["status"] not in {"blocked", "failed", "done", "skipped"}:
                 continue
             task["status"] = "pending"
             task["attempts"] = 0
             reopened.append(task_id)
         if not reopened:
-            raise ValueError("没有可恢复的 blocked 或 failed 任务")
+            raise ValueError("没有可重新打开的任务（blocked / failed / done / skipped）")
 
         self.list_version = self._bump(self.list_version, "v")
         self.graph_id = self._bump(self.graph_id, "G-v")
@@ -2258,9 +2258,9 @@ class AgentHandler(BaseHTTPRequestHandler):
                 packets = data.get("events") if isinstance(data, dict) and "events" in data else [data]
                 for packet in packets:
                     self.agent.enqueue(packet)
+                # 不在这里回传 snapshot：变更/批准会触发派发，持锁取快照会把响应拖到几十秒
                 self._send(202, {"accepted": len(packets),
-                                 "queue_size": self.agent.queue.qsize(),
-                                 "progress": self.agent.snapshot()})
+                                 "queue_size": self.agent.queue.qsize()})
             else:
                 self._send(404, {"error": "not found"})
         except SpecGateError as exc:

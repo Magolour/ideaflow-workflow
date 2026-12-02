@@ -579,6 +579,14 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
                 drafts.append(row)
     reviews = _read_json(folder / "review.json") or {}
     discussion = _discussion_view(board, events or []) or {}
+    history = {"snapshot": [], "spec": []}
+    for name, key, pattern in (("snapshot", "snapshot", "snapshot.v*.json"),
+                               ("spec", "spec", "spec.v*.json")):
+        for path in folder.glob(pattern):
+            match = re.search(r"\.v(\d+)\.json$", path.name)
+            if match:
+                history[key].append(int(match.group(1)))
+        history[key].sort()
     flow = _read_json(folder / "flow.json") or {}
     audit = _read_json(folder / "audit.json")
     matrix = None
@@ -593,6 +601,7 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
         "drafts": drafts,
         "reviews": reviews,
         "discussion": discussion,
+        "history": history,
         "board": board,
         "consensus_matrix": matrix,
         "features": features,

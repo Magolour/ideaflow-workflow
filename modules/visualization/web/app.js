@@ -281,7 +281,20 @@ async function loadSummary() {
 
 async function enterReplay(seq) {
   try {
-    const data = await getJson(`/api/replay?seq=${seq}`);
+    let data = null;
+    let target = seq;
+    for (let step = 0; step <= 8 && target >= 0; step += 1) {
+      try {
+        data = await getJson(`/api/replay?seq=${target}`);
+        break;
+      } catch (error) {
+        const missing = (error.body && error.body.error) || error.code;
+        if (error.status !== 404 || step === 8) throw error;
+        target -= 1;
+      }
+    }
+    if (!data) throw new Error("没有可回放的状态");
+    seq = target;
     S.replay = { ...data, seq };
     S.mode = "replay";
     document.body.dataset.mode = "replay";
@@ -688,7 +701,23 @@ function renderMainHead() {
   }).join("");
 }
 
-function render() {
+function renderSignature() {
+  const p = viewState() || {};
+  const rows = (p.tasks || []).map((t) => `${t.task_id}:${t.status}:${(t.evidence || []).length}`).join(",");
+  return [S.stage, S.mode, S.replay ? S.replay.seq : "",
+    p.status, p.waiting_on ? p.waiting_on.object_id : "",
+    p.delivery ? p.delivery.status : "", rows,
+    S.editing ? S.editing.mode : "", S.onlyCritical, S.statusFilter, S.zoom,
+    S.selected ? S.selected.id : "", S.events.length,
+    S.job ? S.job.state : "", S.summary ? "1" : "0"].join("|");
+}
+
+function render(force) {
+  const active = document.activeElement;
+  if (!force && active && active.tagName === "SELECT") return;  /* 下拉框打开时不重绘 */
+  const signature = renderSignature();
+  if (!force && signature === S.lastRenderSig) return;
+  S.lastRenderSig = signature;
   renderTopbar();
   renderRail();
   renderMainHead();
@@ -749,33 +778,78 @@ function renderStageHead() {
   $("#stageHead").innerHTML = `
     <div class="sh-main">
       <span class="sh-icon">${icon(STAGE_ICON[stage.key] || "file")}</span>
-      <div class="sh-text"><h2>${esc(stage.name)}</h2><p>${esc(stage.meta || "")}</p></div>
+      <div class="sh-text"><h2>${esc(stage.name)}</h2><p>${esc(stage.meta || "")}${S.editing ? " · 编辑中：只能改未开始的任务，已开始的任务请用变更重新入队" : ""}</p></div>
       <span class="pill ${stage.state}">${labels[stage.state] || stage.state}</span>
     </div>
     <div class="sh-actions">${stageActions(stage.key)}</div>`;
 }
 
+async function reopenTask(taskId) {
+  const instanceDone = ["completed", "blocked", "aborted"].includes((viewState() || {}).status);
+  if (instanceDone) {
+    toast("实例已交付，不能再改任务；返工请重新发起运行", "error");
+    return;
+  }
+  openModal({
+    title: `重新打开 ${taskId}`,
+    hint: "任务回到 pending 重新执行；旧证据会归档为 evidence.vN.json，新一次执行覆盖最新证据。",
+    needReason: true,
+    requireText: true,
+    reasonLabel: "变更理由（必填，写入决策记录）",
+    onOk: async (reason) => {
+      await postJson("/api/events", {
+        type: "change", change_id: `CR-${Date.now()}`, reopen: [taskId],
+        summary: reason,
+      });
+      toast(`${taskId} 已重新打开`, "ok");
+      await pollProgress();
+    },
+  });
+}
+
+async function requestChange() {
+  openModal({
+    title: "提交变更",
+    hint: "用一句话说明要改什么（例如：把通知提醒拆成两个任务）。系统会按影响面重置相关任务，重新待批准。",
+    needReason: true,
+    requireText: true,
+    reasonLabel: "变更内容（必填）",
+    onOk: async (reason) => {
+      await postJson("/api/events", {
+        type: "change", change_id: `CR-${Date.now()}`,
+        change_type: "task", summary: reason,
+      });
+      toast("变更已提交，相关任务重新进入调度", "ok");
+      await pollProgress();
+    },
+  });
+}
 function stageActions(key) {
   const p = viewState() || {};
   const waiting = p.waiting_on || null;
+  const instanceDone = ["completed", "blocked", "aborted"].includes(p.status || "");
+  const buttons = [];
   if (key === "plan" && waiting && waiting.gate_type === "plan_approval") {
-    return `<button class="btn primary" data-plan-op="approve">批准计划</button>
-      <button class="btn ghost" data-plan-op="plan">退回计划</button>`;
+    buttons.push(`<button class="btn primary" data-plan-op="approve">批准计划</button>`,
+      `<button class="btn ghost" data-plan-op="plan">退回计划</button>`);
   }
   if (key === "delivery") {
     const dlv = delivery();
     if (dlv && dlv.status === "draft" && p.status === "delivery_pending") {
-      return `<button class="btn primary" data-deliver="ok">确认交付</button>
-        <button class="btn ghost" data-deliver="no">退回</button>`;
+      buttons.push(`<button class="btn primary" data-deliver="ok">确认交付</button>`,
+        `<button class="btn ghost" data-deliver="no">退回</button>`);
     }
   }
   if (key === "execution" && waiting && waiting.gate_type === "task_failed") {
     const id = esc(waiting.object_id);
-    return `<button class="btn primary" data-task-op="approve" data-task-id="${id}">放行</button>
-      <button class="btn ghost" data-task-op="retry" data-task-id="${id}">重试</button>
-      <button class="btn ghost" data-task-op="skip" data-task-id="${id}">跳过</button>`;
+    buttons.push(`<button class="btn primary" data-task-op="approve" data-task-id="${id}">放行</button>`,
+      `<button class="btn ghost" data-task-op="retry" data-task-id="${id}">重试</button>`,
+      `<button class="btn ghost" data-task-op="skip" data-task-id="${id}">跳过</button>`);
   }
-  return "";
+  if ((key === "plan" || key === "execution") && !instanceDone && S.mode === "live") {
+    buttons.push(`<button class="btn ghost" data-change="1">变更</button>`);
+  }
+  return buttons.join("");
 }
 
 function stagePage(key) {
@@ -837,7 +911,64 @@ function pageDiscussion() {
     </div>
     ${(disc.objections || []).length ? `<div class="card"><h4>${icon("alert")}异议与风险<span class="count">${disc.objections.length}</span></h4>
       <ul class="claim-list">${disc.objections.slice(0, 8).map((row) => `<li><span class="mono">${esc(row.id || "")}</span><span>${esc(row.text || "")}</span></li>`).join("")}</ul></div>` : ""}
+    ${(res.events || []).length ? `<div class="card"><h4>${icon("clock")}讨论时间线<span class="count">${(res.events || []).length} 条</span></h4>
+      <ul class="claim-list">${(res.events || []).slice(-16).reverse().map((row) => `<li><span class="mono">#${row.seq}</span><span>${esc(row.action)} · ${esc(row.detail || "")}</span></li>`).join("")}</ul></div>` : ""}
   </div>`;
+}
+
+function runIdOf() {
+  return (S.jobResult && S.jobResult.run_id) || (S.runDetail && S.runDetail.id) || "";
+}
+function specRefOf() {
+  const spec = (getResult() || {}).spec || {};
+  return { spec_id: spec.spec_id || spec.id || "", version: spec.version, hash: spec.hash || "" };
+}
+async function editSnapshotItem(itemId) {
+  const res = getResult() || {};
+  const item = ((res.snapshot || {}).items || []).find((row) => row.id === itemId);
+  if (!item) return;
+  const runId = runIdOf();
+  if (!runId) { toast("当前没有可编辑的运行", "error"); return; }
+  openModal({
+    title: `编辑 ${itemId}`,
+    hint: "修改需求原文会触发规格升版与重新审查，旧版本保留。",
+    needReason: false,
+    textLabel: "需求文本",
+    textValue: item.text || "",
+    requireText: true,
+    onOk: async (reason, text) => {
+      const ref = specRefOf();
+      await patchJson("/api/spec/item", {
+        run_id: runId, item_id: itemId, text,
+        expected_version: ref.version, expected_hash: ref.hash,
+        actor: "human:web",
+      });
+      toast(`已更新 ${itemId}`, "ok");
+      await loadJob();
+    },
+  });
+}
+async function answerEscalation(option) {
+  const res = getResult() || {};
+  const spec = res.spec || {};
+  const question = spec.escalation;
+  if (!question) { toast("当前没有待回答的问题", "error"); return; }
+  openModal({
+    title: `处理 ${question.id}`,
+    hint: question.question || "",
+    needReason: false,
+    textLabel: "补充说明（写入决策记录）",
+    textValue: option,
+    requireText: true,
+    onOk: async (reason, text) => {
+      await postJson("/api/spec/answer", {
+        run_id: runIdOf(), spec_ref: specRefOf(), question_id: question.id,
+        option, answer: text, actor: "human:web",
+      });
+      toast("已回答人工问题", "ok");
+      await loadJob();
+    },
+  });
 }
 
 function pageSnapshot() {
@@ -851,9 +982,12 @@ function pageSnapshot() {
     return `<div class="card"><h4>${icon("list")}${label}<span class="count">${rows.length}</span></h4>
       <ul class="claim-list">${rows.map((item) => `
         <li><span class="mono">${esc(item.id)}</span><span>${esc(item.text || "")}</span>
-        <span class="tag">${esc(item.priority || "")}</span></li>`).join("")}</ul></div>`;
+        <span class="tag">${esc(item.priority || "")}</span>
+        ${item.type === "requirement" ? `<button class="btn ghost small" data-edit-item="${esc(item.id)}">编辑</button>` : ""}</li>`).join("")}</ul></div>`;
   }).join("");
-  return `<div class="page">${pageHero("需求快照", `${snap.id} v${snap.version}`)}${body}</div>`;
+  const versions = ((getResult() || {}).history || {}).snapshot || [];
+  const chip = versions.length > 1 ? ` · 版本 ${versions.map((v) => `v${v}`).join(" → ")}` : "";
+  return `<div class="page">${pageHero("需求快照", `${snap.snapshot_id || snap.id || ""} v${snap.version}${chip}`)}${body}</div>`;
 }
 
 function pageDraft() {
@@ -917,13 +1051,18 @@ function pageSpec() {
         <button class="btn primary" data-file-url="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=prd">预览 PRD</button>
         <a class="btn ghost" href="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=prd" download>下载 Markdown</a>
       </div></div>` : "";
+  const specVersions = ((getResult() || {}).history || {}).spec || [];
+  const versionsText = specVersions.length > 1 ? ` · 版本 ${specVersions.map((v) => `v${v}`).join(" → ")}` : "";
   const exports = runId ? `<div class="row-actions">
       <a class="btn ghost" href="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=spec-md" download>导出规格 Markdown</a>
       <a class="btn ghost" href="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=spec-input" download>导出 JSON</a>
     </div>` : "";
   return `<div class="page">
-    ${pageHero("设计规格", `${spec.id || ""} v${spec.version || ""} · ${modules.length} 个模块 · ${esc(spec.status || "")}`, exports)}
+    ${pageHero("设计规格", `${spec.id || ""} v${spec.version || ""} · ${modules.length} 个模块 · ${esc(spec.status || "")}${versionsText}`, exports)}
     ${prdCard}
+    ${spec.escalation ? `<div class="card prd-card"><h4>${icon("alert")}待人工决策 · ${esc(spec.escalation.id)}</h4>
+      <p>${esc(spec.escalation.question || "")}</p>
+      <div class="row-actions">${(spec.escalation.options || []).map((row) => `<button class="btn primary" data-answer="${esc(row.key)}">${esc(row.key)} · ${esc(row.label || row.text || "")}</button>`).join("")}</div></div>` : ""}
     <div class="card"><table class="grid"><thead><tr><th>模块</th><th>名称</th><th>接口</th><th>估时</th><th>写路径</th><th>验收</th></tr></thead><tbody>${rows}</tbody></table></div>
     ${(spec.decisions || []).length ? `<div class="card"><h4>${icon("layers")}关键决策<span class="count">${spec.decisions.length}</span></h4>
       <ul class="claim-list">${spec.decisions.slice(0, 8).map((d) => `<li><span class="mono">${esc(d.id || "")}</span><span>${esc(d.choice || d.scope || "")}</span></li>`).join("")}</ul></div>` : ""}
@@ -971,6 +1110,11 @@ function pageExecution() {
     const ops = [];
     if (t.status === "running") ops.push(`<button class="btn ghost small" data-task-op="pause" data-task-id="${esc(t.task_id)}">暂停</button>`);
     if (t.status === "failed") ops.push(`<button class="btn ghost small" data-task-op="retry" data-task-id="${esc(t.task_id)}">重试</button>`);
+    const instanceDone = ["completed", "blocked", "aborted"].includes((viewState() || {}).status);
+    if (["done", "failed", "blocked", "skipped"].includes(t.status)) {
+      ops.push(`<button class="btn ghost small${instanceDone ? " is-disabled" : ""}" data-reopen="${esc(t.task_id)}"
+        title="${instanceDone ? "实例已交付，返工请重新发起运行" : "回到 pending 重新执行"}">重新打开</button>`);
+    }
     return `<div class="exec-row">
       <span class="pill ${t.status === "done" ? "ok" : t.status === "failed" ? "bad" : ""}">${esc(t.status)}</span>
       <div class="exec-main"><b>${esc(t.task_id)} ${esc(t.name)}</b>
@@ -1125,6 +1269,9 @@ function renderGraph() {
   const available = Math.max(420, ($("#view-graph").clientWidth || 900) - 36);
   const zoom = S.zoom === "fit" ? Math.min(1, available / width) : S.zoom;
   const compact = zoom < 0.6;
+  const matches = (task) => (!S.statusFilter || task.status === S.statusFilter)
+    && (!S.onlyCritical || crit.nodes.has(task.task_id));
+  const shown = tasks().filter(matches).length;
   const parts = [];
   /* 层头 */
   L.forEach((layer, li) => {
@@ -1145,10 +1292,13 @@ function renderGraph() {
     const x2 = to.x, y2 = to.y + NODE_H / 2;
     const mx = (x1 + x2) / 2;
     const onCrit = crit.edges.has(`${edge.from}->${edge.to}`);
+    const fromTask = taskById(edge.from) || {};
+    const toTask = taskById(edge.to) || {};
+    const dim = !matches(fromTask) || !matches(toTask);
     const targetStatus = (taskById(edge.to) || {}).status;
     const bad = targetStatus === "failed" || targetStatus === "blocked";
     const color = bad ? "#D64545" : (onCrit && !compact ? "#2F6FED" : style.color);
-    parts.push(`<path class="edge" data-edge="${index}" d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"
+    parts.push(`<path class="edge${dim ? " edge-dim" : ""}" data-edge="${index}" d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"
       fill="none" stroke="${color}" stroke-width="${onCrit && !compact ? 2.4 : 1.6}"
       stroke-dasharray="${style.dash}" ${editing && editing.mode === "del" ? 'style="cursor:pointer"' : ""} />`);
     if (!compact) {
@@ -1168,7 +1318,8 @@ function renderGraph() {
     const coarse = typeof task.estimate_days === "number" && task.estimate_days > 3;
     const evidenceState = acceptanceOf(null, task);
     const kindTag = kind !== "code" ? ` · ${esc(kind)}` : "";
-    parts.push(`<g class="node-card" data-task="${esc(task.task_id)}" data-selected="${selected}"
+    const dim = !matches(task);
+    parts.push(`<g class="node-card${dim ? " node-dim" : ""}" data-task="${esc(task.task_id)}" data-selected="${selected}"
         transform="translate(${at.x},${at.y})">
       <title>${esc(task.task_id)} ${esc(task.name)}
 kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.status)}
@@ -1208,6 +1359,7 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
           <option value="">全部状态</option>
           ${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${S.statusFilter === k ? "selected" : ""}>${v.text}</option>`).join("")}
         </select>
+        <span class="tool-count">显示 ${shown}/${tasks().length}</span>
         <button class="tool" id="zoomOut">−</button>
         <button class="tool" id="zoomReset">${Math.round(zoom * 100)}%</button>
         <button class="tool" id="zoomIn">+</button>
@@ -2046,6 +2198,19 @@ function renderStatusbar() {
 }
 
 function renderReplayBar() {
+  const banner = $("#replayBanner");
+  if (banner) {
+    if (S.mode === "replay" && S.replay) {
+      const max = S.events.length ? S.events[S.events.length - 1].seq : S.replay.seq;
+      banner.hidden = false;
+      banner.innerHTML = `${icon("clock")}<span>正在回放 <b>seq ${S.replay.seq} / ${max}</b> 的历史状态：页面只展示当时的数据，不能操作。</span>
+        <button class="btn primary small" id="replayExitInline">返回实时</button>`;
+      const back = $("#replayExitInline");
+      if (back) back.onclick = exitReplay;
+    } else {
+      banner.hidden = true;
+    }
+  }
   const bar = $("#replayBar");
   if (S.mode !== "replay") { bar.hidden = true; return; }
   bar.hidden = false;
@@ -2628,6 +2793,14 @@ function bindStaticEvents() {
     if (fileBtn) { openFile(fileBtn.dataset.file); return; }
     const urlBtn = ev.target.closest("[data-file-url]");
     if (urlBtn) { openUrl(urlBtn.dataset.fileUrl); return; }
+    const editBtn = ev.target.closest("[data-edit-item]");
+    if (editBtn) { editSnapshotItem(editBtn.dataset.editItem); return; }
+    const answerBtn = ev.target.closest("[data-answer]");
+    if (answerBtn) { answerEscalation(answerBtn.dataset.answer); return; }
+    const reopenBtn = ev.target.closest("[data-reopen]");
+    if (reopenBtn) { reopenTask(reopenBtn.dataset.reopen); return; }
+    const changeBtn = ev.target.closest("[data-change]");
+    if (changeBtn) { requestChange(); return; }
     const nrBtn = ev.target.closest("[data-nr]");
     if (nrBtn) { openNewRun(nrBtn.dataset.nr); return; }
   });
@@ -2734,5 +2907,10 @@ async function init() {
     if (Date.now() - (S.jobLoadedAt || 0) > 2000) { S.jobLoadedAt = Date.now(); loadJob(); }
   }, 1000);
   setInterval(loadHealth, 5000);
+  setInterval(() => {
+    const age = $("#syncAge");
+    if (!age || !S.lastSync) return;
+    age.textContent = `同步 ${((Date.now() - S.lastSync) / 1000).toFixed(1)}s 前`;
+  }, 1000);
 }
 init();

@@ -494,3 +494,13 @@ body[data-mode="replay"] .main { background: repeating-linear-gradient(45deg, tr
 .role-meta span { white-space: nowrap; }
 .role-card { min-width: 0; }
 .role-main p { max-width: 100%; }
+.replay-banner {
+  display: flex; align-items: center; gap: 12px; padding: 8px 24px;
+  background: var(--orange-bg); color: #8a5a00; border-bottom: 1px solid #f0dcb4;
+  font-size: 13px;
+}
+.replay-banner b { font-variant-numeric: tabular-nums; }
+.node-dim { opacity: .16; }
+.edge-dim { opacity: .1; }
+.tool-count { font-size: 12px; color: var(--muted); margin: 0 4px; }
+.btn.ghost.is-disabled { opacity: .45; cursor: not-allowed; }
