@@ -31,7 +31,7 @@ class WorkspaceFilesTest(unittest.TestCase):
             self.assertIn("spec.json", paths)
             self.assertNotIn("arith_check.py", paths)
 
-    def test_created_instance_lists_everything(self):
+    def test_created_instance_lists_nothing(self):
         from agent import RealtimeAgent
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -41,8 +41,9 @@ class WorkspaceFilesTest(unittest.TestCase):
             os.utime(out / "external.py", (past, past))
 
             agent = RealtimeAgent(out_dir=out, mock=True)
-            paths = [row["path"] for row in agent.workspace_files()["files"]]
-            self.assertIn("external.py", paths)
+            data = agent.workspace_files()
+            self.assertEqual(data["files"], [])
+            self.assertEqual(data["total"], 0)
 
 
 if __name__ == "__main__":

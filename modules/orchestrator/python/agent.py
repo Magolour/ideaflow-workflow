@@ -667,6 +667,8 @@ class RealtimeAgent:
         """列出运行工作区里的产物文件（生成代码、校验脚本等），供前端预览/下载。"""
         root = self.out_dir.resolve()
         rows = []
+        if not self.run_files_from:
+            return {"root": str(root), "files": [], "total": 0}  # 还没有运行，没有产物
         if root.is_dir():
             for path in sorted(root.rglob("*")):
                 if not path.is_file():
