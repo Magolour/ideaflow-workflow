@@ -18,3 +18,6 @@ eval/report.md
 # local run artifacts
 runs/
 **/.llm_config.json
+
+# 运行产物与本地 CI 日志（判定证据不入库）
+artifacts/
