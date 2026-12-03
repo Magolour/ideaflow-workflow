@@ -1,0 +1,61 @@
+{
+  "gate": "G2",
+  "run_id": "RUN-2026-1203-01",
+  "parent_run_id": "RUN-2026-1202-03",
+  "attempt_id": "A2",
+  "status": "failed",
+  "target": {
+    "kind": "zip",
+    "path": "artifacts/A2/release.zip",
+    "sha256": "4f1c0d2b9a8e7f6d5c4b3a29180f7e6d5c4b3a29180f7e6d5c4b3a29180f7e6d",
+    "expected_sha256": "9a8e7f6d9a8e7f6d9a8e7f6d9a8e7f6d9a8e7f6d9a8e7f6d9a8e7f6d9a8e7f6d"
+  },
+  "checks": [
+    {
+      "id": "zip_file",
+      "name": "ZIP 可读并记录落盘哈希",
+      "status": "passed",
+      "detail": "sha256 已写入 target.sha256",
+      "evidence": "g2-entries.txt"
+    },
+    {
+      "id": "expected_hash",
+      "name": "下载包与预期哈希一致",
+      "status": "failed",
+      "detail": "expected 9a8e…3a2，actual 4f1c…e6d：下载包与 G2 报告不是同一份字节"
+    },
+    {
+      "id": "required_files",
+      "name": "包内四件套与清单齐全",
+      "status": "passed"
+    },
+    {
+      "id": "zip_safety",
+      "name": "无路径逃逸、无明文密钥、无 venv",
+      "status": "passed",
+      "evidence": "g2-entries.txt"
+    },
+    {
+      "id": "manifest_hashes",
+      "name": "manifest 文件哈希与包内字节一致",
+      "status": "passed",
+      "evidence": "g2-hashes.json"
+    },
+    {
+      "id": "readme_run",
+      "name": "README 给出一条启动命令",
+      "status": "passed",
+      "evidence": "g2-readme.txt"
+    },
+    {
+      "id": "docker",
+      "name": "容器启动验证",
+      "status": "not_verified",
+      "detail": "包内无 Dockerfile；容器验证列 P1，ZIP 仍按自身准入标准验收"
+    }
+  ],
+  "evidence_dir": "artifacts/A2",
+  "started_at": "2026-12-03T15:02:10+08:00",
+  "finished_at": "2026-12-03T15:02:11+08:00",
+  "operator": "human:wangxy"
+}
