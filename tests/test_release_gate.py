@@ -566,9 +566,6 @@ class IndependenceTest(unittest.TestCase):
             self.assertNotIn(forbidden, source)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class HardenedGateTest(GateBase):
     def test_attempt_cannot_escape_or_overwrite(self):
@@ -654,3 +651,5 @@ class HardenedGateTest(GateBase):
         (project / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         report = self.run_g2(build_zip(project, self.tmp / "release.zip"))
         self.assertEqual("failed", next(c for c in report["checks"] if c["id"] == "manifest_hashes")["status"])
+if __name__ == "__main__":
+    unittest.main()
