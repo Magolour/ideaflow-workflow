@@ -1,3 +1,0 @@
-# 运行本系统不需要第三方依赖：Python 3.10+ 标准库即可。
-# 只有可选的 Word 导出脚本需要 python-docx。
-python-docx>=1.1

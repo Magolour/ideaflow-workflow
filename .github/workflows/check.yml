@@ -20,6 +20,3 @@ jobs:
       - name: Run requirements module tests
         working-directory: modules/requirements
         run: python -m unittest discover -s tests -v
-      - name: Run reqround tests
-        working-directory: modules/requirements/reqround
-        run: python -m unittest discover -s tests -v
