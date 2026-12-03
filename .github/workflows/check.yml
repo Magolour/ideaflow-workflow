@@ -2,7 +2,14 @@ name: Basic checks
 on: [push, pull_request]
 jobs:
   python:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -11,12 +18,21 @@ jobs:
       - name: Check Python syntax and JSON fixtures
         run: |
           python -m py_compile modules/orchestrator/python/agent.py
+          python -m py_compile modules/orchestrator/python/release_gate.py
+          python -m py_compile scripts/ci_guard.py
+          python -m py_compile scripts/ci_unittest.py
           python -m json.tool modules/orchestrator/json/test_tasks.json > /dev/null
           python -m json.tool contracts/legacy/v1.1/contract_package_v1.1.json > /dev/null
-      - name: Install contract test dependencies
+      - name: Install test dependencies
         run: python -m pip install jsonschema pyyaml
-      - name: Run contract tests
-        run: python -m unittest discover -s tests -v
-      - name: Run requirements module tests
-        working-directory: modules/requirements
-        run: python -m unittest discover -s tests -v
+      - name: Run grouped tests (fail on zero tests, missing suites, failures and skips)
+        run: python scripts/ci_guard.py --json artifacts/ci/report.json
+      - name: Upload grouped test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-report-${{ matrix.os }}
+          path: |
+            artifacts/ci/report.json
+            artifacts/ci/*.txt
+          if-no-files-found: warn

@@ -1,0 +1,55 @@
+{
+  "gate": "G1",
+  "run_id": "RUN-2026-1203-01",
+  "attempt_id": "A1",
+  "status": "passed",
+  "target": {
+    "kind": "project",
+    "path": "projects/campus-wait-RUN-2026-1203-01"
+  },
+  "checks": [
+    {
+      "id": "manifest",
+      "name": "清单可读且声明入口、运行命令与健康路径",
+      "status": "passed",
+      "evidence": "manifest.json"
+    },
+    {
+      "id": "isolated_start",
+      "name": "隔离环境首次启动",
+      "status": "passed",
+      "evidence": "g1-start.txt",
+      "duration_ms": 1830
+    },
+    {
+      "id": "probe",
+      "name": "探活 200",
+      "status": "passed",
+      "detail": "GET /health -> 200",
+      "evidence": "g1-probe.json"
+    },
+    {
+      "id": "restart",
+      "name": "重启后仍探活 200",
+      "status": "passed",
+      "detail": "GET /health -> 200",
+      "evidence": "g1-probe-restart.json"
+    },
+    {
+      "id": "cross_import",
+      "name": "项目内模块互相 import",
+      "status": "passed",
+      "evidence": "g1-import.txt"
+    },
+    {
+      "id": "docker",
+      "name": "容器启动验证",
+      "status": "not_verified",
+      "detail": "本机未安装 Docker；容器验证列 P1，不影响 G1 集成结论"
+    }
+  ],
+  "evidence_dir": "artifacts/A1",
+  "started_at": "2026-12-03T10:21:04+08:00",
+  "finished_at": "2026-12-03T10:21:12+08:00",
+  "operator": "human:wangxy"
+}

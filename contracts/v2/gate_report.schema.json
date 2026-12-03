@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ideaflow.local/contracts/v2/gate_report.schema.json",
+  "title": "门禁判定报告",
+  "description": "每次 G1/G2 判定独立写一份，落在 artifacts/<attempt_id>/gate_report.json。判定方只读产物与启动/探活入口，不复用装配或打包实现",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "gate",
+    "run_id",
+    "attempt_id",
+    "status",
+    "target",
+    "checks",
+    "evidence_dir",
+    "started_at",
+    "finished_at",
+    "operator"
+  ],
+  "properties": {
+    "gate": {
+      "type": "string",
+      "enum": [
+        "G1",
+        "G2"
+      ]
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "parent_run_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "新建 run 时指向原 run；同一 run 重试只换 attempt_id"
+    },
+    "attempt_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "passed",
+        "failed"
+      ],
+      "description": "任一项 failed 或必需项 not_verified 即 failed；仅 docker 和首次 expected_hash 可未验证，并必须写明原因"
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "path"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "project",
+            "zip"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "G2 必填：最终落盘 ZIP 的字节哈希，不二次重建"
+        },
+        "expected_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "核验下载包时传入的预期哈希；首次判定可省略"
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "passed",
+              "failed",
+              "not_verified"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string",
+            "description": "相对 evidence_dir 的证据文件名"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "enum": [
+                    "failed",
+                    "not_verified"
+                  ]
+                }
+              },
+              "required": [
+                "status"
+              ]
+            },
+            "then": {
+              "required": [
+                "detail"
+              ],
+              "properties": {
+                "detail": {
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "evidence_dir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "started_at": {
+      "$ref": "enums.schema.json#/$defs/timestamp"
+    },
+    "finished_at": {
+      "$ref": "enums.schema.json#/$defs/timestamp"
+    },
+    "operator": {
+      "type": "string",
+      "minLength": 1
+    },
+    "supersedes": {
+      "type": "string",
+      "description": "同一 attempt 重新判定时指向被替代的报告文件名"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "gate": {
+            "const": "G1"
+          }
+        },
+        "required": [
+          "gate"
+        ]
+      },
+      "then": {
+        "properties": {
+          "target": {
+            "properties": {
+              "kind": {
+                "const": "project"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "gate": {
+            "const": "G2"
+          },
+          "status": {
+            "const": "passed"
+          }
+        },
+        "required": [
+          "gate"
+        ]
+      },
+      "then": {
+        "properties": {
+          "target": {
+            "required": [
+              "sha256"
+            ],
+            "properties": {
+              "kind": {
+                "const": "zip"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"status": {"const": "passed"}}},
+      "then": {
+        "properties": {
+          "checks": {
+            "items": {
+              "anyOf": [
+                {"properties": {"status": {"const": "passed"}}},
+                {"properties": {"id": {"enum": ["docker", "expected_hash"]}, "status": {"const": "not_verified"}}}
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

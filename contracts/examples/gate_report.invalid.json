@@ -1,0 +1,21 @@
+{
+  "gate": "G1",
+  "run_id": "RUN-2026-1203-01",
+  "attempt_id": "A1",
+  "status": "passed",
+  "target": {
+    "kind": "project",
+    "path": "projects/campus-wait-RUN-2026-1203-01"
+  },
+  "checks": [
+    {
+      "id": "probe",
+      "name": "探活 200",
+      "status": "not_verified"
+    }
+  ],
+  "evidence_dir": "artifacts/A1",
+  "started_at": "2026-12-03T10:21:04+08:00",
+  "finished_at": "2026-12-03T10:21:12+08:00",
+  "operator": "human:wangxy"
+}
