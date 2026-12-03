@@ -553,8 +553,10 @@ class ContractTest(unittest.TestCase):
                     pairs.append((parts[1], digest))
         self.assertGreaterEqual(len(pairs), 4, "冻结记录里应包含契约文件哈希")
         for path, digest in pairs:
-            actual = hashlib.sha256((ROOT / path).read_bytes()).hexdigest()
+            raw = (ROOT / path).read_bytes().replace(bytes([13, 10]), bytes([10]))
+            actual = hashlib.sha256(raw).hexdigest()
             self.assertEqual(digest, actual, f"{path} 已变更，需更新冻结记录或升版本")
+
 
 class IndependenceTest(unittest.TestCase):
     def test_gate_does_not_import_assembler_or_packager(self):

@@ -16,11 +16,13 @@
 
 ## 契约文件哈希
 
+以下哈希按 LF 归一化后的字节计算；Windows 检出为 CRLF 不影响校验。
+
 | 文件 | SHA-256 |
 | --- | --- |
 | `contracts/v2/gate_report.schema.json` | `476917f8ee677c2e80818dff354afaf08658d42b2f10c6ea47bed255ede089d4` |
 | `contracts/examples/gate_report.g1.normal.json` | `359173df86436fcb9cf5f0f6e798f0d852bc224422d23f62dab488a133becb6b` |
-| `contracts/examples/gate_report.g2.normal.json` | `6526c27375714434d7c8c8b185c4430eac28cdd7b33f9621173142ef2466ad39` |
+| `contracts/examples/gate_report.g2.normal.json` | `8957c4a80d3b262fcc9a1a288de11560e285f07ff0a729c599a26949132d8869` |
 | `contracts/examples/gate_report.invalid.json` | `f8bd4f716f54c94c710266f4fbafaa0624fe1c049a08f4ae09820548bea7c296` |
 
 旧示例只用于字段格式演示，不代表本次真实运行结果或完整准入证据。
