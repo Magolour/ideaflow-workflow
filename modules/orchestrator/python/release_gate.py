@@ -29,6 +29,7 @@ DEFAULT_EVIDENCE_ROOT = ROOT / "artifacts"
 MAX_UNCOMPRESSED_BYTES = 300 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 300 * 1024 * 1024
 MAX_ENTRIES = 10000
+SECRET_RE = re.compile(rb"(?:sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|AIza[0-9A-Za-z_-]{35})")
 OPTIONAL_CHECKS = {"docker", "expected_hash"}
 
 
@@ -528,9 +529,6 @@ def _zip_preflight(zf):
     return errors
 
 
-SECRET_RE = re.compile(rb"(?:sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|AIza[0-9A-Za-z_-]{35})")
-
-
 def _read_member(zf, name, limit):
     info = zf.getinfo(name)
     if info.file_size > limit:
@@ -720,10 +718,14 @@ def run_g2(zip_path, *, run_id, attempt_id, operator=None, expected_sha256=None,
                 if all(c["status"] != "failed" for c in checks):
                     project = Path(tmp) / "extracted"
                     project.mkdir()
-                    for name in names:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        name = info.filename[len(prefix):] if prefix else info.filename
                         dest = project / name
                         dest.parent.mkdir(parents=True, exist_ok=True)
-                        dest.write_bytes(zf.read(prefix + name))
+                        with zf.open(info) as source, dest.open("wb") as out_handle:
+                            shutil.copyfileobj(source, out_handle, length=1024 * 1024)
                     runtime = _runtime(project, manifest, evidence, timeout, release=True, static=True)
                     checks.extend(runtime)
                     checks.append(_check("clean_start", "最终 ZIP 干净环境启动与重启", "passed" if runtime and all(c["status"] == "passed" for c in runtime) else "failed", "实际解压、全新 venv、安装锁定依赖、启动及 HTTP 重启复测，见 g1-* 证据"))
