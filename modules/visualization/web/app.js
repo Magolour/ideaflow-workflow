@@ -263,6 +263,10 @@ const S = {
   cursorForReplay: 0,
 };
 
+/* 第 15 条「规格确认后的状态滞后」：确认到计划就绪之间要有分步可见的进度，
+   不能等 /api/start-from-run 一次性返回才跳页。 */
+let handoffTrack = null;   // {startedAt, stage:'confirm'|'start'|'ready', baseInstance, error, done}
+
 /* ---------------------------------------------------------------- 3. 接口层 */
 async function api(path, options) {
   const response = await fetch(path, Object.assign({ headers: { Accept: "application/json" } }, options));
@@ -411,6 +415,14 @@ function confirmSpecAndSubmit() {
         throw new Error("当前规格已变化，请重新核对");
       specHandoffBusy = true;
       S.handoffError = "";
+      handoffTrack = {
+        startedAt: Date.now(), stage: "confirm", done: false, error: "",
+        baseInstance: (S.progress && S.progress.instance_id) || "",
+        basePlanId: (S.progress && S.progress.plan_id) || "",
+      };
+      render(true);
+      /* 每秒刷新一次计时与分步状态（后端 start 是同步长调用，只能靠轮询看到阶段） */
+      const ticker = setInterval(() => { if (handoffTrack) render(true); }, 1000);
       try {
         if (currentSpecOf().status !== "confirmed") {
           const confirmed = await postJson("/api/spec/confirm", {
@@ -419,23 +431,91 @@ function confirmSpecAndSubmit() {
           if (S.runDetail?.spec) Object.assign(S.runDetail.spec, {
             status: confirmed.status, version: confirmed.version, hash: confirmed.hash || spec.hash
           });
+          if (S.jobResult?.spec) Object.assign(S.jobResult.spec, {
+            status: confirmed.status, version: confirmed.version, hash: confirmed.hash || spec.hash
+          });
         }
         if (generation !== workspaceGeneration || runId !== runIdOf())
           throw new Error("当前运行已切换，请重新核对");
+        /* 规格确认已成事实：先关弹窗、就地渲染「已确认」，再等计划生成 */
+        handoffTrack.stage = "start";
+        closeModal();
+        render(true);
+        toast("规格已确认，正在生成任务计划…", "ok");
         const useLiveModel = S.job ? Boolean(S.job.live) : Number(S.runDetail?.flow?.ai_calls || 0) > 0;
         await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`);
         await pollProgress();
+        handoffTrack.stage = "ready";
+        render(true);
         selectStage("plan");
         toast("规格已确认，任务计划等待审批", "ok");
+        const track = handoffTrack;
+        setTimeout(() => { if (handoffTrack === track) { handoffTrack = null; render(true); } }, 6000);
       } catch (error) {
         S.handoffError = typeof error.code === "string" ? error.code : error.code?.code;
+        if (handoffTrack) {
+          handoffTrack.error = handoffErrorText(error);
+          handoffTrack.stage = "error";
+        }
         render(true);
         throw error;
       } finally {
+        clearInterval(ticker);
         specHandoffBusy = false;
       }
     }
   });
+}
+
+/* 分步进度：规格已确认 → 计划生成 → 依赖分析 → 等待审批（文档「规格确认后的状态滞后」验收口径） */
+function handoffSteps() {
+  const p = viewState() || {};
+  /* 新实例或新计划才算「本轮进度」：编排器重启后实例号可能不变，需靠 plan_id 兜底 */
+  const fresh = Boolean(
+    (p.instance_id && p.instance_id !== handoffTrack?.baseInstance)
+    || (p.plan_id && p.plan_id !== handoffTrack?.basePlanId));
+  const specConfirmed = handoffTrack?.stage !== "confirm" ||
+    (currentSpecOf() || {}).status === "confirmed";
+  const planGenerated = fresh && Boolean(p.plan_id) && Number(p.total || 0) > 0;
+  const depsAnalyzed = fresh && (Array.isArray(p.layers) ? p.layers.length > 0 : false);
+  const awaiting = fresh && p.waiting_on?.gate_type === "plan_approval";
+  return [
+    { key: "spec", label: "规格已确认", done: specConfirmed, detail: specConfirmed ? "规格终态已写回" : "正在确认规格" },
+    { key: "plan", label: "计划生成", done: planGenerated, detail: planGenerated ? `${esc(p.plan_id)} · ${esc(p.total)} 个任务` : "等待编排器生成任务计划" },
+    { key: "deps", label: "依赖分析", done: depsAnalyzed, detail: depsAnalyzed ? `${(p.layers || []).length} 个并行组 · ${(p.edges || []).length} 条依赖` : "分析依赖与并行分组" },
+    { key: "gate", label: "等待审批", done: awaiting, detail: awaiting ? "计划待人工批准，批准前不会派发任务" : "计划就绪后进入审批门禁" },
+  ];
+}
+
+function handoffErrorText(error) {
+  const code = typeof error?.code === "string" ? error.code : error?.code?.code;
+  const map = {
+    SPEC_HUMAN_REQUIRED: "规格还有待人工确认的问题，请先在规格页处理",
+    SPEC_AUDIT_MISMATCH: "规格审查与正文不一致，请重新核对后重试",
+    SPEC_BLOCKED_NO_QUESTION: "规格自审查有阻断且没有人工问题可答，需要修订需求",
+    PLAN_INVALID: "任务计划校验未通过，请检查计划评审问题",
+    UPSTREAM_UNAVAILABLE: "编排器不可用，请确认后端已启动",
+    NOT_READY: "编排器尚未就绪，请稍后重试",
+  };
+  return map[code] || (error?.message || "提交失败，请重试");
+}
+
+/* 阶段头里的一行分步条：任何视图都能看到「规格已确认 → 计划生成 → 依赖分析 → 等待审批」 */
+function handoffStrip() {
+  if (!handoffTrack || S.mode === "replay") return "";
+  const steps = handoffSteps();
+  const elapsed = Math.max(0, Math.round((Date.now() - handoffTrack.startedAt) / 1000));
+  const failed = handoffTrack.stage === "error";
+  const firstOpen = steps.findIndex((s) => !s.done);
+  const chips = steps.map((step, i) => {
+    const state = step.done ? "done" : (failed && i >= 1 ? "failed" : (i === firstOpen ? "active" : "pending"));
+    const mark = { done: "✓", active: "…", failed: "×", pending: "○" }[state];
+    const color = { done: "#1F9D63", active: "#2F6FED", failed: "#D64545", pending: "#9AA4B2" }[state];
+    return `<span style="color:${color};font-weight:600" title="${esc(step.detail)}">${mark} ${esc(step.label)}</span>`;
+  }).join('<span style="color:#C9CED6"> → </span>');
+  return `<div class="gate-banner handoff-strip">
+    <span>${chips}<span class="muted" style="margin-left:10px">${elapsed}s${elapsed > 90 && !failed ? " · 较慢，请稍候" : ""}</span></span>
+    ${failed ? `<span class="muted">${esc(handoffTrack.error || "提交失败")}</span>` : ""}</div>`;
 }
 
 async function loadHealth() {
@@ -1057,7 +1137,9 @@ function renderSignature() {
   const wsSig = S.workspace && Array.isArray(S.workspace.files) ? S.workspace.files.length : "";
   const errSig = `${S.errors.progress ? S.errors.progress.message : ""}:${S.errors.job ? S.errors.job.message : ""}`;
   const healthSig = `${S.health && S.health.orchestrator ? (S.health.orchestrator.ok ? 1 : 0) : ""}:${S.health && S.health.requirements ? (S.health.requirements.ok ? 1 : 0) : ""}`;
-  return [S.stage, S.view, p.paused, p.paused_tasks?.join(","), S.job?.paused, S.overviewMode, S.panZoom, S.handoffError, JSON.stringify(models), S.mode, S.replay ? S.replay.seq : "",
+  return [S.stage, S.view, p.paused, p.paused_tasks?.join(","), S.job?.paused, S.overviewMode, S.panZoom, S.handoffError,
+    handoffTrack ? `${handoffTrack.stage}:${handoffTrack.done}:${handoffTrack.error || ""}` : "",
+    JSON.stringify(models), S.mode, S.replay ? S.replay.seq : "",
     p.status, p.waiting_on ? p.waiting_on.object_id : "",
     p.delivery ? p.delivery.status : "", rows,
     S.editing ? S.editing.mode : "", S.onlyCritical, S.statusFilter, S.zoom,
@@ -1153,6 +1235,7 @@ function renderStageHead() {
         <span class="sh-icon">${icon("layers")}</span>
         <div class="sh-text"><h2>全景流程图</h2><p>${esc(modeLabel)}${S.mode === "replay" && S.replay ? ` · 回放 seq ${S.replay.seq}` : ""}</p></div>
       </div>
+      ${handoffStrip()}
       ${banner || specGateBanner(true)}`;
     const go = $("#stageHead [data-goto-wait]");
     if (go) go.addEventListener("click", () => selectStage(go.dataset.gotoWait));
@@ -1176,6 +1259,7 @@ function renderStageHead() {
       <span class="pill ${stage.state}">${labels[stage.state] || stage.state}</span>
     </div>
     <div class="sh-actions">${stageActions(stage.key)}</div>
+    ${handoffStrip()}
     ${banner || specGateBanner()}`;
   const go = $("#stageHead [data-goto-wait]");
   if (go) go.addEventListener("click", () => selectStage(go.dataset.gotoWait));
@@ -2344,7 +2428,9 @@ function renderBoard() {
   const host = $("#view-board");
   const stage = S.stage || "discussion";
   const idx = STAGE_INDEX[stage];
-  const blocks = [boardKpis()];
+  const blocks = [];
+
+  blocks.push(boardKpis());
   const gate = (viewState() || {}).waiting_on;
   if (gate && gate.gate_type === "plan_approval") blocks.push(planApprovalBlock());
   if (idx <= STAGE_INDEX.spec) {

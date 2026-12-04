@@ -204,6 +204,13 @@ class WorkbenchPageTest(unittest.TestCase):
         self.assertIn('data-mode="replay"', self.css, "回放态应有只读视觉")
         self.assertIn("if (S.mode === \"replay\") return;", self.js, "回放时应暂停实时轮询")
 
+    def test_spec_handoff_is_stepwise(self):
+        """第 15 条：确认规格后必须分步可见，不能等 start-from-run 一次性返回才跳页。"""
+        for token in ("handoffTrack", "handoffStrip", "规格已确认", "计划生成", "依赖分析", "等待审批"):
+            self.assertIn(token, self.js, f"分步状态缺少 {token}")
+        self.assertIn("handoffStrip()", self.js, "分步条要挂到阶段头，任何视图都能看到")
+        for code in ("SPEC_HUMAN_REQUIRED", "SPEC_AUDIT_MISMATCH", "UPSTREAM_UNAVAILABLE"):
+            self.assertIn(code, self.js, f"提交失败要按错误码提示：{code}")
     def test_plan_ops_carry_plan_reference(self):
         for token in ("plan_version", "return_to", "can_return_spec", "gate_type"):
             self.assertIn(token, self.js, f"计划审批缺少 {token}")
