@@ -368,6 +368,26 @@ def _runtime(project, manifest, evidence, timeout, port=None, probe_path=None,
         tail = (evidence / "g1-import.txt").read_text(encoding="utf-8", errors="replace")[-1500:]
         checks.append(_check("cross_import", "项目模块导入", "passed" if code == 0 and targets else "failed",
                              f"导入 {len(targets)} 个模块，exit={code}；{tail}", "g1-import.txt"))
+        smoke = manifest.get("smoke_cmd")
+        cli_mode = str(manifest.get("artifact_type") or "").lower() == "cli" or bool(smoke)
+        if cli_mode:
+            if not smoke:
+                checks.append(_check("cli_smoke", "CLI 冒烟", "failed",
+                                     "CLI 项目必须在 manifest 声明 smoke_cmd"))
+                return checks
+            argv, reason = _launch_argv(project, {"run_cmd": smoke}, python)
+            if argv is None:
+                checks.append(_check("cli_smoke", "CLI 冒烟", "failed", reason))
+                return checks
+            expected = manifest.get("smoke_expect_stdout")
+            for name, title in (("cli_smoke", "CLI 冒烟"), ("cli_repeat", "CLI 重复执行")):
+                code = _command(argv, project, env, evidence / f"{name}.txt", timeout)
+                log_text = (evidence / f"{name}.txt").read_text(encoding="utf-8", errors="replace")
+                ok = code == 0 and (not expected or str(expected) in log_text)
+                checks.append(_check(name, title, "passed" if ok else "failed",
+                                     f"exit={code}" + ("" if ok else f"；期望输出 {expected!r}"),
+                                     f"{name}.txt"))
+            return checks
         port = _pick_port(port)
         checks.append(_check("port", "判定端口空闲", "passed", f"端口 {port}"))
         path = probe_path or manifest.get("health_path", "/health")
@@ -673,9 +693,16 @@ def run_g2(zip_path, *, run_id, attempt_id, operator=None, expected_sha256=None,
                     checks.append(_check("manifest_hashes", "清单逐文件哈希与大小一致",
                                          "failed", "manifest.json 不可读"))
                     raise
-                required = {"README.md", "requirements.txt", "requirements.lock", "project.bundle", "run.bat", "run.sh"}
+                cli_mode = (str(manifest.get("artifact_type") or "").lower() == "cli"
+                            or bool(manifest.get("smoke_cmd")))
+                required = {"README.md", "requirements.txt", "requirements.lock"}
+                if not cli_mode:
+                    required |= {"project.bundle", "run.bat", "run.sh"}
                 missing = sorted(required - set(names))
-                for field in ("bundle_version", "git_commit", "python_version", "entry", "run_cmd", "lock_sha256", "created_at"):
+                fields = ("python_version", "entry", "run_cmd", "lock_sha256")
+                if not cli_mode:
+                    fields += ("bundle_version", "git_commit", "created_at")
+                for field in fields:
                     if not manifest.get(field):
                         missing.append(f"manifest.{field}")
                 entry = manifest.get("entry")
@@ -712,9 +739,12 @@ def run_g2(zip_path, *, run_id, attempt_id, operator=None, expected_sha256=None,
                 argv, _ = _launch_argv(Path(tmp), manifest)
                 mentioned = bool(argv and isinstance(entry, str) and (entry in readme or "run.bat" in readme or "run.sh" in readme))
                 checks.append(_check("readme_run", "README 启动说明", "passed" if mentioned else "failed", "启动入口可定位" if mentioned else "README 缺少声明的启动入口", "g2-readme.txt"))
-                if not missing and not mismatches and not hits:
+                if not missing and not mismatches and not hits and "project.bundle" in names:
                     status, detail, log = _check_git_bundle(zf, prefix, manifest, evidence / "g2-bundle.txt")
                     checks.append(_check("git_bundle", "Git 历史独立克隆及文件一致性", status, detail, log))
+                elif not cli_mode and "project.bundle" not in names:
+                    checks.append(_check("git_bundle", "Git 历史独立克隆及文件一致性",
+                                         "failed", "包内缺少 project.bundle"))
                 if all(c["status"] != "failed" for c in checks):
                     project = Path(tmp) / "extracted"
                     project.mkdir()

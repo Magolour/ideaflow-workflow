@@ -5,6 +5,7 @@
 ## G1 / G2
 
 - G1 在启动前核对 `manifest.files` 的路径、SHA-256 与大小，项目内容与清单不一致直接失败，且不执行生成代码；`src` 下新增但未写入清单的 `.py` 也视为不一致。
+- 服务型项目走 HTTP 探活；CLI 项目在 manifest 声明 `artifact_type: cli`、`smoke_cmd`、`smoke_expect_stdout`，G1 执行两次命令，G2 解压后同样执行；CLI 包不要求 `run.bat` / `run.sh` / `project.bundle`。
 - G1 在临时项目副本、全新 venv 中验证；不继承宿主 Python 包。清除 Python/Conda 配置及常见凭证环境变量，安装锁定依赖，执行模块导入、启动、HTTP 200 探活、停止和重启。
 - G2 对最终 ZIP 的字节副本验证，不重新打包；结束时复核原路径哈希。交付确认接口仍须在下载/确认时重新检查该哈希，不能只相信旧报告。
 - ZIP 在读取成员数据前检查大小、数量、目录穿越、Windows 保留名、大小写冲突、重复条目、链接和加密项；二进制、UTF-16 和大文件也扫描密钥模式。

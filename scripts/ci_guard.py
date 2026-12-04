@@ -40,7 +40,7 @@ GROUPS: tuple[Group, ...] = (
         name="root",
         cwd=ROOT,
         args=("discover", "-s", "tests", "-t", "."),
-        min_tests=263,
+        min_tests=265,
         expect_suites=("test_contracts", "test_visualization", "test_orchestrator_v2",
                        "test_codegen", "test_release_gate", "test_api_gaps"),
     ),

@@ -322,6 +322,39 @@ class G1Test(GateBase):
         log = (self.evidence / "A1" / "g1-start.txt").read_text(encoding="utf-8")
         self.assertIn("boom", log)
 
+    def test_cli_project_passes_with_smoke_command(self):
+        project = self.tmp / "cli-calc"
+        project.mkdir()
+        (project / "arith.py").write_bytes((ROOT / "eval" / "arith_ref.py").read_bytes())
+        (project / "README.md").write_text(
+            "python arith.py \"3 + 4\"" + chr(10), encoding="utf-8")
+        (project / "requirements.txt").write_text("", encoding="utf-8")
+        (project / "requirements.lock").write_text("", encoding="utf-8")
+        files = {}
+        for name in ("arith.py", "README.md", "requirements.txt", "requirements.lock"):
+            blob = (project / name).read_bytes()
+            files[name] = {"path": name, "sha256": sha256(blob), "size": len(blob)}
+        manifest = {
+            "artifact_type": "cli",
+            "bundle_version": "0.1.0",
+            "git_commit": "0" * 40,
+            "python_version": current_python(),
+            "entry": "arith.py",
+            "run_cmd": "{python} arith.py",
+            "smoke_cmd": "{python} arith.py \"3 + 4\"",
+            "smoke_expect_stdout": "7",
+            "lock_sha256": sha256((project / "requirements.lock").read_bytes()),
+            "created_at": "2026-12-04T10:00:00+08:00",
+            "files": list(files.values()),
+        }
+        (project / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
+                                               encoding="utf-8")
+        report = self.run_g1(project, attempt="CLI1")
+        checks = {item["id"]: item for item in report["checks"]}
+        self.assertEqual("passed", report["status"], report)
+        self.assertEqual("passed", checks["cli_smoke"]["status"])
+        self.assertEqual("passed", checks["cli_repeat"]["status"])
+
     def test_missing_entry_is_rejected_without_launching(self):
         project = write_project(self.tmp)
         (project / "src/app/main.py").unlink()
@@ -395,6 +428,36 @@ class G2Test(GateBase):
         self.assertEqual("failed", report["status"])
         self.assertEqual("failed", checks["required_files"]["status"])
         self.assertIn("manifest", checks["required_files"]["detail"])
+
+    def test_cli_zip_passes_without_server_or_bundle(self):
+        project = self.tmp / "cli-zip"
+        project.mkdir()
+        (project / "arith.py").write_bytes((ROOT / "eval" / "arith_ref.py").read_bytes())
+        (project / "README.md").write_text(
+            "python arith.py \"3 + 4\"" + chr(10), encoding="utf-8")
+        (project / "requirements.txt").write_text("", encoding="utf-8")
+        (project / "requirements.lock").write_text("", encoding="utf-8")
+        files = []
+        for name in ("arith.py", "README.md", "requirements.txt", "requirements.lock"):
+            blob = (project / name).read_bytes()
+            files.append({"path": name, "sha256": sha256(blob), "size": len(blob)})
+        manifest = {
+            "artifact_type": "cli", "bundle_version": "0.1.0",
+            "git_commit": "0" * 40, "python_version": current_python(),
+            "entry": "arith.py", "run_cmd": "{python} arith.py",
+            "smoke_cmd": "{python} arith.py \"3 + 4\"",
+            "smoke_expect_stdout": "7",
+            "lock_sha256": sha256((project / "requirements.lock").read_bytes()),
+            "created_at": "2026-12-04T10:00:00+08:00", "files": files,
+        }
+        (project / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
+                                               encoding="utf-8")
+        report = self.run_g2(build_zip(project, self.tmp / "cli.zip"), attempt="CLIZ")
+        checks = {item["id"]: item for item in report["checks"]}
+        self.assertEqual("passed", report["status"], report)
+        self.assertEqual("passed", checks["cli_smoke"]["status"])
+        self.assertEqual("passed", checks["clean_start"]["status"])
+        self.assertNotIn("git_bundle", checks)
 
     def test_bundle_commit_mismatch_is_rejected(self):
         manifest_path = self.project / "manifest.json"
