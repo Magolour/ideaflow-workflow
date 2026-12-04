@@ -22,6 +22,8 @@ jobs:
           python -m py_compile modules/orchestrator/python/release_gate.py
           python -m py_compile scripts/ci_guard.py
           python -m py_compile scripts/ci_unittest.py
+          python -m py_compile scripts/functional_check.py
+          python -m py_compile scripts/functional_finite.py
           python -m json.tool modules/orchestrator/json/test_tasks.json > /dev/null
           python -m json.tool contracts/legacy/v1.1/contract_package_v1.1.json > /dev/null
       - name: Install test dependencies
