@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0",
+  "case_id": "calculator-core",
+  "title": "计算器核心验收（组长案例）",
+  "requirement_refs": ["R-01"],
+  "steps": [
+    {
+      "step_id": "int-add",
+      "type": "cli",
+      "argv": ["arith.py", "3 + 4"],
+      "expect": {"exit_code": 0, "stdout": "7"}
+    },
+    {
+      "step_id": "negative-decimal",
+      "type": "cli",
+      "argv": ["arith.py", "-2.5 * 4"],
+      "expect": {"exit_code": 0, "stdout": "-10"}
+    },
+    {
+      "step_id": "division-half",
+      "type": "cli",
+      "argv": ["arith.py", "7 / 2"],
+      "expect": {"exit_code": 0, "stdout": "3.5000"}
+    },
+    {
+      "step_id": "division-third",
+      "type": "cli",
+      "argv": ["arith.py", "1 / 3"],
+      "expect": {"exit_code": 0, "stdout": "0.3333"}
+    },
+    {
+      "step_id": "division-zero",
+      "type": "cli",
+      "argv": ["arith.py", "1 / 0"],
+      "expect": {"exit_code": {"not": 0}, "stderr": "error: division by zero"}
+    },
+    {
+      "step_id": "invalid-expression",
+      "type": "cli",
+      "argv": ["arith.py", "2 +"],
+      "expect": {"exit_code": {"not": 0}, "stderr": "error: invalid expression"}
+    },
+    {
+      "step_id": "batch-400",
+      "type": "command",
+      "argv": ["{arith_check}", "--target", "{project}/arith.py", "--count", "400", "--seed", "20261130"],
+      "timeout_seconds": 120,
+      "expect": {"exit_code": 0, "stdout_contains": "400/400 passed"}
+    },
+    {
+      "step_id": "finite-400",
+      "type": "finite",
+      "target": "arith.py",
+      "count": 400,
+      "seed": 20261130
+    }
+  ]
+}
