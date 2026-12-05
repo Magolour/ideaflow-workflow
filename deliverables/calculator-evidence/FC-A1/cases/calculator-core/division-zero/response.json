@@ -1,0 +1,12 @@
+{
+  "exit_code": 1,
+  "exec_status": "ok",
+  "status": null,
+  "body": null,
+  "json": null,
+  "stdout": "",
+  "stderr": "error: division by zero\n",
+  "duration_ms": 95,
+  "checked": null,
+  "failures": null
+}

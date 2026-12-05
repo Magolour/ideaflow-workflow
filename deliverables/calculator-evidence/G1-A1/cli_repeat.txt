@@ -1,0 +1,4 @@
+$ ["C:\\Users\\Lenovo\\AppData\\Local\\Temp\\gate-env-vmd1gi3l\\Scripts\\python.exe", "arith.py", "3 + 4"]
+7
+
+exit=0
