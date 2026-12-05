@@ -289,6 +289,22 @@ const patchJson = (path, payload) => api(path, {
 });
 const getJson = (path) => api(path);
 
+/* 两个后端模块的错误体形状不同：需求模块是 {error:{code,message}}，编排模块是 {error:"CODE"}。
+   在这里统一取一次，调用处不用各写一遍兼容。 */
+function errorCode(error) {
+  if (!error) return "";
+  if (typeof error.code === "string") return error.code;
+  return (error.code && error.code.code) || "";
+}
+function errorMessage(error) {
+  if (!error) return "操作失败";
+  const nested = error.body && error.body.error;
+  if (nested && typeof nested === "object" && nested.message) return nested.message;
+  if (typeof error.message === "string" && error.message && !error.message.startsWith("[object"))
+    return error.message;
+  return "操作失败";
+}
+
 function setError(channel, error) {
   S.errors[channel] = error ? { at: Date.now(), status: error.status || 0,
     code: error.code || "", message: error.message } : null;
@@ -360,6 +376,7 @@ async function loadJob(force = true) {
     && (S.job.state === "error" || (S.jobResult && S.jobResult.run_id && S.runDetail && S.runDetail.id === S.jobResult.run_id));
   if (!force && (S.job?.detached || alreadyTerminal)) return;
   const wasDone = S.job?.id === jobId && S.job.state === "done";
+  const wasPaused = S.job?.id === jobId && S.job.state === "awaiting_human";
   jobLoading = true;
   try {
     const data = await getJson(`/api/job?id=${encodeURIComponent(jobId)}`);
@@ -367,6 +384,14 @@ async function loadJob(force = true) {
     S.job = (data && data.job) || null;
     S.jobResult = (S.job && S.job.result) || null;
     setError("job", null);
+    /* 刚进入暂停就把页面切到讨论页，否则答复入口不在当前视图里；只在状态跳变那一次切，
+       之后用户自己翻到别的阶段不会被每秒的轮询拽回来。 */
+    if (!wasPaused && S.job && S.job.state === "awaiting_human"
+        && pendingHumanItems().length && S.mode === "live"
+        && S.stage !== "discussion" && S.view !== "panorama") {
+      selectStage("discussion");
+      return;
+    }
     /* /api/job 的 result 不含 consensus_matrix；按契约补一次 /api/run 拿矩阵与完整规格 */
     const doneRunId = S.jobResult && S.jobResult.run_id;
     if (doneRunId) {
@@ -1511,10 +1536,18 @@ function auditDetails({ collapsible = true } = {}) {
 }
 
 function pageDiscussion() {
+  const pendingCard = pendingHumanCard();
   if (reqMissing()) return stageEmpty("本次没有走需求分析", "从规格入口进入时，讨论、快照、草案、评审这四步不参与；用需求文本运行入口 1 才能看到六角色讨论。", runNewIdeaBtn() + runNewSpecBtn());
   const res = getResult() || {};
   const disc = res.discussion;
   if (!disc) {
+    /* 讨论停在人工这一步时还没有 discussion 结果，此时该给答复入口而不是「数据没保存」。 */
+    if (pendingCard) {
+      return `<div class="page">
+        ${pageHero("六角色讨论", "已暂停，等待人工处理", "")}
+        ${pendingCard}
+      </div>`;
+    }
     if (jobRunning()) return stageRunning("六角色讨论");
     return stageEmpty("讨论数据没有被保存", "这次运行可能是在旧版本需求模块上跑的；重新跑一次入口 1 即可看到角色发言。", runNewIdeaBtn());
   }
@@ -1602,6 +1635,7 @@ function pageDiscussion() {
   ) : "";
   return `<div class="page">
     ${pageHero("六角色讨论", `第 ${detailText(disc.round)} 轮`, `<div class="steps">${steps}</div>`)}
+    ${pendingCard}
     <div class="role-grid">${roles}${synthCard}</div>
     ${claims}
     ${objections}
@@ -1705,6 +1739,12 @@ async function editSnapshotItem(itemId) {
 async function answerEscalation(option) {
   const question = escalationOf();
   if (!question) { toast("当前没有待回答的问题", "error"); return; }
+  if (question.type && question.type !== "SCHEDULE_CONFLICT") {
+    const affected = question.affected?.requirements || [];
+    if (affected[0]) { await editSnapshotItem(affected[0]); return; }
+    toast("该问题需要先修改需求，请用「自定义修订需求」", "error");
+    return;
+  }
   openModal({
     title: `处理 ${question.id}`,
     hint: question.question || "",
@@ -1721,6 +1761,94 @@ async function answerEscalation(option) {
       await loadJob(true);
     },
   });
+}
+
+/* 讨论停在人工这一步时，把待处理项摆到页面上：阻断项不答无法继续，待澄清项可答可不答。
+   两类都走同一个答复入口，差别只在 blocking 标记与是否允许跳过。 */
+function pendingHumanItems() {
+  const items = S.job && S.job.pending_questions;
+  if (!Array.isArray(items) || !items.length) return [];
+  return items.filter((row) => row && row.id);
+}
+function pendingHumanCard() {
+  const items = pendingHumanItems();
+  if (!items.length) return "";
+  const blocking = items.filter((row) => row.blocking).length;
+  const rows = items.map((row) => {
+    const tag = row.blocking
+      ? '<span class="badge blocking">阻断 · 必须答复</span>'
+      : '<span class="badge optional">待澄清 · 可跳过</span>';
+    const hint = row.kind === "objection"
+      ? (row.consequence || "该异议不解除，讨论无法收敛")
+      : (row.if_undecided ? `不答则按「${row.if_undecided}」继续` : "");
+    return `<li class="pending-item">
+      <div class="pending-head"><span class="mono">${esc(row.id)}</span>${tag}<span class="pending-src">${esc(row.source || "")}</span></div>
+      <p class="pending-text">${esc(row.text || "")}</p>
+      ${hint ? `<p class="pending-hint">${esc(hint)}</p>` : ""}
+      <button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "裁决并关闭" : "答复"}</button>
+    </li>`;
+  }).join("");
+  const canContinue = !blocking && S.job && S.job.can_continue;
+  const continueButton = canContinue
+    ? '<button class="btn primary small" data-continue-discussion>继续讨论（跳过未答可选项）</button>'
+    : "";
+  return `<div class="card pending-card">
+    <h4>${icon("alert")}等待人工处理<span class="count">${items.length} 项 · 阻断 ${blocking} 项</span></h4>
+    <p class="muted">讨论已暂停，答复后从这里继续；阻断项不答复无法继续。</p>
+    ${continueButton ? `<div class="row-actions">${continueButton}</div>` : ""}
+    <ul class="pending-list">${rows}</ul>
+  </div>`;
+}
+async function answerPendingItem(itemId) {
+  const item = pendingHumanItems().find((row) => row.id === itemId);
+  if (!item) { toast("该问题已不在待处理列表", "error"); await loadJob(true); return; }
+  openModal({
+    title: `${item.kind === "objection" ? "裁决" : "答复"} ${item.id}`,
+    hint: item.text || "",
+    needReason: false,
+    textLabel: item.kind === "objection" ? "裁决意见（关闭该异议）" : "答复内容",
+    textValue: "",
+    requireText: true,
+    onOk: async (reason, text) => {
+      try {
+        await postJson("/api/job/answer", {
+          job_id: S.job.id, question_id: item.id, answer: text,
+          expected_state_version: S.job.state_version, actor: "human:web",
+        });
+      } catch (error) {
+        const code = errorCode(error);
+        if (code === "QUESTION_ALREADY_ANSWERED" || code === "STALE_STATE" || code === "STALE_QUESTION") {
+          toast("状态已变化，已刷新列表", "warn");
+          await loadJob(true);
+          return;
+        }
+        throw new Error(errorMessage(error));
+      }
+      toast(`已提交 ${item.id}`, "ok");
+      await loadJob(true);
+    },
+  });
+}
+async function continueDiscussion() {
+  if (!S.job) return;
+  try {
+    await postJson("/api/job/answer", {
+      job_id: S.job.id, action: "continue",
+      expected_state_version: S.job.state_version, actor: "human:web",
+    });
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "BLOCKING_UNANSWERED") {
+      toast("还有阻断项没有答复，无法继续", "error");
+      await loadJob(true);
+      return;
+    }
+    toast(errorMessage(error), "error");
+    await loadJob(true);
+    return;
+  }
+  toast("已继续讨论", "ok");
+  await loadJob(true);
 }
 
 function pageSnapshot() {
@@ -1837,7 +1965,10 @@ function pageSpec() {
   if (!spec) return jobRunning() ? stageRunning("设计规格") : stageEmpty("还没有设计规格", "先跑需求分析拿到规格，或从入口 2 导入一份已审定的规格。", runNewIdeaBtn() + runNewSpecBtn());
   const escalation = escalationOf();
   const affectedReqs = (escalation && escalation.affected && Array.isArray(escalation.affected.requirements))
-    ? escalation.affected.requirements : [];
+    ? escalation.affected.requirements
+    : (String(escalation?.question || "").match(/（(R-\d+)）/g) || [])
+      .map((token) => token.replace(/[（）]/g, ""));
+  const scheduleConflict = escalation?.type === "SCHEDULE_CONFLICT";
   const modules = spec.modules || [];
   const rows = modules.map((m) => `
     <tr class="clickable" ${inspectItem("module", m.id)}><td class="mono">${esc(m.id)}</td><td><b>${esc(m.name)}</b></td>
@@ -1906,9 +2037,9 @@ function pageSpec() {
     ${escalation ? `<div class="card prd-card"><h4>${icon("alert")}待人工决策 · ${esc(escalation.id)}（${esc(escalation.type || "")}）</h4>
       <p>${esc(escalation.question || "")}</p>
       ${Array.isArray(escalation.background) && escalation.background.length ? `<ul class="claim-list">${escalation.background.map((b) => `<li><span>${esc(b)}</span></li>`).join("")}</ul>` : ""}
-      <div class="row-actions">${(escalation.options || []).map((row) => `<button class="btn ${row.key === escalation.recommended ? "primary" : "ghost"}" data-answer="${esc(row.key)}">${esc(row.key)} · ${esc(row.label || row.text || "")}</button>`).join("")}
+      <div class="row-actions">${scheduleConflict ? (escalation.options || []).map((row) => `<button class="btn ${row.key === escalation.recommended ? "primary" : "ghost"}" data-answer="${esc(row.key)}">${esc(row.key)} · ${esc(row.label || row.text || "")}</button>`).join("") : ""}
       ${affectedReqs.map((rid) => `<button class="btn primary" data-edit-item="${esc(rid)}">自定义修订需求 ${esc(rid)}</button>`).join("")}</div>
-      ${escalation.type && escalation.type !== "SCHEDULE_CONFLICT" ? `<p class="muted">提示：当前为范围/价值冲突（${esc(escalation.type)}），后端要求人工修订需求条目后重审，请直接点上方「自定义修订需求」按钮自由修改。</p>` : ""}</div>` : ""}
+      ${!scheduleConflict ? `<p class="muted">这是范围/价值冲突：A/B/C 选项不能直接提交，请点「自定义修订需求 ${esc(affectedReqs[0] || "")}」修改需求原文，保存后系统会升版并重新审查。</p>` : ""}</div>` : ""}
     <div class="card"><h4>${icon("box")}模块清单<span class="count">${modules.length} 个</span></h4><div class="stage-table-scroll"><table class="grid"><thead><tr><th>模块</th><th>名称</th><th>接口</th><th>估时</th><th>写路径</th><th>验收</th></tr></thead><tbody>${rows}</tbody></table></div></div>
     ${decisionsCard}
     ${notAdoptedCard}
@@ -2029,7 +2160,7 @@ function renderOverlay() {
   const overlay = $("#overlay");
   const hasRun = !!(S.progress && S.progress.total);
   const job = S.job || null;
-  const jobRunning = !!(job && ["running", "queued", "pending", "starting"].includes(job.state));
+  const jobRunning = !!(job && ["running", "queued", "pending", "starting", "awaiting_human"].includes(job.state));
   let show = false, title = "", text = "", retry = false;
   if (S.errors.progress && !S.progress) {
     show = true;
@@ -3941,7 +4072,7 @@ async function startNewRun() {
       throw new Error("请在模型配置中心绑定需求模块的默认模型");
     await resetPreviousRun(status);
     status.textContent = "需求分析中：讨论 → 快照 → 草案 → 评审 → 规格…";
-    const payload = { idea, flow: "spec", live };
+    const payload = { idea, flow: "spec", live, await_answers: true };
     const created = await postJson("/api/generate", payload);
     const jobId = created && created.job_id;
     if (!jobId) throw new Error("需求模块没有返回 job_id");
@@ -4071,6 +4202,10 @@ function bindStaticEvents() {
     if (editBtn) { editSnapshotItem(editBtn.dataset.editItem); return; }
     const answerBtn = ev.target.closest("[data-answer]");
     if (answerBtn) { answerEscalation(answerBtn.dataset.answer); return; }
+    const pendingBtn = ev.target.closest("[data-answer-pending]");
+    if (pendingBtn) { answerPendingItem(pendingBtn.dataset.answerPending); return; }
+    const continueBtn = ev.target.closest("[data-continue-discussion]");
+    if (continueBtn) { continueDiscussion(); return; }
     const reopenBtn = ev.target.closest("[data-reopen]");
     if (reopenBtn) { reopenTask(reopenBtn.dataset.reopen); return; }
     const changeBtn = ev.target.closest("[data-change]");

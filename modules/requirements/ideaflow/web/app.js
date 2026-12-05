@@ -18,6 +18,7 @@ const state = {
   jobLogs: [],
   jobSource: null,
   sseLive: false,
+  pendingVersion: -1,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -513,6 +514,7 @@ async function generate() {
   setBusy(true);
   state.result = null;
   state.spec = null;
+  state.pendingVersion = -1;
   els.timeline.innerHTML = "";
   els.runTitle.textContent = state.mode === "spec" ? "正在生成设计规格" : "正在生成设计文档";
   showOnly(els.runPanel);
@@ -522,15 +524,15 @@ async function generate() {
   const live = Boolean(els.liveModel && els.liveModel.checked);
   const llm = llmPayload();
   const body = state.mode === "spec"
-    ? { flow: "spec", idea, constraints: constraintsPayload(), case: state.case, live, llm,
-        answers: state.clarifyAnswers }
+    ? { flow: "spec", idea, constraints: constraintsPayload(), case: state.case,
+        live, llm, await_answers: true, answers: state.clarifyAnswers }
     : {
       flow: "proposal",
       idea,
       constraints: constraintsPayload(),
       max_rounds: Number(els.rounds.value),
       threshold: Number(els.threshold.value) / 100,
-      live, llm,
+      live, llm, await_answers: true,
     };
 
   try {
@@ -589,6 +591,93 @@ function watchJobEvents(jobId) {
   };
 }
 
+
+function renderPendingQuestions(job) {
+  if (state.pendingVersion === job.state_version) return;
+  state.pendingVersion = job.state_version;
+  els.runTitle.textContent = "等待人工处理";
+  const pending = job.pending_questions || [];
+  if (!pending.length) return;
+  const answered = new Set((job.answered_questions || []).map((row) => row.question_id));
+  const blockingLeft = pending.filter((row) => row.blocking && !answered.has(row.id)).length;
+  const optionalLeft = pending.filter((row) => !row.blocking && !answered.has(row.id)).length;
+  els.timeline.innerHTML = pending.map((row) => {
+    const done = answered.has(row.id);
+    const tag = row.blocking ? "阻断" : "待澄清";
+    const hint = row.consequence || row.if_undecided || "";
+    return `<li class="pending-q${done ? " done" : ""}" data-qid="${escapeHtml(row.id)}">
+    <div><span class="pending-tag${row.blocking ? " blocking" : ""}">${tag}</span>
+      <b>${escapeHtml(row.id)}</b> ${escapeHtml(row.text)}</div>
+    ${hint ? `<div class="pending-hint">${escapeHtml(hint)}</div>` : ""}
+    ${done
+      ? `<div class="pending-actions"><span class="muted">已答复</span></div>`
+      : `<div class="pending-actions">
+      <input data-answer="${escapeHtml(row.id)}" placeholder="输入答复，或选择选项">
+      <button type="button" data-submit="${escapeHtml(row.id)}">提交答复</button>
+    </div>`}
+  </li>`;
+  }).join("") + (optionalLeft
+    ? `<li class="pending-q pending-foot">
+    <div class="muted">${blockingLeft ? `还有 ${blockingLeft} 条阻断项需要先答复` : `还剩 ${optionalLeft} 条待澄清，可答可不答`}</div>
+    <div class="pending-actions">
+      <button type="button" data-continue="1"${job.can_continue ? "" : " disabled"}>继续讨论</button>
+    </div>
+  </li>`
+    : "");
+  els.timeline.querySelectorAll("button[data-submit]").forEach((button) => {
+    button.addEventListener("click", () => submitPendingAnswer(job, button.dataset.submit));
+  });
+  const next = els.timeline.querySelector("button[data-continue]");
+  if (next) next.addEventListener("click", () => continueDiscussion(job));
+}
+
+async function submitPendingAnswer(job, questionId) {
+  const input = els.timeline.querySelector(`input[data-answer="${CSS.escape(questionId)}"]`);
+  const answer = (input?.value || "").trim();
+  if (!answer) {
+    toast("先填写答复");
+    return;
+  }
+  try {
+    const response = await fetch("/api/job/answer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({
+        job_id: state.jobId, question_id: questionId, answer,
+        actor: "工作台用户", expected_state_version: job.state_version,
+      }),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body?.error?.message || `服务返回 ${response.status}`);
+    toast("答复已提交");
+    state.pendingVersion = -1;
+    clearTimeout(state.pollTimer);
+    pollJob();
+  } catch (error) {
+    toast(`提交失败：${error.message}`);
+  }
+}
+
+async function continueDiscussion(job) {
+  try {
+    const response = await fetch("/api/job/answer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({
+        job_id: state.jobId, action: "continue",
+        expected_state_version: job.state_version,
+      }),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body?.error?.message || `服务返回 ${response.status}`);
+    state.pendingVersion = -1;
+    clearTimeout(state.pollTimer);
+    pollJob();
+  } catch (error) {
+    toast(`继续失败：${error.message}`);
+  }
+}
+
 async function pollJob() {
   if (!state.jobId) return;
   try {
@@ -599,6 +688,11 @@ async function pollJob() {
     }
     const job = payload.job;
     if (!state.sseLive) renderTimeline(job.logs || []);
+    if (job.state === "awaiting_human") {
+      renderPendingQuestions(job);
+      state.pollTimer = setTimeout(pollJob, 500);
+      return;
+    }
     if (job.state === "done") {
       // 生成通常不到 1 秒；留一点时间让阶段日志可读，避免界面闪一下就跳走
       const wait = Math.max(0, 520 - (Date.now() - state.startedAt));

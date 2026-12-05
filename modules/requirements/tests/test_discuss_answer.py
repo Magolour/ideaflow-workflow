@@ -1,0 +1,167 @@
+"""第 14 条：讨论等待、答复提交与同一运行恢复。"""
+
+from __future__ import annotations
+
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from ideaflow.agents import MockAgent
+from ideaflow.contracts import ContractError
+from ideaflow.pipeline import run
+from ideaflow.server import Job
+
+
+class DiscussGateTest(unittest.TestCase):
+    def test_gate_answers_before_continuing(self) -> None:
+        seen: list[list[dict]] = []
+
+        def gate(questions):
+            seen.append(questions)
+            return {row["id"]: f"人工答复 {row['id']}" for row in questions}
+
+        with tempfile.TemporaryDirectory() as folder:
+            result = run("做一个校园二手书交易小程序", out_dir=folder,
+                         agent=MockAgent(), await_answers=True, answer_gate=gate)
+            self.assertTrue(seen)
+            rows = result.board.open_questions
+            self.assertTrue(rows)
+            self.assertTrue(all(row["owner"] == "human" for row in rows))
+            self.assertFalse(any("按假设继续" in str(row.get("resolution"))
+                                 for row in rows))
+            self.assertTrue(result.proposal_path.exists())
+
+    def test_pending_items_cover_blocking_and_optional(self) -> None:
+        """阻断项与讨论中追加的待澄清问题都要出现在待处理清单里。"""
+        seen: list[list[dict]] = []
+
+        def gate(items):
+            seen.append(items)
+            return {row["id"]: f"人工答复 {row['id']}"
+                    for row in items if row["blocking"]}
+
+        with tempfile.TemporaryDirectory() as folder:
+            run("做一个校园二手书交易小程序", out_dir=folder,
+                agent=MockAgent(), await_answers=True, answer_gate=gate)
+
+        items = [row for batch in seen for row in batch]
+        self.assertTrue(items)
+        for row in items:
+            self.assertIn(row["kind"], ("question", "objection"))
+            self.assertIn("blocking", row)
+            self.assertTrue(row["text"].strip())
+        self.assertTrue(any(row["blocking"] for row in items))
+        self.assertTrue(any(not row["blocking"] for row in items))
+
+    def test_default_semantics_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            result = run("做一个校园二手书交易小程序", out_dir=folder,
+                         agent=MockAgent())
+            owners = {row["owner"] for row in result.board.open_questions}
+            self.assertIn("human:assumed", owners)
+
+
+def wait_state(job: Job, state: str, timeout: float = 2.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if job.state == state:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"任务没有进入 {state}，当前 {job.state}")
+
+
+class JobAnswerTest(unittest.TestCase):
+    def _job(self) -> Job:
+        return Job(id="job-test", idea="测试", constraints=[], answers={},
+                   max_rounds=2, threshold=0.7)
+
+    def test_wait_then_submit_resumes(self) -> None:
+        job = self._job()
+        questions = [{"kind": "question", "id": "Q-001", "text": "谁验收？",
+                      "blocking": True, "source": "clarify", "round": 0,
+                      "options": [{"key": "A", "text": "产品"}], "if_undecided": ""}]
+        holder: dict = {}
+
+        def worker():
+            holder["answers"] = job.wait_for_answers(questions)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        wait_state(job, "awaiting_human")
+        job.submit_answer(question_id="Q-001", option="A", answer="",
+                          actor="tester", expected_version=job.state_version)
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(holder["answers"]["Q-001"], "产品")
+        self.assertEqual(job.state, "running")
+        self.assertTrue((job.run_dir is None))
+
+    def test_optional_items_need_continue(self) -> None:
+        """阻断项答完后，若还有待澄清项，要人主动点继续才放行。"""
+        job = self._job()
+        items = [
+            {"kind": "question", "id": "Q-001", "text": "谁验收？",
+             "blocking": True, "options": []},
+            {"kind": "question", "id": "Q-002", "text": "要不要导出？",
+             "blocking": False, "options": []},
+        ]
+        holder: dict = {}
+        thread = threading.Thread(target=lambda: holder.update(ans=job.wait_for_answers(items)))
+        thread.start()
+        wait_state(job, "awaiting_human")
+
+        with self.assertRaises(ContractError) as ctx:
+            job.request_continue()
+        self.assertEqual(ctx.exception.code, "BLOCKING_UNANSWERED")
+
+        job.submit_answer(question_id="Q-001", option="", answer="学生会",
+                          actor="tester", expected_version=job.state_version)
+        time.sleep(0.1)
+        self.assertTrue(thread.is_alive())
+        self.assertTrue(job.can_continue())
+
+        job.request_continue()
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(holder["ans"], {"Q-001": "学生会"})
+
+    def test_objection_is_answerable(self) -> None:
+        """需要人裁决的阻断异议走同一条答复通道。"""
+        job = self._job()
+        items = [{"kind": "objection", "id": "OBJ-003", "text": "支付通道不可用",
+                  "blocking": True, "severity": "blocking", "options": [],
+                  "consequence": "无法闭环"}]
+        thread = threading.Thread(target=lambda: job.wait_for_answers(items))
+        thread.start()
+        wait_state(job, "awaiting_human")
+        record = job.submit_answer(question_id="OBJ-003", option="", answer="接受风险，二期补",
+                                   actor="tester", expected_version=None)
+        self.assertEqual(record["answer"], "接受风险，二期补")
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(job.state, "running")
+
+    def test_duplicate_and_stale_are_rejected(self) -> None:
+        job = self._job()
+        questions = [{"kind": "question", "id": "Q-001", "text": "谁验收？",
+                      "blocking": True, "source": "clarify", "round": 0, "options": []}]
+        thread = threading.Thread(target=lambda: job.wait_for_answers(questions))
+        thread.start()
+        wait_state(job, "awaiting_human")
+        job.submit_answer(question_id="Q-001", option="", answer="产品",
+                          actor="tester", expected_version=job.state_version)
+        with self.assertRaises(ContractError) as ctx:
+            job.submit_answer(question_id="Q-001", option="", answer="重复",
+                              actor="tester", expected_version=job.state_version)
+        self.assertEqual(ctx.exception.code, "QUESTION_ALREADY_ANSWERED")
+        with self.assertRaises(ContractError) as ctx:
+            job.submit_answer(question_id="Q-999", option="", answer="x",
+                              actor="tester", expected_version=job.state_version)
+        self.assertEqual(ctx.exception.code, "STALE_QUESTION")
+        thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

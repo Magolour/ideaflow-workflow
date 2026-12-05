@@ -120,6 +120,10 @@ python -m unittest discover -s tests -v
 
 任务清单入口不因规格入口上线而删除：它不依赖上游模型，是前端和测试唯一能稳定复现的输入。
 
+规格入口的固定样例是 `examples/spec.input.sample.json`：3 个模块带依赖与写路径，
+`M-03.acceptance_items` 含独立一项 `cmd: python eval/arith_check.py`，
+可直接 `POST /api/start` 并进入计划审批，供 2 → 4 与 6 的联调复用。
+
 只有一条主链路：想法 → 讨论 → 规格 → 计划 → 编排。编排器不再接受"一句话直接拆任务"，
 旧的 `pm_breakdown()` 捷径废弃；规格入口与想法入口最终都落在同一份 spec 上。
 
@@ -148,13 +152,16 @@ python -m unittest discover -s tests -v
 | --- | --- | --- | --- |
 | GET | `/api/runs` | 历史运行列表 | `{runs:[{id, flow, status, version, features, modules, updated, idea}]}` |
 | GET | `/api/run?id=` | 单次运行详情（历史） | `{id, flow, board, consensus_matrix, spec, audit, snapshot, features, events}`；`board` 与矩阵仅在 `discuss=True` 时非空 |
-| GET | `/api/job?id=` | 本次会话的内存任务 | `{job:{id, state, flow, case, live, idea, constraints, logs, elapsed_ms, result}}` |
+| GET | `/api/job?id=` | 本次会话的内存任务 | `{job:{id, state, state_version, can_continue, pending_questions, answered_questions, flow, case, live, idea, constraints, logs, elapsed_ms, result}}`；`state=awaiting_human` 时等待答复 |
+| POST | `/api/job/answer` | 提交讨论阻断答复 / 继续 | `{job_id, question_id, option?, answer, actor, expected_state_version}` 或 `{job_id, action:"continue"}`；重复/过期返回 409 |
 | GET | `/api/job/events?id=` | 任务日志 SSE | `data: {type:"log", ...}`，结束时 `{type:"state", state, error}` |
 | POST | `/api/clarify` | 生成澄清问题（可带真实模型） | `{questions:[{id, text, blocking}]}` |
 | POST | `/api/spec/confirm` | 确认规格 | 确认后的规格与审计；阻断 `AUDIT_BLOCKED` 或未决问题 `UNRESOLVED_QUESTION` 返回 409 |
 | POST | `/api/llm/test` | 模型连通性测试 | `{ok, model, questions, message}`；失败 502 `LLM_UNREACHABLE` |
 | PATCH | `/api/spec/item` | 编辑单条需求 | `SpecItemResult`，见 `examples/spec_item.result.json` |
 | DELETE | `/api/run?id=` | 删除一次运行目录 | `{deleted: run_id}`；接口层无确认参数，调用即删除 |
+
+讨论答复由 `POST /api/job/answer` 提交；页面请求带 `"await_answers": true` 时启用等待，未带时保持“未答按假设继续”的旧语义。待处理清单同时给出阻断澄清问题、讨论中追加的待澄清问题和需要人裁决的阻断异议：阻断项必须答复，可选项答完或 `action=continue` 后放行。答复写入 `answers.v1.json`、`run.json` 与 `flow.json`，清单同步补齐。
 
 两点约定：
 

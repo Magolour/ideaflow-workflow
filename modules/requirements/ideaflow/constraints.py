@@ -82,7 +82,7 @@ def shares_topic(left: str, right: str, *, window: int = 2) -> bool:
     """
     if not left or not right:
         return False
-    size = 3 if len(left) >= 6 else window
+    size = 4 if len(left) >= 6 else window
     right_parts = _GENERIC_TOPIC.split(right)
     for part in _GENERIC_TOPIC.split(left):
         for index in range(len(part) - size + 1):

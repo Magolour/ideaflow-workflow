@@ -91,8 +91,11 @@ def _conflict_constraint(choice: str, snapshot: Snapshot) -> dict[str, Any] | No
 
 
 _COMMAND_RE = re.compile(
-    r"(?:^|[\s，。；;`])((?:python3?|pytest|node|npm|pnpm|yarn|bash|sh|go\s+test)"
-    r"\s+[A-Za-z0-9_./:=${}<>~+ -]+)")
+    r"(?:^|[\s，。；;：:`])("
+    r"(?:python3?|pytest|node|npm|pnpm|yarn|bash|sh|go\s+test)"
+    r"\s+(?:\"[^\"]*\"|'[^']*'|[A-Za-z0-9_./:=${}<>~+-]+)"
+    r"(?:\s+(?:\"[^\"]*\"|'[^']*'|[A-Za-z0-9_./:=${}<>~+-]+))*"
+    r")")
 _PLACEHOLDER_RE = re.compile(r"[<{]")
 _CODE_FILE_RE = re.compile(
     r"(?<![\w:])\.?/?((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|java|go|rs|sh|sql))")
@@ -124,6 +127,15 @@ def command_is_runnable(command: str) -> bool:
     if len(tokens) > 1 and tokens[-1].startswith("-"):
         return False
     return True
+
+def module_acceptance(decision: dict[str, Any], criterion: str) -> list[str]:
+    """命令单独成项，计划生成按以 cmd: 开头的验收项识别。"""
+    items = [criterion]
+    command, _ = command_for(decision.get("scope", ""))
+    if command_is_runnable(command):
+        items.append(f"cmd: {command}")
+    return items
+
 
 def acceptance_for(decision: dict[str, Any], index: int) -> dict[str, Any]:
     if decision["satisfies"] == "full":
@@ -676,7 +688,7 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
                             "input": "{payload}", "output": "result | error"}],
             "estimate_days": estimate,
             "deliverable": f"{name}交付物",
-            "acceptance_items": [criterion],
+            "acceptance_items": module_acceptance(decision, criterion),
             "depends_on": [],
             "write_paths": module_paths,
             "suggested_role": "ai",

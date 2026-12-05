@@ -39,6 +39,7 @@ from .roles import ALL_ROLES, DISCUSSION_ROLES
 from .spec import load_spec
 from .spec_edit import edit_spec_item
 from .specflow import CASE_NAMES, load_case, run as run_spec
+from .storage import content_hash, read_json, write_json
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 STATIC_TYPES = {
@@ -111,10 +112,18 @@ class Job:
     flow: str = "proposal"
     case: str | None = None
     live: bool = False
+    await_answers: bool = False
     llm: dict[str, str] | None = None
     state: str = "queued"
     paused: bool = False
     pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    state_version: int = 0
+    pending_questions: list[dict[str, Any]] = field(default_factory=list)
+    answered_questions: list[dict[str, Any]] = field(default_factory=list)
+    received_answers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _answer_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _answer_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _continue_requested: bool = False
     logs: list[dict[str, Any]] = field(default_factory=list)
     live_progress: dict[str, Any] = field(default_factory=_default_live_progress)
     error: dict[str, str] | None = None
@@ -133,6 +142,106 @@ class Job:
             self.pause_event.clear()
         else:
             self.pause_event.set()
+
+    def wait_for_answers(self, questions: list[dict[str, Any]]) -> dict[str, str]:
+        """阻塞工作线程，直到阻断项都有答复；返回 question_id -> answer。
+
+        阻断项（澄清问题或需要人裁决的阻断异议）必须答复；可选的待澄清问题
+        只是给人留出答复机会——答完或点「继续」都放行。没有可选项时，最后一个
+        阻断项答完即自动继续，不必多按一次。
+        """
+        items = [dict(row) for row in questions]
+        blocking = [row["id"] for row in items if row.get("blocking")]
+        optional = [row["id"] for row in items if not row.get("blocking")]
+        with self._answer_lock:
+            self.pending_questions = items
+            self.state = "awaiting_human"
+            self.state_version += 1
+            self._continue_requested = False
+            self._answer_event.clear()
+        self.log(f"等待人工处理：{len(items)} 项（阻断 {len(blocking)} 项）")
+        while True:
+            with self._answer_lock:
+                answered = set(self.received_answers)
+                left = [key for key in optional if key not in answered]
+                if all(key in answered for key in blocking) and (
+                        self._continue_requested or not left):
+                    answers = {row["id"]: self.received_answers[row["id"]]["answer"]
+                               for row in self.pending_questions
+                               if row["id"] in self.received_answers}
+                    self.pending_questions = []
+                    self._continue_requested = False
+                    self.state = "running"
+                    self.state_version += 1
+                    return answers
+            self._answer_event.wait(0.5)
+
+    def request_continue(self) -> dict[str, Any]:
+        """可选项不想逐条答时直接继续；阻断项没答完不放行。"""
+        with self._answer_lock:
+            if self.state in ("done", "error"):
+                raise ContractError("JOB_TERMINAL", "任务已结束，不能继续", "state")
+            if self.state != "awaiting_human":
+                raise ContractError("NOT_AWAITING", "当前任务不在等待答复状态", "state")
+            waiting = [row["id"] for row in self.pending_questions
+                       if row.get("blocking") and row["id"] not in self.received_answers]
+            if waiting:
+                raise ContractError("BLOCKING_UNANSWERED",
+                                    f"仍有 {len(waiting)} 个阻断项未答复", "question_id")
+            self._continue_requested = True
+            self.state_version += 1
+            self._answer_event.set()
+            return {"state": "running", "state_version": self.state_version}
+
+    def can_continue(self) -> bool:
+        """阻断项都答完了，剩下的都是可选项，可以主动继续。"""
+        with self._answer_lock:
+            if self.state != "awaiting_human":
+                return False
+            return all(row["id"] in self.received_answers
+                       for row in self.pending_questions if row.get("blocking"))
+
+    def submit_answer(self, *, question_id: str, option: str, answer: str,
+                      actor: str, expected_version: int | None) -> dict[str, Any]:
+        with self._answer_lock:
+            if self.state in ("done", "error"):
+                raise ContractError("JOB_TERMINAL", "任务已结束，不能继续答复", "state")
+            # 重复提交的判定要早于状态与版本校验：答过之后再重试，应报“已答复”，
+            # 而不是“问题已失效”或“任务不在等待”，否则前端拿不到可读的原因。
+            if question_id in self.received_answers:
+                raise ContractError("QUESTION_ALREADY_ANSWERED", "该问题已经答复",
+                                    "question_id")
+            if self.state != "awaiting_human":
+                raise ContractError("NOT_AWAITING", "当前任务不在等待答复状态", "state")
+            question = next((row for row in self.pending_questions
+                             if row["id"] == question_id), None)
+            if question is None:
+                raise ContractError("STALE_QUESTION", "问题已失效，请刷新", "question_id")
+            if expected_version is not None and expected_version != self.state_version:
+                raise ContractError("STALE_STATE", "任务状态已变化，请刷新后重试",
+                                    "expected_state_version")
+            option = (option or "").strip().upper()
+            answer = (answer or "").strip()
+            if option:
+                allowed = {row.get("key") for row in question.get("options") or []}
+                if option not in allowed:
+                    raise ContractError("INVALID_OPTION", "选项不在待答范围内", "option")
+            if not answer and option:
+                matched = next((row for row in question.get("options") or []
+                                if row.get("key") == option), None)
+                answer = str(matched.get("text") or option) if matched else option
+            if not answer:
+                raise ContractError("INVALID_BODY", "选项和答复至少填一个", "answer")
+            record = {
+                "question_id": question_id, "option": option, "answer": answer,
+                "actor": actor or "human", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "run_id": self.id, "state_version": self.state_version + 1,
+            }
+            self.received_answers[question_id] = record
+            self.answered_questions.append(record)
+            self.state_version += 1
+            self._answer_event.set()
+            return record
 
     def log(self, text: str, store: "JobStore | None" = None) -> None:
         entry = {"at": round(time.time() - self.started_at, 3), "text": text}
@@ -227,6 +336,11 @@ class Job:
             "live": self.live,
             "idea": self.idea,
             "constraints": list(self.constraints),
+            "state_version": self.state_version,
+            "pending_questions": [row for row in self.pending_questions
+                                  if row["id"] not in self.received_answers],
+            "answered_questions": list(self.answered_questions),
+            "can_continue": self.can_continue(),
             "logs": logs_copy,
             "live_progress": lp_copy,
             "elapsed_ms": round(((self.finished_at or time.time()) - self.started_at) * 1000),
@@ -260,6 +374,73 @@ class JobStore:
     def get(self, job_id: str) -> Job | None:
         with self.lock:
             return self._jobs.get(job_id)
+
+    def record_answers(self, job: Job) -> None:
+        """把人工答复落到运行目录，并让清单与目录保持一致。"""
+        if not job.answered_questions or job.run_dir is None:
+            return
+        payload = {"run_id": job.run_dir.name, "answers": list(job.answered_questions)}
+        written = []
+        for name in ("answers.v1.json", "answers.json"):
+            write_json(job.run_dir / name, payload)
+            written.append(name)
+        for name in ("run.json", "flow.json"):
+            path = job.run_dir / name
+            if not path.exists():
+                continue
+            try:
+                data = read_json(path)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            data["answered_questions"] = list(job.answered_questions)
+            write_json(path, data)
+            written.append(name)
+        self._sync_manifest(job.run_dir, written)
+
+    @staticmethod
+    def _sync_manifest(directory: Path, names: list[str]) -> None:
+        """把答复相关文件补进运行清单，避免清单与目录不一致。"""
+        path = directory / "manifest.json"
+        if not path.exists():
+            return
+        try:
+            manifest = read_json(path)
+        except (OSError, ValueError):
+            return
+        if not isinstance(manifest, dict):
+            return
+        files = list(manifest.get("files") or [])
+        extras = {row["file"]: row for row in manifest.get("extras") or []
+                  if isinstance(row, dict) and row.get("file")}
+        for name in names:
+            target = directory / name
+            if not target.exists():
+                continue
+            if name not in files:
+                files.append(name)
+            extras[name] = {"file": name, "hash": content_hash(read_json(target))}
+        manifest["files"] = files
+        manifest["extras"] = [extras[key] for key in sorted(extras)]
+        write_json(path, manifest)
+
+
+    def refresh_spec_status(self, run_id: str, *, status: str, version: int,
+                            hash_value: str) -> None:
+        with self.lock:
+            for job in self._jobs.values():
+                if job.run_dir is None or job.run_dir.name != run_id or not job.result:
+                    continue
+                result = job.result
+                result["status"] = status
+                result["status_label"] = {"draft": "草稿", "awaiting_human": "待人工决策",
+                                          "confirmed": "审查通过", "blocked": "有阻断"}.get(status, status)
+                spec = result.get("spec")
+                if isinstance(spec, dict):
+                    spec["status"] = status
+                    spec["version"] = version
+                    spec["hash"] = hash_value
 
     def attach_run(self, job: Job, run_id: str, path: Path) -> None:
         with self.lock:
@@ -305,7 +486,9 @@ class JobStore:
             result = run(job.idea, constraints=job.constraints, out_dir=self.runs_dir,
                          answers=job.answers, max_rounds=job.max_rounds,
                          threshold=job.threshold, progress=progress, agent=agent,
-                         on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait)
+                         on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait,
+                         await_answers=job.await_answers,
+                         answer_gate=job.wait_for_answers)
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)
             return
@@ -320,6 +503,7 @@ class JobStore:
             return
 
         self.attach_run(job, result.run_id, result.out_dir)
+        self.record_answers(job)
         job.log("完成：文档已写入运行目录", self)
         job.finished_at = time.time()
         job.result = payload
@@ -339,7 +523,9 @@ class JobStore:
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
                               case_name=job.case, progress=progress, agent=agent,
                               discuss=True, answers=job.answers,
-                              on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait)
+                              on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait,
+                              await_answers=job.await_answers,
+                         answer_gate=job.wait_for_answers)
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)
             return
@@ -348,6 +534,7 @@ class JobStore:
             return
 
         self.attach_run(job, result.run_id, result.out_dir)
+        self.record_answers(job)
         job.log("完成：规格与审查记录已写入运行目录", self)
         job.finished_at = time.time()
         job.result = result.payload
@@ -518,6 +705,7 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
         raise ApiError(400, "INVALID_BODY", "请求体必须是 JSON 对象")
 
     live = bool(payload.get("live"))
+    await_answers = bool(payload.get("await_answers", False))
     llm_config = _llm_options(payload)
     if live and runtime is not None and not payload.get("llm"):
         if not runtime["default"]:
@@ -583,7 +771,8 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
 
     return {"idea": idea or case or "", "constraints": constraints, "answers": answers,
             "max_rounds": max_rounds, "threshold": round(threshold, 2),
-            "flow": flow, "case": case, "live": live, "llm": llm_config}
+            "flow": flow, "case": case, "live": live,
+            "await_answers": await_answers, "llm": llm_config}
 
 
 # ---------------------------------------------------------------- HTTP 层
@@ -805,9 +994,12 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             try:
                 if route.path not in ("/api/generate", "/api/spec/answer", "/api/clarify",
                                       "/api/spec/confirm", "/api/llm/config", "/api/llm/test",
-                                      "/api/job/pause", "/api/job/resume"):
+                                      "/api/job/pause", "/api/job/resume", "/api/job/answer"):
                     raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
                 payload = self._read_json()
+                if route.path == "/api/job/answer":
+                    self._handle_job_answer(payload)
+                    return
                 if route.path in {"/api/job/pause", "/api/job/resume"}:
                     job_id = payload.get("job_id") if isinstance(payload, dict) else None
                     job = store.get(job_id) if isinstance(job_id, str) else None
@@ -898,9 +1090,58 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                           "INVALID_TEXT": 422}.get(error.code, 400)
                 self._send_error(ApiError(status, error.code, error.message))
                 return
+            store.refresh_spec_status(run_id, status=result["status"],
+                                      version=result["version"], hash_value=result["hash"])
             self._send_json(HTTPStatus.OK, result)
 
         # ---------- 处理函数 ----------
+
+        def _handle_job_answer(self, payload: Any) -> None:
+            if not isinstance(payload, dict):
+                raise ApiError(400, "INVALID_BODY", "请求体必须是对象")
+            job_id = str(payload.get("job_id") or "").strip()
+            job = store.get(job_id)
+            if job is None:
+                raise ApiError(404, "UNKNOWN_JOB", "找不到需求任务")
+            action = str(payload.get("action") or "answer").strip().lower()
+            if action not in ("answer", "continue"):
+                raise ApiError(400, "INVALID_FIELD", "action 只支持 answer 或 continue")
+            expected = payload.get("expected_state_version")
+            if expected is not None and type(expected) is not int:
+                raise ApiError(400, "INVALID_FIELD", "expected_state_version 必须是整数")
+            if action == "continue":
+                try:
+                    result = job.request_continue()
+                except ContractError as error:
+                    status = {"JOB_TERMINAL": 409, "NOT_AWAITING": 409,
+                              "BLOCKING_UNANSWERED": 409}.get(error.code, 400)
+                    raise ApiError(status, error.code, error.message) from error
+                self._send_json(HTTPStatus.OK, {
+                    "job_id": job.id, "status": "continued", **result,
+                    "job": job.view(include_result=False, store=store),
+                })
+                return
+            actor = str(payload.get("actor") or "").strip()
+            if not actor:
+                raise ApiError(400, "INVALID_BODY", "缺少 actor")
+            try:
+                record = job.submit_answer(
+                    question_id=str(payload.get("question_id") or ""),
+                    option=str(payload.get("option") or ""),
+                    answer=str(payload.get("answer") or ""),
+                    actor=actor, expected_version=expected,
+                )
+            except ContractError as error:
+                status = {"JOB_TERMINAL": 409, "STALE_STATE": 409,
+                          "STALE_QUESTION": 409, "QUESTION_ALREADY_ANSWERED": 409,
+                          "NOT_AWAITING": 409, "INVALID_OPTION": 400,
+                          "INVALID_BODY": 400}.get(error.code, 400)
+                raise ApiError(status, error.code, error.message) from error
+            self._send_json(HTTPStatus.OK, {
+                "job_id": job.id, "status": "accepted",
+                "state_version": job.state_version, "question": record,
+                "job": job.view(include_result=False, store=store),
+            })
 
         def _handle_spec_confirm(self, payload: Any) -> None:
             if not isinstance(payload, dict):
@@ -916,6 +1157,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 status = {"UNKNOWN_RUN": 404, "AUDIT_BLOCKED": 409,
                           "UNRESOLVED_QUESTION": 409}.get(error.code, 400)
                 raise ApiError(status, error.code, error.message) from error
+            store.refresh_spec_status(run_id, status=result["status"],
+                                      version=result["version"], hash_value=result["hash"])
             self._send_json(HTTPStatus.OK, result)
 
         def _handle_llm_test(self, payload: Any) -> None:
@@ -974,6 +1217,10 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 status = {"INVALID_BODY": 400, "UNKNOWN_RUN": 404, "NO_AUTO_FIX": 422,
                           "MANUAL_REVISION_REQUIRED": 422}.get(error.code, 409)
                 raise ApiError(status, error.code, error.message) from error
+            spec = result.get("spec") or {}
+            store.refresh_spec_status(run_id, status=result["status"],
+                                      version=spec.get("version", 0),
+                                      hash_value=spec.get("hash", ""))
             self._send_json(HTTPStatus.OK, result)
 
         def _handle_case(self, query: dict[str, list[str]]) -> None:

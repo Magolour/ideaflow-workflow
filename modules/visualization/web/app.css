@@ -371,6 +371,17 @@ table.grid tr.clickable:hover { background: #EAF1FE; }
 .badge.unverified { background: var(--gray-bg); color: var(--muted); border: 1px solid var(--line-strong); }
 .badge.missing { background: var(--gray-bg); color: var(--muted-2); border: 1px dashed var(--line-strong); }
 .badge.kind { background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); }
+/* 待人工处理：阻断项必须答复，待澄清项可跳过，两者用颜色区分 */
+.badge.blocking { background: var(--red-bg); color: var(--red); }
+.badge.optional { background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); }
+.pending-card { border-left: 3px solid var(--orange); }
+.pending-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.pending-item { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+.pending-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.pending-src { font-size: 11.5px; color: var(--muted-2); }
+.pending-text { margin: 0 0 4px; font-size: 13px; color: var(--ink); line-height: 1.6; }
+.pending-hint { margin: 0 0 8px; font-size: 11.5px; color: var(--muted); }
+.pending-item .btn { margin-top: 2px; }
 /* 语义徽章：严重度 / 结论 / 依据类型 */
 .badge.sev-blocking, .badge.tone-red {
   background: #FEE2E2; color: #B91C1C; border: 1px solid #FECACA;

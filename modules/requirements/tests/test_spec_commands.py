@@ -28,6 +28,14 @@ class CommandExtractionTest(unittest.TestCase):
         self.assertEqual(command, "python eval/arith_check.py")
         self.assertEqual(paths, ["eval/arith_check.py"])
 
+    def test_quoted_target_and_chinese_colon(self) -> None:
+        command, paths = command_for(
+            '批量验收命令：python -B eval/arith_check.py --target '
+            '"C:/验收/calculator/arith.py" --count 400 --seed 20261130')
+        self.assertIn("--count 400", command)
+        self.assertIn("eval/arith_check.py", paths)
+        self.assertIn("calculator/arith.py", paths)
+
     def test_plain_requirement_has_no_command(self) -> None:
         self.assertEqual(command_for("学生可以查看成绩"), ("", []))
 

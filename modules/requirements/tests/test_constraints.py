@@ -17,6 +17,10 @@ class SharesTopicTest(unittest.TestCase):
     def test_long_subject_ignores_collection_notice(self) -> None:
         self.assertFalse(shares_topic("实现收藏后的实时通知", "支持收藏，仅前端标记"))
 
+    def test_graphical_calculator_is_not_command_line_calculator(self) -> None:
+        self.assertFalse(shares_topic("不做长期图形计算器体验",
+                                      "实现命令行参数输入，接收单个二元表达式"))
+
 
     def test_conditional_prohibition_extracts_only_the_subject(self) -> None:
         self.assertEqual(forbidden_subjects("未确认前不默认采用微信支付"), ["微信支付"])

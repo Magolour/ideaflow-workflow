@@ -75,6 +75,37 @@ def clarify_questions(idea: str, constraints: list[str] | None = None,
     return list(board.open_questions)
 
 
+AnswerGate = Callable[[list[dict[str, Any]]], dict[str, str]]
+
+
+def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[dict[str, Any]]:
+    """把待人工处理的项整理成一张清单：阻断项在前，可选的待澄清问题在后。
+
+    两类都给人留了答复位置：澄清问题按文本答复；阻断异议由人裁决后关闭。
+    阻断项不答复就无法继续，可选项答不答都不影响流程。
+    """
+    answered = {key for key, value in (answers or {}).items() if str(value or "").strip()}
+    blocking: list[dict[str, Any]] = []
+    optional: list[dict[str, Any]] = []
+    for row in board.open_questions:
+        if row.get("resolution") or row["id"] in answered:
+            continue
+        item = {"kind": "question", "id": row["id"], "text": row["text"],
+                "blocking": bool(row.get("blocking")),
+                "source": row.get("source", ""), "round": board.round,
+                "options": list(row.get("options") or []),
+                "if_undecided": "未知，按假设继续"}
+        (blocking if item["blocking"] else optional).append(item)
+    for row in board.unresolved_blocking():
+        blocking.append({"kind": "objection", "id": row["id"], "text": row["text"],
+                         "blocking": True, "source": "discussion",
+                         "round": int(row.get("round") or board.round),
+                         "severity": row.get("severity", "blocking"),
+                         "consequence": row.get("consequence", ""),
+                         "if_undecided": "阻断不解除，讨论无法收敛"})
+    return blocking + optional
+
+
 def run(idea: str, *, constraints: list[str] | None = None,
         out_dir: str | Path = "runs", agent: Agent | None = None,
         answers: dict[str, str] | None = None,
@@ -82,13 +113,16 @@ def run(idea: str, *, constraints: list[str] | None = None,
         max_rounds: int = 2, threshold: float = 0.7,
         progress: Progress | None = None,
         on_progress_event: Callable[[dict[str, Any]], None] | None = None,
-        wait_if_paused: Callable[[], None] | None = None) -> RunResult:
+        wait_if_paused: Callable[[], None] | None = None,
+        await_answers: bool = False,
+        answer_gate: AnswerGate | None = None) -> RunResult:
     if not idea.strip():
         raise ContractError("EMPTY_IDEA", "想法不能为空", "idea")
     if max_rounds < 1:
         raise ContractError("INVALID_FIELD", "max_rounds 至少为 1", "max_rounds")
 
     agent = agent or MockAgent()
+    answers = dict(answers or {})
     say = progress or (lambda message: None)
     def emit_progress(event):
         if wait_if_paused and event["type"] in {"substage_start", "role_start"}:
@@ -180,6 +214,38 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 f"实例创建，角色实现 {agent.name}，约束 {len(board.constraints)} 条",
                 object_type="run", object_id=run_id, version=board.version)
 
+    def ask_human(stage_label: str) -> None:
+        """把待处理的阻断项与待澄清问题交给人工，等答复后再继续。
+
+        回调只负责等人；收到什么由这里落到黑板上：澄清问题进答复表，
+        阻断异议按人工裁决关闭。没有开启等待时不打扰调用方。
+        """
+        items = _pending_items(board, answers)
+        blocking_items = [item for item in items if item["blocking"]]
+        if not (await_answers and answer_gate and items):
+            return
+        blocking = len(blocking_items)
+        say(f"等待人工处理：{stage_label} {len(items)} 项（阻断 {blocking} 项）")
+        events.emit("human", "questions_pending",
+                    f"等待人工处理 {len(items)} 项（阻断 {blocking} 项）",
+                    object_type="run", object_id=run_id, version=board.version)
+        received = answer_gate(items) or {}
+        by_id = {item["id"]: item for item in items}
+        for item_id, value in received.items():
+            text = str(value or "").strip()
+            item = by_id.get(item_id)
+            if not text or item is None:
+                continue
+            if item["kind"] == "objection":
+                board.resolve_objection(item_id, text)
+                events.emit("human", "objection_resolved",
+                            f"{item_id} 由人工裁决：{text}",
+                            object_type="objection", object_id=item_id,
+                            version=board.version)
+            else:
+                answers[item_id] = text
+        say("收到人工答复，继续讨论")
+
     # ---------- 阶段 1：首轮澄清 ----------
     board.stage = "clarify"
     events.stage = "clarify"
@@ -197,6 +263,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 row["blocking"] = True
             events.emit("ba", "clarify_questions", f"提出 {len(blocking)} 个阻断问题",
                         object_type="blackboard", object_id=run_id, version=board.version)
+
+    ask_human("首轮澄清")
 
     for row in list(board.open_questions):
         answer = (answers or {}).get(row["id"], "").strip()
@@ -440,7 +508,9 @@ def run(idea: str, *, constraints: list[str] | None = None,
         events.emit("human", "objection_resolved", f"{objection_id} 由人工裁决：{decision}",
                     object_type="objection", object_id=objection_id, version=board.version)
 
-    # ---------- 收敛前补齐讨论中追加问题的答复 ----------
+    # ---------- 收敛前补齐讨论中追加的问题与阻断异议 ----------
+    ask_human("收敛前")
+
     for row in board.open_questions:
         answer = (answers or {}).get(row["id"], "").strip()
         if not answer or row.get("resolution"):

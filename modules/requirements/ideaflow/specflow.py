@@ -76,7 +76,9 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         agent: Any | None = None, discuss: bool = False,
         discuss_rounds: int = 2, answers: dict[str, str] | None = None,
         on_progress_event: Callable[[dict[str, Any]], None] | None = None,
-        wait_if_paused: Callable[[], None] | None = None) -> SpecFlowResult:
+        wait_if_paused: Callable[[], None] | None = None,
+        await_answers: bool = False,
+        answer_gate: Callable[[list[dict[str, Any]]], dict[str, str]] | None = None) -> SpecFlowResult:
     say = progress or (lambda message: None)
     def emit_progress(event):
         if wait_if_paused and event["type"] == "spec_step_start":
@@ -118,7 +120,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                                     out_dir=target / "discussion", agent=agent,
                                     max_rounds=discuss_rounds, progress=progress,
                                     answers=answers, on_progress_event=on_progress_event,
-                                    wait_if_paused=wait_if_paused)
+                                    wait_if_paused=wait_if_paused,
+                                    await_answers=await_answers, answer_gate=answer_gate)
         board = discussion.board
         _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")
         if agent is not None and hasattr(agent, "bind_run"):

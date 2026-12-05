@@ -102,15 +102,19 @@ class ApiTest(unittest.TestCase):
             return error.code, error.read()
 
     def wait_job(self, job_id: str, timeout: float = 20.0) -> dict:
+        return self.wait_job_state(job_id, ("done", "error"), timeout)
+
+    def wait_job_state(self, job_id: str, states: tuple[str, ...],
+                       timeout: float = 20.0) -> dict:
         deadline = time.time() + timeout
         while time.time() < deadline:
             status, _, body = self.get(f"/api/job?id={job_id}")
             self.assertEqual(status, 200)
             job = json.loads(body)["job"]
-            if job["state"] in ("done", "error"):
+            if job["state"] in states:
                 return job
             time.sleep(0.05)
-        self.fail("任务超时未完成")
+        self.fail(f"任务未进入状态 {states}")
 
     # ---------- 用例 ----------
 
@@ -206,6 +210,89 @@ class ApiTest(unittest.TestCase):
         status, body = self.post("/api/generate", {"flow": "spec", "case": "nope"})
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(body)["error"]["code"], "INVALID_CASE")
+
+    def test_discuss_answer_resumes_same_run(self) -> None:
+        """第 14 条：阻断项必须人工答复，待澄清项可以逐条答复或直接继续。"""
+        status, body = self.post("/api/generate", {
+            "idea": "做一个校园二手书交易小程序", "max_rounds": 1,
+            "await_answers": True,
+        })
+        self.assertEqual(status, 202)
+        job_id = json.loads(body)["job_id"]
+
+        answered_ids: set[str] = set()
+        saw_optional = False
+        for _ in range(6):
+            job = self.wait_job_state(job_id, ("awaiting_human", "done", "error"))
+            if job["state"] != "awaiting_human":
+                break
+            pending = job["pending_questions"]
+            self.assertTrue(pending)
+            optional = [row for row in pending if not row["blocking"]]
+            saw_optional = saw_optional or bool(optional)
+            self.assertFalse(job["can_continue"] and job["answered_questions"] == [] and
+                             any(row["blocking"] for row in pending))
+
+            for row in [item for item in pending if item["blocking"]]:
+                _, _, current = self.get(f"/api/job?id={job_id}")
+                version = json.loads(current)["job"]["state_version"]
+                status, body = self.post("/api/job/answer", {
+                    "job_id": job_id, "question_id": row["id"], "answer": "由学生会验收",
+                    "actor": "tester", "expected_state_version": version,
+                })
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)["question"]["answer"], "由学生会验收")
+                answered_ids.add(row["id"])
+
+                # 重复提交必须被拒，且不覆盖首条记录
+                status, body = self.post("/api/job/answer", {
+                    "job_id": job_id, "question_id": row["id"], "answer": "重复",
+                    "actor": "tester",
+                })
+                self.assertEqual(status, 409)
+                self.assertEqual(json.loads(body)["error"]["code"],
+                                 "QUESTION_ALREADY_ANSWERED")
+
+            if optional:
+                _, _, current = self.get(f"/api/job?id={job_id}")
+                latest = json.loads(current)["job"]
+                self.assertEqual(latest["state"], "awaiting_human")
+                status, body = self.post("/api/job/answer", {
+                    "job_id": job_id, "action": "continue",
+                    "expected_state_version": latest["state_version"],
+                })
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)["status"], "continued")
+
+        job = self.wait_job_state(job_id, ("done", "error"))
+        self.assertEqual(job["state"], "done", job.get("error"))
+        self.assertTrue(saw_optional, "讨论中追加的待澄清问题没有交给人工")
+        run_dir = self.runs / job["result"]["run_id"]
+        self.assertTrue((run_dir / "proposal.md").exists())
+        self.assertTrue((run_dir / "answers.v1.json").exists())
+
+        answered = json.loads(
+            (run_dir / "run.json").read_text(encoding="utf-8"))["answered_questions"]
+        self.assertEqual({row["question_id"] for row in answered}, answered_ids)
+        questions = json.loads(
+            (run_dir / "blackboard.json").read_text(encoding="utf-8"))["open_questions"]
+        owners = {row["owner"] for row in questions if row["id"] in answered_ids}
+        self.assertEqual(owners, {"human"})
+
+        # 任务结束后不能再答复
+        status, body = self.post("/api/job/answer", {
+            "job_id": job_id, "question_id": sorted(answered_ids)[0], "answer": "迟到",
+            "actor": "tester",
+        })
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body)["error"]["code"], "JOB_TERMINAL")
+
+    def test_answer_requires_known_job(self) -> None:
+        status, body = self.post("/api/job/answer", {
+            "job_id": "not-exist", "question_id": "Q-001", "answer": "x", "actor": "tester",
+        })
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)["error"]["code"], "UNKNOWN_JOB")
 
     def test_spec_flow_and_downloads(self) -> None:
         status, body = self.post("/api/generate", {

@@ -1,0 +1,385 @@
+{
+  "spec_id": "SPEC-001",
+  "version": 1,
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-001",
+    "version": 1,
+    "hash": "02abc9b306a8f11771d774938421ff02397604a75124b79653afbe72705b10b6"
+  },
+  "review_ref": {
+    "file": "review.json",
+    "hash": "c334ff3c9a30c048fb4c618d1e25eb47963968e5ae85d6f57d959472cc20d6d8"
+  },
+  "architecture": "分层：交互层 / 应用层 / 领域层 / 基础层；每个需求对应一个领域模块，跨模块只经应用层接口调用。",
+  "base_draft": "DRAFT-A",
+  "decisions": [
+    {
+      "id": "DEC-01",
+      "scope": "做一个算术练习工具",
+      "choice": "完整体验实现：做一个算术练习工具，补齐引导、空状态与异常提示",
+      "reason": "采纳 DRAFT-B 的 B-DEC-01：完整体验直接影响留存；差异 +1.5 天，在剩余预算内",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "draft_ids": [
+        "DRAFT-B"
+      ],
+      "claim_ids": [
+        "B-01"
+      ],
+      "origin": "adopted",
+      "satisfies": "full",
+      "cost_days": 3.5,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-02",
+      "scope": "学生可以输入两个数并检查答案",
+      "choice": "以最小实现满足：学生可以输入两个数并检查答案",
+      "reason": "先覆盖功能，体验项留到后续版本",
+      "requirement_ids": [
+        "R-02"
+      ],
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [
+        "A-01"
+      ],
+      "origin": "base",
+      "satisfies": "full",
+      "cost_days": 2.0,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-03",
+      "scope": "运行 python eval/arith_check.py 验证结果",
+      "choice": "以最小实现满足：运行 python eval/arith_check.py 验证结果",
+      "reason": "先覆盖功能，体验项留到后续版本",
+      "requirement_ids": [
+        "R-03"
+      ],
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "origin": "base",
+      "satisfies": "full",
+      "cost_days": 2.0,
+      "needs_human": false
+    }
+  ],
+  "modules": [
+    {
+      "id": "M-01",
+      "name": "做一个算术练习工具",
+      "responsibility": "完整体验实现：做一个算术练习工具，补齐引导、空状态与异常提示",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ],
+      "interfaces": [
+        {
+          "name": "handle01",
+          "caller": "应用层",
+          "input": "{payload}",
+          "output": "result | error"
+        }
+      ],
+      "estimate_days": 3.5,
+      "deliverable": "做一个算术练习工具交付物",
+      "acceptance_items": [
+        "在 5 台测试设备上完成「做一个算术练习工具」主流程，成功率 100%，单次操作不超过 3 步"
+      ],
+      "depends_on": [],
+      "write_paths": [],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-02",
+      "name": "学生可以输入两个数并检查",
+      "responsibility": "以最小实现满足：学生可以输入两个数并检查答案",
+      "requirement_ids": [
+        "R-02"
+      ],
+      "decision_ids": [
+        "DEC-02"
+      ],
+      "interfaces": [
+        {
+          "name": "handle02",
+          "caller": "应用层",
+          "input": "{payload}",
+          "output": "result | error"
+        }
+      ],
+      "estimate_days": 2.0,
+      "deliverable": "学生可以输入两个数并检查交付物",
+      "acceptance_items": [
+        "在 5 台测试设备上完成「学生可以输入两个数并检查答案」主流程，成功率 100%，单次操作不超过 3 步"
+      ],
+      "depends_on": [
+        "M-01"
+      ],
+      "write_paths": [],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-03",
+      "name": "运行 python ev",
+      "responsibility": "以最小实现满足：运行 python eval/arith_check.py 验证结果",
+      "requirement_ids": [
+        "R-03"
+      ],
+      "decision_ids": [
+        "DEC-03"
+      ],
+      "interfaces": [
+        {
+          "name": "handle03",
+          "caller": "应用层",
+          "input": "{payload}",
+          "output": "result | error"
+        }
+      ],
+      "estimate_days": 2.0,
+      "deliverable": "运行 python ev交付物",
+      "acceptance_items": [
+        "在 5 台测试设备上完成「运行 python eval/arith_check.py 验证结果」主流程，成功率 100%，单次操作不超过 3 步",
+        "cmd: python eval/arith_check.py"
+      ],
+      "depends_on": [
+        "M-02"
+      ],
+      "write_paths": [
+        "eval/arith_check.py"
+      ],
+      "suggested_role": "ai"
+    }
+  ],
+  "mapping": [
+    {
+      "requirement_id": "R-01",
+      "module_ids": [
+        "M-01"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ]
+    },
+    {
+      "requirement_id": "R-02",
+      "module_ids": [
+        "M-02"
+      ],
+      "decision_ids": [
+        "DEC-02"
+      ]
+    },
+    {
+      "requirement_id": "R-03",
+      "module_ids": [
+        "M-03"
+      ],
+      "decision_ids": [
+        "DEC-03"
+      ]
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "AC-01",
+      "requirement_id": "R-01",
+      "criterion": "在 5 台测试设备上完成「做一个算术练习工具」主流程，成功率 100%，单次操作不超过 3 步",
+      "verify": "手动走查 + 录屏"
+    },
+    {
+      "id": "AC-02",
+      "requirement_id": "R-02",
+      "criterion": "在 5 台测试设备上完成「学生可以输入两个数并检查答案」主流程，成功率 100%，单次操作不超过 3 步",
+      "verify": "手动走查 + 录屏"
+    },
+    {
+      "id": "AC-03",
+      "requirement_id": "R-03",
+      "criterion": "在 5 台测试设备上完成「运行 python eval/arith_check.py 验证结果」主流程，成功率 100%，单次操作不超过 3 步",
+      "verify": "手动走查 + 录屏"
+    }
+  ],
+  "non_goals": [
+    {
+      "item": "学生可以输入两个数并检查答案",
+      "choice": "完整体验实现：学生可以输入两个数并检查答案，补齐引导、空状态与异常提示",
+      "reason": "超出剩余预算：需要 +1.5 天，剩余 0.5 天",
+      "requirement_ids": [
+        "R-02"
+      ]
+    },
+    {
+      "item": "运行 python eval/arith_check.py 验证结果",
+      "choice": "完整体验实现：运行 python eval/arith_check.py 验证结果，补齐引导、空状态与异常提示",
+      "reason": "超出剩余预算：需要 +1.5 天，剩余 0.5 天",
+      "requirement_ids": [
+        "R-03"
+      ]
+    }
+  ],
+  "open_items": [
+    {
+      "id": "OPEN-01",
+      "question": "「学生可以输入两个数并检查答案」的体验增强是否排到下一版？",
+      "impact": [
+        "R-02"
+      ],
+      "blocking": false,
+      "candidates": [
+        {
+          "draft": "DRAFT-B",
+          "choice": "超出剩余预算：需要 +1.5 天，剩余 0.5 天",
+          "cost_days": 0.0
+        }
+      ],
+      "origin": "merge",
+      "resolution": null
+    },
+    {
+      "id": "OPEN-02",
+      "question": "「运行 python eval/arith_check.py 验证结果」的体验增强是否排到下一版？",
+      "impact": [
+        "R-03"
+      ],
+      "blocking": false,
+      "candidates": [
+        {
+          "draft": "DRAFT-B",
+          "choice": "超出剩余预算：需要 +1.5 天，剩余 0.5 天",
+          "cost_days": 0.0
+        }
+      ],
+      "origin": "merge",
+      "resolution": null
+    }
+  ],
+  "not_adopted": [
+    {
+      "draft": "DRAFT-B",
+      "decision": "B-DEC-02",
+      "requirement_ids": [
+        "R-02"
+      ],
+      "scope": "学生可以输入两个数并检查答案",
+      "choice": "完整体验实现：学生可以输入两个数并检查答案，补齐引导、空状态与异常提示",
+      "reason": "超出剩余预算：需要 +1.5 天，剩余 0.5 天"
+    },
+    {
+      "draft": "DRAFT-B",
+      "decision": "B-DEC-03",
+      "requirement_ids": [
+        "R-03"
+      ],
+      "scope": "运行 python eval/arith_check.py 验证结果",
+      "choice": "完整体验实现：运行 python eval/arith_check.py 验证结果，补齐引导、空状态与异常提示",
+      "reason": "超出剩余预算：需要 +1.5 天，剩余 0.5 天"
+    }
+  ],
+  "effort": {
+    "rows": [
+      {
+        "name": "做一个算术练习工具",
+        "optimistic": 2.8,
+        "likely": 3.5,
+        "pessimistic": 5.6,
+        "expected": 3.7,
+        "deviation": 0.5
+      },
+      {
+        "name": "学生可以输入两个数并检查",
+        "optimistic": 1.6,
+        "likely": 2.0,
+        "pessimistic": 3.2,
+        "expected": 2.1,
+        "deviation": 0.3
+      },
+      {
+        "name": "运行 python ev",
+        "optimistic": 1.6,
+        "likely": 2.0,
+        "pessimistic": 3.2,
+        "expected": 2.1,
+        "deviation": 0.3
+      },
+      {
+        "name": "联调、验收与演示准备",
+        "optimistic": 2.0,
+        "likely": 3.0,
+        "pessimistic": 5.0,
+        "expected": 3.2,
+        "deviation": 0.5
+      }
+    ],
+    "expected_total": 11.2,
+    "deviation_total": 0.8,
+    "commit_days": 11.9,
+    "buffer_low": 1.1,
+    "buffer_high": 2.2
+  },
+  "hash": "705f32616768836bd36bc8583125a9f914091522925f91e420dc498c7a29da82",
+  "status": "confirmed",
+  "created_at": "2026-12-05T16:34:44+08:00",
+  "revisions": [],
+  "escalation": null,
+  "review": {
+    "status": "approved",
+    "spec_ref": {
+      "spec_id": "SPEC-001",
+      "version": 1,
+      "hash": "705f32616768836bd36bc8583125a9f914091522925f91e420dc498c7a29da82"
+    },
+    "snapshot_ref": {
+      "snapshot_id": "REQSET-001",
+      "version": 1,
+      "hash": "02abc9b306a8f11771d774938421ff02397604a75124b79653afbe72705b10b6"
+    },
+    "audit": {
+      "spec_ref": {
+        "spec_id": "SPEC-001",
+        "version": 1,
+        "hash": "705f32616768836bd36bc8583125a9f914091522925f91e420dc498c7a29da82"
+      },
+      "snapshot_ref": {
+        "snapshot_id": "REQSET-001",
+        "version": 1,
+        "hash": "02abc9b306a8f11771d774938421ff02397604a75124b79653afbe72705b10b6"
+      },
+      "issues": [],
+      "counts": {
+        "blocking": 0,
+        "major": 0,
+        "minor": 0,
+        "total": 0
+      },
+      "passed": true,
+      "checks": {
+        "coverage": {
+          "requirements": 3,
+          "with_decision": 3,
+          "with_module": 3,
+          "with_acceptance": 3
+        },
+        "constraints": {
+          "total": 0,
+          "verified": 0
+        },
+        "acceptance": {
+          "total": 3,
+          "measurable": 3
+        }
+      },
+      "spec_version": 1,
+      "hash": "dbb4392662f2b18517716911172d50003f83135e83bf2c2649246964328e95ac"
+    },
+    "question": null
+  }
+}

@@ -225,11 +225,41 @@ class WorkbenchPageTest(unittest.TestCase):
         self.assertIn("_NO_PROXY_OPENER.open(", self.server)
         self.assertNotIn("urllib.request.urlopen(request", self.server)
 
+    def test_discussion_pending_answers_are_actionable(self):
+        """讨论暂停在人工这一步时，工作台必须能答复，而不只是显示「数据没保存」。"""
+        for anchor in ("pendingHumanCard", "pendingHumanItems", "answerPendingItem",
+                       "continueDiscussion", "data-answer-pending", "data-continue-discussion",
+                       '"/api/job/answer"'):
+            self.assertIn(anchor, self.js, f"工作台缺少待处理答复入口 {anchor}")
+        # 阻断项与可选项要能区分，用户才知道哪些必须答
+        self.assertIn("row.blocking", self.js)
+        self.assertIn(".badge.blocking", self.css)
+        self.assertIn(".badge.optional", self.css)
+
     def test_proxy_routes_cover_new_endpoints(self):
         for path in ("/api/job", "/api/spec/", "/api/graph/edit", "/api/replay",
                      "/api/summary", "/api/runs", "/api/run", "/api/events", "/api/progress"):
             self.assertIn(path, self.server, f"聚合代理缺少路由 {path}")
         self.assertIn("UPSTREAM_UNAVAILABLE", self.server)
+
+    def test_proxy_routes_job_answer_to_requirements(self):
+        """讨论答复走 /api/job/answer，按前缀匹配必须落到需求模块。"""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "visualization_server_under_test", ROOT / "modules" / "visualization" / "server.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        routes = module.ROUTES
+
+        def resolve(path: str) -> str | None:
+            for prefix, name in routes:
+                if path == prefix or path.startswith(prefix):
+                    return name
+            return None
+
+        for path in ("/api/job", "/api/job/answer", "/api/job/pause", "/api/job/resume"):
+            self.assertEqual(resolve(path), "requirements", f"{path} 没落到需求模块")
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 做语法检查")
     def test_app_js_parses(self):
