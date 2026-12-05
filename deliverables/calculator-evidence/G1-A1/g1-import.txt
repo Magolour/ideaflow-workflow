@@ -1,0 +1,4 @@
+$ ["C:\\Users\\Lenovo\\AppData\\Local\\Temp\\gate-env-vmd1gi3l\\Scripts\\python.exe", "-c", "import importlib,sys; sys.path.insert(0,sys.argv[1]); [importlib.import_module(n) for n in sys.argv[2:]]; print('import-ok')", "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\gate-project-7w_3webs\\project", "arith", "ops"]
+import-ok
+
+exit=0

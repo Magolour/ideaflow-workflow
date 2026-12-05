@@ -1,0 +1,96 @@
+{
+  "schema_version": "1.0",
+  "run_id": "RUN-20261205-CALC",
+  "attempt_id": "FC-A1",
+  "project_id": "calculator-core",
+  "project_path": "G:\\DeepSeek工程\\deliverables\\calculator",
+  "source_kind": "dir",
+  "project_sha256": "7c33b0fdee82ae1c331a5291f8059251aa3892a7b65d9e12a79240f274943572",
+  "artifact_sha256": null,
+  "case_sha256": "700202e425e746fc37b6ccbc35e0562c822a71c063ea4cbfdaa96e7070304d4f",
+  "platform": "win32",
+  "started_at": "2026-12-05T14:04:03.036649+08:00",
+  "finished_at": "2026-12-05T14:04:11.516474+08:00",
+  "status": "passed",
+  "cases": [
+    {
+      "case_id": "calculator-core",
+      "title": "计算器核心验收（组长案例）",
+      "status": "passed",
+      "steps": [
+        {
+          "step_id": "int-add",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 83,
+          "evidence": "cases\\calculator-core\\int-add"
+        },
+        {
+          "step_id": "negative-decimal",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 80,
+          "evidence": "cases\\calculator-core\\negative-decimal"
+        },
+        {
+          "step_id": "division-half",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 82,
+          "evidence": "cases\\calculator-core\\division-half"
+        },
+        {
+          "step_id": "division-third",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 90,
+          "evidence": "cases\\calculator-core\\division-third"
+        },
+        {
+          "step_id": "division-zero",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 1,
+          "duration_ms": 95,
+          "evidence": "cases\\calculator-core\\division-zero"
+        },
+        {
+          "step_id": "invalid-expression",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 1,
+          "duration_ms": 96,
+          "evidence": "cases\\calculator-core\\invalid-expression"
+        },
+        {
+          "step_id": "batch-400",
+          "type": "command",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 106,
+          "evidence": "cases\\calculator-core\\batch-400"
+        },
+        {
+          "step_id": "finite-400",
+          "type": "finite",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 112,
+          "evidence": "cases\\calculator-core\\finite-400"
+        }
+      ]
+    }
+  ]
+}

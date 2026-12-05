@@ -1,0 +1,76 @@
+{
+  "gate": "G1",
+  "run_id": "RUN-20261205-CALC",
+  "attempt_id": "G1-A1",
+  "status": "passed",
+  "target": {
+    "kind": "project",
+    "path": "G:\\DeepSeek工程\\deliverables\\calculator",
+    "sha256": "f11a9655dd7d7bb8a5a6d542507ccead9afbffaeabd1941c0d995a9e73fc6bb9"
+  },
+  "checks": [
+    {
+      "id": "manifest",
+      "name": "清单可读",
+      "status": "passed",
+      "evidence": "manifest.json"
+    },
+    {
+      "id": "manifest_hashes",
+      "name": "项目文件与清单哈希一致",
+      "status": "passed",
+      "detail": "全部项目文件与清单匹配",
+      "evidence": "g1-manifest-hashes.txt"
+    },
+    {
+      "id": "python_version",
+      "name": "Python 版本与声明一致",
+      "status": "passed",
+      "detail": "声明 3.13，实际 3.13.0"
+    },
+    {
+      "id": "layout",
+      "name": "入口与启动方式可定位",
+      "status": "passed",
+      "detail": "manifest.run_cmd"
+    },
+    {
+      "id": "environment",
+      "name": "独立环境与锁文件",
+      "status": "passed",
+      "detail": "全新 venv；platform=win32；Python=3.13.0；pip check exit=0",
+      "evidence": "g1-env.txt"
+    },
+    {
+      "id": "cross_import",
+      "name": "项目模块导入",
+      "status": "passed",
+      "detail": "导入 2 个模块，exit=0；$ [\"C:\\\\Users\\\\Lenovo\\\\AppData\\\\Local\\\\Temp\\\\gate-env-vmd1gi3l\\\\Scripts\\\\python.exe\", \"-c\", \"import importlib,sys; sys.path.insert(0,sys.argv[1]); [importlib.import_module(n) for n in sys.argv[2:]]; print('import-ok')\", \"C:\\\\Users\\\\Lenovo\\\\AppData\\\\Local\\\\Temp\\\\gate-project-7w_3webs\\\\project\", \"arith\", \"ops\"]\nimport-ok\n\nexit=0\n",
+      "evidence": "g1-import.txt"
+    },
+    {
+      "id": "cli_smoke",
+      "name": "CLI 冒烟",
+      "status": "passed",
+      "detail": "exit=0",
+      "evidence": "cli_smoke.txt"
+    },
+    {
+      "id": "cli_repeat",
+      "name": "CLI 重复执行",
+      "status": "passed",
+      "detail": "exit=0",
+      "evidence": "cli_repeat.txt"
+    },
+    {
+      "id": "docker",
+      "name": "容器验证",
+      "status": "not_verified",
+      "detail": "Docker 实测列 P1，本次未执行"
+    }
+  ],
+  "evidence_dir": "G:\\DeepSeek工程\\deliverables\\calculator-evidence\\G1-A1",
+  "started_at": "2026-12-05T14:03:44.553978+08:00",
+  "finished_at": "2026-12-05T14:03:58.976860+08:00",
+  "operator": "human:Lenovo"
+}
