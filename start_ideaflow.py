@@ -88,6 +88,8 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8080, help="统一工作台端口（默认 8080）")
     parser.add_argument("--out", default="output/live-run", help="编排器输出目录（默认 output/live-run）")
     parser.add_argument("--mock", action="store_true", help="编排器启用 --mock（完全不调模型）")
+    parser.add_argument("--answer-timeout", type=float, default=0.0,
+                        help="讨论等待人工答复的秒数，0 表示不超时")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     args = parser.parse_args()
 
@@ -126,6 +128,8 @@ def main() -> int:
         "--port", str(args.req_port),
         "--out", "runs",
     ]
+    if args.answer_timeout > 0:
+        req_cmd.extend(["--answer-timeout", str(args.answer_timeout)])
     orch_cmd = [
         str(py), "-B", str(ROOT / "modules" / "orchestrator" / "python" / "agent.py"),
         "serve", "--port", str(args.orch_port),

@@ -230,6 +230,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     f"等待人工处理 {len(items)} 项（阻断 {blocking} 项）",
                     object_type="run", object_id=run_id, version=board.version)
         received = answer_gate(items) or {}
+        timed_out = received.pop("__timeout__", "") == "1"
         by_id = {item["id"]: item for item in items}
         for item_id, value in received.items():
             text = str(value or "").strip()
@@ -244,7 +245,24 @@ def run(idea: str, *, constraints: list[str] | None = None,
                             version=board.version)
             else:
                 answers[item_id] = text
-        say("收到人工答复，继续讨论")
+        if timed_out:
+            for item in blocking_items:
+                if item["id"] in received:
+                    continue
+                if item["kind"] == "objection":
+                    board.resolve_objection(item["id"], "超时未裁决，按假设继续")
+                    events.emit("human:assumed", "objection_timeout",
+                                f"{item['id']} 等待超时，按假设继续",
+                                object_type="objection", object_id=item["id"],
+                                version=board.version)
+                else:
+                    board.resolve_question(item["id"], "未知，按假设继续",
+                                           owner="human:assumed")
+                    events.emit("human:assumed", "question_timeout",
+                                f"{item['id']} 等待超时，按假设继续",
+                                object_type="question", object_id=item["id"],
+                                version=board.version)
+        say("等待超时，按假设继续" if timed_out else "收到人工答复，继续讨论")
 
     # ---------- 阶段 1：首轮澄清 ----------
     board.stage = "clarify"

@@ -113,6 +113,7 @@ class Job:
     case: str | None = None
     live: bool = False
     await_answers: bool = False
+    answer_timeout: float = 0.0
     llm: dict[str, str] | None = None
     state: str = "queued"
     paused: bool = False
@@ -160,6 +161,7 @@ class Job:
             self._continue_requested = False
             self._answer_event.clear()
         self.log(f"等待人工处理：{len(items)} 项（阻断 {len(blocking)} 项）")
+        deadline = (time.monotonic() + self.answer_timeout) if self.answer_timeout > 0 else None
         while True:
             with self._answer_lock:
                 answered = set(self.received_answers)
@@ -174,6 +176,19 @@ class Job:
                     self.state = "running"
                     self.state_version += 1
                     return answers
+                if deadline is not None and time.monotonic() >= deadline:
+                    answers = {row["id"]: self.received_answers[row["id"]]["answer"]
+                               for row in self.pending_questions
+                               if row["id"] in self.received_answers}
+                    answers["__timeout__"] = "1"
+                    self.pending_questions = []
+                    self._continue_requested = False
+                    self.state = "running"
+                    self.state_version += 1
+                    self.log("等待人工答复超时，按未知假设继续")
+                    return answers
+                # 先清事件再释放锁：submit_answer 在锁内 set，避免丢唤醒。
+                self._answer_event.clear()
             self._answer_event.wait(0.5)
 
     def request_continue(self) -> dict[str, Any]:
@@ -706,6 +721,12 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
 
     live = bool(payload.get("live"))
     await_answers = bool(payload.get("await_answers", False))
+    try:
+        answer_timeout = float(payload.get("answer_timeout", 0) or 0)
+    except (TypeError, ValueError):
+        raise ApiError(400, "INVALID_FIELD", "answer_timeout 必须是秒数") from None
+    if answer_timeout < 0 or answer_timeout > 86400:
+        raise ApiError(400, "INVALID_FIELD", "answer_timeout 应在 0—86400 秒之间")
     llm_config = _llm_options(payload)
     if live and runtime is not None and not payload.get("llm"):
         if not runtime["default"]:
@@ -772,7 +793,8 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
     return {"idea": idea or case or "", "constraints": constraints, "answers": answers,
             "max_rounds": max_rounds, "threshold": round(threshold, 2),
             "flow": flow, "case": case, "live": live,
-            "await_answers": await_answers, "llm": llm_config}
+            "await_answers": await_answers, "answer_timeout": answer_timeout,
+            "llm": llm_config}
 
 
 # ---------------------------------------------------------------- HTTP 层
@@ -933,7 +955,7 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
 
 
 def make_server(host: str, port: int, runs_dir: str | Path, *,
-                quiet: bool = False) -> ThreadingHTTPServer:
+                quiet: bool = False, answer_timeout: float = 0.0) -> ThreadingHTTPServer:
     base = Path(runs_dir).resolve()
     base.mkdir(parents=True, exist_ok=True)
     store = JobStore(base)
@@ -1033,6 +1055,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     self._handle_spec_confirm(payload)
                     return
                 options = _parse_generate(payload, runtime)
+                if not payload.get("answer_timeout"):
+                    options["answer_timeout"] = answer_timeout
                 job = store.create(**options)
                 store.submit(job)
                 self._send_json(HTTPStatus.ACCEPTED, {"job_id": job.id,
@@ -1418,11 +1442,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认 127.0.0.1")
     parser.add_argument("--port", type=int, default=8000, help="端口，默认 8000")
     parser.add_argument("--out", default="runs", help="运行产物目录，默认 runs/")
+    parser.add_argument("--answer-timeout", type=float, default=0.0,
+                        help="等待人工答复的秒数，0 表示不超时")
     parser.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     args = parser.parse_args(argv)
 
     try:
-        server = make_server(args.host, args.port, args.out)
+        server = make_server(args.host, args.port, args.out,
+                             answer_timeout=args.answer_timeout)
     except OSError as error:
         print(f"启动失败：{error}")
         print(f"端口 {args.port} 可能被占用，换一个：--port {args.port + 1}")

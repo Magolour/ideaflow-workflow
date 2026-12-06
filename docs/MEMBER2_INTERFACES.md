@@ -241,3 +241,28 @@ answers.json
 - `M-03.write_paths = ["eval/arith_check.py"]`；
 - `M-03.acceptance_items` 含独立一项 `cmd: python eval/arith_check.py`；
 - 可直接通过 `spec_gate.validate_spec_review`。
+
+### 等待超时
+
+启动参数：
+
+```text
+python -m ideaflow.server --answer-timeout 300
+```
+
+请求体也可带：
+
+```json
+{"await_answers": true, "answer_timeout": 300}
+```
+
+超时后：
+
+- 未答阻断澄清项按「未知，按假设继续」收尾；
+- 未裁决阻断异议按「超时未裁决，按假设继续」关闭；
+- 事件记录 `question_timeout` / `objection_timeout`；
+- 不永久阻塞工作线程。
+
+### 已答历史
+
+`GET /api/job` 的 `answered_questions` 在刷新后仍保留；工作台讨论页显示已提交的答复、提交人和时间。

@@ -55,6 +55,18 @@ class DiscussGateTest(unittest.TestCase):
         self.assertTrue(any(row["blocking"] for row in items))
         self.assertTrue(any(not row["blocking"] for row in items))
 
+    def test_timeout_falls_back_to_assumptions(self) -> None:
+        def gate(items):
+            return {"__timeout__": "1"}
+
+        with tempfile.TemporaryDirectory() as folder:
+            result = run("做一个校园二手书交易小程序", out_dir=folder,
+                         agent=MockAgent(), await_answers=True, answer_gate=gate)
+            self.assertTrue(result.proposal_path.exists())
+            self.assertTrue(any("超时" in str(row.get("text", "")) or
+                                row.get("owner") == "human:assumed"
+                                for row in result.board.open_questions))
+
     def test_default_semantics_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             result = run("做一个校园二手书交易小程序", out_dir=folder,
@@ -141,6 +153,17 @@ class JobAnswerTest(unittest.TestCase):
         self.assertEqual(record["answer"], "接受风险，二期补")
         thread.join(timeout=2)
         self.assertFalse(thread.is_alive())
+        self.assertEqual(job.state, "running")
+
+    def test_wait_timeout_returns_sentinel(self) -> None:
+        job = Job(id="job-timeout", idea="测试", constraints=[], answers={},
+                  max_rounds=2, threshold=0.7, answer_timeout=0.2)
+        questions = [{"kind": "question", "id": "Q-001", "text": "谁验收？",
+                      "blocking": True, "source": "clarify", "round": 0}]
+        started = time.monotonic()
+        answers = job.wait_for_answers(questions)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(answers.get("__timeout__"), "1")
         self.assertEqual(job.state, "running")
 
     def test_duplicate_and_stale_are_rejected(self) -> None:

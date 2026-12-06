@@ -17,6 +17,10 @@ class SharesTopicTest(unittest.TestCase):
     def test_long_subject_ignores_collection_notice(self) -> None:
         self.assertFalse(shares_topic("实现收藏后的实时通知", "支持收藏，仅前端标记"))
 
+    def test_long_subject_still_matches_shared_business_phrase(self) -> None:
+        self.assertTrue(shares_topic("跨校区自提调度或预约", "支持跨校区自提点预约"))
+        self.assertTrue(shares_topic("实现收藏后的实时通知", "支持收藏后实时通知"))
+
     def test_graphical_calculator_is_not_command_line_calculator(self) -> None:
         self.assertFalse(shares_topic("不做长期图形计算器体验",
                                       "实现命令行参数输入，接收单个二元表达式"))

@@ -8,6 +8,27 @@ info:
 servers:
   - url: http://127.0.0.1:8000
 paths:
+  /api/job/answer:
+    post:
+      summary: 提交讨论阻断答复，或在阻断项已答完后继续讨论
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JobAnswerRequest"
+      responses:
+        "200":
+          description: 已接受答复或已继续
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobAnswerResult"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: 找不到任务
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409": { $ref: "#/components/responses/Conflict" }
   /api/start:
     post:
       summary: 上传需求、任务清单或设计规格，拆解并建图
@@ -555,3 +576,34 @@ components:
       properties:
         state: { $ref: "#/components/schemas/Progress" }
         at: { $ref: "enums.schema.json#/$defs/timestamp" }
+    JobAnswerRequest:
+      type: object
+      additionalProperties: false
+      required: ["job_id", "actor"]
+      properties:
+        job_id: { type: string }
+        action:
+          type: string
+          enum: [answer, continue]
+          default: answer
+        question_id: { type: string }
+        option: { type: string }
+        answer: { type: string }
+        actor: { type: string }
+        expected_state_version: { type: integer, minimum: 1 }
+    JobAnswerResult:
+      type: object
+      additionalProperties: true
+      required: ["job_id", "status"]
+      properties:
+        job_id: { type: string }
+        status:
+          type: string
+          enum: [accepted, continued]
+        state_version: { type: integer, minimum: 1 }
+        question:
+          type: object
+          additionalProperties: true
+        job:
+          type: object
+          additionalProperties: true

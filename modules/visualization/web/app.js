@@ -1537,6 +1537,7 @@ function auditDetails({ collapsible = true } = {}) {
 
 function pageDiscussion() {
   const pendingCard = pendingHumanCard();
+  const answeredCard = answeredHumanCard();
   if (reqMissing()) return stageEmpty("本次没有走需求分析", "从规格入口进入时，讨论、快照、草案、评审这四步不参与；用需求文本运行入口 1 才能看到六角色讨论。", runNewIdeaBtn() + runNewSpecBtn());
   const res = getResult() || {};
   const disc = res.discussion;
@@ -1546,6 +1547,7 @@ function pageDiscussion() {
       return `<div class="page">
         ${pageHero("六角色讨论", "已暂停，等待人工处理", "")}
         ${pendingCard}
+        ${answeredCard}
       </div>`;
     }
     if (jobRunning()) return stageRunning("六角色讨论");
@@ -1636,6 +1638,7 @@ function pageDiscussion() {
   return `<div class="page">
     ${pageHero("六角色讨论", `第 ${detailText(disc.round)} 轮`, `<div class="steps">${steps}</div>`)}
     ${pendingCard}
+    ${answeredCard}
     <div class="role-grid">${roles}${synthCard}</div>
     ${claims}
     ${objections}
@@ -1770,6 +1773,18 @@ function pendingHumanItems() {
   if (!Array.isArray(items) || !items.length) return [];
   return items.filter((row) => row && row.id);
 }
+
+function answeredHumanCard() {
+  const rows = S.job && Array.isArray(S.job.answered_questions) ? S.job.answered_questions : [];
+  if (!rows.length) return "";
+  return `<div class="card">
+    <h4>${icon("check")}已提交的答复<span class="count">${rows.length} 条</span></h4>
+    <ul class="claim-list">${rows.map((row) => `<li><span class="mono">${esc(row.question_id || "")}</span>
+      <span>${esc(row.answer || "")}</span>
+      <span class="muted">${esc(row.actor || "")} · ${esc(row.created_at || "")}</span></li>`).join("")}</ul>
+  </div>`;
+}
+
 function pendingHumanCard() {
   const items = pendingHumanItems();
   if (!items.length) return "";
