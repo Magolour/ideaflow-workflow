@@ -115,11 +115,14 @@ def _explicit_options(text: str) -> list[dict[str, str]]:
     # 冒号后的并列项：单个表达式、多个 token、标准输入管道
     for separator in ("：", ":"):
         if separator in text:
-            tail = text.split(separator)[-1].strip().rstrip("？?。 ")
+            tail = text.split(separator)[-1].strip()
+            tail = re.split(r"[？?]", tail, maxsplit=1)[0].strip().rstrip("。 ")
             if "还是" in tail:
                 left, right = tail.split("还是", 1)
                 values = re.split(r"[、，,]", left)
                 values.append(right)
+                values = [re.sub(r"^(?:是|会|也要|还要|还是)", "", str(item)).strip()
+                          for item in values]
                 return _option_rows(values)
             if re.search(r"什么|多少|如何|怎么|为什么|谁|何时|哪里", tail):
                 return []
@@ -149,8 +152,10 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
         values = [re.sub(r"^(?:是否|要不要|能否|需不需要)?(?:首版)?"
                          r"(?:输入格式|输入形式|格式)?(?:计算器)?"
                          r"(?:应|需要|必须)?(?:是|为)?"
-                         r"(?:支持|采用|使用|接受|要求|允许)?", "", str(item)).strip()
+                         r"(?:支持|采用|使用|接受|要求|允许)?"
+                         r"(?:是|会|也要|还要|还是)?", "", str(item)).strip()
                   for item in values]
+        values = [re.sub(r"^(?:是|会|也要|还要|还是)", "", item).strip() for item in values]
         rows = _option_rows(values)
         if rows:
             return rows

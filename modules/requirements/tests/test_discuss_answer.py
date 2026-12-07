@@ -72,6 +72,14 @@ class DiscussGateTest(unittest.TestCase):
         self.assertEqual([row["text"] for row in rows],
                          ["单个表达式", "多个 token", "标准输入管道"])
 
+    def test_option_does_not_include_undecided_consequence(self) -> None:
+        from ideaflow.pipeline import _clarify_options
+        rows = _clarify_options(
+            "这个计算器主要给谁在什么场景下使用：是偶尔输入一道算式并得到结果，"
+            "还是会在一次使用中连续输入多道算式？如果不回答，只能假设单次使用。")
+        self.assertEqual([row["text"] for row in rows],
+                         ["偶尔输入一道算式并得到结果", "在一次使用中连续输入多道算式"])
+
     def test_yes_no_question_only_gets_yes_no(self) -> None:
         from ideaflow.pipeline import _clarify_options
         rows = _clarify_options("是否需要支持负数、小数、科学计数法？")
