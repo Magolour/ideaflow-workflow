@@ -1,0 +1,4 @@
+# Direct dependencies for the Python 3.11 Basic checks matrix.
+jsonschema==4.25.0
+PyYAML==6.0.3
+pytest==8.4.2

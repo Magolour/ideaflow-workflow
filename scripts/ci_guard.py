@@ -42,7 +42,7 @@ GROUPS: tuple[Group, ...] = (
         args=("discover", "-s", "tests", "-t", "."),
         min_tests=265,
         expect_suites=("test_contracts", "test_visualization", "test_orchestrator_v2",
-                       "test_codegen", "test_release_gate", "test_api_gaps"),
+                       "test_codegen", "test_release_gate", "test_api_gaps", "test_run_audit"),
     ),
     Group(
         name="requirements",
@@ -105,7 +105,12 @@ def run_group(group: Group, timeout: float = 900.0) -> dict:
     text = ""
     with tempfile.TemporaryDirectory(prefix="ci-result-") as tmp:
         result_path = Path(tmp) / "result.json"
-        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+        # Tests create local Git fixtures. Host-injected command-line Git
+        # configuration can contain empty values that Windows patch.dict
+        # restores as missing variables, leaving GIT_CONFIG_COUNT invalid.
+        env = {key: value for key, value in os.environ.items()
+               if not key.upper().startswith("GIT_CONFIG_")}
+        env.update(PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
         env["PYTHONPATH"] = str(group.cwd)
         try:
             proc = subprocess.run([sys.executable, str(RUNNER), str(result_path), *group.args],
@@ -117,6 +122,9 @@ def run_group(group: Group, timeout: float = 900.0) -> dict:
             issues = evaluate_machine(group, data, returncode)
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             text = f"运行异常：{type(exc).__name__}: {exc}" + chr(10)
+            for output in (getattr(exc, "stdout", None), getattr(exc, "stderr", None)):
+                if output:
+                    text += output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
             returncode = -1
             issues = ["缺少可信机器结果，禁止使用 stdout 声明放行"]
 

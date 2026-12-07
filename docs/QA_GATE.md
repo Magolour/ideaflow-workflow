@@ -33,9 +33,14 @@ python modules/orchestrator/python/release_gate.py g2 --zip downloaded.zip --exp
 
 ## CI
 
+在 Python 3.11 的干净虚拟环境中执行以下两条命令。Basic checks 的 Windows 和 Ubuntu 作业使用同一份依赖清单。
+
 ```bash
+python -m pip install -r requirements-dev.txt
 python scripts/ci_guard.py --json artifacts/ci/report.json
 ```
+
+本轮运行产物与装配工程的复核步骤见 [成员 6 独立验收记录](../eval/MEMBER6_ACCEPTANCE.md)。
 
 分组：root、requirements、visualization、orchestrator。后两组与 root 有意重叠，不可相加当成独立用例总数。ReqRound 已被上游删除。
 

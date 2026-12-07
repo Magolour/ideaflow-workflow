@@ -67,7 +67,7 @@ class FunctionalCheckTest(unittest.TestCase):
         tickets = json.loads((self.out / "FC-1" / "repair_tickets.json").read_text(encoding="utf-8"))
         self.assertTrue(tickets)
 
-    def test_nan_is_caught_even_when_tolerance_check_passes(self):
+    def test_numeric_and_finite_checks_both_reject_nan(self):
         target = self.project / "arith.py"
         text = target.read_text(encoding="utf-8").replace(
             "    if operator == \"+\":\n        result = a + b",
@@ -78,7 +78,7 @@ class FunctionalCheckTest(unittest.TestCase):
         step = next(item for item in report["cases"][0]["steps"] if item["step_id"] == "finite-400")
         self.assertEqual("failed", step["status"])
         batch = next(item for item in report["cases"][0]["steps"] if item["step_id"] == "batch-400")
-        self.assertEqual("passed", batch["status"], "旧批量校验会漏掉 NaN，正是有限值检查存在的原因")
+        self.assertEqual("failed", batch["status"])
 
     def test_unknown_step_type_is_config_error(self):
         case = {"schema_version": "1.0", "case_id": "bad", "steps": [

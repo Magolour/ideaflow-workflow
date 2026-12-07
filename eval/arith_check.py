@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import math
 import random
 import sys
 from pathlib import Path
@@ -71,6 +72,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=20261130, help="随机种子，保证可复现")
     args = parser.parse_args(argv)
 
+    if args.count < 1:
+        parser.error("--count must be positive")
     module = load_target(Path(args.target))
     cases = make_cases(args.count, args.seed)
     failures = []
@@ -80,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as error:  # noqa: BLE001 - 任何异常都算失败
             failures.append((index, expression, expected, f"{type(error).__name__}: {error}"))
             continue
-        if abs(actual - expected) > TOLERANCE:
+        if not math.isfinite(actual) or abs(actual - expected) > TOLERANCE:
             failures.append((index, expression, expected, actual))
 
     if failures:
