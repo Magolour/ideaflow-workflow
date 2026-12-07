@@ -149,6 +149,10 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
         left = re.sub(r"^.*?[：:]", "", left)
         values = re.split(r"[、]", left)
         values.append(right)
+        values = [re.split(r"[？?]", str(item), maxsplit=1)[0].strip()
+                  for item in values]
+        values = [re.sub(r"^.*?希望", "", item).strip() if "希望" in item else item
+                  for item in values]
         values = [re.sub(r"^(?:是否|要不要|能否|需不需要)?(?:首版)?"
                          r"(?:输入格式|输入形式|格式)?(?:计算器)?"
                          r"(?:应|需要|必须)?(?:是|为)?"

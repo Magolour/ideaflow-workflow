@@ -80,6 +80,14 @@ class DiscussGateTest(unittest.TestCase):
         self.assertEqual([row["text"] for row in rows],
                          ["偶尔输入一道算式并得到结果", "在一次使用中连续输入多道算式"])
 
+    def test_option_does_not_include_question_stem_or_consequence(self) -> None:
+        from ideaflow.pipeline import _clarify_options
+        rows = _clarify_options(
+            "使用者输入算式时，是希望一次输入完整算式（如“3 + 4 * 2”），"
+            "还是一次只输入两个数和一种运算？如果不回答，无法确定计算范围、优先级和交互方式。")
+        self.assertEqual([row["text"] for row in rows],
+                         ["一次输入完整算式（如“3 + 4 * 2”）", "一次只输入两个数和一种运算"])
+
     def test_yes_no_question_only_gets_yes_no(self) -> None:
         from ideaflow.pipeline import _clarify_options
         rows = _clarify_options("是否需要支持负数、小数、科学计数法？")
