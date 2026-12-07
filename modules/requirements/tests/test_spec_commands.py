@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ideaflow.agents import MockAgent
 from ideaflow.spec import command_for, command_is_runnable
-from ideaflow.specflow import run
+from ideaflow.specflow import load_case, run
 
 
 class CommandExtractionTest(unittest.TestCase):
@@ -44,6 +44,26 @@ class CommandExtractionTest(unittest.TestCase):
         self.assertIn("--target", command)
         self.assertFalse(command_is_runnable(command))
         self.assertEqual(paths, ["eval/arith_check.py"])
+
+
+class CalculatorProbeSampleTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.result = run(load_case("calculator-probe"), out_dir=cls.tmp.name,
+                         agent=MockAgent(), discuss=False)
+        cls.spec = json.loads((cls.result.out_dir / "spec.json").read_text(encoding="utf-8"))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def test_sample_keeps_full_probe_command(self) -> None:
+        commands = [item for row in self.spec["modules"]
+                    for item in row["acceptance_items"] if item.startswith("cmd: ")]
+        self.assertTrue(any("--target arith.py --count 400 --seed 20261130" in item
+                            and "eval/arith_check.py" in item for item in commands), commands)
+        self.assertTrue(any(row["write_paths"] for row in self.spec["modules"]))
 
 
 class SpecCommandPayloadTest(unittest.TestCase):

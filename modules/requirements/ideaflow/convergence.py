@@ -196,8 +196,16 @@ def integrity_issues(board: Blackboard) -> list[dict[str, Any]]:
     cited = {claim_id for row in board.decisions for claim_id in row.get("based_on", [])}
     for option in board.options:
         cited.update(option.get("based_on", []))
-    return [row for row in board.reviews
-            if row["verdict"] == "omitted" and row["claim"] in cited]
+    merged = []
+    seen_claims = set()
+    for row in board.reviews:
+        if row["verdict"] != "omitted" or row["claim"] not in cited:
+            continue
+        if row["claim"] in seen_claims:
+            continue
+        seen_claims.add(row["claim"])
+        merged.append(row)
+    return merged
 
 
 def needs_counterexample(board: Blackboard) -> bool:

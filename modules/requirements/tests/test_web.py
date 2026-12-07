@@ -264,6 +264,13 @@ class ApiTest(unittest.TestCase):
                 self.assertEqual(status, 200, body)
                 self.assertEqual(json.loads(body)["status"], "continued")
 
+        # 模拟刷新 / 重开页面：同一 job 仍能取回，且已答记录不丢。
+        _, _, current = self.get(f"/api/job?id={job_id}")
+        refreshed = json.loads(current)["job"]
+        self.assertEqual(refreshed["id"], job_id)
+        self.assertEqual({row["question_id"] for row in refreshed["answered_questions"]},
+                         answered_ids)
+
         job = self.wait_job_state(job_id, ("done", "error"))
         self.assertEqual(job["state"], "done", job.get("error"))
         # 讨论中追加的可选问题只留在黑板，不再塞进人工面板。

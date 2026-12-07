@@ -257,9 +257,17 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
     answered = {key for key, value in (answers or {}).items() if str(value or "").strip()}
     blocking: list[dict[str, Any]] = []
     optional: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def key(text: str) -> str:
+        return re.sub(r"[\s，,。；;：:？?、（）()]+", "", str(text or "")).lower()
+
     for row in board.open_questions:
         if row.get("resolution") or row["id"] in answered:
             continue
+        if key(row["text"]) in seen:
+            continue
+        seen.add(key(row["text"]))
         item = {"kind": "question", "id": row["id"], "text": row["text"],
                 "blocking": bool(row.get("blocking")),
                 "source": row.get("source", ""), "round": board.round,
@@ -267,6 +275,9 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
                 "if_undecided": "未知，按假设继续"}
         (blocking if item["blocking"] else optional).append(item)
     for row in board.unresolved_blocking():
+        if key(row["text"]) in seen:
+            continue
+        seen.add(key(row["text"]))
         view = _human_objection(row)
         blocking.append({"kind": "objection", "id": row["id"], "text": view["text"],
                          "original": view["original"], "options": view["options"],

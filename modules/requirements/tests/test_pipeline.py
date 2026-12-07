@@ -156,6 +156,9 @@ class ConvergenceTest(unittest.TestCase):
         issues = integrity_issues(self.board)
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0]["claim"], cited)
+        self.board.reviews.append({"role": "pm", "claim": cited, "verdict": "omitted",
+                                   "note": "同一主张的重复复核", "round": 2})
+        self.assertEqual(len(integrity_issues(self.board)), 1)
 
 
 class ContractTest(unittest.TestCase):

@@ -88,6 +88,16 @@ class DiscussGateTest(unittest.TestCase):
         self.assertEqual([row["text"] for row in rows],
                          ["一次输入完整算式（如“3 + 4 * 2”）", "一次只输入两个数和一种运算"])
 
+    def test_original_q002_and_q003_do_not_split_into_fragments(self) -> None:
+        from ideaflow.pipeline import _clarify_options
+        q2 = ("使用者输入算式时，是希望一次输入完整算式（如“3 + 4 * 2”），"
+              "还是一次只输入两个数和一种运算？如果不回答，无法确定计算范围、优先级和交互方式。")
+        q3 = ("需要处理哪些数字形式和异常情况：整数、小数、负数是否必须支持，"
+              "除零后是提示后停止还是允许用户重新输入？如果不回答，无法确定业务验收标准和错误处理流程。")
+        self.assertEqual([row["text"] for row in _clarify_options(q2)],
+                         ["一次输入完整算式（如“3 + 4 * 2”）", "一次只输入两个数和一种运算"])
+        self.assertEqual(_clarify_options(q3), [])
+
     def test_leading_yes_no_question_gets_options_even_with_followup(self) -> None:
         from ideaflow.pipeline import _clarify_options
         rows = _clarify_options(
