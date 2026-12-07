@@ -78,6 +78,93 @@ def clarify_questions(idea: str, constraints: list[str] | None = None,
 AnswerGate = Callable[[list[dict[str, Any]]], dict[str, str]]
 
 
+
+def _option_rows(values: list[str]) -> list[dict[str, str]]:
+    cleaned: list[str] = []
+    for value in values:
+        text = re.sub(r"^[\s`'\"“”‘’]+|[\s`'\"“”‘’。；;，,？?]+$", "", str(value)).strip()
+        if text and text not in cleaned and len(text) <= 80:
+            cleaned.append(text)
+    if not (2 <= len(cleaned) <= 6):
+        return []
+    return [{"key": chr(65 + index), "text": text,
+             "consequence": "选择后作为人工答复写入决策记录"}
+            for index, text in enumerate(cleaned)]
+
+
+def _explicit_options(text: str) -> list[dict[str, str]]:
+    """只提取题目里已经写出的候选，不补充任何额外选项。"""
+    # A. / B. / C. 或 A、 / B、
+    marked = re.findall(
+        r"(?:^|[\s，,；;：:])([A-F])[.、:：)]\s*([^A-F\n；;]+?)"
+        r"(?=\s*[A-F][.、:：)]|$)", text, flags=re.UNICODE)
+    if len(marked) >= 2:
+        return _option_rows([value for _, value in marked])
+
+    for pattern in (r"（\d+）", r"\(\d+\)"):
+        if len(re.findall(pattern, text)) >= 2:
+            return _option_rows([part for part in re.split(pattern, text) if part.strip()])
+
+    numbered = re.findall(
+        r"(?:^|[\s，,；;：:])(?:\d+[.)]\s+|\d+、\s*|（\d+）|\(\d+\))\s*([^\n；;]+?)"
+        r"(?=\s*(?:\d+[.)]\s+|\d+、\s*|（\d+）|\(\d+\))|$)", text)
+    if len(numbered) >= 2:
+        return _option_rows(numbered)
+
+    # 冒号后的并列项：单个表达式、多个 token、标准输入管道
+    for separator in ("：", ":"):
+        if separator in text:
+            tail = text.split(separator)[-1].strip().rstrip("？?。 ")
+            if "还是" in tail:
+                left, right = tail.split("还是", 1)
+                values = re.split(r"[、，,]", left)
+                values.append(right)
+                return _option_rows(values)
+            if re.search(r"什么|多少|如何|怎么|为什么|谁|何时|哪里", tail):
+                return []
+            values = re.split(r"[、，,]", tail)
+            return _option_rows(values) if len(values) >= 2 else []
+    return []
+
+
+def _clarify_options(text: str) -> list[dict[str, str]]:
+    """按题目性质给选项：显式候选照抄，是/否题只给是/否，其余只留自定义。"""
+    value = str(text or "").strip()
+    if not value:
+        return []
+
+    explicit = _explicit_options(value)
+    if explicit:
+        return explicit
+
+    # “A 还是 B” 型二选一
+    if "还是" in value:
+        left, right = value.split("还是", 1)
+        if re.search(r"什么|多少|如何|怎么|谁|何时|哪里", right):
+            return []
+        left = re.sub(r"^.*?[：:]", "", left)
+        values = re.split(r"[、]", left)
+        values.append(right)
+        values = [re.sub(r"^(?:是否|要不要|能否|需不需要)?(?:首版)?"
+                         r"(?:输入格式|输入形式|格式)?(?:计算器)?"
+                         r"(?:应|需要|必须)?(?:是|为)?"
+                         r"(?:支持|采用|使用|接受|要求|允许)?", "", str(item)).strip()
+                  for item in values]
+        rows = _option_rows(values)
+        if rows:
+            return rows
+
+    # 具体信息题：谁、什么、哪些、如何、多少等，只给自定义入口
+    if re.search(r"谁|什么|哪些|如何|怎么|多少|何时|哪里|哪种", value):
+        return []
+
+    # 单一的是非题只给“是 / 否”
+    if re.search(r"是否|要不要|能否|需不需要|有没有|吗[？?]?$", value):
+        return _option_rows(["是", "否"])
+
+    return []
+
+
 def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[dict[str, Any]]:
     """把待人工处理的项整理成一张清单：阻断项在前，可选的待澄清问题在后。
 
@@ -93,7 +180,7 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
         item = {"kind": "question", "id": row["id"], "text": row["text"],
                 "blocking": bool(row.get("blocking")),
                 "source": row.get("source", ""), "round": board.round,
-                "options": list(row.get("options") or []),
+                "options": list(row.get("options") or []) or _clarify_options(row["text"]),
                 "if_undecided": "未知，按假设继续"}
         (blocking if item["blocking"] else optional).append(item)
     for row in board.unresolved_blocking():

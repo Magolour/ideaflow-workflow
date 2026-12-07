@@ -318,7 +318,7 @@ let workspaceGeneration = 0;
 let switchingSave = false;
 
 async function pollProgress() {
-  if (switchingSave) return;
+  if (switchingSave || specHandoffBusy) return;
   const generation = workspaceGeneration;
   if (S.mode === "replay") return;   // 回放时暂停实时轮询，退出后从最后 seq 继续增量（文档 5.2）
   try {
@@ -477,6 +477,7 @@ function confirmSpecAndSubmit() {
         const track = handoffTrack;
         setTimeout(() => { if (handoffTrack === track) { handoffTrack = null; render(true); } }, 6000);
       } catch (error) {
+        specHandoffBusy = false;
         S.handoffError = typeof error.code === "string" ? error.code : error.code?.code;
         if (handoffTrack) {
           handoffTrack.error = handoffErrorText(error);
@@ -544,6 +545,7 @@ function handoffStrip() {
 }
 
 async function loadHealth() {
+  if (specHandoffBusy) return;
   try {
     S.health = await getJson("/api/agg/health");
   } catch (error) {
@@ -766,8 +768,9 @@ function computeStages() {
   const lastAt = (action) => { const list = events.filter((x) => x.action === action); return list.length ? list[list.length - 1].ts : null; };
   const progress = viewState() || {};
   const waiting = progress.waiting_on || null;
-  const counts = (result.snapshot && result.snapshot.counts) || {};
-  const items = (result.snapshot && Array.isArray(result.snapshot.items)) ? result.snapshot.items : [];
+  const snapshotResult = result.snapshot || (S.runDetail && S.runDetail.snapshot) || null;
+  const counts = (snapshotResult && snapshotResult.counts) || {};
+  const items = (snapshotResult && Array.isArray(snapshotResult.items)) ? snapshotResult.items : [];
   const drafts = Array.isArray(result.drafts) ? result.drafts : [];
   const spec = result.spec || null;
   const planReview = progress.plan_review || null;
@@ -779,14 +782,14 @@ function computeStages() {
 
   /* ---- 前五阶段：需求模块 ---- */
   if (jobMissing) {
-    stages.slice(0, 5).forEach((s) => { s.state = "pending"; s.meta = "本次未参与（规格入口）"; });
+    stages.slice(0, 5).forEach((s) => { s.state = "pending"; s.meta = "未开始"; });
   } else {
     const lp = (S.job && S.job.live_progress) || null;
     const lpDoneSteps = new Set((lp && lp.completed_spec_steps) || []);
     const lpStep = (lp && lp.spec_step) || "";
     const lpActiveRoles = (lp && Array.isArray(lp.active_roles)) ? lp.active_roles : [];
     const lpRunning = jobState === "running";
-    const snapshotDone = !!result.snapshot;
+    const snapshotDone = !!snapshotResult;
     const snapConfirmed = seeAction("snapshot_confirmed") || (spec && spec.snapshot_confirmed);
     const discDone = snapshotDone || lpDoneSteps.has("discussion");
     const discRunning = !discDone && lpRunning && (lpStep === "discussion" || !lpStep || (lp && lp.phase === "discussion"));
@@ -851,14 +854,20 @@ function computeStages() {
     ? ([progress.plan_version != null ? `v${progress.plan_version}` : null,
         waiting && waiting.gate_type === "plan_approval" ? "已生成 · 可审阅" : null].filter(Boolean).join(" · ") || "已生成")
     : "未开始";
+  const discussionActive = !!(S.job && ["running", "queued", "awaiting_human"].includes(S.job.state));
+  const specStage = by("spec");
+  const specConfirmed = specStage.state === "done"
+    && specStage.meta !== "未开始" && !discussionActive;
   Object.assign(by("plan"), {
     state: planDone ? "done"
-      : (seeAction("spec_confirmed") || (spec && spec.status === "confirmed") ? "running" : "pending"),
+      : (specConfirmed ? "running" : "pending"),
     meta: planMeta,
     at: lastAt("plan_validated"),
     blocked: !isPlanReviewHandled(progress) && planReview?.issues?.length
       ? `计划评审 ${planReview.issues.length} 项待处理` : null,
   });
+  if (jobMissing) by("plan").state = "pending";
+  if (!planDone && by("spec").state !== "done") by("plan").state = "pending";
   Object.assign(by("graph"), {
     state: graphBuilt ? "done" : "pending",
     meta: graphBuilt
@@ -1094,8 +1103,24 @@ function renderTopbar() {
   }
 }
 
+function forcePlanIdleUntilSpec(stages) {
+  const spec = stages.find((row) => row.key === "spec");
+  const plan = stages.find((row) => row.key === "plan");
+  if (spec && plan && spec.state !== "done") {
+    plan.state = "pending";
+    plan.meta = "未开始";
+    plan.blocked = null;
+  }
+}
+
 function renderRail() {
   const stages = computeStages();
+  if (!S.job && !S.runDetail) stages.forEach((stage) => {
+    stage.state = "pending";
+    stage.meta = "未开始";
+    stage.blocked = null;
+  });
+  forcePlanIdleUntilSpec(stages);
   const panBtn = $("#btnPanorama");
   if (panBtn) panBtn.setAttribute("aria-current", S.view === "panorama" ? "true" : "false");
   const list = $("#stageList");
@@ -1150,7 +1175,11 @@ function renderSignature() {
       ].join(";")
     : "";
   const jobSig = S.job
-    ? `${S.job.id || ""}:${S.job.state || ""}:${logs.length}:${lastLog ? (lastLog.at + ":" + (lastLog.text || "").slice(0, 40)) : ""}:${S.job.error ? (S.job.error.code || S.job.error.message || "") : ""}:${lpSig}`
+    ? `${S.job.id || ""}:${S.job.state || ""}:${S.job.state_version || 0}:`
+      + `${(S.job.pending_questions || []).map((row) => row.id).join(",")}:`
+      + `${(S.job.answered_questions || []).length}:`
+      + `${logs.length}:${lastLog ? (lastLog.at + ":" + (lastLog.text || "").slice(0, 40)) : ""}:`
+      + `${S.job.error ? (S.job.error.code || S.job.error.message || "") : ""}:${lpSig}`
     : "";
   const sigOf = (obj) => obj ? [
     obj.run_id || obj.id || "",
@@ -1267,6 +1296,11 @@ function renderStageHead() {
     return;
   }
   const stages = computeStages();
+  if (!S.job && !S.runDetail) stages.forEach((row) => {
+    row.state = "pending";
+    row.meta = "未开始";
+  });
+  forcePlanIdleUntilSpec(stages);
   const stage = stages.find((row) => row.key === S.stage) || stages[0];
   const labels = { done: "已完成", running: "进行中", waiting: "等待人工",
     failed: "失败", blocked: "阻塞", pending: "未开始" };
@@ -1564,7 +1598,13 @@ function currentAudits() {
     if (version == null && byVersion.has("unknown")) continue;
     byVersion.set(version ?? "unknown", audit);
   }
-  return [...byVersion.entries()].sort(([a], [b]) => (Number(a) || 0) - (Number(b) || 0));
+  const entries = [...byVersion.entries()].sort(([a], [b]) => (Number(a) || 0) - (Number(b) || 0));
+  const currentVersion = spec && spec.version != null ? Number(spec.version) : null;
+  if (currentVersion != null) {
+    const match = entries.filter(([version]) => Number(version) === currentVersion);
+    if (match.length) return match.slice(-1);
+  }
+  return entries.slice(-1);
 }
 
 function auditIssueBody(row) {
@@ -1577,6 +1617,10 @@ function auditIssueBody(row) {
     ["修复建议", row.fix_hint],
     ...(row.requirement_ids?.length ? [["关联需求", row.requirement_ids]] : []),
     ...(row.constraint_ids?.length ? [["关联约束", row.constraint_ids]] : []),
+    ...((row.requirement_ids?.length || row.constraint_ids?.length)
+      ? [["处理", htmlVal([...(row.requirement_ids || []), ...(row.constraint_ids || [])]
+          .map((id) => `<button class="btn ghost small" data-edit-item="${esc(id)}">编辑 ${esc(id)}</button>`).join(""))]]
+      : []),
   ]);
 }
 
@@ -1602,7 +1646,9 @@ function auditDetails({ collapsible = true } = {}) {
             + severityBadge(row.severity)
             + `<strong class="acc-title">${esc(row.label || row.type || "审查项")}</strong>`
             + `<span class="acc-preview">${esc(panClip(row.message || "", 52))}</span>`
-            + (row.status ? `<span class="acc-tail">${enumBadge(row.status)}</span>` : ""),
+            + (row.status ? `<span class="acc-tail">${enumBadge(row.status)}</span>` : "")
+            + [...(row.requirement_ids || []), ...(row.constraint_ids || [])]
+              .map((id) => `<button class="btn ghost small" data-edit-item="${esc(id)}">编辑 ${esc(id)}</button>`).join(""),
           auditIssueBody,
           "无审查问题",
           { embedded: true }
@@ -1758,15 +1804,14 @@ const SPEC_HUMAN_GATE = "硬门 1 · 规格人工核对确认";
 function specHumanGate() {
   const p = viewState();
   const spec = currentSpecOf();
-  const audits = S.jobResult?.audits || [];
-  const audit = S.runDetail?.audit || audits[audits.length - 1];
+  const audit = (currentAudits().slice(-1)[0] || [])[1] || S.runDetail?.audit || null;
   if (p.total && p.spec) return {state: "done", ready: false, audit, text: "已确认并提交"};
   if (!spec || !runIdOf() || (S.job && S.job.state !== "done")) return {state: "pending", ready: false, audit, text: "待审查"};
-  if (escalationOf()) return {state: "waiting", ready: false, audit, text: "请先处理冲突或修订需求"};
-  if (audit?.counts?.blocking > 0 || audit?.passed === false || spec.status === "blocked")
-    return {state: "failed", ready: false, audit, text: "自审查仍有阻断，请先修订需求"};
   if (audit?.passed === true || spec.status === "confirmed")
     return {state: "waiting", ready: true, audit, text: "自审查已通过，等待人工核对后提交"};
+  if (audit?.counts?.blocking > 0 || audit?.passed === false)
+    return {state: "failed", ready: false, audit, text: "自审查仍有阻断，请先修订需求"};
+  if (escalationOf()) return {state: "waiting", ready: false, audit, text: "请先处理冲突或修订需求"};
   return {state: "pending", ready: false, audit, text: "等待自审查"};
 }
 
@@ -1806,20 +1851,24 @@ async function editSnapshotItem(itemId) {
   if (!runId) { toast("当前没有可编辑的运行", "error"); return; }
   openModal({
     title: `编辑 ${itemId}`,
-    hint: "修改需求原文会触发规格升版与重新审查，旧版本保留。",
+    hint: "修改需求或约束原文会触发规格升版与重新审查，旧版本保留。",
     needReason: false,
-    textLabel: "需求文本",
+    textLabel: "文本",
     textValue: item.text || "",
     requireText: true,
     onOk: async (reason, text) => {
+      await loadJob(true);
       const ref = specRefOf();
-      await patchJson("/api/spec/item", {
+      const result = await patchJson("/api/spec/item", {
         run_id: runId, item_id: itemId, text,
         expected_version: ref.version, expected_hash: ref.hash,
         actor: "human:web",
       });
-      toast(`已更新 ${itemId}`, "ok");
-      await loadJob();
+      const blocking = result && result.audit && result.audit.counts
+        ? result.audit.counts.blocking : null;
+      toast(blocking == null ? `已更新 ${itemId}` : `已更新 ${itemId}，审查阻断 ${blocking} 项`,
+        blocking ? "warn" : "ok");
+      await loadJob(true);
     },
   });
 }
@@ -1880,11 +1929,16 @@ function pendingHumanCard() {
     const hint = row.kind === "objection"
       ? (row.consequence || "该异议不解除，讨论无法收敛")
       : (row.if_undecided ? `不答则按「${row.if_undecided}」继续` : "");
+    const options = row.kind === "objection" ? [] : (Array.isArray(row.options) ? row.options : []);
+    const optionButtons = options.map((option) => `<button class="btn ghost small"
+      data-pending-option="${esc(option.key)}" data-pending-id="${esc(row.id)}"
+      data-pending-text="${esc(option.text)}">${esc(option.key)} · ${esc(option.text)}</button>`).join("");
     return `<li class="pending-item">
       <div class="pending-head"><span class="mono">${esc(row.id)}</span>${tag}<span class="pending-src">${esc(row.source || "")}</span></div>
       <p class="pending-text">${esc(row.text || "")}</p>
       ${hint ? `<p class="pending-hint">${esc(hint)}</p>` : ""}
-      <button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "裁决并关闭" : "答复"}</button>
+      ${optionButtons ? `<div class="row-actions pending-options">${optionButtons}</div>` : ""}
+      <button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "裁决并关闭" : "自定义答复"}</button>
     </li>`;
   }).join("");
   const canContinue = !blocking && S.job && S.job.can_continue;
@@ -1898,6 +1952,56 @@ function pendingHumanCard() {
     <ul class="pending-list">${rows}</ul>
   </div>`;
 }
+
+
+function markAnswerLocally(questionId, answer) {
+  if (!S.job) return;
+  const record = {
+    question_id: questionId, answer,
+    actor: "human:web", created_at: new Date().toISOString(),
+    state_version: S.job.state_version,
+  };
+  S.job = {
+    ...S.job,
+    pending_questions: (S.job.pending_questions || []).filter((row) => row.id !== questionId),
+    answered_questions: [...(S.job.answered_questions || []), record],
+  };
+  render();
+}
+
+function applyAnswerResult(res, questionId, answer) {
+  if (res && res.job) {
+    S.job = { ...S.job, ...res.job };
+    render();
+    return true;
+  }
+  markAnswerLocally(questionId, answer);
+  return false;
+}
+
+async function answerPendingOption(itemId, option, optionText) {
+  const item = pendingHumanItems().find((row) => row.id === itemId);
+  if (!item || !S.job) return;
+  markAnswerLocally(itemId, optionText);
+  try {
+    const res = await postJson("/api/job/answer", {
+      job_id: S.job.id, question_id: itemId, option, answer: optionText,
+      expected_state_version: S.job.state_version, actor: "human:web",
+    });
+    toast(`已选择 ${itemId}：${optionText}`, "ok");
+    applyAnswerResult(res, itemId, optionText);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "QUESTION_ALREADY_ANSWERED" || code === "STALE_STATE" || code === "STALE_QUESTION") {
+      toast("状态已变化，已刷新列表", "warn");
+      await loadJob(true);
+      return;
+    }
+    toast(errorMessage(error), "error");
+    await loadJob(true);
+  }
+}
+
 async function answerPendingItem(itemId) {
   const item = pendingHumanItems().find((row) => row.id === itemId);
   if (!item) { toast("该问题已不在待处理列表", "error"); await loadJob(true); return; }
@@ -1909,11 +2013,13 @@ async function answerPendingItem(itemId) {
     textValue: "",
     requireText: true,
     onOk: async (reason, text) => {
+      markAnswerLocally(item.id, text);
       try {
-        await postJson("/api/job/answer", {
+        const res = await postJson("/api/job/answer", {
           job_id: S.job.id, question_id: item.id, answer: text,
           expected_state_version: S.job.state_version, actor: "human:web",
         });
+        applyAnswerResult(res, item.id, text);
       } catch (error) {
         const code = errorCode(error);
         if (code === "QUESTION_ALREADY_ANSWERED" || code === "STALE_STATE" || code === "STALE_QUESTION") {
@@ -1924,7 +2030,6 @@ async function answerPendingItem(itemId) {
         throw new Error(errorMessage(error));
       }
       toast(`已提交 ${item.id}`, "ok");
-      await loadJob(true);
     },
   });
 }
@@ -2129,7 +2234,7 @@ function pageSpec() {
   );
   return `<div class="page">
     ${pageHero("设计规格", `${spec.spec_id || spec.id || ""} v${spec.version || ""} · ${modules.length} 个模块 · ${specStatusText}${versionsText}`, exports)}
-    ${specGateBanner()}
+    ${specGateBanner(true)}
     ${stageDataCard("整体架构", `<p class="stage-prose">${esc(detailText(spec.architecture))}</p>`)}
     ${stageDataCard("自审查明细", auditDetails({ collapsible: true }))}
     ${prdCard}
@@ -4013,7 +4118,7 @@ function openModal(opts) {
       await onOk(reason, text);
       closeModal();
     } catch (error) {
-      showModalError(error.message || "操作失败");
+      showModalError(errorMessage(error));
     } finally {
       $("#modalOk").disabled = false;
     }
@@ -4303,6 +4408,12 @@ function bindStaticEvents() {
     if (editBtn) { editSnapshotItem(editBtn.dataset.editItem); return; }
     const answerBtn = ev.target.closest("[data-answer]");
     if (answerBtn) { answerEscalation(answerBtn.dataset.answer); return; }
+    const optionBtn = ev.target.closest("[data-pending-option]");
+    if (optionBtn) {
+      answerPendingOption(optionBtn.dataset.pendingId, optionBtn.dataset.pendingOption,
+        optionBtn.dataset.pendingText);
+      return;
+    }
     const pendingBtn = ev.target.closest("[data-answer-pending]");
     if (pendingBtn) { answerPendingItem(pendingBtn.dataset.answerPending); return; }
     const continueBtn = ev.target.closest("[data-continue-discussion]");

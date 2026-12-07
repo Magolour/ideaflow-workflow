@@ -85,7 +85,8 @@ def _decode_output(data: bytes | str | None) -> str:
         return ""
     if isinstance(data, str):
         return data
-    encoding = locale.getpreferredencoding(False) or "utf-8"
+    encoding = (getattr(locale, "getencoding", lambda: None)()
+                or locale.getpreferredencoding(False) or "utf-8")
     try:
         return data.decode(encoding)
     except UnicodeDecodeError:
@@ -1467,6 +1468,9 @@ class RealtimeAgent:
             missing_command = (
                 "is not recognized as an internal or external command" in output
                 or "不是内部或外部命令" in output
+                or "系统找不到指定的文件" in output
+                or "the system cannot find the file specified" in lowered
+                or "cannot find the file" in lowered
                 or "command not found" in lowered
                 or ": not found" in lowered
             )

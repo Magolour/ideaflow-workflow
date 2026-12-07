@@ -837,17 +837,18 @@ def scan_runs(base: Path, *, limit: int = 60) -> list[dict[str, Any]]:
     for folder in sorted(base.iterdir(), key=lambda item: item.stat().st_mtime, reverse=True):
         if not folder.is_dir() or folder.name.startswith("."):
             continue
-        spec = _read_json(folder / "spec.json")
+        spec_data = _read_json(folder / "spec.json")
+        spec = spec_data or {}
         snapshot = _read_json(folder / "snapshot.json") or {}
         features = _read_json(folder / "features.json") or {}
         proposal = folder / "proposal.md"
-        if not (spec or snapshot or proposal.exists()):
+        if not (spec_data or snapshot or proposal.exists()):
             continue
         idea = ((snapshot.get("source") or {}).get("raw_text")
                 or snapshot.get("raw_text") or "").strip().splitlines()
         rows.append({
             "id": folder.name,
-            "flow": "spec" if spec else "proposal",
+            "flow": "spec" if spec_data else "proposal",
             "idea": (idea[0][:80] if idea else folder.name),
             "status": spec.get("status") or ("done" if proposal.exists() else "unknown"),
             "version": spec.get("version"),

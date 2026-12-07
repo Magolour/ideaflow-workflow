@@ -42,12 +42,13 @@ class SpecItemEditTest(unittest.TestCase):
         after = json.loads((self.dir / "spec.json").read_text(encoding="utf-8"))
         self.assertEqual(after["version"], self.spec["version"])
 
-    def test_only_requirement_items_are_editable(self):
+    def test_constraint_items_are_editable(self):
         constraint = next(row["id"] for row in self.snapshot()["items"]
                           if row["type"] == "constraint")
-        with self.assertRaises(ContractError) as raised:
-            edit_spec_item(self.dir, item_id=constraint, text="改成别的", actor="tester")
-        self.assertEqual(raised.exception.code, "NOT_EDITABLE")
+        result = edit_spec_item(self.dir, item_id=constraint,
+                                text="改成可核对的新约束", actor="tester")
+        self.assertEqual(result["item"]["id"], constraint)
+        self.assertGreaterEqual(result["version"], self.spec["version"] + 1)
 
     def test_edit_bumps_versions_and_keeps_old(self):
         before = self.spec["version"]

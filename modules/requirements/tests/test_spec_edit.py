@@ -48,15 +48,15 @@ class SpecEditTest(unittest.TestCase):
                            expected_version=self.result.spec.version + 99)
         self.assertEqual(ctx.exception.code, "STALE_VERSION")
 
-    def test_non_requirement_is_not_editable(self) -> None:
+    def test_z_constraint_is_editable(self) -> None:
         snapshot = json.loads((self.result.out_dir / "snapshot.json").read_text(encoding="utf-8"))
         constraint = next((x for x in snapshot["items"] if x["type"] == "constraint"), None)
         if constraint is None:
             self.skipTest("本次快照没有约束条目")
-        with self.assertRaises(ContractError) as ctx:
-            edit_spec_item(self.result.out_dir, item_id=constraint["id"],
-                           text="新文本", actor="成员2")
-        self.assertEqual(ctx.exception.code, "NOT_EDITABLE")
+        result = edit_spec_item(self.result.out_dir, item_id=constraint["id"],
+                                text="预算不超过三万元", actor="成员2")
+        self.assertEqual(result["item"]["id"], constraint["id"])
+        self.assertGreaterEqual(result["version"], 2)
 
     def test_unknown_item_is_rejected(self) -> None:
         with self.assertRaises(ContractError) as ctx:

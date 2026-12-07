@@ -42,8 +42,8 @@ def edit_spec_item(directory: str | Path, *, item_id: str, text: str, actor: str
     target = next((row for row in snapshot.items if row["id"] == item_id), None)
     if target is None:
         raise ContractError("UNKNOWN_ITEM", f"找不到需求条目 {item_id}", "item_id")
-    if target.get("type") != "requirement":
-        raise ContractError("NOT_EDITABLE", "只允许编辑需求条目", "item_id")
+    if target.get("type") not in ("requirement", "constraint"):
+        raise ContractError("NOT_EDITABLE", "只允许编辑需求或约束条目", "item_id")
 
     old_text = target["text"]
     snapshot.version += 1
@@ -75,6 +75,9 @@ def edit_spec_item(directory: str | Path, *, item_id: str, text: str, actor: str
     save_audit(audit, root, edited.version)
     if audit["counts"]["blocking"]:
         edited.status = "blocked"
+    else:
+        edited.status = "draft"
+        edited.escalation = None
     save_spec(edited, root)
     export_spec(edited, snapshot, root)
 

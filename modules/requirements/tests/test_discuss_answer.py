@@ -54,6 +54,38 @@ class DiscussGateTest(unittest.TestCase):
             self.assertTrue(row["text"].strip())
         self.assertTrue(any(row["blocking"] for row in items))
         self.assertTrue(any(not row["blocking"] for row in items))
+        questions = [row for row in items if row["kind"] == "question"]
+        self.assertTrue(questions)
+        for row in questions:
+            self.assertLessEqual(len(row["options"]), 3)
+            if row["options"]:
+                self.assertGreaterEqual(len(row["options"]), 2)
+                self.assertEqual([option["key"] for option in row["options"]][:2], ["A", "B"])
+
+    def test_explicit_options_are_copied_without_extras(self) -> None:
+        from ideaflow.pipeline import _clarify_options
+        rows = _clarify_options("计算器应支持整数、浮点数还是两者？")
+        self.assertEqual([row["text"] for row in rows], ["整数", "浮点数", "两者"])
+        rows = _clarify_options("首版必须支持哪些输入格式：单个表达式、多个 token、标准输入管道？")
+        self.assertEqual([row["text"] for row in rows],
+                         ["单个表达式", "多个 token", "标准输入管道"])
+
+    def test_yes_no_question_only_gets_yes_no(self) -> None:
+        from ideaflow.pipeline import _clarify_options
+        rows = _clarify_options("是否需要支持负数、小数、科学计数法？")
+        self.assertEqual([row["text"] for row in rows], ["是", "否"])
+
+    def test_specific_question_has_no_options(self) -> None:
+        from ideaflow.pipeline import _clarify_options
+        self.assertEqual(_clarify_options("目标用户是谁？是否熟悉终端和命令行工具？"), [])
+
+    def test_option_text_matches_question_intent(self) -> None:
+        from ideaflow.pipeline import _clarify_options
+        target = _clarify_options("目标用户是谁？是否熟悉终端和命令行工具？")
+        launch = [row["text"] for row in _clarify_options(
+            "用户期望如何启动计算器：python calc.py 1+2、交互式 stdin，还是其他形式？")]
+        self.assertEqual(target, [])
+        self.assertEqual(launch[:2], ["python calc.py 1+2", "交互式 stdin"])
 
     def test_timeout_falls_back_to_assumptions(self) -> None:
         def gate(items):

@@ -266,3 +266,21 @@ python -m ideaflow.server --answer-timeout 300
 ### 已答历史
 
 `GET /api/job` 的 `answered_questions` 在刷新后仍保留；工作台讨论页显示已提交的答复、提交人和时间。
+
+### 澄清选项
+
+`pending_questions[]` 中的 `kind=question` 现在带 2–3 个可直接选择的 `options`：
+
+```json
+{"key": "A", "text": "固定参数形式"},
+{"key": "B", "text": "单个表达式字符串"},
+{"key": "C", "text": "暂不确定，按假设继续"}
+```
+
+工作台直接渲染为按钮，点击即提交：
+
+```json
+{"question_id": "Q-001", "option": "A", "answer": "固定参数形式"}
+```
+
+仍保留「自定义答复」输入框，用于选项不合适时自由填写。
