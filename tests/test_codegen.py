@@ -78,6 +78,20 @@ class CodegenTest(unittest.TestCase):
         code, _ = parse_reply({"code": "```python\nprint(1)\n```"})
         self.assertEqual(code, "print(1)\n")
 
+    def test_indented_code_is_dedented_before_write(self):
+        code = "    def evaluate(expression):\n        return 1\n"
+        result = generate(task(), self.out, chat=stub({"code": code}))
+        written = (self.out / "arith.py").read_text(encoding="utf-8")
+        self.assertEqual(written, "def evaluate(expression):\n    return 1\n")
+        self.assertEqual(result["path"], "arith.py")
+
+    def test_syntax_error_does_not_reach_disk(self):
+        with self.assertRaises(CodegenError) as ctx:
+            generate(task(), self.out,
+                     chat=stub({"code": "def evaluate(expression):\n    return (\n"}))
+        self.assertEqual(ctx.exception.reason, "SYNTAX_ERROR")
+        self.assertFalse((self.out / "arith.py").exists())
+
     def test_multiple_python_paths_rejected(self):
         with self.assertRaises(CodegenError) as ctx:
             target_path(task(write_paths=["a.py", "b.py"]))
