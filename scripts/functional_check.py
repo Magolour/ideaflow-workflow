@@ -73,7 +73,7 @@ def sha256_file(path: Path) -> str:
 def sha256_tree(root: Path) -> str:
     digest = hashlib.sha256()
     for path in sorted(Path(root).rglob("*")):
-        if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
+        if not path.is_file() or any(part in SKIP_DIRS for part in path.relative_to(root).parts):
             continue
         rel = path.relative_to(root).as_posix()
         digest.update(rel.encode("utf-8"))

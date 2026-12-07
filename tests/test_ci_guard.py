@@ -9,8 +9,11 @@
 from __future__ import annotations
 
 import sys
+import os
+import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,6 +106,30 @@ class EvaluateMachineTest(unittest.TestCase):
 
 
 class RealRunTest(unittest.TestCase):
+    def test_timeout_keeps_partial_failure_output(self):
+        error = ci_guard.subprocess.TimeoutExpired("test", 1, output=b"partial stdout",
+                                                   stderr=b"original failure")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(ci_guard, "LOG_DIR", Path(tmp)), \
+                mock.patch.object(ci_guard.subprocess, "run", side_effect=error):
+            result = ci_guard.run_group(GROUP, timeout=1)
+            self.assertEqual(result["status"], "failed")
+            log = (Path(tmp) / "demo.txt").read_text(encoding="utf-8")
+            self.assertIn("partial stdout", log)
+            self.assertIn("original failure", log)
+
+    def test_host_git_config_does_not_reach_fixture_process(self):
+        def run(command, **kwargs):
+            self.assertFalse(any(key.upper().startswith("GIT_CONFIG_") for key in kwargs["env"]))
+            Path(command[2]).write_text(json.dumps(payload()), encoding="utf-8")
+            return mock.Mock(stdout="", stderr="", returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name"}), \
+                mock.patch.object(ci_guard, "LOG_DIR", Path(tmp)), \
+                mock.patch.object(ci_guard.subprocess, "run", side_effect=run):
+            self.assertEqual(ci_guard.run_group(GROUP)["status"], "passed")
+
     def test_group_runs_and_writes_machine_result(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)

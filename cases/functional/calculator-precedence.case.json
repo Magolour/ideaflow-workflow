@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "case_id": "calculator-precedence",
+  "title": "计算器括号与运算优先级边界（补充用例，不并入核心验收线）",
+  "requirement_refs": ["R-01"],
+  "steps": [
+    {
+      "step_id": "mixed-precedence",
+      "type": "cli",
+      "argv": ["arith.py", "1 + 2 * 3"],
+      "expect": {"exit_code": 0, "stdout": "7"}
+    },
+    {
+      "step_id": "paren-precedence",
+      "type": "cli",
+      "argv": ["arith.py", "(1 + 2) * 3"],
+      "expect": {"exit_code": 0, "stdout": "9"}
+    }
+  ]
+}

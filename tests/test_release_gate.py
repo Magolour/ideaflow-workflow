@@ -134,8 +134,11 @@ def build_manifest(files: dict[str, bytes], git_commit: str = "0" * 40) -> dict:
 
 
 def git(project: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=project, capture_output=True,
-                          text=True, check=True)
+    result = subprocess.run(["git", *args], cwd=project, capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=30)
+    if result.returncode:
+        raise RuntimeError(f"git {' '.join(args)} exited {result.returncode}: {result.stderr}")
+    return result
 
 
 def create_bundle(project: Path) -> str:
