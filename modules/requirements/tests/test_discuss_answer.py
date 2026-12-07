@@ -98,6 +98,13 @@ class DiscussGateTest(unittest.TestCase):
                          ["一次输入完整算式（如“3 + 4 * 2”）", "一次只输入两个数和一种运算"])
         self.assertEqual(_clarify_options(q3), [])
 
+    def test_user_type_alternative_gets_options(self) -> None:
+        from ideaflow.pipeline import _clarify_options
+        rows = _clarify_options(
+            "目标用户是否主要为终端用户，还是希望普通非技术用户也能使用？")
+        self.assertEqual([row["text"] for row in rows],
+                         ["终端用户", "普通非技术用户也能使用"])
+
     def test_leading_yes_no_question_gets_options_even_with_followup(self) -> None:
         from ideaflow.pipeline import _clarify_options
         rows = _clarify_options(
