@@ -614,6 +614,7 @@ function renderPendingQuestions(job) {
       : `<div class="pending-actions">
       <input data-answer="${escapeHtml(row.id)}" placeholder="输入答复，或选择选项">
       <button type="button" data-submit="${escapeHtml(row.id)}">提交答复</button>
+      <button type="button" class="assume-btn" data-assume="${escapeHtml(row.id)}">不确定，按假设继续</button>
     </div>`}
   </li>`;
   }).join("") + (optionalLeft
@@ -627,13 +628,17 @@ function renderPendingQuestions(job) {
   els.timeline.querySelectorAll("button[data-submit]").forEach((button) => {
     button.addEventListener("click", () => submitPendingAnswer(job, button.dataset.submit));
   });
+  els.timeline.querySelectorAll("button[data-assume]").forEach((button) => {
+    button.addEventListener("click", () => submitPendingAnswer(
+      job, button.dataset.assume, "未知，按假设继续"));
+  });
   const next = els.timeline.querySelector("button[data-continue]");
   if (next) next.addEventListener("click", () => continueDiscussion(job));
 }
 
-async function submitPendingAnswer(job, questionId) {
+async function submitPendingAnswer(job, questionId, forcedAnswer = "") {
   const input = els.timeline.querySelector(`input[data-answer="${CSS.escape(questionId)}"]`);
-  const answer = (input?.value || "").trim();
+  const answer = (forcedAnswer || input?.value || "").trim();
   if (!answer) {
     toast("先填写答复");
     return;

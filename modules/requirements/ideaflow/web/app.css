@@ -1711,3 +1711,5 @@ body { background: var(--bg); }
 .pending-tag.blocking { background:#FDECEC; color:#DC5252; }
 .pending-hint { font-size:12px; color:#8A8377; }
 .pending-foot { background:#FBFAF6; }
+.pending-actions .assume-btn { border-color: transparent; background: transparent; color: var(--muted); }
+.pending-actions .assume-btn:hover { color: var(--brass); }
