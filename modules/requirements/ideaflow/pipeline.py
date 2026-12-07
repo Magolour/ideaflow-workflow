@@ -167,6 +167,8 @@ def _explicit_options(text: str) -> list[dict[str, str]]:
 def _fallback_options(text: str) -> list[dict[str, str]]:
     """任何进入人工面板的问题都至少有可点击选项，避免只剩自定义输入。"""
     value = str(text or "")
+    if re.search(r"目标用户|目标人群|用户类型|用户是谁|使用者|终端用户|用户群体", value):
+        return _option_rows(["终端用户", "非技术用户", "两者都覆盖"])
     if re.search(r"谁|负责人|验收人", value):
         return _option_rows(["产品负责人", "项目负责人", "客户/用户代表"])
     if re.search(r"时间|期限|何时|多久|截止", value):
