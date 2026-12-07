@@ -34,6 +34,19 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(decimal["resolution"], by_id[decimal["id"]]["resolution"])
         self.assertIsNone(owner["resolution"])
 
+    def test_cli_and_expression_questions_are_resolved(self) -> None:
+        board = Blackboard("做一个命令行计算器", [])
+        source = board.add_question(
+            "输入来源是仅 argv、仅 stdin，还是两者都支持？若两者都支持，优先级和冲突处理是什么？",
+            source="critique")
+        grammar = board.add_question(
+            "表达式语法支持哪些运算符、优先级、括号、一元负号、空格和多运算符？",
+            source="critique")
+        report = triage_questions(board)
+        self.assertEqual(report["summary"]["needs_human"], 0)
+        self.assertIn("argv", source["resolution"])
+        self.assertIn("括号", grammar["resolution"])
+
     def test_technical_questions_are_resolved_not_escalated(self) -> None:
         board = Blackboard("做一个命令行计算器", [])
         version = board.add_question(

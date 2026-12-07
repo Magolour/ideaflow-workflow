@@ -19,8 +19,9 @@ from .blackboard import Blackboard, EventLog, now_iso
 
 USER_FACT = re.compile(r"谁|负责人|验收人|预算|期限|截止|联系方式|客户|用户是谁|目标用户")
 IMPLEMENTATION = re.compile(
-    r"decimal|float|int|库|依赖|argparse|stdout|stderr|退出码|精度|小数位|"
-    r"编程语言|框架|数据结构|实现方式|api|接口|存储|数据库",
+    r"decimal|float|int|库|依赖|argparse|argv|stdin|stdout|stderr|退出码|精度|小数位|"
+    r"表达式|运算符|优先级|括号|一元负号|空格|编程语言|框架|数据结构|实现方式|"
+    r"api|接口|存储|数据库",
     re.I,
 )
 CONFLICT = re.compile(r"还是|取舍|冲突|优先级|范围|必须|放弃|接受|拒绝")
@@ -41,6 +42,12 @@ def _implementation_resolution(board: Blackboard, text: str) -> tuple[str, list[
     if "python" in lowered and ("版本" in text or "标准库" in text):
         return ("目标 Python 3.11+；仅使用标准库 argparse、decimal、fractions、shlex、sys。",
                 ["运行环境：Python 3.11+", "约束：零第三方依赖"], "architect")
+    if "argv" in lowered or "stdin" in lowered:
+        return ("首版仅从 argv 读取命令行参数，不读 stdin；若后续同时支持两种来源，argv 优先，冲突时报错。",
+                ["CLI 可测试性约定", "首版最小输入范围"], "architect")
+    if any(key in text for key in ("表达式", "运算符", "优先级", "括号", "一元负号")):
+        return ("首版支持 + - * /、括号和一元负号，按标准优先级求值，忽略空格；不支持连续多运算符。",
+                ["四则运算范围", "最小表达式语法"], "architect")
     if "decimal" in lowered:
         return ("首版使用 float，输出保留 2 位小数；不引入 Decimal 或第三方数值库。",
                 ["约束：仅使用 Python 标准库", "需求：四则运算/基础精度"],
