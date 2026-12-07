@@ -84,7 +84,7 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
     resolved = duplicates = escalated = 0
 
     for question in list(board.open_questions):
-        if question.get("resolution") or question.get("blocking"):
+        if question.get("resolution"):
             continue
         text = str(question.get("text") or "").strip()
         key = _normal(text)
@@ -103,6 +103,7 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
 
         if USER_FACT.search(text):
             question["triage"] = "needs_human"
+            question["blocking"] = True
             rows.append({"question_id": question["id"], "status": "needs_human",
                          "resolution": "", "evidence": ["涉及用户/组织事实"],
                          "confidence": 0.0, "owner": "human",
@@ -112,20 +113,13 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
 
         if IMPLEMENTATION.search(text):
             resolution, evidence, owner = _implementation_resolution(board, text)
-        elif CONFLICT.search(text) and re.search(r"范围|优先级|取舍|放弃|冲突", text):
-            question["triage"] = "needs_human"
-            rows.append({"question_id": question["id"], "status": "needs_human",
-                         "resolution": "", "evidence": ["范围/优先级需要业务决定"],
-                         "confidence": 0.0, "owner": "human",
-                         "options": _human_options(text)})
-            escalated += 1
-            continue
         else:
             resolution = "按最小范围继续；未发现影响验收的分歧。"
             evidence = ["非阻断澄清项", "最小范围原则"]
             owner = "ba"
 
         question["resolution"] = resolution
+        question["blocking"] = False
         question["owner"] = f"system:{owner}"
         board.add_decision(scope=f"问题分诊 {question['id']}", choice=resolution,
                            reason="内部讨论/约束裁决", decider=f"system:{owner}")

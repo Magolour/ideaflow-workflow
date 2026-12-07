@@ -465,6 +465,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
             events.emit("ba", "clarify_questions", f"提出 {len(blocking)} 个阻断问题",
                         object_type="blackboard", object_id=run_id, version=board.version)
 
+    # 首轮澄清也先分诊：技术问题内部裁决，只有用户事实才进人工面板。
+    triage_questions(board, out_dir=target, events=events)
     ask_human("首轮澄清")
 
     for row in list(board.open_questions):
