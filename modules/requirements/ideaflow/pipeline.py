@@ -112,6 +112,9 @@ def _explicit_options(text: str) -> list[dict[str, str]]:
     if len(numbered) >= 2:
         return _option_rows(numbered)
 
+    if "请说明" in text:
+        return []
+
     # 冒号后的并列项：单个表达式、多个 token、标准输入管道
     for separator in ("：", ":"):
         if separator in text:
@@ -120,6 +123,8 @@ def _explicit_options(text: str) -> list[dict[str, str]]:
             if "还是" in tail:
                 left, right = tail.split("还是", 1)
                 if re.search(r"哪些|是否|必须", left):
+                    return []
+                if re.search(r"[、，,]\s*是否", right):
                     return []
                 values = re.split(r"[、，,]", left)
                 values.append(right)
@@ -138,10 +143,17 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
     value = str(text or "").strip()
     if not value:
         return []
+    # 旧版模型会在问题后附加“场景/不回答后果”，这些不是题干。
+    value = re.split(r"[；;]\s*(?:场景|不回答后果|不回答|如果)", value)[0]
+    value = re.split(r"(?:场景|不回答后果|不回答时|如果不回答)[：:]", value)[0].strip()
 
+    if value.count("；") >= 2 and not re.search(r"[？?]", value):
+        return []
     explicit = _explicit_options(value)
     if explicit:
         return explicit
+    if "请说明" in value:
+        return []
 
     # “A 还是 B” 型二选一
     if "还是" in value:
