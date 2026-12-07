@@ -131,6 +131,51 @@ class DiscussGateTest(unittest.TestCase):
         self.assertGreaterEqual(len(target), 2)
         self.assertEqual(launch[:2], ["python calc.py 1+2", "交互式 stdin"])
 
+    def test_target_user_alternatives_drop_the_question_stem(self) -> None:
+        from ideaflow.pipeline import _clarify_options
+        rows = _clarify_options(
+            "原始描述是否明确目标用户是人工命令行用户、脚本自动化调用，"
+            "还是通用表达式计算？")
+        self.assertEqual([row["text"] for row in rows],
+                         ["人工命令行用户", "脚本自动化调用", "通用表达式计算"])
+        rows = _clarify_options(
+            "目标用户是谁？是脚本开发者、普通终端用户、教学演示，还是其他人群？")
+        self.assertEqual([row["text"] for row in rows],
+                         ["脚本开发者", "普通终端用户", "教学演示", "其他人群"])
+        self.assertFalse(any("是谁" in row["text"] or "明确" in row["text"]
+                             for row in rows))
+
+    def test_duplicate_user_questions_share_one_slot(self) -> None:
+        from ideaflow.blackboard import Blackboard
+        board = Blackboard("做一个命令行计算器", [])
+        first = board.add_question(
+            "原始描述是否明确目标用户是人工命令行用户、脚本自动化调用，还是通用表达式计算？",
+            source="review", blocking=True)
+        second = board.add_question(
+            "目标用户是谁？是脚本开发者、普通终端用户、教学演示，还是其他人群？",
+            source="respond", blocking=True)
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(len(board.open_questions), 1)
+
+    def test_repeated_blocking_objections_are_merged(self) -> None:
+        from ideaflow.blackboard import Blackboard, EventLog
+        from ideaflow.pipeline import _dedupe_blocking_objections, _pending_items
+        board = Blackboard("做一个命令行计算器", [])
+        for text in ("表达式的优先级和括号处理未定义。",
+                     "命令行参数解析方式未定义，无法确定 argv 结构。"):
+            board.objections.append({
+                "id": f"OBJ-{len(board.objections) + 1:03d}", "role": "system",
+                "round": 0, "target": "CLM-001", "text": text,
+                "consequence": "必须确认输入方式", "severity": "blocking",
+                "status": "open"})
+        _dedupe_blocking_objections(board, EventLog())
+        self.assertEqual([row["status"] for row in board.objections],
+                         ["open", "resolved"])
+        self.assertEqual(board.objections[1]["duplicate_of"], "OBJ-001")
+        items = _pending_items(board, {})
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "OBJ-001")
+
     def test_timeout_falls_back_to_assumptions(self) -> None:
         def gate(items):
             return {"__timeout__": "1"}

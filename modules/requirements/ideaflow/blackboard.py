@@ -58,6 +58,20 @@ def _question_key(text: str) -> str:
     return re.sub(r"[\s，,。；;：:？?、（）()]+", "", value).lower()
 
 
+def _question_topic(text: str) -> str:
+    """同一主题只保留一个待答问题，避免跨阶段重复追问。"""
+    value = str(text or "")
+    if re.search(r"目标用户|目标人群|用户是谁|使用者|终端用户|用户群体|哪类用户", value):
+        return "user"
+    if re.search(r"验收|负责人|谁负责|谁验收|由谁确认|签收", value):
+        return "owner"
+    if re.search(r"期限|截止|何时|多久|上线时间|交付时间", value):
+        return "deadline"
+    if re.search(r"预算|成本|费用|报价", value):
+        return "budget"
+    return ""
+
+
 class Blackboard:
     """一次讨论的全部结构化状态。编号一律由代码分配，模型只提供内容。"""
 
@@ -161,8 +175,15 @@ class Blackboard:
     def add_question(self, text: str, *, source: str, blocking: bool = False,
                      owner: str = "human") -> dict[str, Any]:
         key = _question_key(text)
+        topic = _question_topic(text)
         for row in self.open_questions:
+            if row.get("resolution"):
+                continue
             if _question_key(row["text"]) == key:
+                return row
+            if topic and _question_topic(row["text"]) == topic:
+                if blocking:
+                    row["blocking"] = True
                 return row
         row = {
             "id": new_id("Q", self.open_questions),

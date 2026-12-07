@@ -82,6 +82,7 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
     seen: dict[str, str] = {}
     rows: list[dict[str, Any]] = []
     resolved = duplicates = escalated = 0
+    business_blocking = 0
 
     for question in list(board.open_questions):
         if question.get("resolution"):
@@ -103,7 +104,11 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
 
         if USER_FACT.search(text):
             question["triage"] = "needs_human"
-            question["blocking"] = True
+            critical = bool(re.search(r"验收|验收标准|最终确认|确认需求范围|目标用户|用户是谁",
+                                      text))
+            question["blocking"] = critical and business_blocking == 0
+            if question["blocking"]:
+                business_blocking += 1
             rows.append({"question_id": question["id"], "status": "needs_human",
                          "resolution": "", "evidence": ["涉及用户/组织事实"],
                          "confidence": 0.0, "owner": "human",

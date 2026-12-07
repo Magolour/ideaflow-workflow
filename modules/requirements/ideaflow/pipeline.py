@@ -94,6 +94,31 @@ def _option_rows(values: list[str]) -> list[dict[str, str]]:
             for index, text in enumerate(cleaned)]
 
 
+def _strip_inline_question(value: str) -> str:
+    """题干内部带问号时，只在问号前确实是题干的情况下取后半句。"""
+    parts = re.split(r"[？?]", str(value), maxsplit=1)
+    if len(parts) == 2 and re.search(r"谁|什么|哪些|是否|明确|原始描述|目标用户|用户是谁",
+                                     parts[0]):
+        return parts[1].strip()
+    return parts[0].strip()
+
+
+def _clean_choice_option(text: str) -> str:
+    """去掉“目标用户是谁？是……”这类题干前缀，只保留真正可选项。"""
+    value = re.sub(r"^[\s`'\"“”‘’]+|[\s`'\"“”‘’。；;，,？?]+$", "", str(text)).strip()
+    value = re.sub(
+        r"^(?:原始描述|问题|题干)?(?:是否)?(?:明确|说明|指出|要求|希望|主要|一般)?"
+        r"(?:的)?(?:目标用户|目标人群|用户|使用者)?"
+        r"(?:是|为|包括|主要有|主要是|应为|需要)?",
+        "", value,
+    ).strip()
+    value = re.sub(r"^(?:是|为|包括|主要有|主要是)", "", value).strip()
+    if re.fullmatch(r"(?:目标用户|目标人群|用户|使用者)?(?:是谁|是什么|是哪些|是哪种|谁|什么)",
+                    value):
+        return ""
+    return value
+
+
 def _explicit_options(text: str) -> list[dict[str, str]]:
     """只提取题目里已经写出的候选，不补充任何额外选项。"""
     # A. / B. / C. 或 A、 / B、
@@ -188,8 +213,8 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
             return _fallback_options(value)
         values = re.split(r"[、]", left)
         values.append(right)
-        values = [re.split(r"[？?]", str(item), maxsplit=1)[0].strip()
-                  for item in values]
+        values = [re.sub(r"[？?]+\s*$", "", str(item)).strip() for item in values]
+        values = [_strip_inline_question(item) for item in values]
         values = [re.sub(r"^.*?希望", "", item).strip() if "希望" in item else item
                   for item in values]
         values = [re.sub(r"^.*?是否(?:主要)?(?:为|是)?", "", item).strip()
@@ -201,7 +226,11 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
                          r"(?:是|会|也要|还要|还是)?", "", str(item)).strip()
                   for item in values]
         values = [re.sub(r"^(?:是|会|也要|还要|还是)", "", item).strip() for item in values]
-        rows = _option_rows(values)
+        values = [_clean_choice_option(item)
+                  if re.search(r"[？?]|^(?:原始描述|明确|目标用户是|目标用户是谁)", item)
+                  else item
+                  for item in values]
+        rows = _option_rows([item for item in values if item])
         if rows:
             return rows
 
@@ -244,6 +273,34 @@ def _human_objection(row: dict[str, Any]) -> dict[str, Any]:
         ],
         "original": text,
     }
+
+
+def _objection_view_key(row: dict[str, Any]) -> str:
+    view = _human_objection(row)
+    return re.sub(r"[\s，,。；;：:？?、（）()]+", "",
+                  view["text"]).lower() + "|" + "|".join(
+        option["text"] for option in view["options"])
+
+
+def _dedupe_blocking_objections(board: Blackboard, events: EventLog) -> None:
+    """同一个可裁决问题只保留一条，避免 6 个角色各提一次变成 6 条阻断。"""
+    seen: dict[str, dict[str, Any]] = {}
+    for row in board.objections:
+        if row.get("status") != "open" or row.get("severity") != "blocking":
+            continue
+        key = _objection_view_key(row)
+        if key not in seen:
+            seen[key] = row
+            continue
+        canonical = seen[key]
+        row["status"] = "resolved"
+        row["resolution"] = f"与 {canonical['id']} 重复，合并处理"
+        row["decided_by"] = "system:dedupe"
+        row["outcome"] = "system"
+        row["duplicate_of"] = canonical["id"]
+        events.emit("system", "objection_deduped",
+                    f"{row['id']} 与 {canonical['id']} 重复，已合并",
+                    object_type="objection", object_id=row["id"], version=board.version)
 
 
 def _needs_human_question(text: str) -> bool:
@@ -723,6 +780,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         events.emit("system", "integrity_blocked",
                     f"{issue['claim']} 复核失真，已阻断", object_type="objection",
                     object_id=board.objections[-1]["id"], version=board.version)
+    _dedupe_blocking_objections(board, events)
     emit_progress({"type": "substage_end", "phase": "discussion", "substage": "guard", "round": board.round})
 
     # ---------- 人工裁决（可选） ----------
