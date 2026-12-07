@@ -71,8 +71,8 @@ def clarify_questions(idea: str, constraints: list[str] | None = None,
     raw = agent.respond("clarify", role_card("ba"), isolated_context(idea, board.constraints))
     board.add_role_output(raw, role_id="ba", stage="clarify")
     rows = list(board.open_questions)
-    for index, row in enumerate(rows):
-        row["blocking"] = index == 0
+    for row in rows:
+        row["blocking"] = True
     return rows
 
 
@@ -119,6 +119,8 @@ def _explicit_options(text: str) -> list[dict[str, str]]:
             tail = re.split(r"[？?]", tail, maxsplit=1)[0].strip().rstrip("。 ")
             if "还是" in tail:
                 left, right = tail.split("还是", 1)
+                if re.search(r"哪些|是否|必须", left):
+                    return []
                 values = re.split(r"[、，,]", left)
                 values.append(right)
                 values = [re.sub(r"^(?:是|会|也要|还要|还是)", "", str(item)).strip()
@@ -147,6 +149,8 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
         if re.search(r"什么|多少|如何|怎么|谁|何时|哪里", right):
             return []
         left = re.sub(r"^.*?[：:]", "", left)
+        if re.search(r"哪些|是否|必须", left):
+            return []
         values = re.split(r"[、]", left)
         values.append(right)
         values = [re.split(r"[？?]", str(item), maxsplit=1)[0].strip()
@@ -173,6 +177,11 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
         return _option_rows(["是", "否"])
 
     return []
+
+
+def _question_requires_answer(text: str) -> bool:
+    """题面明确写了“不回答就无法继续”的，才作为阻断项。"""
+    return bool(re.search(r"不(?:回答|答复)", str(text or "")))
 
 
 def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[dict[str, Any]]:
@@ -376,8 +385,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
         clarify_output = safe_output("clarify", role_card("ba"), clarify)
         if clarify_output is not None:
             blocking = board.open_questions[before:]
-            for index, row in enumerate(blocking):
-                row["blocking"] = index == 0
+            for row in blocking:
+                row["blocking"] = True
             events.emit("ba", "clarify_questions", f"提出 {len(blocking)} 个阻断问题",
                         object_type="blackboard", object_id=run_id, version=board.version)
 

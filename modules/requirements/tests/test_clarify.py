@@ -14,11 +14,10 @@ class ClarifyTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.questions = clarify_questions("做一个校园二手书交易小程序", agent=MockAgent())
 
-    def test_questions_are_identifiable_and_only_first_is_blocking(self) -> None:
+    def test_questions_are_blocking_and_identifiable(self) -> None:
         self.assertTrue(self.questions)
-        self.assertTrue(self.questions[0]["blocking"])
-        for index, row in enumerate(self.questions):
-            self.assertEqual(row["blocking"], index == 0)
+        for row in self.questions:
+            self.assertTrue(row["blocking"])
             self.assertRegex(row["id"], r"^Q-\d{3}$")
             self.assertTrue(row["text"].strip())
 

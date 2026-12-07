@@ -1928,20 +1928,16 @@ function pendingHumanCard() {
       : '<span class="badge optional">待澄清 · 可跳过</span>';
     const hint = row.kind === "objection"
       ? (row.consequence || "该异议不解除，讨论无法收敛")
-      : (row.if_undecided ? `不答则按「${row.if_undecided}」继续` : "");
+      : "";
     const options = row.kind === "objection" ? [] : (Array.isArray(row.options) ? row.options : []);
     const optionButtons = options.map((option) => `<button class="btn ghost small"
       data-pending-option="${esc(option.key)}" data-pending-id="${esc(row.id)}"
       data-pending-text="${esc(option.text)}">${esc(option.key)} · ${esc(option.text)}</button>`).join("");
-    const skipButton = row.kind === "question" && row.if_undecided
-      ? `<button class="btn ghost small" data-skip-pending="${esc(row.id)}"
-          data-skip-text="${esc(row.if_undecided)}">我不确定，按默认假设继续</button>`
-      : "";
     return `<li class="pending-item">
       <div class="pending-head"><span class="mono">${esc(row.id)}</span>${tag}<span class="pending-src">${esc(row.source || "")}</span></div>
       <p class="pending-text">${esc(row.text || "")}</p>
       ${hint ? `<p class="pending-hint">${esc(hint)}</p>` : ""}
-      ${optionButtons || skipButton ? `<div class="row-actions pending-options">${optionButtons}${skipButton}</div>` : ""}
+      ${optionButtons ? `<div class="row-actions pending-options">${optionButtons}</div>` : ""}
       <button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "裁决并关闭" : "自定义答复"}</button>
     </li>`;
   }).join("");
@@ -4416,11 +4412,6 @@ function bindStaticEvents() {
     if (optionBtn) {
       answerPendingOption(optionBtn.dataset.pendingId, optionBtn.dataset.pendingOption,
         optionBtn.dataset.pendingText);
-      return;
-    }
-    const skipBtn = ev.target.closest("[data-skip-pending]");
-    if (skipBtn) {
-      answerPendingOption(skipBtn.dataset.skipPending, "", skipBtn.dataset.skipText);
       return;
     }
     const pendingBtn = ev.target.closest("[data-answer-pending]");
