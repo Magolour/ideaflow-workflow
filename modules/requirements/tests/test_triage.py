@@ -15,7 +15,8 @@ class TriageTest(unittest.TestCase):
     def test_resolves_implementation_dedupes_and_escalates_user_facts(self) -> None:
         board = Blackboard("做一个命令行计算器", [])
         decimal = board.add_question("是否采用 Decimal 作为首版数值类型？", source="critique")
-        duplicate = board.add_question("是否采用 decimal 作为首版数值类型？", source="review")
+        duplicate = dict(decimal, id="Q-999")
+        board.open_questions.append(duplicate)
         owner = board.add_question("首版由谁验收？", source="critique")
         blocking = board.add_question("是否必须支持表达式？", source="critique", blocking=True)
 

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import re
+
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
@@ -47,6 +49,13 @@ class EventLog:
     def to_jsonl(self) -> str:
         import json
         return "\n".join(json.dumps(item, ensure_ascii=False) for item in self.events)
+
+
+def _question_key(text: str) -> str:
+    """问题的稳定指纹：忽略标点、空白、问答后果和大小写。"""
+    value = re.split(r"[？?]", str(text or ""), maxsplit=1)[0]
+    value = re.split(r"如果不回答|不回答后果|不回答时", value, maxsplit=1)[0]
+    return re.sub(r"[\s，,。；;：:？?、（）()]+", "", value).lower()
 
 
 class Blackboard:
@@ -151,8 +160,9 @@ class Blackboard:
 
     def add_question(self, text: str, *, source: str, blocking: bool = False,
                      owner: str = "human") -> dict[str, Any]:
+        key = _question_key(text)
         for row in self.open_questions:
-            if row["text"] == text:
+            if _question_key(row["text"]) == key:
                 return row
         row = {
             "id": new_id("Q", self.open_questions),
