@@ -34,6 +34,18 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(decimal["resolution"], by_id[decimal["id"]]["resolution"])
         self.assertIsNone(owner["resolution"])
 
+    def test_technical_questions_are_resolved_not_escalated(self) -> None:
+        board = Blackboard("做一个命令行计算器", [])
+        version = board.add_question(
+            "目标 Python 版本是什么，标准库范围是否允许 argparse、decimal、fractions、shlex、sys 等？",
+            source="diverge")
+        zero = board.add_question(
+            "除零错误应输出到 stderr 还是 stdout，期望退出码是什么？", source="diverge")
+        report = triage_questions(board)
+        self.assertEqual(report["summary"]["needs_human"], 0)
+        self.assertIn("Python 3.11+", version["resolution"])
+        self.assertIn("stderr", zero["resolution"])
+
 
 if __name__ == "__main__":
     unittest.main()

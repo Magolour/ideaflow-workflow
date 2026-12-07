@@ -37,7 +37,11 @@ def _constraint_text(board: Blackboard) -> str:
 
 def _implementation_resolution(board: Blackboard, text: str) -> tuple[str, list[str], str]:
     constraints = _constraint_text(board)
-    if "decimal" in text.lower():
+    lowered = text.lower()
+    if "python" in lowered and ("版本" in text or "标准库" in text):
+        return ("目标 Python 3.11+；仅使用标准库 argparse、decimal、fractions、shlex、sys。",
+                ["运行环境：Python 3.11+", "约束：零第三方依赖"], "architect")
+    if "decimal" in lowered:
         return ("首版使用 float，输出保留 2 位小数；不引入 Decimal 或第三方数值库。",
                 ["约束：仅使用 Python 标准库", "需求：四则运算/基础精度"],
                 "architect")
@@ -99,18 +103,16 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
             escalated += 1
             continue
 
-        if CONFLICT.search(text) and IMPLEMENTATION.search(text):
-            # 实现层面的范围冲突交给人类做范围选择，不擅自决定。
+        if IMPLEMENTATION.search(text):
+            resolution, evidence, owner = _implementation_resolution(board, text)
+        elif CONFLICT.search(text) and re.search(r"范围|优先级|取舍|放弃|冲突", text):
             question["triage"] = "needs_human"
             rows.append({"question_id": question["id"], "status": "needs_human",
-                         "resolution": "", "evidence": ["实现方案与范围存在冲突"],
+                         "resolution": "", "evidence": ["范围/优先级需要业务决定"],
                          "confidence": 0.0, "owner": "human",
                          "options": _human_options(text)})
             escalated += 1
             continue
-
-        if IMPLEMENTATION.search(text):
-            resolution, evidence, owner = _implementation_resolution(board, text)
         else:
             resolution = "按最小范围继续；未发现影响验收的分歧。"
             evidence = ["非阻断澄清项", "最小范围原则"]
