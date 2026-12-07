@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agents import Agent, MockAgent, isolated_context
-from .blackboard import Blackboard, EventLog, now_iso
+from .blackboard import Blackboard, EventLog, _question_topic, now_iso
 from .contracts import ContractError, validate_stances, validate_synthesis
 from .convergence import (consensus_from, divergence_map, evaluate_termination,
                           integrity_issues, key_opinions, needs_counterexample,
@@ -335,6 +335,8 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
     blocking: list[dict[str, Any]] = []
     optional: list[dict[str, Any]] = []
     seen: set[str] = set()
+    seen_topics: set[str] = set()
+    seen_objections: set[str] = set()
 
     def key(text: str) -> str:
         return re.sub(r"[\s，,。；;：:？?、（）()]+", "", str(text or "")).lower()
@@ -344,7 +346,12 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
             continue
         if key(row["text"]) in seen:
             continue
+        topic = _question_topic(row["text"])
+        if topic and topic in seen_topics:
+            continue
         seen.add(key(row["text"]))
+        if topic:
+            seen_topics.add(topic)
         item = {"kind": "question", "id": row["id"], "text": row["text"],
                 "blocking": bool(row.get("blocking")),
                 "source": row.get("source", ""), "round": board.round,
@@ -354,8 +361,11 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
     for row in board.unresolved_blocking():
         if key(row["text"]) in seen:
             continue
-        seen.add(key(row["text"]))
         view = _human_objection(row)
+        objection_key = _objection_view_key(row)
+        if objection_key in seen_objections:
+            continue
+        seen_objections.add(objection_key)
         blocking.append({"kind": "objection", "id": row["id"], "text": view["text"],
                          "original": view["original"], "options": view["options"],
                          "blocking": True, "source": "discussion",
