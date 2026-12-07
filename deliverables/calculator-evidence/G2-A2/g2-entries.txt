@@ -1,0 +1,32 @@
+[
+  {
+    "path": "arith.py",
+    "size": 925,
+    "sha256": "67de3b714e0649f5efa8c4f9ac631ae26e42a74c604a85daeec2dc761cd3ab5f"
+  },
+  {
+    "path": "manifest.json",
+    "size": 1045,
+    "sha256": "f11a9655dd7d7bb8a5a6d542507ccead9afbffaeabd1941c0d995a9e73fc6bb9"
+  },
+  {
+    "path": "ops.py",
+    "size": 943,
+    "sha256": "53c6a8c7126357e22195e2e591e0bf1bf508093b87cfbe178e3d4cc1ff8129b3"
+  },
+  {
+    "path": "README.md",
+    "size": 978,
+    "sha256": "a59074a1ab6223802acdd2c4a84702d9388a444fea50169121756c5bce75fb13"
+  },
+  {
+    "path": "requirements.lock",
+    "size": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "path": "requirements.txt",
+    "size": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+]

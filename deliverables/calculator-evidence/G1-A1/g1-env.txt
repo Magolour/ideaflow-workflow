@@ -1,0 +1,4 @@
+$ ["C:\\Users\\Lenovo\\AppData\\Local\\Temp\\gate-env-vmd1gi3l\\Scripts\\python.exe", "-m", "pip", "check"]
+No broken requirements found.
+
+exit=0

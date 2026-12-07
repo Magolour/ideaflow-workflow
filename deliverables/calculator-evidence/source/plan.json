@@ -1,0 +1,84 @@
+{
+  "plan_id": "PLAN-SPEC-2026-001",
+  "version": 1,
+  "spec_ref": {
+    "spec_id": "SPEC-2026-001",
+    "version": 1,
+    "hash": "703063005651e814aa00a7c09ec184bd4869e67c342238fa44f0ed43a1747f7a"
+  },
+  "max_parallel": 2,
+  "tasks": [
+    {
+      "task_id": "T1",
+      "name": "四则运算求值",
+      "deliverable": "arith.py",
+      "acceptance_items": [
+        "实现 evaluate(expression)：输入表达式字符串，直接返回数值（int 或 float，不能返回列表、元组或字符串），可含小数，先乘除后加减，除法为实数除法，误差 1e-6 以内"
+      ],
+      "suggested_role": "ai",
+      "priority": "high",
+      "requirement_refs": [
+        "R-01"
+      ],
+      "design_refs": [
+        "M-01"
+      ],
+      "depends_on": [],
+      "write_paths": [
+        "arith.py"
+      ],
+      "review_required": false,
+      "estimate_days": 0.5,
+      "kind": "code"
+    },
+    {
+      "task_id": "T1T",
+      "name": "测试：四则运算求值",
+      "kind": "test",
+      "deliverable": "四则运算求值 的测试用例与执行记录",
+      "acceptance_items": [
+        "执行 T1 的验收命令并通过",
+        "cmd: python -B arith_check.py --target arith.py --count 300"
+      ],
+      "suggested_role": "ai",
+      "priority": "high",
+      "requirement_refs": [
+        "R-01"
+      ],
+      "design_refs": [
+        "M-01"
+      ],
+      "depends_on": [
+        "T1"
+      ],
+      "write_paths": [],
+      "review_required": false,
+      "estimate_days": 0.5
+    },
+    {
+      "task_id": "T1R",
+      "name": "评审：四则运算求值",
+      "kind": "review",
+      "deliverable": "四则运算求值 的评审结论",
+      "acceptance_items": [
+        "评审 T1 的实现与测试记录并留痕"
+      ],
+      "suggested_role": "ai",
+      "priority": "high",
+      "requirement_refs": [
+        "R-01"
+      ],
+      "design_refs": [
+        "M-01"
+      ],
+      "depends_on": [
+        "T1T"
+      ],
+      "write_paths": [],
+      "review_required": false,
+      "estimate_days": 0.5
+    }
+  ],
+  "status": "draft",
+  "created_at": "2026-12-05T14:05:06+08:00"
+}

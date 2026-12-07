@@ -1,0 +1,119 @@
+{
+  "spec_id": "SPEC-2026-001",
+  "version": 1,
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-001",
+    "version": 1,
+    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "review_ref": {
+    "file": "review.json",
+    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "architecture": "前后端分离",
+  "base_draft": "DRAFT-A",
+  "decisions": [],
+  "modules": [
+    {
+      "id": "M-01",
+      "name": "四则运算求值",
+      "responsibility": "实现单文件四则运算程序：提供 evaluate(expression)，也支持命令行运行",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ],
+      "interfaces": [
+        "evaluate(expression)"
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "arith.py",
+      "acceptance_items": [
+        "实现 evaluate(expression)：输入表达式字符串，直接返回数值（int 或 float，不能返回列表、元组或字符串），可含小数，先乘除后加减，除法为实数除法，误差 1e-6 以内",
+        "cmd: python -B arith_check.py --target arith.py --count 300"
+      ],
+      "depends_on": [],
+      "write_paths": [
+        "arith.py"
+      ],
+      "suggested_role": "ai"
+    }
+  ],
+  "mapping": [
+    {
+      "requirement_id": "R-01",
+      "module_ids": [
+        "M-01"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ]
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "AC-01",
+      "requirement_id": "R-01",
+      "criterion": "发布后可检索",
+      "verify": "手动走查"
+    }
+  ],
+  "non_goals": [],
+  "open_items": [],
+  "not_adopted": [],
+  "effort": {
+    "rows": [],
+    "expected_total": 0.5,
+    "deviation_total": 0.0,
+    "commit_days": 0.5,
+    "buffer_low": 2.5,
+    "buffer_high": 4.5
+  },
+  "hash": "703063005651e814aa00a7c09ec184bd4869e67c342238fa44f0ed43a1747f7a",
+  "status": "confirmed",
+  "created_at": "2026-11-20T10:10:00+08:00",
+  "revisions": [],
+  "escalation": null,
+  "review": {
+    "status": "approved",
+    "spec_ref": {
+      "spec_id": "SPEC-2026-001",
+      "version": 1,
+      "hash": "703063005651e814aa00a7c09ec184bd4869e67c342238fa44f0ed43a1747f7a"
+    },
+    "snapshot_ref": {
+      "snapshot_id": "REQSET-001",
+      "version": 1,
+      "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "audit": {
+      "spec_ref": {
+        "spec_id": "SPEC-2026-001",
+        "version": 1,
+        "hash": "703063005651e814aa00a7c09ec184bd4869e67c342238fa44f0ed43a1747f7a"
+      },
+      "snapshot_ref": {
+        "snapshot_id": "REQSET-001",
+        "version": 1,
+        "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "issues": [],
+      "counts": {
+        "blocking": 0,
+        "major": 0,
+        "minor": 0,
+        "total": 0
+      },
+      "checks": {
+        "coverage": {
+          "requirements": 1,
+          "with_module": 1
+        }
+      },
+      "passed": true,
+      "hash": "8fa25bda0b164558e0ea886032246b13477aebbe6807e2bac223dd99e7af37d6"
+    },
+    "question": null
+  }
+}

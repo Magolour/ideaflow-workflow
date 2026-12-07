@@ -1,0 +1,36 @@
+{
+  "artifact_type": "cli",
+  "python_version": "3.13",
+  "entry": "arith.py",
+  "run_cmd": "{python} arith.py",
+  "smoke_cmd": "{python} arith.py \"3 + 4\"",
+  "smoke_expect_stdout": "7",
+  "lock_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "files": [
+    {
+      "path": "arith.py",
+      "sha256": "67de3b714e0649f5efa8c4f9ac631ae26e42a74c604a85daeec2dc761cd3ab5f",
+      "size": 925
+    },
+    {
+      "path": "ops.py",
+      "sha256": "53c6a8c7126357e22195e2e591e0bf1bf508093b87cfbe178e3d4cc1ff8129b3",
+      "size": 943
+    },
+    {
+      "path": "README.md",
+      "sha256": "a59074a1ab6223802acdd2c4a84702d9388a444fea50169121756c5bce75fb13",
+      "size": 978
+    },
+    {
+      "path": "requirements.lock",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    },
+    {
+      "path": "requirements.txt",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    }
+  ]
+}
