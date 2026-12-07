@@ -4570,6 +4570,24 @@ const modelRoles = {
 let models = { profiles: [], bindings: {}, sync: {} };
 let draftModels, modelStep = 1;
 const probeResults = new Map();
+const discoveredModels = new Map();
+function modelDiscoverSig(p) {
+  return `${(p.base_url || "").trim()}|${p.api_key ? "new:" + p.api_key.length : (p.has_key ? "saved:" + p.id : "")}`;
+}
+function canDiscoverModels(p) {
+  return /^https?:\/\/[^/\s]+/i.test((p.base_url || "").trim()) && Boolean(p.api_key || p.has_key);
+}
+function renderModelPicker(select, currentModel, list) {
+  if (!select) return;
+  if (!list || !list.length) {
+    select.hidden = true;
+    select.innerHTML = "";
+    return;
+  }
+  select.hidden = false;
+  select.innerHTML = `<option value="">选择探测到的模型（共 ${list.length} 个）</option>` +
+    list.map(id => `<option value="${esc(id)}" ${id === currentModel ? "selected" : ""}>${esc(id)}</option>`).join("");
+}
 function boundModel(module, role="default") {
   const group = models.bindings[module] || {};
   return models.profiles.find(p => p.id === (group[role] || group.default));
@@ -4605,31 +4623,91 @@ function renderModelPanel() {
     };
     return;
   }
-  panel.innerHTML = draftModels.profiles.map((p,i)=>`<section class="profile-row" data-profile="${i}"><div class="profile-fields">`+
-    [["name","配置名称"],["model","模型"],["base_url","Base URL"],["api_key","API Key"],["timeout","超时（秒）"],["extra_body","额外请求参数（JSON）"]].map(([key,label])=>
-    `<label>${label}<input data-field="${key}" type="${key==="api_key"?"password":key==="timeout"?"number":"text"}" autocomplete="off" placeholder="${key==="api_key"?esc(p.api_key_masked||"输入 Key"):""}" value="${esc(key==="extra_body"?JSON.stringify(p.extra_body||{}):p[key]??"")}"></label>`).join("")+
-    `</div><button class="btn probe">测试连通</button> <span class="probe-result">${esc(probeResults.get(p.id)||"未测试")}</span> <button class="btn remove">删除</button></section>`).join("")+'<button id="addProfile" class="btn">新增配置</button>';
+  panel.innerHTML = draftModels.profiles.map((p,i)=>{
+    const disc = discoveredModels.get(p.id);
+    const list = disc?.list || [];
+    const statusText = probeResults.get(p.id) || disc?.status || "未测试";
+    return `<section class="profile-row" data-profile="${i}"><div class="profile-fields">`+
+    [["name","配置名称"],["base_url","Base URL"],["api_key","API Key"],["model","模型"],["timeout","超时（秒）"],["extra_body","额外请求参数（JSON）"]].map(([key,label])=>
+    key==="model"
+      ? `<label>${label}<input data-field="model" type="text" autocomplete="off" placeholder="输入模型 ID 或从下方下拉选取" value="${esc(p.model??"")}"><select class="model-picker" aria-label="可用模型下拉" ${list.length?"":"hidden"}></select></label>`
+      : `<label>${label}<input data-field="${key}" type="${key==="api_key"?"password":key==="timeout"?"number":"text"}" autocomplete="off" placeholder="${key==="api_key"?esc(p.api_key_masked||"输入 Key"):""}" value="${esc(key==="extra_body"?JSON.stringify(p.extra_body||{}):p[key]??"")}"></label>`
+    ).join("")+
+    `</div><button class="btn discover" type="button">探测可用模型</button> <button class="btn probe" type="button">测试连通</button> <span class="probe-result">${esc(statusText)}</span> <button class="btn remove" type="button">删除</button></section>`;
+  }).join("")+'<button id="addProfile" class="btn" type="button">新增配置</button>';
   panel.querySelectorAll("[data-profile]").forEach(row=>{
     const p=draftModels.profiles[Number(row.dataset.profile)];
-    row.querySelectorAll("input").forEach(el=>el.oninput=()=>{
-      const k=el.dataset.field;
-      if(k==="extra_body"){try{p[k]=JSON.parse(el.value);el.setCustomValidity("");}catch{el.setCustomValidity("请输入 JSON 对象");}}
-      else p[k]=k==="timeout"?Number(el.value):el.value;
-      probeResults.delete(p.id);row.querySelector(".probe-result").textContent="未测试";
+    const out=row.querySelector(".probe-result");
+    const picker=row.querySelector(".model-picker");
+    const modelInput=row.querySelector('input[data-field="model"]');
+    renderModelPicker(picker, p.model, discoveredModels.get(p.id)?.list || []);
+    const runDiscover=async(silent=false)=>{
+      if (!canDiscoverModels(p)) {
+        if (!silent) out.textContent = "请先填写有效的 Base URL 和 API Key";
+        return;
+      }
+      const sig = modelDiscoverSig(p);
+      if (silent && discoveredModels.get(p.id)?.sig === sig) return;
+      out.textContent = "正在探测可用模型…";
+      try {
+        const payload = p.api_key
+          ? { base_url: p.base_url, api_key: p.api_key, timeout: p.timeout }
+          : { profile_id: p.id, base_url: p.base_url, timeout: p.timeout };
+        const data = await postJson("/api/llm/models", payload);
+        if (data.ok && Array.isArray(data.models) && data.models.length) {
+          const msg = `已探测 ${data.models.length} 个可用模型 · ${data.latency_ms} ms`;
+          discoveredModels.set(p.id, { list: data.models, status: msg, sig });
+          renderModelPicker(picker, p.model, data.models);
+          out.textContent = msg;
+        } else {
+          const msg = data.ok ? "接口未返回可用模型列表（可手动填写）" : (data.error || "探测失败");
+          discoveredModels.set(p.id, { list: [], status: msg, sig });
+          renderModelPicker(picker, p.model, []);
+          out.textContent = msg;
+        }
+      } catch (e) {
+        const msg = "探测失败：" + e.message;
+        discoveredModels.set(p.id, { list: [], status: msg, sig });
+        out.textContent = msg;
+      }
+    };
+    picker.onchange=()=>{
+      if (!picker.value) return;
+      p.model = picker.value;
+      modelInput.value = picker.value;
+      probeResults.delete(p.id);
+      out.textContent = "已选择模型：" + picker.value + "（可点击测试连通）";
+    };
+    row.querySelectorAll("input").forEach(el=>{
+      el.oninput=()=>{
+        const k=el.dataset.field;
+        if(k==="extra_body"){try{p[k]=JSON.parse(el.value);el.setCustomValidity("");}catch{el.setCustomValidity("请输入 JSON 对象");}}
+        else p[k]=k==="timeout"?Number(el.value):el.value;
+        probeResults.delete(p.id);out.textContent="未测试";
+        if (k==="model" && picker && !picker.hidden) picker.value = p.model;
+      };
+      if (el.dataset.field === "base_url" || el.dataset.field === "api_key") {
+        el.onblur = () => { if (canDiscoverModels(p)) runDiscover(true); };
+      }
     });
+    row.querySelector(".discover").onclick=()=>runDiscover(false);
     row.querySelector(".remove").onclick=()=>{
       draftModels.profiles=draftModels.profiles.filter(x=>x.id!==p.id);
+      discoveredModels.delete(p.id);
       for(const group of Object.values(draftModels.bindings)) for(const r in group) if(group[r]===p.id)group[r]="";
       renderModelPanel();
     };
     row.querySelector(".probe").onclick=async()=>{
-      const out=row.querySelector(".probe-result");out.textContent="测试中…";
+      out.textContent="测试中…";
       try {
         const data=await postJson("/api/llm/test",p.api_key?p:{profile_id:p.id, model:p.model, base_url:p.base_url, timeout:p.timeout, extra_body:p.extra_body});
         out.textContent=data.ok?`已连通 · ${data.latency_ms} ms`:data.error;
       } catch(e){out.textContent=e.message;}
       probeResults.set(p.id,out.textContent);
     };
+    if (canDiscoverModels(p) && !discoveredModels.has(p.id)) {
+      runDiscover(true);
+    }
   });
   $("#addProfile").onclick=()=>{draftModels.profiles.push({id:"p-"+crypto.randomUUID(),name:"",model:"",base_url:"",timeout:120,extra_body:{}});renderModelPanel();};
 }
