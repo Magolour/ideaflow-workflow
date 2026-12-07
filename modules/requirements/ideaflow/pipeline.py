@@ -139,6 +139,24 @@ def _explicit_options(text: str) -> list[dict[str, str]]:
     return []
 
 
+def _fallback_options(text: str) -> list[dict[str, str]]:
+    """任何进入人工面板的问题都至少有可点击选项，避免只剩自定义输入。"""
+    value = str(text or "")
+    if re.search(r"谁|负责人|验收人", value):
+        return _option_rows(["产品负责人", "项目负责人", "客户/用户代表"])
+    if re.search(r"时间|期限|何时|多久|截止", value):
+        return _option_rows(["本周内", "两周内", "一个月内"])
+    if re.search(r"预算|成本|费用", value):
+        return _option_rows(["无额外预算", "小规模预算", "需要另行申请"])
+    if re.search(r"数字|整数|小数|负数|精度|除零", value):
+        return _option_rows(["仅整数", "整数和小数", "整数、小数和负数"])
+    if re.search(r"用户|使用者|终端", value):
+        return _option_rows(["终端用户", "非技术用户", "两者都覆盖"])
+    if re.search(r"范围|优先级|取舍", value):
+        return _option_rows(["最小范围", "完整范围", "分阶段实现"])
+    return _option_rows(["按最小范围继续", "按完整范围继续", "需要更多信息"])
+
+
 def _clarify_options(text: str) -> list[dict[str, str]]:
     """按题目性质给选项：显式候选照抄，是/否题只给是/否，其余只留自定义。"""
     value = str(text or "").strip()
@@ -149,12 +167,12 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
     value = re.split(r"(?:场景|不回答后果|不回答时|如果不回答)[：:]", value)[0].strip()
 
     if value.count("；") >= 2 and not re.search(r"[？?]", value):
-        return []
+        return _fallback_options(value)
     explicit = _explicit_options(value)
     if explicit:
         return explicit
     if "请说明" in value:
-        return []
+        return _fallback_options(value)
 
     # 以“是否”开头的是非题，即使后面还附带追问，也先给是/否。
     if re.match(r"^\s*是否", value):
@@ -164,10 +182,10 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
     if "还是" in value:
         left, right = value.split("还是", 1)
         if re.search(r"什么|多少|如何|怎么|谁|何时|哪里", right):
-            return []
+            return _fallback_options(value)
         left = re.sub(r"^.*?[：:]", "", left)
         if re.search(r"哪些|必须", left):
-            return []
+            return _fallback_options(value)
         values = re.split(r"[、]", left)
         values.append(right)
         values = [re.split(r"[？?]", str(item), maxsplit=1)[0].strip()
@@ -187,15 +205,15 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
         if rows:
             return rows
 
-    # 具体信息题：谁、什么、哪些、如何、多少等，只给自定义入口
+    # 具体信息题：即使没有显式候选，也给通用可选方向，保留自定义入口。
     if re.search(r"谁|什么|哪些|如何|怎么|多少|何时|哪里|哪种", value):
-        return []
+        return _fallback_options(value)
 
     # 单一的是非题只给“是 / 否”
     if re.search(r"是否|要不要|能否|需不需要|有没有|吗[？?]?$", value):
         return _option_rows(["是", "否"])
 
-    return []
+    return _fallback_options(value)
 
 
 def _question_requires_answer(text: str) -> bool:

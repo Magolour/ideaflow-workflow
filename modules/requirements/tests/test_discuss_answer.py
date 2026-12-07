@@ -58,11 +58,10 @@ class DiscussGateTest(unittest.TestCase):
         self.assertLessEqual(len([row for row in items if not row["blocking"]]), 5)
         questions = [row for row in items if row["kind"] == "question"]
         self.assertTrue(questions)
-        for row in questions:
+        for row in items:
+            self.assertGreaterEqual(len(row["options"]), 2, row["text"])
             self.assertLessEqual(len(row["options"]), 3)
-            if row["options"]:
-                self.assertGreaterEqual(len(row["options"]), 2)
-                self.assertEqual([option["key"] for option in row["options"]][:2], ["A", "B"])
+            self.assertEqual([option["key"] for option in row["options"]][:2], ["A", "B"])
 
     def test_explicit_options_are_copied_without_extras(self) -> None:
         from ideaflow.pipeline import _clarify_options
@@ -96,7 +95,8 @@ class DiscussGateTest(unittest.TestCase):
               "除零后是提示后停止还是允许用户重新输入？如果不回答，无法确定业务验收标准和错误处理流程。")
         self.assertEqual([row["text"] for row in _clarify_options(q2)],
                          ["一次输入完整算式（如“3 + 4 * 2”）", "一次只输入两个数和一种运算"])
-        self.assertEqual(_clarify_options(q3), [])
+        self.assertEqual([row["text"] for row in _clarify_options(q3)],
+                         ["仅整数", "整数和小数", "整数、小数和负数"])
 
     def test_user_type_alternative_gets_options(self) -> None:
         from ideaflow.pipeline import _clarify_options
@@ -117,16 +117,18 @@ class DiscussGateTest(unittest.TestCase):
         rows = _clarify_options("是否需要支持负数、小数、科学计数法？")
         self.assertEqual([row["text"] for row in rows], ["是", "否"])
 
-    def test_specific_question_has_no_options(self) -> None:
+    def test_specific_question_gets_fallback_options(self) -> None:
         from ideaflow.pipeline import _clarify_options
-        self.assertEqual(_clarify_options("目标用户是谁？是否熟悉终端和命令行工具？"), [])
+        rows = _clarify_options("目标用户是谁？是否熟悉终端和命令行工具？")
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertTrue(all(row["text"] for row in rows))
 
     def test_option_text_matches_question_intent(self) -> None:
         from ideaflow.pipeline import _clarify_options
         target = _clarify_options("目标用户是谁？是否熟悉终端和命令行工具？")
         launch = [row["text"] for row in _clarify_options(
             "用户期望如何启动计算器：python calc.py 1+2、交互式 stdin，还是其他形式？")]
-        self.assertEqual(target, [])
+        self.assertGreaterEqual(len(target), 2)
         self.assertEqual(launch[:2], ["python calc.py 1+2", "交互式 stdin"])
 
     def test_timeout_falls_back_to_assumptions(self) -> None:
