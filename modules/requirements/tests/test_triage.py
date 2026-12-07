@@ -1,0 +1,39 @@
+"""问题分诊：内部裁决、去重与人工升级边界。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from ideaflow.blackboard import Blackboard
+from ideaflow.triage import triage_questions
+
+
+class TriageTest(unittest.TestCase):
+    def test_resolves_implementation_dedupes_and_escalates_user_facts(self) -> None:
+        board = Blackboard("做一个命令行计算器", [])
+        decimal = board.add_question("是否采用 Decimal 作为首版数值类型？", source="critique")
+        duplicate = board.add_question("是否采用 decimal 作为首版数值类型？", source="review")
+        owner = board.add_question("首版由谁验收？", source="critique")
+        blocking = board.add_question("是否必须支持表达式？", source="critique", blocking=True)
+
+        with tempfile.TemporaryDirectory() as folder:
+            report = triage_questions(board, out_dir=Path(folder))
+            self.assertTrue((Path(folder) / "resolutions.json").exists())
+            saved = json.loads((Path(folder) / "resolutions.json").read_text(encoding="utf-8"))
+
+        by_id = {row["question_id"]: row for row in report["questions"]}
+        self.assertEqual(by_id[decimal["id"]]["status"], "resolved")
+        self.assertIn("float", by_id[decimal["id"]]["resolution"])
+        self.assertEqual(by_id[duplicate["id"]]["status"], "duplicate")
+        self.assertEqual(by_id[owner["id"]]["status"], "needs_human")
+        self.assertEqual(saved["summary"], {"resolved": 1, "duplicates": 1, "needs_human": 1})
+        self.assertIsNone(blocking["resolution"])
+        self.assertEqual(decimal["resolution"], by_id[decimal["id"]]["resolution"])
+        self.assertIsNone(owner["resolution"])
+
+
+if __name__ == "__main__":
+    unittest.main()

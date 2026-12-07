@@ -32,7 +32,7 @@ class DiscussGateTest(unittest.TestCase):
                 if row.get("blocking"):
                     self.assertEqual(row["owner"], "human")
                 else:
-                    self.assertIn(row["owner"], ("human", "system:assumed"))
+                    self.assertTrue(row["owner"] == "human" or row["owner"].startswith("system:"))
             self.assertTrue(result.proposal_path.exists())
 
     def test_pending_items_cover_blocking_and_optional(self) -> None:

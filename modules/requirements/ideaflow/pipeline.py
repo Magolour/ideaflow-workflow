@@ -22,6 +22,7 @@ from .convergence import (consensus_from, divergence_map, evaluate_termination,
                           integrity_issues, key_opinions, needs_counterexample,
                           option_support)
 from .proposal import render_proposal
+from .triage import triage_questions
 from .roles import DISCUSSION_ROLES, SYNTHESIZER, role_card
 
 Progress = Callable[[str], None]
@@ -697,8 +698,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
         events.emit("human", "objection_resolved", f"{objection_id} 由人工裁决：{decision}",
                     object_type="objection", object_id=objection_id, version=board.version)
 
-    # ---------- 收敛前：非阻断澄清先内部解决，最多 5 项留给人类 ----------
-    _resolve_optional_internally(board, events)
+    # ---------- 收敛前：问题分诊，非阻断项先内部裁决 ----------
+    triage_questions(board, out_dir=target, events=events)
     ask_human("收敛前")
 
     for row in board.open_questions:
