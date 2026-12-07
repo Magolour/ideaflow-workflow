@@ -28,9 +28,11 @@ class DiscussGateTest(unittest.TestCase):
             self.assertTrue(seen)
             rows = result.board.open_questions
             self.assertTrue(rows)
-            self.assertTrue(all(row["owner"] == "human" for row in rows))
-            self.assertFalse(any("按假设继续" in str(row.get("resolution"))
-                                 for row in rows))
+            for row in rows:
+                if row.get("blocking"):
+                    self.assertEqual(row["owner"], "human")
+                else:
+                    self.assertIn(row["owner"], ("human", "system:assumed"))
             self.assertTrue(result.proposal_path.exists())
 
     def test_pending_items_cover_blocking_and_optional(self) -> None:
@@ -53,9 +55,7 @@ class DiscussGateTest(unittest.TestCase):
             self.assertIn("blocking", row)
             self.assertTrue(row["text"].strip())
         self.assertTrue(any(row["blocking"] for row in items))
-        for row in items:
-            if not row["blocking"]:
-                self.assertEqual(row["source"], "clarify")
+        self.assertLessEqual(len([row for row in items if not row["blocking"]]), 5)
         questions = [row for row in items if row["kind"] == "question"]
         self.assertTrue(questions)
         for row in questions:

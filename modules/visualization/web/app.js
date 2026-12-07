@@ -1929,7 +1929,7 @@ function pendingHumanCard() {
     const hint = row.kind === "objection"
       ? (row.consequence || "该异议不解除，讨论无法收敛")
       : "";
-    const options = row.kind === "objection" ? [] : (Array.isArray(row.options) ? row.options : []);
+    const options = Array.isArray(row.options) ? row.options : [];
     const optionButtons = options.map((option) => `<button class="btn ghost small"
       data-pending-option="${esc(option.key)}" data-pending-id="${esc(row.id)}"
       data-pending-text="${esc(option.text)}">${esc(option.key)} · ${esc(option.text)}</button>`).join("");
@@ -1938,7 +1938,8 @@ function pendingHumanCard() {
       <p class="pending-text">${esc(row.text || "")}</p>
       ${hint ? `<p class="pending-hint">${esc(hint)}</p>` : ""}
       ${optionButtons ? `<div class="row-actions pending-options">${optionButtons}</div>` : ""}
-      <button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "裁决并关闭" : "自定义答复"}</button>
+      ${row.original ? `<details class="pending-original"><summary>查看原始异议</summary><p>${esc(row.original)}</p></details>` : ""}
+      <button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "自定义裁决" : "自定义答复"}</button>
     </li>`;
   }).join("");
   const canContinue = !blocking && S.job && S.job.can_continue;

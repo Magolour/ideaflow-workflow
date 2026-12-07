@@ -196,6 +196,53 @@ def _question_requires_answer(text: str) -> bool:
     return bool(re.search(r"不(?:回答|答复)", str(text or "")))
 
 
+
+def _human_objection(row: dict[str, Any]) -> dict[str, Any]:
+    """把阻断异议转成普通人能判断的一句话和选项，原文保留在 original。"""
+    text = str(row.get("text") or "")
+    if any(key in text for key in ("argparse", "命令行", "表达式", "操作数")):
+        return {
+            "text": "首版命令行输入方式需要二选一：固定两个操作数，还是支持任意表达式？",
+            "options": [
+                {"key": "A", "text": "固定两操作数 + 运算符，例如 calc.py 3 + 4；负数用 -- 分隔"},
+                {"key": "B", "text": "支持任意表达式，例如 calc.py \"1 + 2 * 3\""},
+                {"key": "C", "text": "两者都支持，首版范围最大"},
+            ],
+            "original": text,
+        }
+    return {
+        "text": f"讨论存在无法自动裁决的分歧：{text}",
+        "options": [
+            {"key": "A", "text": "按最小范围继续"},
+            {"key": "B", "text": "按完整范围继续"},
+            {"key": "C", "text": "需要更多信息，先保留为待定"},
+        ],
+        "original": text,
+    }
+
+
+def _needs_human_question(text: str) -> bool:
+    """只有涉及用户/组织事实的澄清才留给人类；其余内部按假设解决。"""
+    return bool(re.search(r"谁|负责人|验收人|预算|期限|截止|联系方式|客户|用户是谁", str(text or "")))
+
+
+def _resolve_optional_internally(board: Blackboard, events: EventLog) -> None:
+    for row in list(board.open_questions):
+        if row.get("resolution") or row.get("blocking"):
+            continue
+        if _needs_human_question(row["text"]):
+            continue
+        row["resolution"] = "内部讨论按最小范围继续"
+        row["owner"] = "system:assumed"
+        board.add_decision(scope=f"内部澄清 {row['id']}",
+                           choice="按最小范围继续",
+                           reason="非阻断澄清项，内部讨论未形成分歧，按默认假设继续",
+                           decider="system:assumed")
+        events.emit("system:assumed", "question_resolved_internally",
+                    f"{row['id']} 内部按假设解决：{row['text']}",
+                    object_type="question", object_id=row["id"], version=board.version)
+
+
 def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[dict[str, Any]]:
     """把待人工处理的项整理成一张清单：阻断项在前，可选的待澄清问题在后。
 
@@ -213,17 +260,17 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
                 "source": row.get("source", ""), "round": board.round,
                 "options": list(row.get("options") or []) or _clarify_options(row["text"]),
                 "if_undecided": "未知，按假设继续"}
-        if not item["blocking"] and item["source"] != "clarify":
-            continue
         (blocking if item["blocking"] else optional).append(item)
     for row in board.unresolved_blocking():
-        blocking.append({"kind": "objection", "id": row["id"], "text": row["text"],
+        view = _human_objection(row)
+        blocking.append({"kind": "objection", "id": row["id"], "text": view["text"],
+                         "original": view["original"], "options": view["options"],
                          "blocking": True, "source": "discussion",
                          "round": int(row.get("round") or board.round),
                          "severity": row.get("severity", "blocking"),
                          "consequence": row.get("consequence", ""),
                          "if_undecided": "阻断不解除，讨论无法收敛"})
-    return blocking + optional
+    return blocking + optional[:5]
 
 
 def run(idea: str, *, constraints: list[str] | None = None,
@@ -646,7 +693,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
         events.emit("human", "objection_resolved", f"{objection_id} 由人工裁决：{decision}",
                     object_type="objection", object_id=objection_id, version=board.version)
 
-    # ---------- 收敛前补齐讨论中追加的问题与阻断异议 ----------
+    # ---------- 收敛前：非阻断澄清先内部解决，最多 5 项留给人类 ----------
+    _resolve_optional_internally(board, events)
     ask_human("收敛前")
 
     for row in board.open_questions:
