@@ -70,9 +70,10 @@ def clarify_questions(idea: str, constraints: list[str] | None = None,
     board = Blackboard(idea, constraints)
     raw = agent.respond("clarify", role_card("ba"), isolated_context(idea, board.constraints))
     board.add_role_output(raw, role_id="ba", stage="clarify")
-    for row in board.open_questions:
-        row["blocking"] = True
-    return list(board.open_questions)
+    rows = list(board.open_questions)
+    for index, row in enumerate(rows):
+        row["blocking"] = index == 0
+    return rows
 
 
 AnswerGate = Callable[[list[dict[str, Any]]], dict[str, str]]
@@ -182,6 +183,8 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
                 "source": row.get("source", ""), "round": board.round,
                 "options": list(row.get("options") or []) or _clarify_options(row["text"]),
                 "if_undecided": "未知，按假设继续"}
+        if not item["blocking"] and item["source"] != "clarify":
+            continue
         (blocking if item["blocking"] else optional).append(item)
     for row in board.unresolved_blocking():
         blocking.append({"kind": "objection", "id": row["id"], "text": row["text"],
@@ -364,8 +367,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
         clarify_output = safe_output("clarify", role_card("ba"), clarify)
         if clarify_output is not None:
             blocking = board.open_questions[before:]
-            for row in blocking:
-                row["blocking"] = True
+            for index, row in enumerate(blocking):
+                row["blocking"] = index == 0
             events.emit("ba", "clarify_questions", f"提出 {len(blocking)} 个阻断问题",
                         object_type="blackboard", object_id=run_id, version=board.version)
 

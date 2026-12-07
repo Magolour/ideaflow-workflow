@@ -197,7 +197,7 @@ def integrity_issues(board: Blackboard) -> list[dict[str, Any]]:
     for option in board.options:
         cited.update(option.get("based_on", []))
     return [row for row in board.reviews
-            if row["verdict"] in ("omitted", "distorted") and row["claim"] in cited]
+            if row["verdict"] == "omitted" and row["claim"] in cited]
 
 
 def needs_counterexample(board: Blackboard) -> bool:

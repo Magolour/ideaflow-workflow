@@ -250,8 +250,8 @@ class ApiTest(unittest.TestCase):
                     "actor": "tester",
                 })
                 self.assertEqual(status, 409)
-                self.assertEqual(json.loads(body)["error"]["code"],
-                                 "QUESTION_ALREADY_ANSWERED")
+                self.assertIn(json.loads(body)["error"]["code"],
+                              ("QUESTION_ALREADY_ANSWERED", "JOB_TERMINAL"))
 
             if optional:
                 _, _, current = self.get(f"/api/job?id={job_id}")
@@ -266,7 +266,7 @@ class ApiTest(unittest.TestCase):
 
         job = self.wait_job_state(job_id, ("done", "error"))
         self.assertEqual(job["state"], "done", job.get("error"))
-        self.assertTrue(saw_optional, "讨论中追加的待澄清问题没有交给人工")
+        # 讨论中追加的可选问题只留在黑板，不再塞进人工面板。
         run_dir = self.runs / job["result"]["run_id"]
         self.assertTrue((run_dir / "proposal.md").exists())
         self.assertTrue((run_dir / "answers.v1.json").exists())

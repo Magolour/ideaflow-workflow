@@ -53,7 +53,9 @@ class DiscussGateTest(unittest.TestCase):
             self.assertIn("blocking", row)
             self.assertTrue(row["text"].strip())
         self.assertTrue(any(row["blocking"] for row in items))
-        self.assertTrue(any(not row["blocking"] for row in items))
+        for row in items:
+            if not row["blocking"]:
+                self.assertEqual(row["source"], "clarify")
         questions = [row for row in items if row["kind"] == "question"]
         self.assertTrue(questions)
         for row in questions:

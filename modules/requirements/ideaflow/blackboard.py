@@ -138,7 +138,7 @@ class Blackboard:
             })
 
         for text in output["questions"]:
-            self.add_question(text, source=role_id)
+            self.add_question(text, source=stage)
 
         if output["position_changed"]:
             self.stance_changes.append({
