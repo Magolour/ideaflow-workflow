@@ -88,6 +88,13 @@ class DiscussGateTest(unittest.TestCase):
         self.assertEqual([row["text"] for row in rows],
                          ["一次输入完整算式（如“3 + 4 * 2”）", "一次只输入两个数和一种运算"])
 
+    def test_leading_yes_no_question_gets_options_even_with_followup(self) -> None:
+        from ideaflow.pipeline import _clarify_options
+        rows = _clarify_options(
+            "是否采用 `decimal.Decimal` 作为首版唯一数值类型？"
+            "如果是，舍入规则和输出位数由谁定义？")
+        self.assertEqual([row["text"] for row in rows], ["是", "否"])
+
     def test_yes_no_question_only_gets_yes_no(self) -> None:
         from ideaflow.pipeline import _clarify_options
         rows = _clarify_options("是否需要支持负数、小数、科学计数法？")

@@ -155,6 +155,10 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
     if "请说明" in value:
         return []
 
+    # 以“是否”开头的是非题，即使后面还附带追问，也先给是/否。
+    if re.match(r"^\s*是否", value):
+        return _option_rows(["是", "否"])
+
     # “A 还是 B” 型二选一
     if "还是" in value:
         left, right = value.split("还是", 1)
