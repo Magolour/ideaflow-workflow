@@ -176,6 +176,21 @@ class DiscussGateTest(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["id"], "OBJ-001")
 
+    def test_old_blackboard_duplicates_are_hidden_at_read_time(self) -> None:
+        from ideaflow.blackboard import Blackboard
+        from ideaflow.pipeline import _pending_items
+        board = Blackboard("做一个命令行计算器", [])
+        board.open_questions.extend([
+            {"id": "Q-001", "text": "目标用户是谁？", "source": "review",
+             "blocking": True, "owner": "human", "resolution": None},
+            {"id": "Q-002", "text": "目标用户是脚本开发者还是普通用户？",
+             "source": "respond", "blocking": True, "owner": "human",
+             "resolution": None},
+        ])
+        items = _pending_items(board, {})
+        self.assertEqual([item["id"] for item in items if item["kind"] == "question"],
+                         ["Q-001"])
+
     def test_timeout_falls_back_to_assumptions(self) -> None:
         def gate(items):
             return {"__timeout__": "1"}
