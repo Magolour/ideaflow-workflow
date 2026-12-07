@@ -21,3 +21,9 @@ runs/
 
 # 运行产物与本地 CI 日志（判定证据不入库）
 artifacts/
+
+# local temp clones and tool caches
+.tmp-*/
+.pytest_cache/
+.mypy_cache/
+
