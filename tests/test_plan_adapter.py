@@ -82,6 +82,59 @@ class PlanAdapterTest(unittest.TestCase):
         tasks = {task["task_id"]: task for task in plan["tasks"]}
 
         self.assertIn("cmd: python -B -m py_compile arith.py", tasks["T1T"]["acceptance_items"])
+        self.assertEqual(tasks["T1R"]["kind"], "review")
+
+    def test_empty_paths_keep_reviews_for_core_acceptance_and_human_nodes(self):
+        for role, acceptance in (("ai", "实现核心流程"), ("human", "记录结果")):
+            with self.subTest(role=role):
+                module = self.spec["modules"][0]
+                module.update(write_paths=[], suggested_role=role, acceptance_items=[acceptance])
+                tasks = {task["task_id"]: task for task in plan_from_spec(self.spec)["tasks"]}
+                self.assertEqual(tasks["T1R"]["kind"], "review")
+                self.assertEqual(tasks["T1R"]["depends_on"], ["T1T"])
+
+    def test_empty_code_paths_get_unique_codegen_targets_and_compile_checks(self):
+        from codegen import target_path
+
+        first = self.spec["modules"][0]
+        self.spec["modules"].append({**first, "id": "M-02", "name": "统计模块"})
+        for module in self.spec["modules"]:
+            module["write_paths"] = []
+            module["acceptance_items"] = ["记录执行结果"]
+        tasks = {task["task_id"]: task for task in plan_from_spec(self.spec)["tasks"]}
+        paths = []
+        for task_id, task in tasks.items():
+            if task["kind"] == "code":
+                path = target_path(task)
+                self.assertEqual(task["write_paths"], [path])
+                self.assertIn(f"cmd: python -B -m py_compile {path}",
+                              tasks[f"{task_id}T"]["acceptance_items"])
+                paths.append(path)
+        self.assertGreaterEqual(len(paths), 2)
+        self.assertEqual(len(set(paths)), len(paths))
+        self.assertFalse(any(task["kind"] == "review" for task in tasks.values()))
+
+    def test_model_plan_with_empty_paths_compiles_the_distinct_fallback_targets(self):
+        from unittest.mock import patch
+
+        from plan_adapter import plan_from_spec_llm
+
+        module = self.spec["modules"][0]
+        module["write_paths"] = []
+        module["acceptance_items"] = ["记录执行结果"]
+        data = {"tasks": [
+            {"task_id": f"T-{index}", "name": f"实现功能 {index}", "estimate_days": 0.5,
+             "design_refs": [module["id"]], "write_paths": []}
+            for index in range(1, 3)
+        ]}
+        with patch("plan_adapter.chat_json", return_value=data):
+            tasks = {task["task_id"]: task for task in plan_from_spec_llm(self.spec)["tasks"]}
+
+        for index in range(1, 3):
+            self.assertEqual(tasks[f"T-{index}"]["write_paths"], [f"t-{index}.py"])
+            self.assertIn(f"cmd: python -B -m py_compile t-{index}.py",
+                          tasks[f"T-{index}T"]["acceptance_items"])
+        self.assertFalse(any(task["kind"] == "review" for task in tasks.values()))
 
     def test_multi_py_module_splits_one_file_per_task(self):
         spec = json.loads(json.dumps(self.spec))

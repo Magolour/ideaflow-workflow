@@ -174,9 +174,10 @@ class DiscussGateTest(unittest.TestCase):
                          ["open", "open"])
         self.assertNotIn("duplicate_of", board.objections[1])
         items = _pending_items(board, {})
-        self.assertEqual(items, [])  # 技术异议保留在讨论，不进入人工面板
+        self.assertEqual([item["id"] for item in items], ["OBJ-001", "OBJ-002"])
+        self.assertTrue(all(item["blocking"] for item in items))
 
-    def test_old_blackboard_duplicates_are_hidden_at_read_time(self) -> None:
+    def test_unresolved_legacy_questions_are_visible_until_resolved(self) -> None:
         from ideaflow.blackboard import Blackboard
         from ideaflow.pipeline import _pending_items
         board = Blackboard("做一个命令行计算器", [])
@@ -189,18 +190,56 @@ class DiscussGateTest(unittest.TestCase):
         ])
         items = _pending_items(board, {})
         self.assertEqual([item["id"] for item in items if item["kind"] == "question"],
-                         ["Q-001"])
+                         ["Q-001", "Q-002"])
 
-    def test_timeout_falls_back_to_assumptions(self) -> None:
+    def test_convergence_refuses_to_skip_unanswered_blockers(self) -> None:
+        from unittest.mock import patch
+
+        from ideaflow.human_gate import prepare_human_gate
+        from ideaflow.specflow import run as run_spec
+
+        shown = []
+
+        def prepare(board, agent, events):
+            if board.round:
+                board.objections.append({
+                    "id": "OBJ-LATE", "severity": "blocking", "status": "open",
+                    "text": "必须明确数据更新冲突的处理方式",
+                })
+            prepare_human_gate(board, agent, events)
+
         def gate(items):
-            return {"__timeout__": "1"}
+            shown.extend(items)
+            return {row["id"]: "按假设继续" for row in items if row["id"] != "OBJ-LATE"}
 
         with tempfile.TemporaryDirectory() as folder:
-            result = run("做一个校园二手书交易小程序", out_dir=folder,
-                         agent=MockAgent(), await_answers=True, answer_gate=gate)
+            with patch("ideaflow.pipeline.prepare_human_gate", side_effect=prepare):
+                with self.assertRaises(ContractError) as failure:
+                    run_spec("做一个预约系统", out_dir=folder, discuss=True,
+                             agent=MockAgent(), await_answers=True, answer_gate=gate)
+            self.assertEqual(failure.exception.code, "UNRESOLVED_BLOCKING")
+            self.assertIn("OBJ-LATE", str(failure.exception))
+            self.assertTrue(any(item["id"] == "OBJ-LATE" and item["blocking"] for item in shown))
+            self.assertFalse(list(Path(folder).rglob("snapshot.json")))
+            self.assertFalse(list(Path(folder).rglob("spec.json")))
+
+    def test_timeout_does_not_approve_assumptions(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ContractError) as result:
+                run("做一个校园二手书交易小程序", out_dir=folder,
+                    agent=MockAgent(), await_answers=True,
+                    answer_gate=lambda items: {"__timeout__": "1"})
+            self.assertEqual(result.exception.code, "UNRESOLVED_BLOCKING")
+            self.assertFalse(list(Path(folder).rglob("proposal.md")))
+
+    def test_explicit_assumption_resolves_blockers_as_human_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            result = run("做一个预约系统", out_dir=folder, agent=MockAgent(),
+                         await_answers=True,
+                         answer_gate=lambda items: {row["id"]: "按假设继续" for row in items})
             self.assertTrue(result.proposal_path.exists())
-            self.assertTrue(any("超时" in str(row.get("text", "")) or
-                                row.get("owner") == "human:assumed"
+            self.assertEqual(result.board.unresolved_blocking(), [])
+            self.assertTrue(any(row["owner"] == "human" and row["resolution"] == "按假设继续"
                                 for row in result.board.open_questions))
 
     def test_default_semantics_unchanged(self) -> None:

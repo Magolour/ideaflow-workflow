@@ -14,10 +14,11 @@ import textwrap
 import time
 from pathlib import Path
 
-CODEGEN_MAX_CHARS = 20000
+CODEGEN_MAX_CHARS = 40000
 
 SYSTEM_PROMPT = (
     "你是编码执行器。根据任务的名称、交付物与验收项，写出一个完整可运行的 Python 单文件实现。"
+    "实现保持精简、模块化，避免冗余演示数据或超长注释。"
     "只输出 JSON 对象，不要解释，不要输出 Markdown。"
     '输出格式：{"code":"完整文件内容","notes":"一句话说明实现要点"}。'
     "要求：只允许一个文件；不得省略为占位符或 TODO；不得引用任务里没有的第三方库；"

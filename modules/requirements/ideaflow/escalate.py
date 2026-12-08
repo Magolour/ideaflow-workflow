@@ -43,24 +43,45 @@ def _open_item(spec: Spec, requirement_id: str) -> dict[str, Any] | None:
 
 
 def _override_question(spec: Spec, snapshot: Snapshot, issue: dict[str, Any],
-                       blocking: list[dict[str, Any]]) -> dict[str, Any]:
-    requirement_id = issue["requirement_ids"][0]
-    requirement = snapshot.by_id(requirement_id)
-    decision = next(row for row in spec.decisions
-                    if requirement_id in row["requirement_ids"])
-    constraint = _related_constraint(snapshot, requirement["text"])
+                       blocking: list[dict[str, Any]]) -> dict[str, Any] | None:
+    refs = issue["requirement_ids"]
+    if not refs:
+        return None
+    requirement_id = refs[0]
+    decision = next((row for row in spec.decisions
+                     if requirement_id in row["requirement_ids"]), None)
+    if decision is None:
+        return None
+    requirement = next((row for row in snapshot.requirements if row["id"] == requirement_id), None)
+    if requirement is not None:
+        subject = requirement["text"]
+        origin = "快照需求"
+    elif decision.get("origin") == "features":
+        subject = decision["scope"]
+        origin = "功能清单"
+    else:
+        return None
+    constraint = (next((row for row in snapshot.constraints
+                        if row["id"] in issue["constraint_ids"]), None)
+                  or _related_constraint(snapshot, subject))
     open_item = _open_item(spec, requirement_id)
-    current = float(decision["cost_days"])
-    alternative = max((float(row["cost_days"]) for row in (open_item or {}).get("candidates", [])),
-                      default=current + 6.0)
-    alternative = max(alternative, current + 1.0)
-    middle = round((current + alternative) / 2, 1)
+    current = alternative = middle = None
+    if decision.get("cost_days") is not None:
+        current = float(decision["cost_days"])
+        alternative = max((float(row["cost_days"])
+                           for row in (open_item or {}).get("candidates", [])
+                           if row.get("cost_days") is not None),
+                          default=current + 6.0)
+        alternative = max(alternative, current + 1.0)
+        middle = round((current + alternative) / 2, 1)
     deadline = _deadline(snapshot)
 
-    status_text = ("只满足了一部分" if decision["satisfies"] == "partial"
-                   else "实际上没有满足")
+    status_text = {
+        "partial": "只满足了一部分",
+        "full": "与现有约束冲突",
+    }.get(decision["satisfies"], "实际上没有满足")
     background = [
-        f"{requirement_id} 明确要求「{requirement['text']}」，"
+        f"{origin} {requirement_id}「{subject}」，"
         f"当前决策是「{decision['choice']}」，{status_text}。",
     ]
     if constraint:
@@ -76,14 +97,15 @@ def _override_question(spec: Spec, snapshot: Snapshot, issue: dict[str, Any],
             len(others), "；".join(f"{row['id']} {row['message']}" for row in others[:3])))
 
     options = [
-        {"key": "A", "text": f"保留「{requirement['text']}」，"
+        {"key": "A", "text": f"保留「{subject}」，"
                              + (f"放宽约束 {constraint['id']}" if constraint else "增加投入"),
          "cost_days": alternative,
-         "consequence": (f"工期增加约 {alternative - current:.1f} 天"
+         "consequence": ((f"工期增加约 {alternative - current:.1f} 天"
+                          if alternative is not None else "需要补充工期估算")
                          + (f"，需要重新评估 {deadline} 天期限" if deadline else "")
                          + (f"；需为 {constraint['id']} 申请例外" if constraint else "")),
          "resolves": [issue["id"]]},
-        {"key": "B", "text": f"把「{requirement['text']}」列为下一版，首版按现有方案交付",
+        {"key": "B", "text": f"把「{subject}」列为下一版，首版按现有方案交付",
          "cost_days": current,
          "consequence": "首版无法演示该能力，需要产品负责人书面确认范围",
          "resolves": [issue["id"]]},
@@ -96,7 +118,7 @@ def _override_question(spec: Spec, snapshot: Snapshot, issue: dict[str, Any],
     return {
         "id": "HUMAN-Q-01",
         "type": "VALUE_CONFLICT",
-        "question": f"首版是否必须支持「{requirement['text']}」（{requirement_id}）？",
+        "question": f"首版是否必须支持「{subject}」（{requirement_id}）？",
         "background": background,
         "options": options,
         "affected": {"requirements": [requirement_id],

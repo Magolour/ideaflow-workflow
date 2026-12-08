@@ -229,6 +229,20 @@ class DiscussionMappingTest(unittest.TestCase):
         self.assertEqual(len(items), 5)
         self.assertTrue(all(row["priority"] == "must" for row in items))
 
+    def test_blockers_and_non_goals_do_not_consume_requirement_quota(self):
+        scopes = [f"业务能力 {index}" for index in range(5)]
+        board = self.Board(
+            [], objections=[{"text": f"争议 {index}", "severity": "blocking"}
+                            for index in range(6)],
+            non_goals=[{"item": "批量导入"}],
+            options=[{"id": "OPT-A", "scope": scopes}],
+        )
+        items = _discussion_items(board, limit=5)
+        self.assertEqual([row["text"] for row in items if row["type"] == "requirement"],
+                         [f"范围：{scope}" for scope in scopes])
+        self.assertEqual(sum(row["type"] == "open" for row in items), 6)
+        self.assertEqual(sum(row["type"] == "constraint" for row in items), 1)
+
     def test_source_carries_actor_and_round(self):
         board = self.Board([{"text": "用户集中在校内", "role": "risk", "round": 2}])
         source = _discussion_items(board)[0]["source"]

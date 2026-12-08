@@ -481,6 +481,11 @@ class ApiGapTest(unittest.TestCase):
                     break
             self.assertEqual(progress["status"], "delivery_pending",
                              "任务应自动执行完并等待交付确认")
+            syntax_checks = [row for row in progress["tasks"] if row["kind"] == "test"]
+            self.assertTrue(syntax_checks)
+            for row in syntax_checks:
+                self.assertEqual(row["evidence"][-1]["exit_code"], -1)
+                self.assertIn("语法检查未执行", row["evidence"][-1]["stdout_tail"])
 
             post_json(f"{base}/api/events",
                       {"type": "human_op", "action": "approve", "operator": "tester"})

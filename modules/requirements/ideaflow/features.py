@@ -134,8 +134,8 @@ def normalize_features(data: dict[str, Any],
                                 f"features[{index}].name")
         seen.add(name)
 
-        refs = [str(item) for item in (row.get("source_refs") or [])]
-        if not refs:
+        refs = row.get("source_refs")
+        if not isinstance(refs, list) or not refs or not all(isinstance(ref, str) for ref in refs):
             raise ContractError("FEATURE_REFS", "每条功能至少一个来源",
                                 f"features[{index}]")
         unknown = [item for item in refs if item not in allowed]

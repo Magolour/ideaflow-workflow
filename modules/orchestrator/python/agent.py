@@ -27,13 +27,15 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit, parse_qs
 
 from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
+from codegen import target_path as codegen_target_path
 from entry import (RequirementsUnavailable, normalize_tasks, parse_start,
                    reviewed_replacement, validate_imported_spec)
-from plan_adapter import configure_models, plan_from_spec, resolve_connection, role_config
+from plan_adapter import (configure_models, default_test_command, plan_from_spec,
+                          resolve_connection, role_config)
 from plan_review import review_plan
 from spec_gate import SpecGateError
 
@@ -922,10 +924,12 @@ class RealtimeAgent:
         if action in {"pause", "resume"}:
             self._pause_op(packet, action)
             return
-        if self._waiting_for_plan() or "plan_id" in packet or "plan_version" in packet or action == "return":
+        if action != "retry" and (
+                self._waiting_for_plan() or "plan_id" in packet
+                or "plan_version" in packet or action == "return"):
             self._plan_op(packet)
             return
-        if action not in {"approve", "reject", "skip"}:
+        if action not in {"approve", "reject", "skip", "retry"}:
             raise ValueError(f"非法人工操作：{action}")
         reason = str(packet.get("reason") or "")
         if action in {"reject", "skip"} and not reason.strip():
@@ -939,12 +943,25 @@ class RealtimeAgent:
                 return
             raise ValueError("当前没有等待中的人工节点")
         task_id = gate["object_id"]
-        self.status = "running"
         task = self.tasks.get(task_id)
+        if action == "retry" and (
+                gate["gate_type"] != "task_failed" or not task
+                or task["status"] != "failed" or packet.get("task_id", task_id) != task_id):
+            raise ValueError("只能重试队首失败人工门对应的任务")
+
+        self.status = "running"
         if task:
             task["status"] = {"approve": "done", "reject": "blocked",
-                              "skip": "skipped"}[action]
-        decision = self._record_decision(action, task_id, reason, operator)
+                              "skip": "skipped", "retry": "pending"}[action]
+        # v2 决策枚举使用 approve 记录人工授权，具体操作由理由和事件保留。
+        decision_action = action
+        decision_reason = reason
+        if action == "retry":
+            decision_action = "approve"
+            decision_reason = f"批准重试：{reason}" if reason else "批准重试"
+            task["finished_at"] = None
+            task["attempts"] += 1
+        decision = self._record_decision(decision_action, task_id, decision_reason, operator)
         self._gate_pop(decision["actor"], decision["decision_id"])
         if self.pending_gates:
             self.status = "waiting_human"
@@ -962,7 +979,12 @@ class RealtimeAgent:
             task["finished_at"] = done["ts"]
         if action == "reject":
             self._cascade_blocked(task_id)
+        if action == "retry":
+            self.emit(f"human:{operator}", "task", task_id, "task_retried",
+                      decision_reason)
         self._dispatch_ready()
+        if action == "retry":
+            self._auto_wakeup.set()
 
     def _pause_op(self, packet: dict, action: str) -> None:
         """暂停/恢复单个任务：暂停期间不派发，任务状态保持不变。"""
@@ -1291,7 +1313,7 @@ class RealtimeAgent:
         self._maybe_complete()
 
     def _gate_start(self, gate_type: str, object_id: str,
-                    blocking: bool = True) -> dict:
+                    blocking: bool = True, *, reason: str = "") -> dict:
         """登记人工门；blocking 门进入队列，按进入顺序逐个处理。
 
         非阻塞门（如交付确认）只记 gate_log，由实例状态驱动，不占用 waiting_on。
@@ -1302,6 +1324,8 @@ class RealtimeAgent:
             "entered_at": now_iso(),
             "pending": True,
         }
+        if reason:
+            row.update(detail=reason, reason=reason)
         self.gate_log.append(row)
         if blocking:
             self.pending_gates.append(row)
@@ -1315,6 +1339,8 @@ class RealtimeAgent:
             self.waiting_on = {"gate_type": head["gate_type"], "waiting_for": "human",
                                "object_id": head["object_id"],
                                "since": head["entered_at"]}
+            if head.get("reason"):
+                self.waiting_on.update(detail=head["detail"], reason=head["reason"])
         else:
             self.waiting_on = None
 
@@ -1345,8 +1371,9 @@ class RealtimeAgent:
         self._gate_close(actor=actor, decision_id=decision_id, row=head)
         return head
 
-    def _open_gate(self, gate_type: str, object_id: str, detail: str) -> None:
-        self._gate_start(gate_type, object_id)
+    def _open_gate(self, gate_type: str, object_id: str, detail: str, *,
+                   reason: str = "") -> None:
+        self._gate_start(gate_type, object_id, reason=reason)
         self.status = "waiting_human"
         self.emit("system", "instance", self.instance_id, "human_gate_entered", detail)
         if len(self.pending_gates) > 1:
@@ -1597,6 +1624,22 @@ class RealtimeAgent:
                              else _sha256_text(output)),
         }
 
+    def _mock_skips_syntax_check(self, task: dict, command: str) -> bool:
+        """离线演示没有生成源码时，把自动语法检查留作未验证。"""
+        deps = task.get("depends_on") or []
+        if not self.mock or task.get("kind") != "test" or len(deps) != 1:
+            return False
+        source = self.tasks.get(deps[0])
+        if not source or source.get("kind") != "code":
+            return False
+        expected, note = default_test_command(source)
+        if command != expected or note not in task.get("acceptance_items", []):
+            return False
+        evidence = self._latest_evidence(source) or {}
+        path = command.split(maxsplit=4)[-1]
+        return (evidence.get("command") == "manual"
+                and not (self.out_dir / path).is_file())
+
     def _execute_task(self, task: dict, *, manual_failure: bool = False,
                       detail: str = "") -> dict:
         with self.lock if not self.lock._is_owned() else nullcontext():
@@ -1604,7 +1647,11 @@ class RealtimeAgent:
             try:
                 command = _task_command(task)
                 if command and not manual_failure:
-                    evidence = self._execute_command(task, command)
+                    if self._mock_skips_syntax_check(task, command):
+                        evidence = self._manual_evidence(
+                            task, detail="离线演示未生成源码，语法检查未执行")
+                    else:
+                        evidence = self._execute_command(task, command)
                 elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure,
                                         codegen=self.codegen):
                     evidence = self._execute_codegen(task)
@@ -1631,13 +1678,19 @@ class RealtimeAgent:
                       f"任务 {task_id} 结束")
             return
         task["status"] = "failed"
-        failed = self.emit("ai", "task", task_id, "task_failed",
-                           failure_detail or "执行失败，退出码非 0")
+        output = str(evidence.get("stdout_tail") or "").strip()
+        summary = str(failure_detail or "").strip()
+        if not summary or summary == "自动执行完成（--auto-exec）":
+            summary = f"退出码 {evidence['exit_code']}"
+            if output:
+                summary += f"：{output.splitlines()[0]}"
+        summary = summary.splitlines()[0][:400]
+        failed = self.emit("ai", "task", task_id, "task_failed", summary)
         task["finished_at"] = failed["ts"]
         self.emit("system", "task", task_id, "task_finished",
                   f"任务 {task_id} 结束")
         self._open_gate("task_failed", task_id,
-                        f"任务 {task_id} 失败，等待人工接管")
+                        f"任务 {task_id} 失败，等待人工接管：{summary}", reason=summary)
 
     def _run_task_with_command(self, task: dict) -> None:
         evidence = self._execute_task(task)
@@ -2019,38 +2072,45 @@ class RealtimeAgent:
         }
         return summary
 
-    def _latest_command(self, task: dict) -> str:
-        """取任务最新证据的执行方式；manual 表示人工占位，codegen 表示仅生成未验证。"""
-        meta = task.get("_latest_evidence")
-        if not meta:
-            meta = self._latest_evidence(task)
-        return str((meta or {}).get("command") or "manual")
-
     def _progress_stats(self) -> dict:
         """C-03 通用统计：占位、未验证、真实产物与排队人工门数量。"""
         manual = unverified = 0
-        candidates: set[str] = set()
+        generated: set[Path] = set()
+        root = self.out_dir.resolve()
         for task in self.tasks.values():
-            command = self._latest_command(task)
+            evidence = self._latest_evidence(task) or {}
+            command = str(evidence.get("command") or "manual")
             if task["status"] == "done" and command == "manual":
                 manual += 1
             if task["status"] in TERMINAL and self._acceptance_for_task(task) == "unverified":
                 unverified += 1
-            if task["status"] == "done":
-                candidates.update(str(path) for path in task.get("write_paths") or [] if path)
-        generated = 0
-        for relative in candidates:
-            target = self.out_dir / relative
-            if target.is_file():
-                generated += 1
-            elif target.is_dir():
-                generated += sum(1 for item in target.rglob("*") if item.is_file())
+            if (task["status"] in {"done", "failed"} and command.startswith("codegen:")
+                    and type(evidence.get("exit_code")) is int and evidence["exit_code"] == 0):
+                target = self._verified_codegen_file(root, task, evidence)
+                if target is not None:
+                    generated.add(target)
         return {
             "manual_placeholder_count": manual,
             "unverified_count": unverified,
-            "generated_file_count": generated,
+            "generated_file_count": len(generated),
             "pending_gate_count": len(self.pending_gates),
         }
+
+    @staticmethod
+    def _verified_codegen_file(root: Path, task: dict, evidence: dict) -> Path | None:
+        """按 run_audit 的口径，只统计哈希与生成证据一致的工作区文件。"""
+        try:
+            relative = codegen_target_path(task)
+            path = PureWindowsPath(relative)
+            if path.anchor or ".." in path.parts:
+                return None
+            target = (root / relative).resolve()
+            if (root in target.parents and target.is_file()
+                    and _file_hash(target) == evidence.get("content_hash")):
+                return target
+        except (OSError, ValueError, RuntimeError, CodegenError):
+            pass
+        return None
 
     def snapshot(self) -> dict:
         counts = {state: sum(1 for t in self.tasks.values() if t["status"] == state)
