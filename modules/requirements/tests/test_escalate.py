@@ -33,6 +33,19 @@ class EscalateTest(unittest.TestCase):
         cls.audit = audit_spec(cls.revised, cls.snapshot)
         cls.escalated, cls.question = escalate(cls.revised, cls.snapshot, cls.audit)
 
+    def test_feature_only_conflict_does_not_lookup_feature_in_snapshot(self) -> None:
+        from dataclasses import replace
+
+        feature = {**self.spec.decisions[0], "origin": "features",
+                   "requirement_ids": ["F-01"], "scope": "批量导入", "cost_days": None}
+        spec = replace(self.spec, decisions=[feature])
+        issue = {"id": "AUD-01", "severity": "blocking", "type": "CONSTRAINT_VIOLATION",
+                 "requirement_ids": ["F-01"], "constraint_ids": []}
+        question = build_question(spec, self.snapshot, {"issues": [issue]})
+        self.assertIn("批量导入", question["question"])
+        self.assertEqual(question["affected"]["requirements"], ["F-01"])
+        self.assertIsNone(question["options"][0]["cost_days"])
+
     def test_question_is_specific(self) -> None:
         question = self.question
         self.assertEqual(question["id"], "HUMAN-Q-01")

@@ -82,6 +82,44 @@ class FailureBranchTest(AgentCase):
         self.assertEqual(self.agent.waiting_on["gate_type"], "task_failed")
         self.assertIn("task_failed", self.actions())
 
+    def test_human_retry_redispatches_current_failure_and_preserves_next_gate(self):
+        self.start()
+        for task_id in ("T1", "T2"):
+            self.agent._finish_task(
+                self.agent.tasks[task_id], {"exit_code": 1, "stdout_tail": "input unavailable"})
+        attempts = self.agent.tasks["T1"]["attempts"]
+
+        with self.assertRaisesRegex(ValueError, "队首"):
+            self.agent.process({"type": "human_op", "action": "retry", "task_id": "T2"})
+        self.assertEqual(self.agent.waiting_on["object_id"], "T1")
+        self.agent.process({"type": "human_op", "action": "retry", "task_id": "T1"})
+        retried = self.agent.tasks["T1"]
+        self.assertEqual(retried["status"], "running")
+        self.assertIsNone(retried["finished_at"])
+        self.assertEqual(retried["attempts"], attempts + 1)
+        self.assertEqual(self.agent.waiting_on["object_id"], "T2")
+        self.assertEqual(self.agent.waiting_on["reason"], "退出码 1：input unavailable")
+        from tests.test_decision import decision_validator
+
+        decision = self.agent.decisions[-1]
+        decision_validator().validate(decision)
+        self.assertIn("重试", decision["reason"])
+        self.assertIn("task_retried", self.actions())
+        self.assertTrue(self.agent._auto_wakeup.is_set())
+        self.agent.process({"type": "ai_report", "task_id": "T1", "result": "done"})
+        self.agent.process({"type": "human_op", "action": "retry", "task_id": "T2"})
+        self.agent.process({"type": "ai_report", "task_id": "T2", "result": "done"})
+        self.assertEqual(self.agent.status, "delivery_pending")
+
+    def test_failed_gate_includes_execution_evidence(self):
+        self.start()
+        self.agent._finish_task(
+            self.agent.tasks["T1"],
+            {"exit_code": -1, "stdout_tail": "CODEGEN_FAILED: CODE_TOO_LONG"},
+            failure_detail="自动执行完成（--auto-exec）")
+        self.assertIn("CODEGEN_FAILED: CODE_TOO_LONG", self.agent.waiting_on["detail"])
+        self.assertIn("CODEGEN_FAILED: CODE_TOO_LONG", self.agent.waiting_on["reason"])
+
     def test_failed_gate_keeps_waiting_human_status(self):
         self.start({"tasks": [{"task_id": "T1", "name": "写接口", "suggested_role": "ai"}]})
         for _ in range(MAX_RETRY + 1):

@@ -56,6 +56,18 @@ class CodegenTest(unittest.TestCase):
         self.assertIn("evaluate(expression)", user)
         self.assertIn("arith.py", user)
 
+    def test_codegen_accepts_larger_source_with_an_explicit_upper_bound(self):
+        from codegen import CODEGEN_MAX_CHARS
+
+        self.assertEqual(CODEGEN_MAX_CHARS, 40000)
+        code = "# " + "x" * 39997
+        self.assertEqual(parse_reply({"code": code})[0], code + "\n")
+        with self.assertRaisesRegex(CodegenError, "CODE_TOO_LONG"):
+            parse_reply({"code": code + "x"})
+        system, _ = build_prompt(task())
+        self.assertIn("精简", system)
+        self.assertIn("冗余", system)
+
     def test_multi_file_reply_rejected(self):
         reply = {"code": "```python\na = 1\n```\n```python\nb = 2\n```"}
         with self.assertRaises(CodegenError) as ctx:

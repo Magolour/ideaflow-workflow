@@ -132,12 +132,16 @@ class SpecGateHTTPTest(unittest.TestCase):
                 "plan_version": approved["plan_version"], "operator": "test",
             })
             for _ in range(approved["total"]):
-                progress = wait_for_progress(base, lambda state: state["running"] > 0)
+                progress = wait_for_progress(
+                    base, lambda state: state["running"] > 0 or state["status"] == "delivery_pending")
+                if progress["status"] == "delivery_pending":
+                    break
                 task_id = next(row["task_id"] for row in progress["tasks"] if row["status"] == "running")
                 post_json(f"{base}/api/events", {"type": "ai_report", "result": "done", "task_id": task_id})
                 wait_for_progress(base, lambda state: any(
                     row["task_id"] == task_id and row["status"] == "done" for row in state["tasks"]))
-            wait_for_progress(base, lambda state: state["status"] == "delivery_pending")
+            staged = wait_for_progress(base, lambda state: state["status"] == "delivery_pending")
+            self.assertEqual(staged["done"], staged["total"])
             post_json(f"{base}/api/events", {"type": "human_op", "action": "approve", "operator": "test"})
             completed = wait_for_progress(base, lambda state: state["status"] == "completed")
             self.assertEqual(completed["delivery"]["status"], "confirmed")

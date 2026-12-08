@@ -421,7 +421,7 @@ def _discussion_items(board: Any, *, existing: Iterable[str] = (),
 
     - 与原文条目、彼此之间做归一化去重；
     - 条目带上提出者与轮次（source.actor / source.round），便于追溯；
-    - limit 只约束可选项；must（阻断、非目标）一律保留，避免把关键结论截掉。
+    - 分别限制需求与补充条目；must 一律保留，阻断和非目标不占需求名额。
     """
     items: list[dict[str, Any]] = []
     seen = {_normalize_text(text) for text in existing}
@@ -490,8 +490,13 @@ def _discussion_items(board: Any, *, existing: Iterable[str] = (),
 
     if limit is not None:
         must = [row for row in items if row["priority"] == "must"]
-        optional = [row for row in items if row["priority"] != "must"]
-        items = must + optional[:max(0, limit - len(must))]
+        requirements = [row for row in items
+                        if row["type"] == "requirement" and row["priority"] != "must"]
+        supplemental = [row for row in items
+                        if row["type"] != "requirement" and row["priority"] != "must"]
+        must_requirements = sum(row["type"] == "requirement" for row in must)
+        items = (must + requirements[:max(0, limit - must_requirements)]
+                 + supplemental[:max(0, limit - (len(must) - must_requirements))])
     return items
 
 

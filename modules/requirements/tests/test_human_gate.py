@@ -21,11 +21,13 @@ class ReviewAgent(MockAgent):
 
 
 class HumanGateTest(unittest.TestCase):
-    def test_technical_unresolved_never_goes_to_human(self):
+    def test_unresolved_technical_blocker_is_visible_as_free_text(self):
         board = Blackboard('处理库存规则', ['允许从标准输入读取数据'])
         row = board.add_question('argv 和 stdin 的输入优先级是什么？', source='critique', blocking=True)
         prepare_human_gate(board, MockAgent(), EventLog())
-        self.assertEqual(_pending_items(board, {}), [])
+        items = _pending_items(board, {})
+        self.assertEqual([item["id"] for item in items], [row["id"]])
+        self.assertEqual(items[0]["options"], [])
         self.assertIsNone(row['resolution'])
         self.assertTrue(row['blocking'])
 
@@ -55,14 +57,14 @@ class HumanGateTest(unittest.TestCase):
         self.assertEqual(objection['status'], 'resolved')
         self.assertEqual(objection['outcome'], 'human')
 
-    def test_invalid_review_stays_internal(self):
+    def test_invalid_review_still_exposes_blocker(self):
         class Broken(MockAgent):
             def respond(self, *args):
                 raise RuntimeError('unavailable')
         board = Blackboard('库存规则', [])
         row = board.add_question('数据库协议应该如何选择？', source='critique', blocking=True)
         prepare_human_gate(board, Broken(), EventLog())
-        self.assertEqual(_pending_items(board, {}), [])
+        self.assertEqual([item["id"] for item in _pending_items(board, {})], [row["id"]])
         self.assertIsNone(row['resolution'])
 
     def test_invalid_options_and_unfounded_resolutions_are_rejected(self):

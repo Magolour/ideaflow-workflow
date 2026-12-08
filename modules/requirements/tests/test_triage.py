@@ -31,7 +31,7 @@ class TriageTest(unittest.TestCase):
         self.assertNotIn("计算器", by_id[decimal["id"]]["resolution"])
         self.assertEqual(by_id[duplicate["id"]]["status"], "duplicate")
         self.assertEqual(by_id[owner["id"]]["status"], "needs_human")
-        self.assertEqual(saved["summary"], {"resolved": 0, "duplicates": 1, "needs_human": 1})
+        self.assertEqual(saved["summary"], {"resolved": 0, "duplicates": 1, "needs_human": 2})
         self.assertIsNone(blocking["resolution"])
         self.assertTrue(blocking["blocking"])
         self.assertIsNone(decimal["resolution"])
@@ -53,7 +53,7 @@ class TriageTest(unittest.TestCase):
             self.assertEqual(question["triage"], "needs_discussion")
             self.assertNotIn("+ - * /", (question["resolution"] or ""))
 
-    def test_technical_questions_are_discussed_not_escalated(self) -> None:
+    def test_implementation_is_discussed_and_user_visible_error_policy_is_escalated(self) -> None:
         board = Blackboard("做一个命令行计算器", [])
         version = board.add_question(
             "目标 Python 版本是什么，标准库范围是否允许 argparse、decimal、fractions、shlex、sys 等？",
@@ -61,11 +61,25 @@ class TriageTest(unittest.TestCase):
         zero = board.add_question(
             "除零错误应输出到 stderr 还是 stdout，期望退出码是什么？", source="diverge")
         report = triage_questions(board)
-        self.assertEqual(report["summary"]["needs_human"], 0)
-        for question in (version, zero):
-            self.assertIsNone(question["resolution"])
-            self.assertEqual(question["triage"], "needs_discussion")
-            self.assertNotIn("Python 3.11+", (question["resolution"] or ""))
+        self.assertEqual(report["summary"]["needs_human"], 1)
+        self.assertIsNone(version["resolution"])
+        self.assertEqual(version["triage"], "needs_discussion")
+        self.assertIsNone(zero["resolution"])
+        self.assertEqual(zero["triage"], "needs_human")
+        self.assertTrue(zero["blocking"])
+
+    def test_business_tradeoffs_override_internal_triage(self):
+        board = Blackboard("做一个预约系统", [])
+        for text in ("预约取消的业务规则是什么？", "首版是否支持多人预约？",
+                     "如何判定验收通过？", "输出格式选 JSON 还是 CSV？",
+                     "请求失败应提示什么，是否重试？"):
+            row = board.add_question(text, source="critique")
+            row["triage"] = "needs_discussion"
+        triage_questions(board)
+        for row in board.open_questions:
+            self.assertEqual(row["triage"], "needs_human", row["text"])
+            self.assertTrue(row["human_ready"], row["text"])
+            self.assertTrue(row["blocking"], row["text"])
 
     def test_resolution_does_not_inject_calculator_rules(self) -> None:
         board = Blackboard("做一个可配置的库存规则引擎", ["规则必须可审计"])

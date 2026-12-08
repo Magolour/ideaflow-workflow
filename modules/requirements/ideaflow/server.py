@@ -185,7 +185,7 @@ class Job:
                     self._continue_requested = False
                     self.state = "running"
                     self.state_version += 1
-                    self.log("等待人工答复超时，按未知假设继续")
+                    self.log("等待人工答复超时")
                     return answers
                 # 先清事件再释放锁：submit_answer 在锁内 set，避免丢唤醒。
                 self._answer_event.clear()

@@ -17,7 +17,7 @@ from .audit import audit_spec, save_audit
 from .contracts import CONSENSUS_LABEL, ContractError
 from .convergence import key_opinions
 from .features import claim_requirements, synthesize
-from .pipeline import run as run_discussion
+from .pipeline import require_resolved_blockers, run as run_discussion
 from .proposal import render_proposal
 from .pipeline import slugify
 from .race import run_race, save_race
@@ -116,13 +116,17 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     if discuss:
         emit_progress({"type": "spec_step_start", "phase": "discussion", "spec_step": "discussion"})
         say("先跑讨论：澄清 → 六角色发散 → 批判/回应 → 整合 → 签署")
+        # 离线模板保留原有演示习惯；真实规格必须裁决所有阻断后才能收敛。
+        needs_resolution = await_answers or (agent is not None and not isinstance(agent, MockAgent))
         discussion = run_discussion(raw_text, constraints=constraints,
                                     out_dir=target / "discussion", agent=agent,
                                     max_rounds=discuss_rounds, progress=progress,
                                     answers=answers, on_progress_event=on_progress_event,
                                     wait_if_paused=wait_if_paused,
-                                    await_answers=await_answers, answer_gate=answer_gate)
+                                    await_answers=needs_resolution,
+                                    answer_gate=answer_gate if await_answers else None)
         board = discussion.board
+        require_resolved_blockers(board)
         _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")
         if agent is not None and hasattr(agent, "bind_run"):
             agent.bind_run(target)

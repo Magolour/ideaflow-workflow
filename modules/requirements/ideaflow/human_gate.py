@@ -1,4 +1,4 @@
-"""人工入口前的讨论整理；无法整理的条目留在内部，不伪造人工选项。"""
+"""人工入口前整理讨论条目，证据不足时保留原文供后续处理。"""
 from __future__ import annotations
 
 import re
@@ -81,7 +81,7 @@ def prepare_human_gate(board, agent, events):
     try:
         raw = validate_review(agent.respond('human_review', role_card('tech'), deepcopy(context)), context)
     except Exception as error:
-        events.emit('system', 'human_review_failed', f'人工入口整理失败，保留内部未决：{type(error).__name__}')
+        events.emit('system', 'human_review_failed', f'人工入口整理失败，保留原始问题：{type(error).__name__}')
         return
     by_id = {r['id']: r for r in board.open_questions + board.objections}
     for result in raw['items']:
@@ -114,14 +114,15 @@ def prepare_human_gate(board, agent, events):
 
 def apply_gate_answers(board, answers):
     for row in board.open_questions:
-        if row.get('human_ready') and answers.get(row['id']) and not row.get('resolution'):
+        if ((row.get('human_ready') or row.get('blocking'))
+                and answers.get(row['id']) and not row.get('resolution')):
             board.resolve_question(row['id'], answers[row['id']], owner='human')
             board.add_decision(scope=f"澄清 {row['id']}", choice=answers[row['id']], reason='人工答复', decider='human')
     by_id = {r['id']: r for r in board.open_questions}
     for parent in board.open_questions + board.objections:
-        children = [by_id[i] for i in parent.get('gate_children', [])]
+        children = [by_id.get(i) for i in parent.get('gate_children', [])]
         if (not children or parent.get('resolution')
-                or not all(c.get('resolution') and c.get('owner') == 'human' for c in children)):
+                or not all(c and c.get('resolution') and c.get('owner') == 'human' for c in children)):
             continue
         resolution = '；'.join(f"{c['text']} {c['resolution']}" for c in children)
         if parent['id'].startswith('OBJ-'):

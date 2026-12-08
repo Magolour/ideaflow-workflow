@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import sys
 import urllib.error
@@ -23,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import llm_profiles
+from codegen import target_path
 
 _runtime_models = {"default": {}, "roles": {}}
 
@@ -227,23 +229,32 @@ def _split_by_python_paths(interfaces: list, acceptance: list, write_paths: list
     return parts
 
 
-def _assert_unique_write_paths(tasks: list[dict]) -> None:
-    """每个 code 任务只写一个 .py，且同一计划内不得跨任务写同一个 .py。"""
+def _prepare_write_paths(tasks: list[dict]) -> set[str]:
+    """回填生成器落点，检查源码写入冲突，并返回回填过的任务编号。"""
+    fallback_tasks: set[str] = set()
     owners: dict[str, list[str]] = {}
     for task in tasks:
         if str(task.get("kind") or "code") != "code":
             continue
+        if not any(str(path).strip() for path in task.get("write_paths") or []):
+            path = target_path(task)
+            if not re.fullmatch(r"[\w][\w.-]*\.py", path):
+                raise ValueError(f"任务编号无法生成安全的兜底文件名：{task['task_id']}")
+            task["write_paths"] = [path]
+            fallback_tasks.add(task["task_id"])
         py_paths = [str(path) for path in task.get("write_paths") or []
                     if str(path).lower().endswith(".py")]
         if len(py_paths) > 1:
             raise ValueError(
                 f"任务 {task['task_id']} 绑定了多个源码文件：{'、'.join(py_paths)}")
         for path in py_paths:
-            owners.setdefault(path, []).append(task["task_id"])
+            key = posixpath.normpath(path.replace("\\", "/")).casefold()
+            owners.setdefault(key, []).append(task["task_id"])
     conflicts = {path: ids for path, ids in owners.items() if len(ids) > 1}
     if conflicts:
         detail = "；".join(f"{path} ← {'、'.join(ids)}" for path, ids in conflicts.items())
         raise ValueError(f"同一计划内跨任务写同一源码文件：{detail}")
+    return fallback_tasks
 
 
 def _make_part(label: str, interfaces: list, acceptance: list, write_paths: list,
@@ -405,9 +416,9 @@ def _part_acceptance(part: dict, module: dict, index: int) -> list[str]:
     return [f"阶段 {index + 1} 功能验收通过"]
 
 
-def _needs_review(task: dict) -> bool:
-    """写路径非空或验收项涉及核心路径的 code 任务需要评审。"""
-    if task.get("write_paths"):
+def _needs_review(task: dict, *, fallback_path: bool) -> bool:
+    """保留人工节点、显式写路径和核心验收项的评审。"""
+    if task.get("review_required") or (task.get("write_paths") and not fallback_path):
         return True
     text = " ".join(str(item) for item in task.get("acceptance_items") or [])
     return any(hint in text for hint in CORE_PATH_HINTS)
@@ -447,25 +458,29 @@ def _module_commands(spec: dict) -> dict[str, list[str]]:
     return commands
 
 
-def _default_test_command(task: dict) -> tuple[str | None, str | None]:
+def default_test_command(task: dict) -> tuple[str | None, str | None]:
     """没有显式命令时，对唯一的 .py 产物做语法编译，让测试任务真跑一次。"""
     if "human" in str(task.get("suggested_role") or "ai"):
         return None, None
     paths = [str(path) for path in task.get("write_paths") or []
              if str(path).lower().endswith(".py")]
     if len(paths) == 1:
-        return f"python -B -m py_compile {paths[0]}", f"{paths[0]} 通过语法编译"
+        path = paths[0].replace("\\", "/")
+        if (re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", path) and not path.startswith("-")
+                and ".." not in path.split("/")):
+            return f"python -B -m py_compile {path}", f"{path} 通过语法编译"
     return None, None
 
 
-def _attach_test_review(tasks: list[dict], commands: dict[str, list[str]] | None = None
-                        ) -> list[dict]:
+def _attach_test_review(tasks: list[dict], commands: dict[str, list[str]] | None = None,
+                        *, fallback_tasks: set[str] | None = None) -> list[dict]:
     """给每个 code 任务追加测试任务 T{n}T，必要时再追加评审任务 T{n}R。
 
     测试任务带上真正执行的命令：规格里写明的 cmd: 优先，否则对单文件产物做语法编译；
     两者都没有时仍只记人工证据（交付为 unverified）。
     """
     result: list[dict] = []
+    fallback_tasks = fallback_tasks or set()
     for task in tasks:
         task.setdefault("kind", "code")
         command = note = None
@@ -478,7 +493,7 @@ def _attach_test_review(tasks: list[dict], commands: dict[str, list[str]] | None
                     note = f"执行 {task['task_id']} 的验收命令并通过"
                     break
             if command is None:
-                command, note = _default_test_command(task)
+                command, note = default_test_command(task)
         result.append(task)
         if task.get("kind") != "code":
             continue
@@ -504,7 +519,7 @@ def _attach_test_review(tasks: list[dict], commands: dict[str, list[str]] | None
             "estimate_days": TEST_DAYS,
         })
 
-        if not _needs_review(task):
+        if not _needs_review(task, fallback_path=task["task_id"] in fallback_tasks):
             continue
         result.append({
             "task_id": f"{task['task_id']}R",
@@ -530,7 +545,7 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
     """spec.json -> plan.json。
 
     做确定性映射 + 模块内拆分：estimate_days > 3 的模块按接口/验收项/写路径/工期上限拆。
-    默认给每个 code 任务追加 T{n}T 测试任务与 T{n}R 评审任务；传 False 可关闭。
+    默认为 code 追加 T{n}T 测试任务，并按条件追加 T{n}R 评审任务；传 False 可关闭。
     """
     modules = spec.get("modules") or []
     if not modules:
@@ -613,7 +628,7 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
             if module_id:
                 module_task_map[module_id].append(task_id)
 
-    _assert_unique_write_paths(tasks)
+    fallback_tasks = _prepare_write_paths(tasks)
     return {
         "plan_id": plan_id or f"PLAN-{spec_id}",
         "version": 1,
@@ -623,7 +638,7 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
             "hash": spec.get("hash") or "0" * 64,
         },
         "max_parallel": max_parallel,
-        "tasks": (_attach_test_review(tasks, _module_commands(spec))
+        "tasks": (_attach_test_review(tasks, _module_commands(spec), fallback_tasks=fallback_tasks)
                   if with_test_tasks else tasks),
         "status": "draft",
         "created_at": created_at or _now(),
@@ -814,7 +829,7 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
         try:
             data = chat_json(PLAN_SYSTEM_PROMPT, rules + "\n规格：" + user)
             tasks = _validate_plan_tasks(data, spec)
-            _assert_unique_write_paths(tasks)
+            fallback_tasks = _prepare_write_paths(tasks)
             return {
                 "plan_id": plan_id or f"PLAN-{spec_id}",
                 "version": 1,
@@ -824,7 +839,7 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
                     "hash": spec.get("hash") or "0" * 64,
                 },
                 "max_parallel": max_parallel,
-                "tasks": (_attach_test_review(tasks, _module_commands(spec))
+                "tasks": (_attach_test_review(tasks, _module_commands(spec), fallback_tasks=fallback_tasks)
                           if with_test_tasks else tasks),
                 "status": "draft",
                 "created_at": _now(),
