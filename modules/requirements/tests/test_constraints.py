@@ -39,3 +39,15 @@ class SharesTopicTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdentifierAndNegationTest(unittest.TestCase):
+    def test_stdin_does_not_match_stdout_or_stderr(self) -> None:
+        from ideaflow.constraints import shares_topic
+        self.assertFalse(shares_topic("stdin", "正常结果写入 stdout，错误信息写入 stderr"))
+        self.assertTrue(shares_topic("stdin", "不读取 stdin"))
+
+    def test_negated_scope_covers_wuyou_expression(self) -> None:
+        from ideaflow.drafts import NEGATIONS
+        self.assertIn("无需", NEGATIONS)
+        self.assertIn("不需要", NEGATIONS)

@@ -82,6 +82,11 @@ def shares_topic(left: str, right: str, *, window: int = 2) -> bool:
     """
     if not left or not right:
         return False
+    # 技术标识符按完整 token 比较，避免 stdin 命中 stdout。
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", left.strip()):
+        return bool(re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(left.strip())}(?![A-Za-z0-9_])",
+            right))
     size = 4 if len(left) >= 6 else window
     right_parts = _GENERIC_TOPIC.split(right)
     for part in _GENERIC_TOPIC.split(left):

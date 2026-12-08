@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ideaflow.blackboard import Blackboard
 from ideaflow.contracts import ContractError
 from ideaflow.snapshot import Snapshot, _discussion_items, build, load, save
 
@@ -70,6 +71,26 @@ class ParseTest(unittest.TestCase):
     def test_duplicate_lines_are_merged(self) -> None:
         snapshot = build("学生可以发布教材。学生可以发布教材。")
         self.assertEqual(len(snapshot.requirements), 1)
+
+
+class HumanResolutionTest(unittest.TestCase):
+    def test_resolution_overrides_stale_pending_item(self) -> None:
+        board = Blackboard("命令行计算器", [])
+        board.objections = [{
+            "id": "OBJ-040", "status": "resolved", "outcome": "human",
+            "decided_by": "human:web",
+            "resolution": "CLI 除法保留四位，四舍五入；evaluate 不量化。",
+        }]
+        raw = "做一个计算器。\n固定四位输出、舍入规则待人工裁决。"
+        snapshot = build(raw, board=board)
+        texts = [item["text"] for item in snapshot.requirements]
+        self.assertTrue(any(text.startswith("人工裁决：") and "四舍五入" in text
+                            for text in texts), texts)
+        self.assertFalse(any("待人工裁决" in text for text in texts), texts)
+        resolved = next(item for item in snapshot.requirements
+                        if item["text"].startswith("人工裁决："))
+        self.assertEqual(resolved["source"]["kind"], "human_resolution")
+        self.assertEqual(resolved["source"]["source_id"], "OBJ-040")
 
 
 class VersionTest(unittest.TestCase):

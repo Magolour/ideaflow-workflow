@@ -13,7 +13,7 @@ from typing import Any
 from .constraints import shares_topic
 from .contracts import ContractError
 from .roles import Role
-from .snapshot import Snapshot
+from .snapshot import Snapshot, _human_resolutions
 from .storage import now_iso, write_json
 
 FEATURE_ROLE = Role(
@@ -82,6 +82,8 @@ def build_context(idea: str, snapshot: Snapshot, board: Any) -> dict[str, Any]:
                      "scope": list(row.get("scope") or []),
                      "requirement_ids": refs.get(row["id"], [])}
                     for row in getattr(board, "options", [])],
+        # 人工裁决优先于候选方案，功能归纳必须能看到。
+        "human_resolutions": _human_resolutions(board),
     }
 
 

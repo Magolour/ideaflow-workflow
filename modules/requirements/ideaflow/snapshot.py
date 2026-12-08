@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
+from .constraints import shares_topic
 from .contracts import ContractError
 from .storage import content_hash, now_iso, read_json, write_json
 
@@ -494,6 +495,67 @@ def _discussion_items(board: Any, *, existing: Iterable[str] = (),
     return items
 
 
+def _human_resolutions(board: Any) -> list[dict[str, Any]]:
+    """人工裁决是快照的一等输入，优先于此前候选范围。"""
+    rows: list[dict[str, Any]] = []
+    for row in getattr(board, "objections", []):
+        if row.get("status") != "resolved" or not row.get("resolution"):
+            continue
+        if row.get("outcome") not in ("human", None):
+            continue
+        rows.append({"id": row.get("id"), "kind": "objection",
+                     "text": str(row["resolution"]).strip(),
+                     "decider": row.get("decided_by") or "human",
+                     "version": getattr(board, "version", 1)})
+    for row in getattr(board, "open_questions", []):
+        if not row.get("resolution") or row.get("owner") != "human":
+            continue
+        rows.append({"id": row.get("id"), "kind": "question",
+                     "text": str(row["resolution"]).strip(),
+                     "decider": row.get("owner") or "human",
+                     "version": getattr(board, "version", 1)})
+    return rows
+
+
+def _topic_overlap(resolution: str, item_text: str) -> bool:
+    if shares_topic(resolution, item_text):
+        return True
+    for token in re.findall(r"[\u4e00-\u9fff]{2,}", item_text):
+        if token in ("人工裁决", "待人工裁决", "待确认", "待定"):
+            continue
+        for index in range(len(token) - 1):
+            gram = token[index:index + 2]
+            if gram in resolution:
+                return True
+    return False
+
+
+def _apply_human_resolutions(items: list[dict[str, Any]], board: Any) -> None:
+    for resolution in _human_resolutions(board):
+        text = resolution["text"]
+        if not text:
+            continue
+        # 已裁决的旧候选范围/待裁决条目，不再作为有效规格来源。
+        items[:] = [item for item in items
+                    if not ((("待人工裁决" in item.get("text", "")
+                              or "待确认" in item.get("text", "")
+                              or "待定" in item.get("text", ""))
+                             and _topic_overlap(text, item.get("text", "")))
+                            or _normalize_text(item.get("text", "")) == _normalize_text(text))]
+        items.append({
+            "type": "requirement",
+            "text": f"人工裁决：{text}",
+            "priority": "must",
+            "acceptance": _acceptance(text),
+            "source": {
+                "section": "人工裁决", "start_line": 0, "end_line": 0,
+                "excerpt": text[:120], "kind": "human_resolution",
+                "source_id": resolution["id"], "effective_version": resolution["version"],
+                "decider": resolution["decider"],
+            },
+        })
+
+
 def build(raw_text: str, *, constraints: Iterable[str] | None = None,
           questions: Iterable[str] | None = None, board: Any | None = None,
           snapshot_id: str = "REQSET-001", actor: str = "parser") -> Snapshot:
@@ -529,6 +591,7 @@ def build(raw_text: str, *, constraints: Iterable[str] | None = None,
             existing=[str(row.get("text") or "") for row in parsed],
             limit=max(8, len(parsed) * 2),
         ))
+        _apply_human_resolutions(parsed, board)
 
     items = _dedupe(parsed)
     if not items:

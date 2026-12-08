@@ -56,7 +56,8 @@ TYPE_LABEL = {
 }
 
 MEASURABLE = re.compile(
-    r"\d+\s*(?:%|台|步|小时|分钟|天|人|次|条|个|ms|秒)|[≤≥<>]|通过率|成功率|阈值|100%")
+    r"\d+\s*(?:%|台|步|小时|分钟|天|人|次|条|ms|秒)|[≤≥<>]|通过率|成功率|阈值|100%|"
+    r"输入样例|预期输出|逐项一致|断言|测试用例")
 
 
 def _issue(rows: list[dict[str, Any]], issue_type: str, message: str, *,

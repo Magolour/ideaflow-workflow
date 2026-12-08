@@ -23,7 +23,8 @@ from .storage import content_hash, now_iso
 
 SATISFIES = ("full", "partial", "declined")
 SATISFIES_LABEL = {"full": "完全满足", "partial": "部分满足", "declined": "不满足"}
-NEGATIONS = ("不做", "不支持", "禁止", "不引入", "不接", "改为线下", "不使用")
+NEGATIONS = ("不做", "不支持", "禁止", "不引入", "不接", "改为线下", "不使用",
+             "无需", "不需", "不需要", "不必", "免于", "不涉及")
 
 
 @dataclass(frozen=True)

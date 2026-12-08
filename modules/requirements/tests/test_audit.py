@@ -131,3 +131,16 @@ class AuditTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AcceptanceSemanticsTest(unittest.TestCase):
+    def test_feature_criterion_uses_input_output_not_approval_template(self) -> None:
+        from ideaflow.spec import _feature_criterion
+        criterion = _feature_criterion("单次表达式求值", "提交后返回计算结果")
+        self.assertIn("输入", criterion)
+        self.assertIn("预期输出", criterion)
+        self.assertNotIn("待审批", criterion)
+
+    def test_core_paths_phrase_is_not_measurable(self) -> None:
+        from ideaflow.audit import MEASURABLE
+        self.assertIsNone(MEASURABLE.search("3 个核心路径可用，输入输出与职责一致"))

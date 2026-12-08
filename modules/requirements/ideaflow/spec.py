@@ -514,7 +514,7 @@ def _feature_criterion(name: str, description: str) -> str:
          f"{name}：提交后 3 秒内生成记录，必填项缺失时定位到字段并提示"),
         (("详情", "查看", "浏览", "预览"),
          f"{name}：从列表进入详情不超过 2 步，返回后保留筛选条件"),
-        (("审批", "审核", "提交", "驳回", "通过"),
+        (("审批", "审核", "驳回", "工单"),
          f"{name}：提交后生成待审批记录，状态更新 ≤ 3 秒且可追溯"),
         (("通知", "提醒", "消息", "推送"),
          f"{name}：状态变更后 5 分钟内触达，同一事件只提醒一次"),
@@ -526,11 +526,15 @@ def _feature_criterion(name: str, description: str) -> str:
          f"{name}：报名提交后状态即时可见，取消/候补状态可追溯"),
         (("时长", "认定"),
          f"{name}：签到记录自动累计时长，人工认定留痕可追溯"),
+        (("计算", "求值", "解析", "转换", "校验", "执行", "比较"),
+         f"{name}：给定至少 2 组输入与预期输出，实际结果逐项一致；"
+         f"非法输入返回明确错误码或提示"),
     )
     for keys, criterion in rules:
         if any(key in text for key in keys):
             return criterion
-    return f"{name}：3 个核心路径可用，输入输出与职责描述一致，重复操作结果一致"
+    return (f"{name}：提供至少 2 组输入样例与预期输出，实际结果逐项一致；"
+            f"非法输入返回明确错误提示")
 
 
 def _feature_estimate(feature: dict[str, Any], refs: list[str], base: Draft) -> float | None:
