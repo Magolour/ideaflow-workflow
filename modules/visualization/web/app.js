@@ -1,4 +1,4 @@
-/* =====================================================================
+﻿/* =====================================================================
    IdeaFlow 工作台前端
    数据来源（全部同源，经 modules/visualization/server.py 代理）：
      /api/progress   编排器：快照 + edges + 事件增量（成员 3 装配）
@@ -260,12 +260,150 @@ const S = {
   statusFilter: "",
   planVersion: null,
   busy: false,
+  retryingTask: "",
+  retryError: "",
   cursorForReplay: 0,
 };
 
 /* 第 15 条「规格确认后的状态滞后」：确认到计划就绪之间要有分步可见的进度，
    不能等 /api/start-from-run 一次性返回才跳页。 */
 let handoffTrack = null;   // {startedAt, stage:'confirm'|'start'|'ready', baseInstance, error, done}
+
+/* ---------------------------------------------------------------- 返修（v1.3）公共工具 */
+
+/* OLD-03：把「当前运行 + 入口来源」持久化，刷新后按同一上下文恢复，避免误显「规格入口」。 */
+const RUN_CONTEXT_KEY = "ideaflow.runContext.v1";
+
+function saveRunContext(entry) {
+  try {
+    const ctx = {
+      jobId: jobIdFromUrl(),
+      runId: runIdFromUrl(),
+      entry: entry || (jobIdFromUrl() ? "idea" : (runIdFromUrl() ? "spec" : "")),
+      at: Date.now(),
+    };
+    if (ctx.jobId || ctx.runId) localStorage.setItem(RUN_CONTEXT_KEY, JSON.stringify(ctx));
+    return ctx;
+  } catch { return null; }
+}
+
+function loadRunContext() {
+  try { return JSON.parse(localStorage.getItem(RUN_CONTEXT_KEY) || "null"); } catch { return null; }
+}
+
+function restoreRunContext() {
+  if (jobIdFromUrl() || runIdFromUrl()) { saveRunContext(); return false; }
+  const ctx = loadRunContext();
+  if (!ctx || !(ctx.jobId || ctx.runId)) return false;
+  const url = new URL(location.href);
+  if (ctx.jobId) url.searchParams.set("job", ctx.jobId);
+  if (ctx.runId) url.searchParams.set("run", ctx.runId);
+  history.replaceState(null, "", url);
+  return true;
+}
+
+/* OLD-02 / NEW-07：C-03 统计字段（后端没有时保持 null，显示「未提供」，不猜 0）。 */
+function progressStats() {
+  const p = viewState() || {};
+  const num = (value) => {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  };
+  const manual = num(p.manual_placeholder_count);
+  const unverified = num(p.unverified_count);
+  const generated = num(p.generated_file_count);
+  const pendingGates = num(p.pending_gate_count);
+  return {
+    manual, unverified, generated, pendingGates,
+    known: manual != null && unverified != null && generated != null,
+    risky: (unverified != null && unverified > 0) || (generated != null && generated === 0),
+  };
+}
+
+function statsChips() {
+  const s = progressStats();
+  const chip = (label, value, tone) =>
+    `<span class="stat-chip ${tone || ""}" title="${label}">${value == null ? "未提供" : value} ${label}</span>`;
+  return `<div class="stat-strip">
+      ${chip("人工占位", s.manual, s.manual > 0 ? "warn" : "")}
+      ${chip("未验证", s.unverified, s.unverified > 0 ? "warn" : "")}
+      ${chip("真实产物", s.generated, s.generated === 0 ? "bad" : "")}
+    </div>`;
+}
+
+function deliveryRiskText() {
+  const s = progressStats();
+  if (!s.known) return "";
+  const parts = [];
+  if (s.generated === 0) parts.push("真实产物 0 个（全部为人工占位或生成未落盘）");
+  if (s.unverified > 0) parts.push(`${s.unverified} 项未验证`);
+  if (s.manual > 0) parts.push(`${s.manual} 项人工占位`);
+  return parts.join(" · ");
+}
+
+/* 第 5 项：失败原因直显。优先 waiting_on.reason/detail，泛化文案回退到最新证据 stdout_tail。 */
+const GENERIC_FAILURE = /^(执行失败|任务失败|失败|执行失败，退出码非 0|command failed|failed)$/i;
+
+function latestEvidenceText(task) {
+  const rows = task && Array.isArray(task.evidence) ? task.evidence : [];
+  if (!rows.length) return "";
+  const latest = rows[rows.length - 1] || {};
+  return String(latest.stdout_tail || "").trim();
+}
+
+function failureReasonOf(gate, task) {
+  const g = gate || {};
+  const direct = String(g.reason || g.detail || "").trim();
+  const pick = (text) => {
+    const line = String(text || "").split(/\r?\n/).map((row) => row.trim()).filter(Boolean)[0];
+    return line ? line.slice(0, 200) : "";
+  };
+  if (direct && !GENERIC_FAILURE.test(direct)) return pick(direct);
+  const evidence = pick(latestEvidenceText(task));
+  if (evidence) return evidence;
+  if (direct) return direct;
+  return "未提供失败原因（后端未返回 reason/detail，任务也没有证据输出）";
+}
+
+/* 讨论还在跑、blackboard/claim 尚未落盘时，节点副标题用「统计中 / 待汇总」，避免误读成「未提供」。 */
+function discussionStatsText() {
+  const active = S.job && ["running", "queued", "awaiting_human", "starting"].includes(S.job.state);
+  const landed = !!(S.jobResult?.discussion || S.jobResult?.board
+    || S.runDetail?.board || S.runDetail?.discussion);
+  if (active && !landed) return "统计中 / 待汇总";
+  return "未提供";
+}
+/* NEW-01：一键跳过非阻断待答（逐条提交 skip，blocking 项不允许跳过）。 */
+async function skipOptionalPending() {
+  if (!S.job || !Array.isArray(S.job.pending_questions)) return;
+  const optional = S.job.pending_questions.filter((row) => row && row.id && !row.blocking);
+  if (!optional.length) { toast("没有可跳过的非阻断项", "warn"); return; }
+  let ok = 0;
+  const failures = [];
+  for (const row of optional) {
+    try {
+      const res = await postJson("/api/job/answer", {
+        job_id: S.job.id, question_id: row.id, answer: "跳过（非阻断项，稍后可在需求侧补答）",
+        skip: true, expected_state_version: S.job.state_version, actor: "human:web",
+      });
+      if (res && res.job) S.job = { ...S.job, ...res.job };
+      ok += 1;
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "QUESTION_ALREADY_ANSWERED" || code === "STALE_STATE" || code === "STALE_QUESTION") { ok += 1; continue; }
+      failures.push(`${row.id}：${errorMessage(error)}`);
+    }
+  }
+  S.job.pending_questions = (S.job.pending_questions || []).filter((row) => row && row.blocking);
+  render();
+  if (failures.length) {
+    toast(`跳过失败：${failures.slice(0, 3).join("；")}`, "error");
+  } else {
+    toast(`已跳过 ${ok} 项非阻断待答，阻断项仍需处理`, "ok");
+  }
+  await loadJob(true);
+}
 
 /* ---------------------------------------------------------------- 3. 接口层 */
 async function api(path, options) {
@@ -1087,7 +1225,12 @@ function renderTopbar() {
     } else if (waiting) {
       const label = { plan_approval: "执行前待审批", task_failed: "任务失败待处理",
         task_execution: "人工节点待处理", delivery_confirm: "交付待确认" }[waiting.gate_type] || waiting.gate_type;
-      todo.textContent = `待处理：${label} · ${waiting.object_id}`;
+      const pendingGates = progressStats().pendingGates;
+      const queueText = pendingGates != null && pendingGates > 1 ? ` · 共 ${pendingGates} 项排队` : "";
+      todo.textContent = `待处理：${label} · ${waiting.object_id}${queueText}`;
+      todo.hidden = false;
+    } else if ((progressStats().pendingGates || 0) > 0) {
+      todo.textContent = `待处理 ${progressStats().pendingGates} 项（处理完当前项自动切到下一项）`;
       todo.hidden = false;
     } else {
       todo.hidden = true;
@@ -1282,7 +1425,8 @@ function renderStageHead() {
       task_failed: "execution", delivery_confirm: "delivery" }[wait && wait.gate_type] || "plan";
     const waitName = (STAGES.find((row) => row.key === waitStage) || {}).name || "任务计划";
     const banner = wait ? `<div class="gate-banner">${icon("alert")}
-        <span>流程停在人工门：<b>${esc(humanGateTitle(wait.gate_type))}</b>（${esc(wait.object_id || "")}），系统不会自己继续。</span>
+        <span>流程停在人工门：<b>${esc(humanGateTitle(wait.gate_type))}</b>（${esc(wait.object_id || "")}），系统不会自己继续。
+        ${wait.gate_type === "task_failed" ? `<span class="fail-reason">失败原因：${esc(failureReasonOf(wait, taskById(wait.object_id)))}</span>` : ""}</span>
         <button class="btn primary small" data-goto-wait="${waitStage}">去「${esc(waitName)}」处理</button></div>` : "";
     $("#stageHead").innerHTML = `
       <div class="sh-main">
@@ -1309,7 +1453,8 @@ function renderStageHead() {
     task_failed: "execution", delivery_confirm: "delivery" }[wait && wait.gate_type] || "plan";
   const waitName = (STAGES.find((row) => row.key === waitStage) || {}).name || "任务计划";
   const banner = wait ? `<div class="gate-banner">${icon("alert")}
-      <span>流程停在人工门：<b>${esc(humanGateTitle(wait.gate_type))}</b>（${esc(wait.object_id || "")}），系统不会自己继续。</span>
+      <span>流程停在人工门：<b>${esc(humanGateTitle(wait.gate_type))}</b>（${esc(wait.object_id || "")}），系统不会自己继续。
+        ${wait.gate_type === "task_failed" ? `<span class="fail-reason">失败原因：${esc(failureReasonOf(wait, taskById(wait.object_id)))}</span>` : ""}</span>
       <button class="btn primary small" data-goto-wait="${waitStage}">去「${esc(waitName)}」处理</button></div>` : "";
   $("#stageHead").innerHTML = `
     <div class="sh-main">
@@ -1921,8 +2066,9 @@ function answeredHumanCard() {
 function pendingHumanCard() {
   const items = pendingHumanItems();
   if (!items.length) return "";
-  const blocking = items.filter((row) => row.blocking).length;
-  const rows = items.map((row) => {
+  const blockingItems = items.filter((row) => row.blocking);
+  const optionalItems = items.filter((row) => !row.blocking);
+  const rowOf = (row) => {
     const tag = row.blocking
       ? '<span class="badge blocking">阻断 · 必须答复</span>'
       : '<span class="badge optional">待澄清 · 可跳过</span>';
@@ -1933,7 +2079,7 @@ function pendingHumanCard() {
     const optionButtons = options.map((option) => `<button class="btn ghost small"
       data-pending-option="${esc(option.key)}" data-pending-id="${esc(row.id)}"
       data-pending-text="${esc(option.text)}">${esc(option.key)} · ${esc(option.text)}</button>`).join("");
-    return `<li class="pending-item">
+    return `<li class="pending-item${row.blocking ? " is-blocking" : ""}">
       <div class="pending-head"><span class="mono">${esc(row.id)}</span>${tag}<span class="pending-src">${esc(row.source || "")}</span></div>
       <p class="pending-text">${esc(row.text || "")}</p>
       ${hint ? `<p class="pending-hint">${esc(hint)}</p>` : ""}
@@ -1941,16 +2087,25 @@ function pendingHumanCard() {
       ${row.original ? `<details class="pending-original"><summary>查看原始异议</summary><p>${esc(row.original)}</p></details>` : ""}
       <button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "自定义裁决" : "自定义答复"}</button>
     </li>`;
-  }).join("");
-  const canContinue = !blocking && S.job && S.job.can_continue;
+  };
+  const blockingRows = blockingItems.map(rowOf).join("") || '<p class="muted">当前没有阻断项。</p>';
+  const optionalRows = optionalItems.map(rowOf).join("");
+  const canContinue = !blockingItems.length && S.job && S.job.can_continue;
+  const skipButton = optionalItems.length
+    ? `<button class="btn ghost small" data-skip-optional>一键跳过 ${optionalItems.length} 项非阻断</button>`
+    : "";
   const continueButton = canContinue
     ? '<button class="btn primary small" data-continue-discussion>继续讨论（跳过未答可选项）</button>'
     : "";
   return `<div class="card pending-card">
-    <h4>${icon("alert")}等待人工处理<span class="count">${items.length} 项 · 阻断 ${blocking} 项</span></h4>
-    <p class="muted">讨论已暂停，答复后从这里继续；阻断项不答复无法继续。</p>
-    ${continueButton ? `<div class="row-actions">${continueButton}</div>` : ""}
-    <ul class="pending-list">${rows}</ul>
+    <h4>${icon("alert")}等待人工处理<span class="count">${items.length} 项 · 阻断 ${blockingItems.length} 项${
+      optionalItems.length ? ` · 可选 ${optionalItems.length} 项` : ""}</span></h4>
+    <p class="muted">阻断项必须答复；非阻断项默认折叠，可一键跳过，稍后仍可在需求侧补答。</p>
+    ${blockingRows}
+    ${optionalItems.length ? `<details class="pending-optional" data-pending-optional>
+      <summary>展开 ${optionalItems.length} 项非阻断待答（默认折叠）</summary>
+      <ul class="pending-list">${optionalRows}</ul></details>` : ""}
+    ${skipButton || continueButton ? `<div class="row-actions">${skipButton}${continueButton}</div>` : ""}
   </div>`;
 }
 
@@ -2308,7 +2463,11 @@ function pageExecution() {
       const paused = (viewState()?.paused_tasks || []).includes(t.task_id);
       ops.push(`<button class="btn ghost small" data-task-op="${paused ? "resume" : "pause"}" data-task-id="${esc(t.task_id)}">${paused ? "恢复" : "暂停"}</button>`);
     }
-    if (t.status === "failed") ops.push(`<button class="btn ghost small" data-task-op="retry" data-task-id="${esc(t.task_id)}">重试</button>`);
+    if (t.status === "failed") {
+      ops.push(S.retryingTask === t.task_id
+        ? `<span class="badge blocked" data-retrying="${esc(t.task_id)}">正在返修…</span>`
+        : `<button class="btn ghost small" data-task-op="retry" data-task-id="${esc(t.task_id)}">重试</button>`);
+    }
     const instanceDone = ["completed", "blocked", "aborted"].includes((viewState() || {}).status);
     if (["done", "failed", "blocked", "skipped"].includes(t.status)) {
       ops.push(`<button class="btn ghost small${instanceDone ? " is-disabled" : ""}" data-reopen="${esc(t.task_id)}"
@@ -2329,6 +2488,10 @@ function pageExecution() {
   const files = (S.workspace && S.workspace.files) || [];
   return `<div class="page">
     ${pageHero("执行", `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成`, "")}
+    ${S.retryError ? `<div class="gate-banner risk-banner" data-retry-error>${icon("alert")}<span>${esc(S.retryError)}</span></div>` : ""}
+    ${S.retryingTask ? `<div class="gate-banner"><span>正在返修：<b>${esc(S.retryingTask)}</b> 已重新入队，等待执行结果…</span></div>` : ""}
+    ${statsChips()}${progressStats().risky ? `<div class="gate-banner risk-banner">${icon("alert")}
+      <span>交付前注意：${esc(deliveryRiskText() || "存在未验证项")}。确认交付前会要求二次确认。</span></div>` : ""}
     <div class="card"><h4>${icon("play")}任务</h4><div class="exec-list">${rows || "<p class=muted>还没有任务</p>"}</div></div>
     <div class="card"><h4>${icon("code")}产物文件 <span class="count">${files.length}</span></h4>
       ${files.length ? `<div class="file-list">${fileRows(files)}</div>` : `<p class="muted">还没有产物。代码任务完成后这里会出现生成的文件。</p>`}
@@ -2353,9 +2516,12 @@ function pageDelivery() {
       <td>${ev?.length ? pageDetails("delivery-evidence-" + item.task_id, `${ev.length} 条证据`,
         ev.map(commandEvidenceDetail).join("")) : ev ? "0 条证据" : "未提供"}</td></tr>`;
   }).join("");
+  const riskText = dlv.status === "draft" && progressStats().risky ? deliveryRiskText() : "";
   return `<div class="page">${pageHero("交付", `${dlv.delivery_id} · ${DLV_STATUS_LABEL[dlv.status] || dlv.status}`,
       ["passed", "unverified", "failed"].map(value => detailButton("delivery_bucket", value,
         {passed: "通过", unverified: "未验证", failed: "失败"}[value])).join(""))}
+    ${statsChips()}
+    ${riskText ? `<div class="gate-banner risk-banner">${icon("alert")}<span>交付风险：${esc(riskText)}。确认交付需二次确认。</span></div>` : ""}
     <div class="card"><div class="stage-table-scroll"><table class="grid"><thead><tr><th>任务</th><th>名称</th><th>结论</th><th>产物</th><th>证据</th></tr></thead><tbody>${rows}</tbody></table></div></div>
     ${summaryBlock()}</div>`;
 }
@@ -3544,7 +3710,10 @@ function renderStageInspector(stageKey) {
     .filter((e) => ACTION_STAGE[e.action] === stageKey).slice(-8).reverse();
   const host = $("#inspector");
   const sourceNote = stage.src === "req"
-    ? (S.job ? "数据来自 /api/job（需求模块）" : "本次从规格入口进入，需求分析未参与（无 /api/job）")
+    ? (S.job ? "数据来自 /api/job（需求模块）"
+      : ((loadRunContext() || {}).entry === "idea"
+        ? "需求分析结果已不在服务端内存（重启会丢失），运行详情仍可查看；需要重建请重新发起需求分析"
+        : "本次从规格入口进入，需求分析未参与（无 /api/job）"))
     : "数据来自 /api/progress（编排器）";
   host.innerHTML = `
     ${inspectorHeader("stage", stage.name, `${esc(STAGE_STATE_LABEL[stage.state] || stage.state)} · ${esc(stage.meta)}`)}
@@ -3629,7 +3798,7 @@ function renderTaskInspector(taskId) {
           ? `<ul class="insp-list">${task.acceptance_items.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>`
           : MISSING}</dd>
         <dt>写路径</dt><dd>${(task.write_paths || []).length
-          ? `<span class="mono">${task.write_paths.map(esc).join("<br>")}</span>` : "—（该任务不写文件）"}</dd>
+          ? `<span class="mono">${task.write_paths.map(esc).join("<br>")}</span>` : ((task.kind || "code") === "code" ? "默认按任务号落盘" : "—（该任务不写文件）")}</dd>
         <dt>估时</dt><dd>${task.estimate_days != null ? esc(task.estimate_days) + " 天" : MISSING}</dd>
         <dt>kind</dt><dd>${missingIf(task.kind)}</dd>
         <dt>时间</dt><dd class="mono">${fmtClock(task.started_at)} → ${fmtClock(task.finished_at)}</dd>
@@ -3998,6 +4167,29 @@ function onTaskOp(op, task) {
         object_id: task.task_id, operator: "web", priority: "high",
       };
       if (reason) packet.reason = reason;
+      if (op === "retry") {
+        /* 第 5 项：重试要有明确的「正在返修」状态；失败必须报错，不能静默 */
+        S.retryingTask = task.task_id;
+        S.retryError = "";
+        render();
+        try {
+          await postJson("/api/events", packet);
+          toast(`重试 ${task.task_id} 已提交，正在返修…`, "ok");
+          await pollProgress();
+        } catch (error) {
+          const message = errorMessage(error);
+          S.retryError = `${task.task_id} 重试失败：${message}`;
+          S.retryingTask = "";
+          render();
+          toast(S.retryError, "error");
+          throw new Error(message);
+        } finally {
+          setTimeout(() => {
+            if (S.retryingTask === task.task_id) { S.retryingTask = ""; render(); }
+          }, 6000);
+        }
+        return;
+      }
       await sendEvent(packet, `${label} ${task.task_id}`);
     },
   });
@@ -4007,6 +4199,27 @@ function confirmDelivery(ok) {
   const dlv = delivery();
   if (S.mode === "replay") { toast("回放只读", "error"); return; }
   if (ok) {
+    /* OLD-02：有未验证项或真实产物为 0 时，交付确认必须二次确认（防止零源码假绿） */
+    const risk = progressStats().risky ? deliveryRiskText() : "";
+    if (risk) {
+      openModal({
+        title: "交付存在风险，需要二次确认",
+        hint: `当前：${risk}。确认后实例进入 completed，风险会写入决策记录。`,
+        needReason: false,
+        requireText: true,
+        textLabel: "如仍要交付，请输入「确认交付」四个字",
+        reasonLabel: "备注（可选）",
+        onOk: async (note, text) => {
+          if ((text || "").trim() !== "确认交付") throw new Error("请输入「确认交付」四个字以确认");
+          await sendEvent({
+            type: "human_op", action: "approve", target_type: "delivery",
+            object_id: dlv ? dlv.delivery_id : undefined, operator: "web",
+            reason: [note, `风险二次确认：${risk}`].filter(Boolean).join("；"), priority: "high",
+          }, "确认交付");
+        },
+      });
+      return;
+    }
     openModal({
       title: "确认交付",
       hint: `交付 ${dlv ? dlv.delivery_id : "（未提供 delivery_id）"} 将标记为 confirmed，实例进入 completed。`,
@@ -4275,6 +4488,7 @@ async function startNewRun() {
       status.textContent = "提交规格到编排器…";
       await postRawJson("/api/start", requestText);
       S.handoffError = "";
+      saveRunContext("spec");
       NR.busy = false;
       closeNewRun();
       await refreshAfterStart();
@@ -4298,6 +4512,7 @@ async function startNewRun() {
     url.searchParams.set("job", jobId);
     url.searchParams.delete("run");
     history.replaceState(null, "", url);
+    saveRunContext("idea");
     NR.busy = false;
     $("#nrStart").disabled = false;
     closeNewRun();
@@ -4423,6 +4638,8 @@ function bindStaticEvents() {
     }
     const pendingBtn = ev.target.closest("[data-answer-pending]");
     if (pendingBtn) { answerPendingItem(pendingBtn.dataset.answerPending); return; }
+    const skipOptionalBtn = ev.target.closest("[data-skip-optional]");
+    if (skipOptionalBtn) { skipOptionalPending(); return; }
     const continueBtn = ev.target.closest("[data-continue-discussion]");
     if (continueBtn) { continueDiscussion(); return; }
     const reopenBtn = ev.target.closest("[data-reopen]");
@@ -4537,10 +4754,13 @@ async function init() {
   bindStaticEvents();
   bindModelControls();
   await refreshModels();
+  /* OLD-03：刷新后按上次的运行上下文恢复（URL 里没有参数时） */
+  const restored = restoreRunContext();
   const replayAt = readHash();
   await loadHealth();
   await pollProgress();
   await loadJob();
+  saveRunContext(restored ? (loadRunContext() || {}).entry : undefined);
   if (!S.stage) {
     const stages = computeStages();
     const current = stages.find((s) => ["running", "waiting", "failed", "blocked"].includes(s.state))
@@ -5010,7 +5230,7 @@ function buildSubgraph(stageKey, ctx, {showGraphGate = true} = {}) {
       parts.push(panEdge(335, 266 + index * 8, 169, mid + 9, panEdgeState(stepStates.critique, state),
         {flow: "board-to-role", label: index === 5 ? "黑板传递异议" : ""}));
       parts.push(panNode({x: 20, y, w: 149, h: 52, shape: "role", state, accent: role.color,
-        title: `${role.name} · ${role.id}`, sub: roleClaims != null && roleObj != null ? `${roleClaims} 主张 · ${roleObj} 异议` : "未提供",
+        title: `${role.name} · ${role.id}`, sub: roleClaims != null && roleObj != null ? `${roleClaims} 主张 · ${roleObj} 异议` : discussionStatsText(),
         nodeId: `role-${role.id}`, inspect: ["role", role.id]}));
     });
     const synthState = active.has("synthesizer") ? "running" : failed.has("synthesizer") ? "failed" : stepStates.synthesize;
@@ -5027,10 +5247,10 @@ function buildSubgraph(stageKey, ctx, {showGraphGate = true} = {}) {
     parts.push(panEdge(1006, 206, 1006, 258, panEdgeState(stepStates.sign, stepStates.guard),
       {curve: "v", label: "签署立场与理由"}));
     parts.push(panNode({x: 906, y: 258, w: 200, h: 70, shape: "hex", state: stepStates.guard,
-      title: "伪共识守卫 / 整合复核", sub: data.board?.pseudo_check?.note || "未提供", nodeId: "discussion-guard", inspect: ["substep", "guard"]}));
+      title: "伪共识守卫 / 整合复核", sub: data.board?.pseudo_check?.note || discussionStatsText(), nodeId: "discussion-guard", inspect: ["substep", "guard"]}));
     parts.push(panEdge(1006, 328, 1006, 380, stepStates.guard, {curve: "v", label: "复核后的共识"}));
     parts.push(panNode({x: 906, y: 380, w: 200, h: 70, shape: "doc", state: baseState,
-      title: "共识结论与 PRD", sub: data.board?.consensus?.label || data.disc?.consensus?.label || "未提供",
+      title: "共识结论与 PRD", sub: data.board?.consensus?.label || data.disc?.consensus?.label || discussionStatsText(),
       nodeId: "discussion-consensus", inspect: ["substep", "guard"]}));
   } else if (stageKey === "snapshot") {
     width = 740;
