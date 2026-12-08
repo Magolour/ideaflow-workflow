@@ -154,6 +154,13 @@ def _split_parts(module: dict) -> list[dict]:
     acceptance = module.get("acceptance_items") or []
     write_paths = module.get("write_paths") or []
 
+    # 硬约束：一个 code 任务只能落一个 .py；多个 .py 时按文件一段拆开，
+    # 否则 codegen 会因 MULTI_PATH 静默回退，或多个任务覆写同一文件。
+    py_paths = [str(path) for path in write_paths
+                if str(path).lower().endswith(".py")]
+    if len(py_paths) > 1:
+        return _split_by_python_paths(interfaces, acceptance, write_paths, total_days)
+
     MAX_PARTS = 4  # 最多拆 4 段，再多没意义
     PART_DAYS_MIN = 0.5
     PART_DAYS_MAX = 3.0
@@ -202,6 +209,41 @@ def _split_parts(module: dict) -> list[dict]:
              "acceptance_items": list(acceptance), "write_paths": list(write_paths),
              "days": _distribute_days(total_days, needed, i)}
             for i in range(needed)]
+
+
+def _split_by_python_paths(interfaces: list, acceptance: list, write_paths: list,
+                           total_days: float) -> list[dict]:
+    """多个 .py 时一文件一段：每段只绑定一个源码文件，非 .py 路径跟随第一段。"""
+    py_paths = [str(path) for path in write_paths
+                if str(path).lower().endswith(".py")]
+    others = [str(path) for path in write_paths
+              if not str(path).lower().endswith(".py")]
+    parts = []
+    for index, path in enumerate(py_paths):
+        segment = [path] + (others if index == 0 else [])
+        parts.append(_make_part(_interface_label([path]), interfaces, acceptance,
+                                segment, _distribute_days(total_days, len(py_paths), index),
+                                "paths"))
+    return parts
+
+
+def _assert_unique_write_paths(tasks: list[dict]) -> None:
+    """每个 code 任务只写一个 .py，且同一计划内不得跨任务写同一个 .py。"""
+    owners: dict[str, list[str]] = {}
+    for task in tasks:
+        if str(task.get("kind") or "code") != "code":
+            continue
+        py_paths = [str(path) for path in task.get("write_paths") or []
+                    if str(path).lower().endswith(".py")]
+        if len(py_paths) > 1:
+            raise ValueError(
+                f"任务 {task['task_id']} 绑定了多个源码文件：{'、'.join(py_paths)}")
+        for path in py_paths:
+            owners.setdefault(path, []).append(task["task_id"])
+    conflicts = {path: ids for path, ids in owners.items() if len(ids) > 1}
+    if conflicts:
+        detail = "；".join(f"{path} ← {'、'.join(ids)}" for path, ids in conflicts.items())
+        raise ValueError(f"同一计划内跨任务写同一源码文件：{detail}")
 
 
 def _make_part(label: str, interfaces: list, acceptance: list, write_paths: list,
@@ -412,7 +454,7 @@ def _default_test_command(task: dict) -> tuple[str | None, str | None]:
     paths = [str(path) for path in task.get("write_paths") or []
              if str(path).lower().endswith(".py")]
     if len(paths) == 1:
-        return f"python -m py_compile {paths[0]}", f"{paths[0]} 通过语法编译"
+        return f"python -B -m py_compile {paths[0]}", f"{paths[0]} 通过语法编译"
     return None, None
 
 
@@ -571,6 +613,7 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
             if module_id:
                 module_task_map[module_id].append(task_id)
 
+    _assert_unique_write_paths(tasks)
     return {
         "plan_id": plan_id or f"PLAN-{spec_id}",
         "version": 1,
@@ -771,6 +814,7 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
         try:
             data = chat_json(PLAN_SYSTEM_PROMPT, rules + "\n规格：" + user)
             tasks = _validate_plan_tasks(data, spec)
+            _assert_unique_write_paths(tasks)
             return {
                 "plan_id": plan_id or f"PLAN-{spec_id}",
                 "version": 1,

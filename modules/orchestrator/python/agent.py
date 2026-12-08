@@ -617,6 +617,8 @@ class RealtimeAgent:
         self.replay_dir.mkdir(parents=True, exist_ok=True)
         self.summary_path = out_dir / SUMMARY_FILE
         self.gate_log: list[dict] = []
+        # 阻塞型人工门队列：并发失败/人工节点按进入顺序排队，逐个处理，互不覆盖
+        self.pending_gates: list[dict] = []
         self._auto_thread: threading.Thread | None = None
         self.queue: queuelib.PriorityQueue = queuelib.PriorityQueue()
         self._tick = itertools.count()
@@ -929,21 +931,26 @@ class RealtimeAgent:
         if action in {"reject", "skip"} and not reason.strip():
             raise ValueError("驳回或跳过必须填写理由")
         operator = str(packet.get("operator") or "demo")
-        if not self.waiting_on:
+        gate = self.pending_gates[0] if self.pending_gates else None
+        if gate is None:
             if (self.status == "delivery_pending" and self.delivery
                     and self.delivery["status"] == "draft" and action in {"approve", "reject"}):
                 self._decide_delivery(action, reason, operator)
                 return
             raise ValueError("当前没有等待中的人工节点")
-        task_id = self.waiting_on["object_id"]
-        self.waiting_on = None
+        task_id = gate["object_id"]
         self.status = "running"
         task = self.tasks.get(task_id)
         if task:
             task["status"] = {"approve": "done", "reject": "blocked",
                               "skip": "skipped"}[action]
         decision = self._record_decision(action, task_id, reason, operator)
-        self._gate_close(decision["actor"], decision["decision_id"])
+        self._gate_pop(decision["actor"], decision["decision_id"])
+        if self.pending_gates:
+            self.status = "waiting_human"
+            nxt = self.pending_gates[0]
+            self.emit("system", "instance", self.instance_id, "human_gate_entered",
+                      f"下一个人工门：{nxt['gate_type']} {nxt['object_id']}")
         exited = self.emit(f"human:{operator}", "instance",
                            self.instance_id, "human_gate_exited",
                            f"{action} {task_id}" + (f"：{reason}" if reason else ""))
@@ -995,8 +1002,7 @@ class RealtimeAgent:
             decision = self._record_decision("approve", self.plan_id, "", operator,
                                              target_type="plan",
                                              target_version=plan["version"])
-            self._gate_close(decision["actor"], decision["decision_id"])
-            self.waiting_on = None
+            self._gate_pop(decision["actor"], decision["decision_id"])
             self.status = "running"
             self.emit(f"human:{operator}", "instance", self.instance_id, "human_gate_exited",
                       f"计划 {self.plan_id} v{plan['version']} 已批准")
@@ -1268,7 +1274,7 @@ class RealtimeAgent:
                 if task_id in self.paused:
                     continue
                 if "human" in task["suggested_role"]:
-                    if self.waiting_on:
+                    if self.pending_gates:
                         continue
                     self._open_gate("task_execution", task_id,
                                     f"人工节点 {task_id}：{task['name']}，等待人工操作")
@@ -1284,30 +1290,68 @@ class RealtimeAgent:
                 progressed = True
         self._maybe_complete()
 
-    def _gate_start(self, gate_type: str, object_id: str) -> None:
-        self._gate_close()  # 一个实例同一时刻只保留一个进行中的人工门
-        self.gate_log.append({
+    def _gate_start(self, gate_type: str, object_id: str,
+                    blocking: bool = True) -> dict:
+        """登记人工门；blocking 门进入队列，按进入顺序逐个处理。
+
+        非阻塞门（如交付确认）只记 gate_log，由实例状态驱动，不占用 waiting_on。
+        """
+        row = {
             "gate_type": gate_type,
             "object_id": object_id,
             "entered_at": now_iso(),
             "pending": True,
-        })
+        }
+        self.gate_log.append(row)
+        if blocking:
+            self.pending_gates.append(row)
+            self._gate_sync_waiting()
+        return row
+
+    def _gate_sync_waiting(self) -> None:
+        """waiting_on 始终指向队首门；队列清空后置空，避免互相覆盖。"""
+        if self.pending_gates:
+            head = self.pending_gates[0]
+            self.waiting_on = {"gate_type": head["gate_type"], "waiting_for": "human",
+                               "object_id": head["object_id"],
+                               "since": head["entered_at"]}
+        else:
+            self.waiting_on = None
 
     def _gate_close(self, actor: str = "system",
-                    decision_id: str | None = None) -> None:
-        for row in reversed(self.gate_log):
-            if row.get("pending"):
-                row.update({"pending": False, "exited_at": now_iso(), "actor": actor})
-                if decision_id:
-                    row["decision_id"] = decision_id
-                    decision_id = None
+                    decision_id: str | None = None,
+                    row: dict | None = None) -> None:
+        """关闭指定门；不传 row 时关闭全部进行中的门（兼容旧调用）。"""
+        if row is not None:
+            targets = [row]
+        else:
+            targets = [item for item in self.gate_log if item.get("pending")]
+        for item in targets:
+            if not item.get("pending"):
+                continue
+            item.update({"pending": False, "exited_at": now_iso(), "actor": actor})
+            if decision_id:
+                item["decision_id"] = decision_id
+                decision_id = None
+        self.pending_gates = [item for item in self.pending_gates
+                              if item.get("pending")]
+        self._gate_sync_waiting()
+
+    def _gate_pop(self, actor: str, decision_id: str | None = None) -> dict | None:
+        """处理队首门并推进到下一个，返回刚关闭的门。"""
+        if not self.pending_gates:
+            return None
+        head = self.pending_gates[0]
+        self._gate_close(actor=actor, decision_id=decision_id, row=head)
+        return head
 
     def _open_gate(self, gate_type: str, object_id: str, detail: str) -> None:
         self._gate_start(gate_type, object_id)
-        self.waiting_on = {"gate_type": gate_type, "waiting_for": "human",
-                           "object_id": object_id, "since": now_iso()}
         self.status = "waiting_human"
         self.emit("system", "instance", self.instance_id, "human_gate_entered", detail)
+        if len(self.pending_gates) > 1:
+            self.emit("system", "instance", self.instance_id, "human_gate_queued",
+                      f"人工门排队中：当前待处理 {len(self.pending_gates)} 个")
 
     def _maybe_complete(self) -> None:
         """收口实例状态：人工门开着时优先 waiting_human，全部终态后转交付。"""
@@ -1324,13 +1368,13 @@ class RealtimeAgent:
                     "confirmed": "completed",
                     "rejected": "blocked",
                 }[self.delivery["status"]]
-            elif self.waiting_on:
+            elif self.pending_gates:
                 self.status = "waiting_human"
             else:
                 self.status = "blocked"
                 self._write_summary()
             return
-        if not self.waiting_on:
+        if not self.pending_gates:
             self.status = "running"
 
     # ----- 产物与交付 -----
@@ -1455,6 +1499,8 @@ class RealtimeAgent:
                     shell_command,
                     shell=os.name != "nt",
                     cwd=str(cwd),
+                    # 无参读 stdin 的任务会一直等待输入；显式关闭 stdin 防止挂死
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=EXEC_TIMEOUT,
                 )
@@ -1707,7 +1753,7 @@ class RealtimeAgent:
             delivery["plan_id"] = self.plan_id
         self.delivery = delivery
         self._write_delivery()
-        self._gate_start("delivery_confirm", delivery["delivery_id"])
+        self._gate_start("delivery_confirm", delivery["delivery_id"], blocking=False)
         self.emit("system", "delivery", delivery["delivery_id"], "delivery_created",
                   f"交付记录 {delivery['delivery_id']} 待人工确认（{len(items)} 项）")
 
@@ -1973,6 +2019,39 @@ class RealtimeAgent:
         }
         return summary
 
+    def _latest_command(self, task: dict) -> str:
+        """取任务最新证据的执行方式；manual 表示人工占位，codegen 表示仅生成未验证。"""
+        meta = task.get("_latest_evidence")
+        if not meta:
+            meta = self._latest_evidence(task)
+        return str((meta or {}).get("command") or "manual")
+
+    def _progress_stats(self) -> dict:
+        """C-03 通用统计：占位、未验证、真实产物与排队人工门数量。"""
+        manual = unverified = 0
+        candidates: set[str] = set()
+        for task in self.tasks.values():
+            command = self._latest_command(task)
+            if task["status"] == "done" and command == "manual":
+                manual += 1
+            if task["status"] in TERMINAL and self._acceptance_for_task(task) == "unverified":
+                unverified += 1
+            if task["status"] == "done":
+                candidates.update(str(path) for path in task.get("write_paths") or [] if path)
+        generated = 0
+        for relative in candidates:
+            target = self.out_dir / relative
+            if target.is_file():
+                generated += 1
+            elif target.is_dir():
+                generated += sum(1 for item in target.rglob("*") if item.is_file())
+        return {
+            "manual_placeholder_count": manual,
+            "unverified_count": unverified,
+            "generated_file_count": generated,
+            "pending_gate_count": len(self.pending_gates),
+        }
+
     def snapshot(self) -> dict:
         counts = {state: sum(1 for t in self.tasks.values() if t["status"] == state)
                   for state in ["pending", "running", "done", "failed", "blocked", "skipped"]}
@@ -2003,6 +2082,7 @@ class RealtimeAgent:
             "running": counts["running"],
             "pending": counts["pending"],
             "percent": round(100 * terminal / total, 1) if total else 0.0,
+            **self._progress_stats(),
             "analysis": self.analysis_summary,
             "last_error": self.last_error,
             "tasks": [
@@ -2255,6 +2335,7 @@ class RealtimeAgent:
             self.global_paused = False
             self._auto_wakeup.set()
             self.gate_log = []
+            self.pending_gates = []
             self.artifact_seq = 0
             self.spec_version = "v1.0"
             self.list_version = "v1.0"
@@ -2302,6 +2383,7 @@ class RealtimeAgent:
         "spec", "plan_review", "auto_execute", "analysis_summary", "tasks", "edges",
         "layers", "order", "status", "waiting_on", "started", "last_error", "seq",
         "log", "decisions", "delivery", "global_paused", "artifact_seq", "gate_log",
+        "pending_gates",
         "codegen", "auto_deps", "run_files_from", "request_context",
     )
     _SAVE_EXCLUDE = {"archive", "saves", ".env", ".llm_config.json", ".git", "__pycache__"}

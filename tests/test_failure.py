@@ -101,6 +101,29 @@ class FailureBranchTest(AgentCase):
         with self.assertRaises(ValueError):
             self.agent._ai_report({"task_id": "T9", "result": "done"})
 
+    def test_concurrent_failures_queue_gates_without_overwrite(self):
+        """多个任务失败时人工门排队，不互相覆盖；逐个处理后再全部清空。"""
+        self.start({"tasks": [
+            {"task_id": "T1", "name": "写接口", "suggested_role": "ai"},
+            {"task_id": "T2", "name": "写页面", "suggested_role": "ai"},
+        ]})
+        self.agent._open_gate("task_failed", "T1", "任务 T1 失败")
+        self.agent._open_gate("task_failed", "T2", "任务 T2 失败")
+
+        self.assertEqual(len(self.agent.pending_gates), 2)
+        self.assertEqual(self.agent.waiting_on["object_id"], "T1")
+
+        self.agent.process({"type": "human_op", "action": "skip",
+                            "reason": "先处理第一个", "operator": "tester"})
+        self.assertEqual(len(self.agent.pending_gates), 1)
+        self.assertEqual(self.agent.waiting_on["object_id"], "T2")
+        self.assertEqual(self.agent.status, "waiting_human")
+
+        self.agent.process({"type": "human_op", "action": "skip",
+                            "reason": "处理第二个", "operator": "tester"})
+        self.assertEqual(self.agent.pending_gates, [])
+        self.assertIsNone(self.agent.waiting_on)
+
     def test_duplicate_start_rejected(self):
         self.start()
         with self.assertRaises(RuntimeError):

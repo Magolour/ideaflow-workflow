@@ -81,7 +81,30 @@ class PlanAdapterTest(unittest.TestCase):
         plan = plan_from_spec(spec)
         tasks = {task["task_id"]: task for task in plan["tasks"]}
 
-        self.assertIn("cmd: python -m py_compile arith.py", tasks["T1T"]["acceptance_items"])
+        self.assertIn("cmd: python -B -m py_compile arith.py", tasks["T1T"]["acceptance_items"])
+
+    def test_multi_py_module_splits_one_file_per_task(self):
+        spec = json.loads(json.dumps(self.spec))
+        spec["modules"][0]["write_paths"] = ["arith.py", "ops.py", "io.py"]
+        spec["modules"][0]["acceptance_items"] = ["实现计算入口"]
+        plan = plan_from_spec(spec)
+        code_tasks = [t for t in plan["tasks"] if t["kind"] == "code"]
+
+        self.assertEqual(len(code_tasks), 3)
+        for task in code_tasks:
+            py_paths = [p for p in task["write_paths"] if p.endswith(".py")]
+            self.assertEqual(len(py_paths), 1)
+
+    def test_cross_task_same_py_rejected(self):
+        spec = json.loads(json.dumps(self.spec))
+        module = spec["modules"][0]
+        spec["modules"] = [module, {**module, "id": "M-02", "name": "第二模块"}]
+        module["write_paths"] = ["arith.py"]
+        spec["modules"][1]["write_paths"] = ["arith.py"]
+        spec["modules"][1]["depends_on"] = []
+
+        with self.assertRaises(ValueError):
+            plan_from_spec(spec)
 
     def test_spec_command_wins_over_rewritten_copy(self):
         from plan_adapter import _attach_test_review
