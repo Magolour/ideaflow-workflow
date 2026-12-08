@@ -76,6 +76,69 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def list_remote_models(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("探测参数必须为对象")
+    if payload.get("profile_id") and not payload.get("api_key"):
+        with CONFIG_LOCK:
+            data = llm_profiles.load(CONFIG_PATH, SEED_PATH)
+        saved = next((p for p in data["profiles"] if p["id"] == payload["profile_id"]), None)
+        if not saved:
+            raise ValueError("配置不存在")
+        if str(payload.get("base_url", saved["base_url"])).rstrip("/") != saved["base_url"]:
+            raise ValueError("更换地址后请重新输入 Key")
+        raw = dict(saved, timeout=payload.get("timeout", saved["timeout"]), model="__probe__")
+    else:
+        src = payload.get("llm", payload)
+        raw = dict(src, model="__probe__")
+    profile = llm_profiles.connection(raw)
+    base = profile["base_url"]
+    candidates = [base + "/models"]
+    if not base.endswith("/v1"):
+        candidates.append(base + "/v1/models")
+    timeout = min(float(profile["timeout"]), 20.0)
+    started = time.monotonic()
+    models: list[str] = []
+    error = ""
+    opener = urllib.request.build_opener(NoRedirect())
+    for idx, url in enumerate(candidates):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "Authorization": "Bearer " + profile["api_key"],
+            },
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                body = json.load(resp)
+            items = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(items, list):
+                error = "服务未返回标准 models 列表"
+                break
+            models = sorted({
+                str(item["id"]).strip()
+                for item in items
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+            })
+            error = ""
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404 and idx + 1 < len(candidates):
+                continue
+            error = f"模型服务返回 HTTP {exc.code}"
+            break
+        except (OSError, ValueError, KeyError, TypeError):
+            error = "连接失败、超时或响应格式错误"
+            break
+    return dict(
+        ok=not error,
+        models=models,
+        latency_ms=round((time.monotonic() - started) * 1000),
+        error=error,
+    )
+
+
 def probe(payload):
     if not isinstance(payload, dict):
         raise ValueError("探针参数必须为对象")
@@ -344,7 +407,7 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_static(path)
 
     def do_POST(self) -> None:  # noqa: N802
-        if urllib.parse.urlsplit(self.path).path in ("/api/llm/config", "/api/llm/test"):
+        if urllib.parse.urlsplit(self.path).path in ("/api/llm/config", "/api/llm/test", "/api/llm/models"):
             self._models()
         else:
             self._proxy("POST")
@@ -367,7 +430,13 @@ class Handler(BaseHTTPRequestHandler):
                 payload = _read_json(self._body())
                 if not isinstance(payload, dict):
                     raise ValueError("需要 JSON 对象")
-                result = probe(payload) if self.path.split("?")[0].endswith("/test") else model_config(payload)
+                route = self.path.split("?")[0]
+                if route.endswith("/test"):
+                    result = probe(payload)
+                elif route.endswith("/models"):
+                    result = list_remote_models(payload)
+                else:
+                    result = model_config(payload)
             self._json(200, result)
         except (ValueError, OSError) as exc:
             self._error(400, "INVALID_CONFIG", str(exc))

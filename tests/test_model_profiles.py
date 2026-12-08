@@ -49,3 +49,49 @@ class ModelProfilesTest(unittest.TestCase):
             self.assertEqual(role_config("spec_parse")["model"], "a")
             self.assertEqual(role_config("codegen")["model"], "a")
 
+    def test_list_remote_models_endpoint(self):
+        class _FakeResp:
+            def __init__(self, body):
+                self._raw = json.dumps(body).encode("utf-8")
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def __init__(self):
+                self.urls = []
+            def open(self, req, timeout=None):
+                self.urls.append((req.full_url, req.get_header("Authorization")))
+                return _FakeResp({"data": [{"id": "deepseek-v4-pro"}, {"id": "deepseek-flash"}, {"id": "deepseek-flash"}]})
+
+        fake = _FakeOpener()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / ".llm_config.json"
+            seed = Path(folder) / ".env"
+            seed.write_text("AI_API_KEY=secret-abc123\nAI_MODEL=deepseek-flash\nAI_BASE_URL=https://api.deepseek.com")
+            with patch.object(viz, "CONFIG_PATH", path), patch.object(viz, "SEED_PATH", seed), patch.object(viz, "SYNC", {}), patch.object(viz, "_http_json", return_value=(200, {})), patch.object(viz.urllib.request, "build_opener", return_value=fake):
+                http = ThreadingHTTPServer(("127.0.0.1", 0), viz.Handler)
+                thread = threading.Thread(target=http.serve_forever)
+                thread.start()
+                try:
+                    base = f"http://127.0.0.1:{http.server_port}"
+                    # 1. Direct base_url + api_key
+                    res1 = post_json(base + "/api/llm/models", {"base_url": "https://api.deepseek.com", "api_key": "sk-live-test"})
+                    self.assertTrue(res1["ok"])
+                    self.assertEqual(res1["models"], ["deepseek-flash", "deepseek-v4-pro"])
+                    self.assertEqual(fake.urls[-1], ("https://api.deepseek.com/models", "Bearer sk-live-test"))
+                    # 2. Reuse saved profile_id without re-sending api_key
+                    get_json(base + "/api/llm/config")
+                    res2 = post_json(base + "/api/llm/models", {"profile_id": "p-default", "base_url": "https://api.deepseek.com"})
+                    self.assertTrue(res2["ok"])
+                    self.assertEqual(res2["models"], ["deepseek-flash", "deepseek-v4-pro"])
+                    self.assertEqual(fake.urls[-1], ("https://api.deepseek.com/models", "Bearer secret-abc123"))
+                finally:
+                    http.shutdown()
+                    http.server_close()
+                    thread.join()
+
+
