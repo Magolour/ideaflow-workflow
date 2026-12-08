@@ -2,7 +2,7 @@
 
 判定原则：
 - 重复问题合并；
-- 实现细节按约束/标准库边界裁决；
+- 非用户事实问题按项目约束内部裁决；
 - 用户/组织事实保留给人类；
 - 范围冲突保留给人类，并生成可判断的选项；
 - 所有内部结论必须带依据并写入决策记录。
@@ -18,13 +18,6 @@ from typing import Any
 from .blackboard import Blackboard, EventLog, now_iso
 
 USER_FACT = re.compile(r"谁|负责人|验收人|预算|期限|截止|联系方式|客户|用户是谁|目标用户")
-IMPLEMENTATION = re.compile(
-    r"decimal|float|int|库|依赖|argparse|argv|stdin|stdout|stderr|退出码|精度|小数位|"
-    r"表达式|运算符|优先级|括号|一元负号|空格|编程语言|框架|数据结构|实现方式|"
-    r"api|接口|存储|数据库",
-    re.I,
-)
-CONFLICT = re.compile(r"还是|取舍|冲突|优先级|范围|必须|放弃|接受|拒绝")
 
 
 def _normal(text: str) -> str:
@@ -36,45 +29,12 @@ def _constraint_text(board: Blackboard) -> str:
     return "；".join(value for value in values if value.strip())
 
 
-def _implementation_resolution(board: Blackboard, text: str) -> tuple[str, list[str], str]:
-    constraints = _constraint_text(board)
-    lowered = text.lower()
-    if "python" in lowered and ("版本" in text or "标准库" in text):
-        return ("目标 Python 3.11+；仅使用标准库 argparse、decimal、fractions、shlex、sys。",
-                ["运行环境：Python 3.11+", "约束：零第三方依赖"], "architect")
-    if "argv" in lowered or "stdin" in lowered:
-        return ("首版仅从 argv 读取命令行参数，不读 stdin；若后续同时支持两种来源，argv 优先，冲突时报错。",
-                ["CLI 可测试性约定", "首版最小输入范围"], "architect")
-    if any(key in text for key in ("表达式", "运算符", "优先级", "括号", "一元负号")):
-        return ("首版支持 + - * /、括号和一元负号，按标准优先级求值，忽略空格；不支持连续多运算符。",
-                ["四则运算范围", "最小表达式语法"], "architect")
-    if "decimal" in lowered:
-        return ("首版使用 float，输出保留 2 位小数；不引入 Decimal 或第三方数值库。",
-                ["约束：仅使用 Python 标准库", "需求：四则运算/基础精度"],
-                "architect")
-    if "退出码" in text or "stderr" in text.lower() or "stdout" in text.lower():
-        return ("错误信息输出到 stderr，并以非 0 退出码结束；正常结果输出到 stdout。",
-                ["CLI 可测试性约定"], "architect")
-    if "依赖" in text or "库" in text or "标准库" in constraints:
-        return ("仅使用 Python 标准库实现，不新增第三方依赖。",
-                [f"约束：{constraints}" if constraints else "项目零第三方依赖边界"],
-                "architect")
-    return ("按现有约束选择最小实现，保持与已确认需求一致。",
-            ["现有规格约束", "最小范围原则"], "architect")
 
 
 def _human_options(text: str) -> list[dict[str, str]]:
-    if any(key in text for key in ("argparse", "命令行", "表达式", "操作数")):
-        values = [
-            "固定两操作数 + 运算符，例如 calc.py 3 + 4；负数用 -- 分隔",
-            "支持任意表达式，例如 calc.py \"1 + 2 * 3\"",
-            "两者都支持，首版范围最大",
-        ]
-    else:
-        values = ["按最小范围继续", "按完整范围继续", "需要更多信息，暂不决定"]
+    values = ["按最小范围继续", "按完整范围继续", "需要更多信息，暂不决定"]
     return [{"key": chr(65 + index), "text": value,
              "consequence": "选择后写入决策记录"} for index, value in enumerate(values)]
-
 
 def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
                      events: EventLog | None = None) -> dict[str, Any]:
@@ -116,12 +76,16 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
             escalated += 1
             continue
 
-        if IMPLEMENTATION.search(text):
-            resolution, evidence, owner = _implementation_resolution(board, text)
-        else:
-            resolution = "按最小范围继续；未发现影响验收的分歧。"
-            evidence = ["非阻断澄清项", "最小范围原则"]
-            owner = "ba"
+        constraints = _constraint_text(board)
+        evidence = []
+        if constraints:
+            evidence.append(f"约束：{constraints}")
+        if board.idea.strip():
+            evidence.append(f"目标：{board.idea.strip()[:80]}")
+        if not evidence:
+            evidence = ["项目现有约束", "最小范围原则"]
+        resolution = "按现有约束和已确认接口采用最小实现，不扩大首版验收范围。"
+        owner = "architect"
 
         question["resolution"] = resolution
         question["blocking"] = False

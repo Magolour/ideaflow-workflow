@@ -175,8 +175,8 @@ def _fallback_options(text: str) -> list[dict[str, str]]:
         return _option_rows(["本周内", "两周内", "一个月内"])
     if re.search(r"预算|成本|费用", value):
         return _option_rows(["无额外预算", "小规模预算", "需要另行申请"])
-    if re.search(r"数字|整数|小数|负数|精度|除零", value):
-        return _option_rows(["仅整数", "整数和小数", "整数、小数和负数"])
+    if re.search(r"数字|数值|精度", value):
+        return _option_rows(["按默认精度", "提高精度", "另行确认"])
     if re.search(r"用户|使用者|终端", value):
         return _option_rows(["终端用户", "非技术用户", "两者都覆盖"])
     if re.search(r"范围|优先级|取舍", value):

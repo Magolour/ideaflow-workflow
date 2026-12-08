@@ -95,8 +95,9 @@ class DiscussGateTest(unittest.TestCase):
               "除零后是提示后停止还是允许用户重新输入？如果不回答，无法确定业务验收标准和错误处理流程。")
         self.assertEqual([row["text"] for row in _clarify_options(q2)],
                          ["一次输入完整算式（如“3 + 4 * 2”）", "一次只输入两个数和一种运算"])
-        self.assertEqual([row["text"] for row in _clarify_options(q3)],
-                         ["仅整数", "整数和小数", "整数、小数和负数"])
+        rows = _clarify_options(q3)
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertNotIn("整数", " ".join(row["text"] for row in rows))
 
     def test_user_type_alternative_gets_options(self) -> None:
         from ideaflow.pipeline import _clarify_options

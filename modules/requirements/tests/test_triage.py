@@ -27,7 +27,8 @@ class TriageTest(unittest.TestCase):
 
         by_id = {row["question_id"]: row for row in report["questions"]}
         self.assertEqual(by_id[decimal["id"]]["status"], "resolved")
-        self.assertIn("float", by_id[decimal["id"]]["resolution"])
+        self.assertTrue(by_id[decimal["id"]]["resolution"].strip())
+        self.assertNotIn("计算器", by_id[decimal["id"]]["resolution"])
         self.assertEqual(by_id[duplicate["id"]]["status"], "duplicate")
         self.assertEqual(by_id[owner["id"]]["status"], "needs_human")
         self.assertEqual(saved["summary"], {"resolved": 2, "duplicates": 1, "needs_human": 1})
@@ -47,8 +48,9 @@ class TriageTest(unittest.TestCase):
             source="critique")
         report = triage_questions(board)
         self.assertEqual(report["summary"]["needs_human"], 0)
-        self.assertIn("argv", source["resolution"])
-        self.assertIn("括号", grammar["resolution"])
+        for question in (source, grammar):
+            self.assertTrue(question["resolution"].strip())
+            self.assertNotIn("+ - * /", question["resolution"])
 
     def test_technical_questions_are_resolved_not_escalated(self) -> None:
         board = Blackboard("做一个命令行计算器", [])
@@ -59,8 +61,20 @@ class TriageTest(unittest.TestCase):
             "除零错误应输出到 stderr 还是 stdout，期望退出码是什么？", source="diverge")
         report = triage_questions(board)
         self.assertEqual(report["summary"]["needs_human"], 0)
-        self.assertIn("Python 3.11+", version["resolution"])
-        self.assertIn("stderr", zero["resolution"])
+        for question in (version, zero):
+            self.assertTrue(question["resolution"].strip())
+            self.assertNotIn("Python 3.11+", question["resolution"])
+
+    def test_resolution_does_not_inject_calculator_rules(self) -> None:
+        board = Blackboard("做一个可配置的库存规则引擎", ["规则必须可审计"])
+        question = board.add_question(
+            "表达式语法支持哪些运算符、优先级、括号和一元负号？", source="critique")
+        report = triage_questions(board)
+        self.assertEqual(report["summary"]["needs_human"], 0)
+        for forbidden in ("计算器", "四则", "+ - * /", "Decimal"):
+            self.assertNotIn(forbidden, question["resolution"])
+        evidence = " ".join(report["questions"][0]["evidence"])
+        self.assertIn("规则必须可审计", evidence)
 
 
 if __name__ == "__main__":
