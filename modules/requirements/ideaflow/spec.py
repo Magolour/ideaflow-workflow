@@ -139,15 +139,17 @@ def module_acceptance(decision: dict[str, Any], criterion: str) -> list[str]:
 
 def acceptance_for(decision: dict[str, Any], index: int) -> dict[str, Any]:
     if decision["satisfies"] == "full":
-        criterion = (f"在 5 台测试设备上完成「{decision['scope']}」主流程，"
-                     f"成功率 100%，单次操作不超过 3 步")
-        verify = "手动走查 + 录屏"
+        criterion = (f"「{decision['scope']}」至少 2 组输入样例与预期输出逐项一致；"
+                     f"失败路径返回明确错误信息")
+        verify = "自动化用例 + 人工抽检"
     elif decision["satisfies"] == "declined":
-        criterion = "线下成交后 24 小时内可在系统内补录成交记录，补录成功率 100%"
-        verify = "手动走查 + 数据抽样"
+        criterion = (f"「{decision['scope']}」按人工裁决的替代范围执行，"
+                     f"至少 1 组输入样例与预期输出一致")
+        verify = "人工核对 + 样例记录"
     else:
-        criterion = f"「{decision['scope']}」的 3 个核心路径可用，缺失能力登记为待决项"
-        verify = "自动化用例 + 录屏"
+        criterion = (f"「{decision['scope']}」至少 1 组正常样例和 1 组异常样例通过；"
+                     f"缺失能力登记为待决项")
+        verify = "自动化用例 + 样例记录"
     return {"id": f"AC-{index:02d}", "requirement_id": decision["requirement_ids"][0],
             "criterion": criterion, "verify": verify}
 

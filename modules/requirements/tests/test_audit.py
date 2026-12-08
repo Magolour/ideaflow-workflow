@@ -141,6 +141,14 @@ class AcceptanceSemanticsTest(unittest.TestCase):
         self.assertIn("预期输出", criterion)
         self.assertNotIn("待审批", criterion)
 
+    def test_module_acceptance_uses_samples_not_business_template(self) -> None:
+        from ideaflow.spec import acceptance_for
+        row = acceptance_for({"scope": "单次表达式求值", "satisfies": "full",
+                              "requirement_ids": ["R-01"]}, 1)
+        self.assertIn("输入样例", row["criterion"])
+        self.assertIn("预期输出", row["criterion"])
+        self.assertNotIn("待审批", row["criterion"])
+
     def test_core_paths_phrase_is_not_measurable(self) -> None:
         from ideaflow.audit import MEASURABLE
         self.assertIsNone(MEASURABLE.search("3 个核心路径可用，输入输出与职责一致"))
