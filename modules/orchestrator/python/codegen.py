@@ -6,9 +6,11 @@
 - 多文件、空代码、路径越界一律抛 CodegenError，不落盘。
 """
 
+import ast
 import hashlib
 import json
 import re
+import textwrap
 import time
 from pathlib import Path
 
@@ -80,9 +82,15 @@ def parse_reply(reply) -> tuple[str, str]:
     code = reply.get("code")
     if not isinstance(code, str) or not code.strip():
         raise CodegenError("EMPTY_CODE")
-    code = _strip_one_fence(code).rstrip() + "\n"
+    code = textwrap.dedent(_strip_one_fence(code)).rstrip() + "\n"
     if len(code) > CODEGEN_MAX_CHARS:
         raise CodegenError("CODE_TOO_LONG", f"{len(code)} 字符，上限 {CODEGEN_MAX_CHARS}")
+    try:
+        ast.parse(code)
+    except SyntaxError as exc:
+        line = exc.lineno or 0
+        raise CodegenError("SYNTAX_ERROR",
+                           f"第 {line} 行：{exc.msg}") from None
     notes = str(reply.get("notes") or "").strip()
     return code, notes
 
