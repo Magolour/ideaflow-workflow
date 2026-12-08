@@ -204,6 +204,75 @@ class WorkbenchPageTest(unittest.TestCase):
         self.assertIn('data-mode="replay"', self.css, "回放态应有只读视觉")
         self.assertIn("if (S.mode === \"replay\") return;", self.js, "回放时应暂停实时轮询")
 
+    def test_old02_placeholder_stats_and_delivery_warning(self):
+        """OLD-02：执行/交付页展示占位、未验证、真实产物；有风险时交付要二次确认。"""
+        for token in ("manual_placeholder_count", "unverified_count", "generated_file_count",
+                      "人工占位", "未验证", "真实产物", "deliveryRiskText", "statsChips"):
+            self.assertIn(token, self.js, f"OLD-02 缺少 {token}")
+        self.assertIn("交付存在风险，需要二次确认", self.js)
+        self.assertIn('(text || "").trim() !== "确认交付"', self.js, "二次确认要校验输入")
+
+    def test_old03_run_context_survives_refresh(self):
+        """OLD-03：run_id 与入口来源要持久化，F5 后按原上下文恢复。"""
+        for token in ("ideaflow.runContext", "saveRunContext", "loadRunContext",
+                      "restoreRunContext", "localStorage"):
+            self.assertIn(token, self.js, f"OLD-03 缺少 {token}")
+        self.assertIn("需求分析结果已不在服务端内存", self.js, "job 丢失时要区分入口而不是一律显示规格入口")
+
+    def test_new01_pending_list_grading(self):
+        """NEW-01：阻断置顶高亮，非阻断默认折叠并可一键跳过。"""
+        for token in ("is-blocking", "data-pending-optional", "data-skip-optional",
+                      "一键跳过", "skipOptionalPending"):
+            self.assertIn(token, self.js, f"NEW-01 缺少 {token}")
+        self.assertIn("blockingItems", self.js)
+        self.assertIn("optionalItems", self.js)
+
+    def test_new07_pending_gate_queue(self):
+        """NEW-07：待处理人工门排队数量要显示在顶栏。"""
+        self.assertIn("pending_gate_count", self.js)
+        self.assertIn("项排队", self.js)
+        self.assertIn("处理完当前项自动切到下一项", self.js)
+
+    def test_task_failed_reason_is_visible(self):
+        """第 5 项：失败门要直显具体原因，泛化文案回退到最新证据输出。"""
+        for token in ("failureReasonOf", "GENERIC_FAILURE", "stdout_tail", "失败原因"):
+            self.assertIn(token, self.js, f"失败原因缺少 {token}")
+        self.assertIn("taskById(wait.object_id)", self.js)
+
+    def test_retry_shows_repair_state(self):
+        """第 5 项：重试要有返修中状态，失败必须报错。"""
+        for token in ("retryingTask", "正在返修", "retryError"):
+            self.assertIn(token, self.js, f"返修状态缺少 {token}")
+
+    def test_misleading_copy_fixed(self):
+        """第 6 项：讨论未落盘显示统计中；code 任务写路径为空时提示默认落盘。"""
+        self.assertIn("统计中 / 待汇总", self.js)
+        self.assertIn("discussionStatsText", self.js)
+        self.assertIn("默认按任务号落盘", self.js)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证失败原因提取")
+    def test_failure_reason_fallback_runs(self):
+        js = self.js
+        start = js.index("const GENERIC_FAILURE")
+        end = js.index("/* NEW-01：一键跳过非阻断待答")
+        snippet = js[start:end]
+        script = """
+const assert = require("node:assert/strict");
+""" + snippet + """
+const task = { evidence: [{ stdout_tail: "CODEGEN_FAILED: CODE_TOO_LONG" }] };
+assert.equal(failureReasonOf({ gate_type: "task_failed", reason: "" }, task), "CODEGEN_FAILED: CODE_TOO_LONG");
+assert.equal(failureReasonOf({ gate_type: "task_failed", reason: "执行失败" }, task), "CODEGEN_FAILED: CODE_TOO_LONG");
+assert.equal(failureReasonOf({ gate_type: "task_failed", reason: "语法错误：unexpected indent" }, task),
+  "语法错误：unexpected indent");
+const noEvidence = failureReasonOf({ gate_type: "task_failed", reason: "" }, { evidence: [] });
+assert.ok(noEvidence.includes("未提供失败原因"));
+console.log("ok");
+"""
+        # 用 UTF-8 字节喂给 node，避免 Windows 控制台编码把中文断言弄乱
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     def test_spec_handoff_is_stepwise(self):
         """第 15 条：确认规格后必须分步可见，不能等 start-from-run 一次性返回才跳页。"""
         for token in ("handoffTrack", "handoffStrip", "规格已确认", "计划生成", "依赖分析", "等待审批"):
