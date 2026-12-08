@@ -12,7 +12,7 @@ from ideaflow.triage import triage_questions
 
 
 class TriageTest(unittest.TestCase):
-    def test_resolves_implementation_dedupes_and_escalates_user_facts(self) -> None:
+    def test_routes_implementation_dedupes_and_escalates_user_facts(self) -> None:
         board = Blackboard("做一个命令行计算器", [])
         decimal = board.add_question("是否采用 Decimal 作为首版数值类型？", source="critique")
         duplicate = dict(decimal, id="Q-999")
@@ -26,19 +26,19 @@ class TriageTest(unittest.TestCase):
             saved = json.loads((Path(folder) / "resolutions.json").read_text(encoding="utf-8"))
 
         by_id = {row["question_id"]: row for row in report["questions"]}
-        self.assertEqual(by_id[decimal["id"]]["status"], "resolved")
-        self.assertTrue(by_id[decimal["id"]]["resolution"].strip())
+        self.assertEqual(by_id[decimal["id"]]["status"], "needs_discussion")
+        self.assertEqual(by_id[decimal["id"]]["resolution"], "")
         self.assertNotIn("计算器", by_id[decimal["id"]]["resolution"])
         self.assertEqual(by_id[duplicate["id"]]["status"], "duplicate")
         self.assertEqual(by_id[owner["id"]]["status"], "needs_human")
-        self.assertEqual(saved["summary"], {"resolved": 2, "duplicates": 1, "needs_human": 1})
-        self.assertIsNotNone(blocking["resolution"])
-        self.assertFalse(blocking["blocking"])
-        self.assertEqual(decimal["resolution"], by_id[decimal["id"]]["resolution"])
+        self.assertEqual(saved["summary"], {"resolved": 0, "duplicates": 1, "needs_human": 1})
+        self.assertIsNone(blocking["resolution"])
+        self.assertTrue(blocking["blocking"])
+        self.assertIsNone(decimal["resolution"])
         self.assertIsNone(owner["resolution"])
         self.assertTrue(owner["blocking"])
 
-    def test_cli_and_expression_questions_are_resolved(self) -> None:
+    def test_cli_and_expression_questions_stay_for_discussion(self) -> None:
         board = Blackboard("做一个命令行计算器", [])
         source = board.add_question(
             "输入来源是仅 argv、仅 stdin，还是两者都支持？若两者都支持，优先级和冲突处理是什么？",
@@ -49,10 +49,11 @@ class TriageTest(unittest.TestCase):
         report = triage_questions(board)
         self.assertEqual(report["summary"]["needs_human"], 0)
         for question in (source, grammar):
-            self.assertTrue(question["resolution"].strip())
-            self.assertNotIn("+ - * /", question["resolution"])
+            self.assertIsNone(question["resolution"])
+            self.assertEqual(question["triage"], "needs_discussion")
+            self.assertNotIn("+ - * /", (question["resolution"] or ""))
 
-    def test_technical_questions_are_resolved_not_escalated(self) -> None:
+    def test_technical_questions_are_discussed_not_escalated(self) -> None:
         board = Blackboard("做一个命令行计算器", [])
         version = board.add_question(
             "目标 Python 版本是什么，标准库范围是否允许 argparse、decimal、fractions、shlex、sys 等？",
@@ -62,8 +63,9 @@ class TriageTest(unittest.TestCase):
         report = triage_questions(board)
         self.assertEqual(report["summary"]["needs_human"], 0)
         for question in (version, zero):
-            self.assertTrue(question["resolution"].strip())
-            self.assertNotIn("Python 3.11+", question["resolution"])
+            self.assertIsNone(question["resolution"])
+            self.assertEqual(question["triage"], "needs_discussion")
+            self.assertNotIn("Python 3.11+", (question["resolution"] or ""))
 
     def test_resolution_does_not_inject_calculator_rules(self) -> None:
         board = Blackboard("做一个可配置的库存规则引擎", ["规则必须可审计"])
@@ -72,9 +74,10 @@ class TriageTest(unittest.TestCase):
         report = triage_questions(board)
         self.assertEqual(report["summary"]["needs_human"], 0)
         for forbidden in ("计算器", "四则", "+ - * /", "Decimal"):
-            self.assertNotIn(forbidden, question["resolution"])
+            self.assertNotIn(forbidden, (question["resolution"] or ""))
         evidence = " ".join(report["questions"][0]["evidence"])
-        self.assertIn("规则必须可审计", evidence)
+        self.assertEqual(evidence, "")
+        self.assertEqual(question["triage"], "needs_discussion")
 
 
 if __name__ == "__main__":

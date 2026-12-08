@@ -8,6 +8,7 @@ from pathlib import Path
 
 from plan_adapter import plan_from_spec, plan_from_spec_llm
 from spec_gate import SpecGateError, attach_local_review, validate_spec_review
+from spec_markdown import spec_from_markdown
 
 
 @dataclass
@@ -120,12 +121,29 @@ def _build_plan(spec: dict, use_llm: bool) -> dict:
     return plan_from_spec(spec, with_test_tasks=with_tests)
 
 
+def validate_imported_spec(data) -> dict:
+    """导入预检不改变运行状态，也不触发模型生成。"""
+    if isinstance(data, str):
+        data = spec_from_markdown(data)
+    elif isinstance(data, dict) and 'spec_markdown' in data:
+        data = spec_from_markdown(data['spec_markdown'])
+    if not isinstance(data, dict) or 'spec_id' not in data or 'modules' not in data:
+        raise ValueError('请导入完整的设计规格 JSON 或需求模块导出的 Markdown')
+    validate_spec_review(data)
+    return data
+
+
 def parse_start(data, requirements_output: Path, list_version: str,
                 use_llm: bool = False) -> StartEntry:
     spec = None
     requirement = ""
     summary = ""
     plan = None
+
+    if isinstance(data, str):
+        data = spec_from_markdown(data)
+    elif isinstance(data, dict) and 'spec_markdown' in data:
+        data = spec_from_markdown(data['spec_markdown'])
 
     if isinstance(data, dict) and ("spec_id" in data or "modules" in data):
         spec = data

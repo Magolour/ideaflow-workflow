@@ -29,6 +29,7 @@ DISPOSITION_LABEL = {
 }
 
 TERMINATION_LABEL = {
+    "internal_discussion": "内部阻断问题待讨论解决",
     "human_decision": "价值取舍待人工裁决",
     "max_rounds": "达到最大讨论轮数",
     "no_new_issues": "连续两轮无新增实质性异议",
@@ -105,6 +106,14 @@ def evaluate_termination(board: Blackboard, *, max_rounds: int,
             "blocking": len(blocking), "value_open": len(value_open),
             "fact_open": len(fact_open), "max_rounds": max_rounds}
 
+    internal_pending = [row for row in board.open_questions
+                        if row.get("triage") == "needs_discussion"
+                        and row.get("blocking") and not row.get("resolution")]
+    if internal_pending:
+        return {**base, "stop": discussion_round >= max_rounds,
+                "reason": "internal_discussion",
+                "label": f"仍有 {len(internal_pending)} 条内部阻断问题需要讨论解决"}
+
     if value_open:
         return {**base, "stop": True, "reason": "human_decision",
                 "label": f"存在价值取向分歧，需人工裁决（{value_open[0]['id']}）"}
@@ -130,6 +139,8 @@ def evaluate_termination(board: Blackboard, *, max_rounds: int,
 def consensus_from(board: Blackboard, termination: dict[str, Any]) -> dict[str, str]:
     """把终止原因映射为共识状态。绝不把“停止讨论”写成“达成共识”。"""
     reason = termination["reason"]
+    if reason == "internal_discussion":
+        return {"state": "no_consensus", "reason": termination["label"]}
     if reason == "human_decision":
         return {"state": "no_consensus",
                 "reason": "存在需要真人决定的价值取舍，Agent 不代为选择"}

@@ -53,6 +53,9 @@ class MockAgent:
     name = "mock"
 
     def respond(self, stage: str, role: Role, context: dict[str, Any]) -> dict[str, Any]:
+        if stage == "human_review":
+            return {"items": [{"id": row["id"], "action": "discuss"}
+                              for row in context["items"]]}
         if stage == "clarify":
             return self._clarify(role)
         if stage == "features":
@@ -101,8 +104,8 @@ class MockAgent:
     def _clarify(role: Role) -> dict[str, Any]:
         """只提“没有答复就无法继续”的问题，每个想法最多问一轮。"""
         questions = [
-            "这个想法最终由谁验收，验收标准由谁定义？",
-            "首版必须在什么时间点可用，超期是否仍要上线？",
+            "这个想法最终由谁验收？",
+            "首版的交付期限是什么时候？",
         ]
         return {"role": role.id, "claims": [], "assumptions": [],
                 "objections": [], "questions": questions}
@@ -454,6 +457,10 @@ class MockAgent:
 # ---------------------------------------------------------------- 真实模型
 
 STAGE_HINTS: dict[str, str] = {
+    "human_review": '{"items":[{"id":"原编号","action":"resolved|human|discuss",'
+                    '"resolution":"具体内部结论","basis_ids":["给定依据编号"],'
+                    '"questions":[{"text":"一个普通人能判断的业务问题？","options":["具体选择及影响"]}]}]}',
+
     "clarify": '{"role":"<role id>","questions":["没有答复就无法继续的问题"]}',
     "diverge": '{"role":"<role id>","claims":[{"text":"主张","reason":"依据",'
                '"evidence":"fact|rule|value|assumption","assumes":[0],'
@@ -496,6 +503,15 @@ STAGE_HINTS: dict[str, str] = {
 }
 
 STAGE_RULES = {
+    "human_review": "逐项整理待答问题和阻断异议，禁止针对任何特定项目写死答案。"
+                    "实现技术问题必须在内部讨论解决，用 resolved 给出具体结论和给定依据编号；"
+                    "必须遵守明确约束和人工答复，不得用最小实现等空话结案。无法确定或证据不足用 discuss，保留内部未决。"
+                    "只有用户独有的事实或影响外部行为的业务取舍才用 human。"
+                    "每个问题只问一件事，混合目标人群与使用场景必须拆开；使用日常语言，禁止技术术语、命令、代码和实现细节。"
+                    "选项须同一维度、互不重叠，明确各自对用户的影响；不得把人群与场景混为选项。"
+                    "不得使用最小范围/完整范围/待定等模板，不得把终端用户与非技术用户当成互斥类别。"
+                    "数量、日期、负责人等填写题或无法形成可靠互斥选项时 options 返回空数组，允许自由填写。",
+
     "clarify": "只问必须由人回答、且用业务语言表述的问题，最多 2 个；"
                "每个问题只问一件事，用一句问句，不要把多个问题塞进一条；"
                "复杂需求拆成两个独立问题，分别收集信息。不要在问题里附加"
@@ -684,6 +700,9 @@ class LLMAgent:
 
     def _postprocess(self, stage: str, role: Role, context: dict[str, Any],
                      data: dict[str, Any]) -> dict[str, Any]:
+        if stage == "human_review":
+            from .human_gate import validate_review
+            return validate_review(data, context)
         if stage == "features":
             return self._normalize_features(data, context)
         if stage == "synthesize":

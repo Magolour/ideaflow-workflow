@@ -29,7 +29,7 @@ class DiscussGateTest(unittest.TestCase):
             rows = result.board.open_questions
             self.assertTrue(rows)
             for row in rows:
-                if row.get("blocking"):
+                if row.get("blocking") and row.get("human_ready"):
                     self.assertEqual(row["owner"], "human")
                 else:
                     self.assertTrue(row["owner"] == "human" or row["owner"].startswith("system:"))
@@ -59,9 +59,9 @@ class DiscussGateTest(unittest.TestCase):
         questions = [row for row in items if row["kind"] == "question"]
         self.assertTrue(questions)
         for row in items:
-            self.assertGreaterEqual(len(row["options"]), 2, row["text"])
-            self.assertLessEqual(len(row["options"]), 3)
-            self.assertEqual([option["key"] for option in row["options"]][:2], ["A", "B"])
+            if row["options"]:
+                self.assertGreaterEqual(len(row["options"]), 2)
+                self.assertEqual([option["key"] for option in row["options"]][:2], ["A", "B"])
 
     def test_explicit_options_are_copied_without_extras(self) -> None:
         from ideaflow.pipeline import _clarify_options
@@ -96,7 +96,7 @@ class DiscussGateTest(unittest.TestCase):
         self.assertEqual([row["text"] for row in _clarify_options(q2)],
                          ["一次输入完整算式（如“3 + 4 * 2”）", "一次只输入两个数和一种运算"])
         rows = _clarify_options(q3)
-        self.assertGreaterEqual(len(rows), 2)
+        self.assertEqual(rows, [])
         self.assertNotIn("整数", " ".join(row["text"] for row in rows))
 
     def test_user_type_alternative_gets_options(self) -> None:
@@ -121,7 +121,7 @@ class DiscussGateTest(unittest.TestCase):
     def test_specific_question_gets_fallback_options(self) -> None:
         from ideaflow.pipeline import _clarify_options
         rows = _clarify_options("目标用户是谁？是否熟悉终端和命令行工具？")
-        self.assertGreaterEqual(len(rows), 2)
+        self.assertEqual(rows, [])
         self.assertTrue(all(row["text"] for row in rows))
 
     def test_option_text_matches_question_intent(self) -> None:
@@ -129,7 +129,7 @@ class DiscussGateTest(unittest.TestCase):
         target = _clarify_options("目标用户是谁？是否熟悉终端和命令行工具？")
         launch = [row["text"] for row in _clarify_options(
             "用户期望如何启动计算器：python calc.py 1+2、交互式 stdin，还是其他形式？")]
-        self.assertGreaterEqual(len(target), 2)
+        self.assertEqual(target, [])
         self.assertEqual(launch[:2], ["python calc.py 1+2", "交互式 stdin"])
 
     def test_target_user_alternatives_drop_the_question_stem(self) -> None:
@@ -171,11 +171,10 @@ class DiscussGateTest(unittest.TestCase):
                 "status": "open"})
         _dedupe_blocking_objections(board, EventLog())
         self.assertEqual([row["status"] for row in board.objections],
-                         ["open", "resolved"])
-        self.assertEqual(board.objections[1]["duplicate_of"], "OBJ-001")
+                         ["open", "open"])
+        self.assertNotIn("duplicate_of", board.objections[1])
         items = _pending_items(board, {})
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["id"], "OBJ-001")
+        self.assertEqual(items, [])  # 技术异议保留在讨论，不进入人工面板
 
     def test_old_blackboard_duplicates_are_hidden_at_read_time(self) -> None:
         from ideaflow.blackboard import Blackboard

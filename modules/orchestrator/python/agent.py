@@ -31,7 +31,8 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
 from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
-from entry import RequirementsUnavailable, normalize_tasks, parse_start, reviewed_replacement
+from entry import (RequirementsUnavailable, normalize_tasks, parse_start,
+                   reviewed_replacement, validate_imported_spec)
 from plan_adapter import configure_models, plan_from_spec, resolve_connection, role_config
 from plan_review import review_plan
 from spec_gate import SpecGateError
@@ -2657,6 +2658,10 @@ class AgentHandler(BaseHTTPRequestHandler):
                     return
                 configure_models(data)
                 self._send(200, {"ok": True})
+            elif parsed.path == "/api/validate-spec":
+                spec = validate_imported_spec(data)
+                self._send(200, {"valid": True, "spec_ref": {
+                    key: spec[key] for key in ("spec_id", "version", "hash")}})
             elif parsed.path == "/api/start":
                 flag = (self.headers.get("X-IdeFlow-Codegen") or "").strip().lower()
                 if flag in {"0", "false", "off", "no"}:

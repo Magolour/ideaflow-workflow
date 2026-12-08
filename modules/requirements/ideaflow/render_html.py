@@ -89,6 +89,14 @@ def render_markdown(markdown: str) -> str:
         line = lines[index]
         stripped = line.strip()
 
+        if stripped == '<!-- ideaflow-spec:v1':
+            flush()
+            index += 1
+            while index < len(lines) and lines[index].strip() != '-->':
+                index += 1
+            index += 1
+            continue
+
         if not stripped:
             flush()
             index += 1

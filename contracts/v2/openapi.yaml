@@ -8,6 +8,38 @@ info:
 servers:
   - url: http://127.0.0.1:8000
 paths:
+  /api/validate-spec:
+    post:
+      summary: 只读校验导入规格，不生成计划或改变运行状态
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "spec.schema.json"
+                - $ref: "#/components/schemas/MarkdownSpecStart"
+      responses:
+        "200":
+          description: 正文及规格审查校验通过
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [valid, spec_ref]
+                properties:
+                  valid: { type: boolean, const: true }
+                  spec_ref:
+                    type: object
+                    required: [spec_id, version, hash]
+                    properties:
+                      spec_id: { type: string, minLength: 1 }
+                      version: { type: integer, minimum: 1 }
+                      hash: { $ref: "enums.schema.json#/$defs/hash" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422":
+          description: 规格审查仍有阻断
   /api/job/answer:
     post:
       summary: 提交讨论阻断答复，或在阻断项已答完后继续讨论
@@ -197,15 +229,23 @@ components:
         details: { type: object }
     StartRequest:
       description: >-
-        四选一，但「想法」入口必须经需求模块：收到 requirement 时，
+        五选一，但「想法」入口必须经需求模块：收到 requirement 时，
         编排器先取回需求模块产出的设计规格（spec），再交给 plan_adapter 分解，
         不允许绕过规格直接拆任务（旧的 pm_breakdown 捷径废弃）。
-        另三种入口为任务数组（夹具与联调）、plan.json、spec.json。
+        其余入口为任务数组（夹具与联调）、plan.json、spec.json，以及携带机读数据的规格 Markdown。
       oneOf:
         - $ref: "#/components/schemas/RequirementStart"
         - $ref: "#/components/schemas/TasksStart"
         - $ref: "plan.schema.json"
         - $ref: "spec.schema.json"
+        - $ref: "#/components/schemas/MarkdownSpecStart"
+    MarkdownSpecStart:
+      type: object
+      additionalProperties: false
+      required: [spec_markdown]
+      description: 需求模块导出的完整规格 Markdown；恢复原始 JSON 后仍须通过规格门禁。
+      properties:
+        spec_markdown: { type: string, minLength: 1 }
     RequirementStart:
       type: object
       additionalProperties: false

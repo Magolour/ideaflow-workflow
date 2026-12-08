@@ -126,6 +126,7 @@ ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/progress", "orchestrator"),
     ("/api/saves", "orchestrator"),
     ("/api/start", "orchestrator"),
+    ("/api/validate-spec", "orchestrator"),
     ("/api/reset", "orchestrator"),
     ("/api/import", "orchestrator"),
     ("/api/workspace", "orchestrator"),

@@ -23,6 +23,7 @@ from .convergence import (consensus_from, divergence_map, evaluate_termination,
                           option_support)
 from .proposal import render_proposal
 from .triage import triage_questions
+from .human_gate import prepare_human_gate, apply_gate_answers, plain_question, USER_FACT
 from .roles import DISCUSSION_ROLES, SYNTHESIZER, role_card
 
 Progress = Callable[[str], None]
@@ -71,10 +72,10 @@ def clarify_questions(idea: str, constraints: list[str] | None = None,
     board = Blackboard(idea, constraints)
     raw = agent.respond("clarify", role_card("ba"), isolated_context(idea, board.constraints))
     board.add_role_output(raw, role_id="ba", stage="clarify")
-    rows = list(board.open_questions)
-    for row in rows:
+    for row in board.open_questions:
         row["blocking"] = True
-    return rows
+    prepare_human_gate(board, agent, EventLog())
+    return [row for row in board.open_questions if row.get("human_ready")]
 
 
 AnswerGate = Callable[[list[dict[str, Any]]], dict[str, str]]
@@ -165,29 +166,16 @@ def _explicit_options(text: str) -> list[dict[str, str]]:
 
 
 def _fallback_options(text: str) -> list[dict[str, str]]:
-    """任何进入人工面板的问题都至少有可点击选项，避免只剩自定义输入。"""
-    value = str(text or "")
-    if re.search(r"目标用户|目标人群|用户类型|用户是谁|使用者|终端用户|用户群体", value):
-        return _option_rows(["终端用户", "非技术用户", "两者都覆盖"])
-    if re.search(r"谁|负责人|验收人", value):
-        return _option_rows(["产品负责人", "项目负责人", "客户/用户代表"])
-    if re.search(r"时间|期限|何时|多久|截止", value):
-        return _option_rows(["本周内", "两周内", "一个月内"])
-    if re.search(r"预算|成本|费用", value):
-        return _option_rows(["无额外预算", "小规模预算", "需要另行申请"])
-    if re.search(r"数字|数值|精度", value):
-        return _option_rows(["按默认精度", "提高精度", "另行确认"])
-    if re.search(r"用户|使用者|终端", value):
-        return _option_rows(["终端用户", "非技术用户", "两者都覆盖"])
-    if re.search(r"范围|优先级|取舍", value):
-        return _option_rows(["最小范围", "完整范围", "分阶段实现"])
-    return _option_rows(["按最小范围继续", "按完整范围继续", "需要更多信息"])
+    """信息不足时只留自定义输入，不编造业务答案。"""
+    return []
 
 
 def _clarify_options(text: str) -> list[dict[str, str]]:
     """按题目性质给选项：显式候选照抄，是/否题只给是/否，其余只留自定义。"""
     value = str(text or "").strip()
     if not value:
+        return []
+    if re.search(r"[，,；;].*(?:主要使用场景|另外|同时还)", value):
         return []
     # 旧版模型会在问题后附加“场景/不回答后果”，这些不是题干。
     value = re.split(r"[；;]\s*(?:场景|不回答后果|不回答|如果)", value)[0]
@@ -216,13 +204,14 @@ def _clarify_options(text: str) -> list[dict[str, str]]:
         values = re.split(r"[、]", left)
         values.append(right)
         values = [re.sub(r"[？?]+\s*$", "", str(item)).strip() for item in values]
+        values = [re.sub(r"^.{1,24}?(?:应|需要|必须)(?:支持|采用|使用|接受|允许)", "", item) for item in values]
         values = [_strip_inline_question(item) for item in values]
         values = [re.sub(r"^.*?希望", "", item).strip() if "希望" in item else item
                   for item in values]
         values = [re.sub(r"^.*?是否(?:主要)?(?:为|是)?", "", item).strip()
                   for item in values]
         values = [re.sub(r"^(?:是否|要不要|能否|需不需要)?(?:首版)?"
-                         r"(?:输入格式|输入形式|格式)?(?:计算器)?"
+                         r"(?:输入格式|输入形式|格式)?"
                          r"(?:应|需要|必须)?(?:是|为)?"
                          r"(?:支持|采用|使用|接受|要求|允许)?"
                          r"(?:是|会|也要|还要|还是)?", "", str(item)).strip()
@@ -254,27 +243,9 @@ def _question_requires_answer(text: str) -> bool:
 
 
 def _human_objection(row: dict[str, Any]) -> dict[str, Any]:
-    """把阻断异议转成普通人能判断的一句话和选项，原文保留在 original。"""
-    text = str(row.get("text") or "")
-    if any(key in text for key in ("argparse", "命令行", "表达式", "操作数")):
-        return {
-            "text": "首版命令行输入方式需要二选一：固定两个操作数，还是支持任意表达式？",
-            "options": [
-                {"key": "A", "text": "固定两操作数 + 运算符，例如 calc.py 3 + 4；负数用 -- 分隔"},
-                {"key": "B", "text": "支持任意表达式，例如 calc.py \"1 + 2 * 3\""},
-                {"key": "C", "text": "两者都支持，首版范围最大"},
-            ],
-            "original": text,
-        }
-    return {
-        "text": f"讨论存在无法自动裁决的分歧：{text}",
-        "options": [
-            {"key": "A", "text": "按最小范围继续"},
-            {"key": "B", "text": "按完整范围继续"},
-            {"key": "C", "text": "需要更多信息，先保留为待定"},
-        ],
-        "original": text,
-    }
+    """只使用讨论整理后的问题，不按技术关键词改写业务范围。"""
+    return {"text": row["text"], "options": row.get("options", []),
+            "original": row.get("original", row["text"])}
 
 
 def _objection_view_key(row: dict[str, Any]) -> str:
@@ -305,28 +276,6 @@ def _dedupe_blocking_objections(board: Blackboard, events: EventLog) -> None:
                     object_type="objection", object_id=row["id"], version=board.version)
 
 
-def _needs_human_question(text: str) -> bool:
-    """只有涉及用户/组织事实的澄清才留给人类；其余内部按假设解决。"""
-    return bool(re.search(r"谁|负责人|验收人|预算|期限|截止|联系方式|客户|用户是谁", str(text or "")))
-
-
-def _resolve_optional_internally(board: Blackboard, events: EventLog) -> None:
-    for row in list(board.open_questions):
-        if row.get("resolution") or row.get("blocking"):
-            continue
-        if _needs_human_question(row["text"]):
-            continue
-        row["resolution"] = "内部讨论按最小范围继续"
-        row["owner"] = "system:assumed"
-        board.add_decision(scope=f"内部澄清 {row['id']}",
-                           choice="按最小范围继续",
-                           reason="非阻断澄清项，内部讨论未形成分歧，按默认假设继续",
-                           decider="system:assumed")
-        events.emit("system:assumed", "question_resolved_internally",
-                    f"{row['id']} 内部按假设解决：{row['text']}",
-                    object_type="question", object_id=row["id"], version=board.version)
-
-
 def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[dict[str, Any]]:
     """把待人工处理的项整理成一张清单：阻断项在前，可选的待澄清问题在后。
 
@@ -346,10 +295,14 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
     for row in board.open_questions:
         if row.get("resolution") or row["id"] in answered:
             continue
+        if row.get("triage") in ("needs_discussion", "delegated"):
+            continue
+        if not row.get("human_ready") and not (USER_FACT.search(row["text"]) and plain_question(row["text"])):
+            continue
         if key(row["text"]) in seen:
             continue
         topic = _question_topic(row["text"])
-        if topic and topic in seen_topics:
+        if topic and topic in seen_topics and not row.get("human_ready"):
             continue
         seen.add(key(row["text"]))
         if topic:
@@ -357,10 +310,12 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
         item = {"kind": "question", "id": row["id"], "text": row["text"],
                 "blocking": bool(row.get("blocking")),
                 "source": row.get("source", ""), "round": board.round,
-                "options": list(row.get("options") or []) or _clarify_options(row["text"]),
+                "options": list(row.get("options", [])) if row.get("human_ready") else _clarify_options(row["text"]),
                 "if_undecided": "未知，按假设继续"}
         (blocking if item["blocking"] else optional).append(item)
     for row in board.unresolved_blocking():
+        if not row.get("human_ready") or row.get("gate_children"):
+            continue
         if key(row["text"]) in seen:
             continue
         view = _human_objection(row)
@@ -492,6 +447,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         回调只负责等人；收到什么由这里落到黑板上：澄清问题进答复表，
         阻断异议按人工裁决关闭。没有开启等待时不打扰调用方。
         """
+        prepare_human_gate(board, agent, events)
         items = _pending_items(board, answers)
         blocking_items = [item for item in items if item["blocking"]]
         if not (await_answers and answer_gate and items):
@@ -534,6 +490,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                                 f"{item['id']} 等待超时，按假设继续",
                                 object_type="question", object_id=item["id"],
                                 version=board.version)
+        apply_gate_answers(board, answers)
         say("等待超时，按假设继续" if timed_out else "收到人工答复，继续讨论")
 
     # ---------- 阶段 1：首轮澄清 ----------
@@ -566,7 +523,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                                reason="人工答复", decider="human")
             events.emit("human", "question_answered", f"{row['id']}：{answer}",
                         object_type="question", object_id=row["id"], version=board.version)
-        elif row.get("blocking"):
+        elif row.get("blocking") and row.get("human_ready"):
             board.resolve_question(row["id"], "未知，按假设继续", owner="human:assumed")
             board.add_decision(scope=f"澄清 {row['id']}", choice="未知，按假设继续",
                                reason="未答复，按文档约定标记为假设继续",
@@ -587,7 +544,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
     for role in DISCUSSION_ROLES:
         # 每次都给一份全新上下文，只含原始输入，杜绝互相污染
         raw = safe_respond("diverge", role,
-                           deepcopy(isolated_context(idea, board.constraints)))
+                           deepcopy({**isolated_context(idea, board.constraints),
+                                     "open_questions": board.open_questions, "decisions": board.decisions}))
         if raw is None:
             continue
         output = safe_output("diverge", role, raw)
@@ -650,7 +608,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
                         "divergence": board.divergence.get(row["id"], "")} for row in mine]
             raw = safe_respond("respond", role,
                                deepcopy({"idea": idea, "objections": payload,
-                                         "round": round_no}))
+                                         "round": round_no, "constraints": board.constraints,
+                                         "open_questions": board.open_questions, "decisions": board.decisions}))
             if raw is None:
                 continue
             signed = safe_output("respond", role, raw)
@@ -673,6 +632,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
         rounds_without_new = 0 if new_objections else rounds_without_new + 1
     board.checkpoint("discussion")
 
+    prepare_human_gate(board, agent, events)
+
     # ---------- 阶段 5：整合 ----------
     board.stage = "synthesize"
     events.stage = "synthesize"
@@ -682,7 +643,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
     try:
         raw = agent.respond("synthesize", SYNTHESIZER,
                             deepcopy({"idea": idea, "constraints": board.constraints,
-                                      "claims": view}))
+                                      "claims": view, "open_questions": board.open_questions,
+                                      "decisions": board.decisions, "objections": board.objections}))
         synthesis = validate_synthesis(raw, known_claims={row["id"] for row in board.claims})
     except Exception:
         emit_progress({"type": "role_failed", "phase": "discussion", "substage": "synthesize", "role": SYNTHESIZER.id, "round": board.round})
@@ -814,6 +776,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
                            reason="人工答复", decider="human")
         events.emit("human", "question_answered", f"{row['id']}：{answer}",
                     object_type="question", object_id=row["id"], version=board.version)
+
+    apply_gate_answers(board, answers)
 
     # ---------- 收敛判定与 Proposal ----------
     board.divergence = divergence_map(board)

@@ -4180,7 +4180,7 @@ function setNrTab(tab) {
   $("#nrPaneSpec").hidden = NR.tab !== "spec";
   $("#newRunHint").textContent = NR.tab === "idea"
     ? "入口 1：需求文本 → 讨论 → 规格 → 计划。真模型一轮约 6–14 分钟，期间不要关页面。"
-    : "入口 2：粘贴已审定的 spec.json，直接生成计划并执行。";
+    : "入口 2：导入已审定的规格 JSON 或需求模块导出的 Markdown，校验后生成计划。";
 }
 
 function serverHasLlmConfig() {
@@ -4263,11 +4263,17 @@ async function startNewRun() {
     const idea = $("#nrIdea").value.trim();
     const specText = $("#nrSpec").value.trim();
     if (NR.tab === "spec" || (!idea && specText)) {
-      try { JSON.parse(specText); } catch (error) { throw new Error(`规格 JSON 解析失败：${error.message}`); }
+      if (!specText) throw new Error("请选择规格文件或粘贴规格内容");
+      let requestText = specText;
+      try { JSON.parse(specText); } catch {
+        requestText = JSON.stringify({ spec_markdown: specText });
+      }
+      status.textContent = "校验规格及审查记录…";
+      await postRawJson("/api/validate-spec", requestText);
       // 原样发送粘贴/读到的文本：JSON 往返会把 0.0 变成 0，正文哈希就对不上了
       await resetPreviousRun(status);
       status.textContent = "提交规格到编排器…";
-      await postRawJson("/api/start", specText);
+      await postRawJson("/api/start", requestText);
       S.handoffError = "";
       NR.busy = false;
       closeNewRun();

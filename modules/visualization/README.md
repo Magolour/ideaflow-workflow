@@ -61,7 +61,9 @@ python modules/visualization/server.py --port 8080 \
 - 入口 1：填需求 → `POST /api/generate`（可带 live 与模型配置）→ 轮询 `/api/job` →
   `GET /api/start-from-run?run_id=...` 由代理把规格直接交给编排器（规格在服务端取、服务端提交，
   避免浏览器序列化后哈希校验误判）；
-- 入口 2：粘贴已审定的 `spec.json` → `POST /api/start`。
+- 入口 2：选择或粘贴已审定的 JSON / 需求模块导出的 Markdown →
+  `POST /api/validate-spec` 只读预检 → 重置旧运行 → `POST /api/start`。
+  校验失败会保留当前运行。旧版纯阅读 Markdown 没有完整机读数据，需重新导出或使用同版 JSON。
 
 页面只是展示层；`/api/start-from-run` 是代理自己的聚合接口，不改变两个上游的契约。
 左栏：九个阶段（状态点 + 时长/条目/待办）  观测：质量门禁 / 事件回放（运行对比=后续）

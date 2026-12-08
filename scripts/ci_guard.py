@@ -42,7 +42,8 @@ GROUPS: tuple[Group, ...] = (
         args=("discover", "-s", "tests", "-t", "."),
         min_tests=265,
         expect_suites=("test_contracts", "test_visualization", "test_orchestrator_v2",
-                       "test_codegen", "test_release_gate", "test_api_gaps", "test_run_audit"),
+                       "test_codegen", "test_release_gate", "test_api_gaps", "test_run_audit",
+                       "test_spec_markdown"),
     ),
     Group(
         name="requirements",
@@ -50,7 +51,7 @@ GROUPS: tuple[Group, ...] = (
         args=("discover", "-s", "tests", "-t", "."),
         min_tests=247,
         expect_suites=("test_specflow", "test_spec_quality", "test_discussion_panel",
-                       "test_audit"),
+                       "test_audit", "test_human_gate"),
     ),
     Group(
         name="visualization",

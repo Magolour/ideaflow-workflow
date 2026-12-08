@@ -190,12 +190,12 @@
 
       <div id="nrPaneSpec" hidden>
         <label class="field">
-          <span>规格 JSON（必须是过了规格门禁的 spec.json）</span>
+          <span>设计规格（已审定的 JSON 或需求模块导出的 Markdown）</span>
           <textarea id="nrSpec" rows="8" placeholder='{"spec_id": "...", "modules": [...]}'></textarea>
         </label>
         <label class="file-pick">
-          <input type="file" id="nrSpecFile" accept=".json,application/json" hidden />
-          <button class="btn ghost" id="nrSpecPick" type="button">选择 spec.json 文件</button>
+          <input type="file" id="nrSpecFile" accept=".json,.md,.markdown,application/json,text/markdown" hidden />
+          <button class="btn ghost" id="nrSpecPick" type="button">选择规格文件（JSON / Markdown）</button>
           <span class="muted" id="nrSpecName">没有选择文件</span>
         </label>
       </div>

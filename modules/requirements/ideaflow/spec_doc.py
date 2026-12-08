@@ -6,6 +6,9 @@ Markdown 给人读，JSON 给下游消费；两者都带 `spec_id + version + ha
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +21,18 @@ from .storage import content_hash, read_json, write_json, write_text
 
 def _cell(value: Any) -> str:
     return str(value).replace("|", "／").replace("\n", " ").strip()
+
+
+def portable_markdown(markdown: str, spec: dict[str, Any]) -> str:
+    """保留阅读正文，并携带同版规格和审查记录供编排器校验。"""
+    document = markdown.replace('\r\n', '\n').replace('\r', '\n').rstrip()
+    if '<!-- ideaflow-spec:v1\n' in document:
+        raise ValueError('规格 Markdown 已包含机读数据，不能重复封装')
+    envelope = {'format': 'ideaflow-spec-markdown/v1',
+                'document_sha256': hashlib.sha256(document.encode('utf-8')).hexdigest(),
+                'spec': spec}
+    encoded = base64.b64encode(json.dumps(envelope, ensure_ascii=False).encode('utf-8')).decode('ascii')
+    return document + '\n\n<!-- ideaflow-spec:v1\n' + encoded + '\n-->\n'
 
 
 def _table(headers: list[str], rows: list[list[Any]]) -> str:
@@ -267,7 +282,7 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
         ["同版文件", f"`spec.v{spec.version}.json` ｜ `spec.v{spec.version}.md`"],
         ["评审记录", f"`{spec.review_ref['file']}`"],
     ])]
-    return "\n".join(parts).rstrip() + "\n"
+    return portable_markdown("\n".join(parts).rstrip() + "\n", spec.to_json())
 
 
 def export_spec(spec: Spec, snapshot: Snapshot, directory: str | Path,
