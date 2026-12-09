@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .blackboard import Blackboard, EventLog, now_iso
+from .blackboard import Blackboard, EventLog, _question_key, _question_topic, now_iso
 
 USER_FACT = re.compile(r"谁|负责人|验收人|预算|期限|截止|联系方式|客户|用户是谁|目标用户")
 
@@ -32,76 +32,87 @@ BUSINESS_DECISION = re.compile(
 )
 
 
-def _normal(text: str) -> str:
-    return re.sub(r"[\s，,。；;：:？?、（）()]+", "", str(text or "")).lower()
+def is_blocking(row: dict) -> bool:
+    return bool(row.get("blocking") or row.get("severity") == "blocking")
+
+
+def merge_duplicates(board: Blackboard, events: EventLog | None = None) -> None:
+    """合并等价待答项，别名在主项得到有效答复前保持未决。"""
+    seen: dict[tuple, dict] = {}
+    questions = {row["id"]: row for row in board.open_questions}
+    for row in board.open_questions + board.objections:
+        if row.get("resolution") or row.get("status") == "resolved" or row.get("duplicate_of"):
+            continue
+        topic = _question_topic(row["text"])
+        fingerprint = _question_key(row["text"])
+        kind = "objection" if row["id"].startswith("OBJ-") else "question"
+        options = tuple(sorted(_question_key(option["text"]) for option in row.get("options") or []))
+        # 整理后的原子题能跨父项合并，但不能反向归并到自己的父项。
+        atom = bool(row.get("parent_id"))
+        key = (atom, topic, options) if topic else (atom, kind, row.get("target"), fingerprint, options)
+        if not fingerprint:
+            continue
+        canonical = seen.setdefault(key, row)
+        if canonical is row or row.get("gate_children"):
+            continue
+        row.update(duplicate_of=canonical["id"], canonical_id=canonical["id"], triage="duplicate")
+        if is_blocking(row):
+            canonical["blocking"] = True
+            if canonical["id"].startswith("OBJ-"):
+                canonical["severity"] = "blocking"
+            for child in canonical.get("gate_children", []):
+                if child in questions:
+                    questions[child]["blocking"] = True
+        if events:
+            events.emit("system", "issue_deduped", f"{row['id']} 合并到 {canonical['id']}",
+                        object_type=kind, object_id=row["id"], version=board.version)
 
 
 def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
                      events: EventLog | None = None) -> dict[str, Any]:
-    """按业务责任分流待解决的问题，返回并落盘分诊报告。"""
-    seen: dict[str, str] = {}
-    rows: list[dict[str, Any]] = []
-    resolved = duplicates = escalated = 0
-
-    for objection in board.unresolved_blocking():
-        if BUSINESS_DECISION.search(str(objection.get("text") or "")):
-            objection.update(human_ready=True, triage="needs_human")
-
-    questions = {question["id"]: question for question in board.open_questions}
-    for question in board.open_questions:
-        if question.get("resolution"):
+    """分流与统计分开。真正提交人工入口后才计入 needs_human。"""
+    rows = board.open_questions + board.objections
+    for row in rows:
+        if (row.get("resolution") or row.get("status") == "resolved" or row.get("duplicate_of")
+                or row.get("human_ready") or row.get("gate_children")
+                or row.get("triage") == "contract_repair_failed"):
             continue
-        text = str(question.get("text") or "").strip()
-        business_decision = bool(BUSINESS_DECISION.search(text))
-        children = question.get("gate_children") or []
-        if business_decision:
-            question.update(human_ready=True, blocking=True, owner="human", triage="needs_human")
-            for child in children:
-                if child in questions:
-                    questions[child].update(blocking=True, human_ready=True)
-        if children or (question.get("human_ready") and not business_decision):
-            continue
-        key = _normal(text)
-        if key in seen and (business_decision or not question.get("human_ready")):
-            question["resolution"] = f"与 {seen[key]} 重复，合并处理"
-            question["owner"] = "system:triage"
-            board.add_decision(scope=f"问题去重 {question['id']}",
-                               choice=f"合并到 {seen[key]}",
-                               reason="语义重复", decider="system:triage")
-            rows.append({"question_id": question["id"], "status": "duplicate",
-                         "duplicate_of": seen[key], "resolution": question["resolution"],
-                         "evidence": [], "confidence": 1.0, "owner": "system:triage"})
-            duplicates += 1
-            continue
-        seen[key] = question["id"]
+        text = row["text"]
+        business = bool(BUSINESS_DECISION.search(text))
+        user_fact = bool(USER_FACT.search(text))
+        candidate = business or user_fact
+        if row["id"].startswith("Q-") and row.get("blocking_declared") is not False:
+            row["blocking"] = is_blocking(row) or business or bool(
+                re.search(r"最终确认|确认需求范围|目标用户|用户是谁|谁验收", text))
+        row["triage"] = "needs_human_candidate" if candidate else "needs_discussion"
+    merge_duplicates(board, events)
 
-        if business_decision or USER_FACT.search(text):
-            question["triage"] = "needs_human"
-            critical = bool(re.search(r"验收|验收标准|最终确认|确认需求范围|目标用户|用户是谁",
-                                      text))
-            question["blocking"] = bool(question.get("blocking") or critical)
-            rows.append({"question_id": question["id"], "status": "needs_human",
-                         "resolution": "", "evidence": [
-                             "涉及业务取舍" if business_decision else "涉及用户/组织事实"],
-                         "confidence": 0.0, "owner": "human",
-                         "options": []})
-            escalated += 1
-            continue
-
-        # 技术问题交给正式讨论。没有具体结论时保留原阻断级别和原文。
-        question["triage"] = "needs_discussion"
-        question["owner"] = "system:discussion"
-        rows.append({"question_id": question["id"], "status": "needs_discussion",
-                     "resolution": "", "evidence": [], "confidence": 0.0,
-                     "owner": "discussion"})
-
-    report = {
-        "version": 1,
-        "generated_at": now_iso(),
-        "summary": {"resolved": resolved, "duplicates": duplicates,
-                    "needs_human": escalated},
-        "questions": rows,
-    }
+    summary = {"resolved": 0, "duplicates": 0, "needs_human": 0}
+    entries = []
+    for row in rows:
+        status = row.get("triage", "needs_discussion")
+        if row.get("duplicate_of"):
+            status = "duplicate"
+            summary["duplicates"] += 1
+        elif row.get("resolution") or row.get("status") == "resolved":
+            status = "resolved"
+            summary["resolved"] += 1
+        elif row.get("human_ready"):
+            status = "needs_human"
+            summary["needs_human"] += 1
+        entry = {"question_id": row["id"], "status": status,
+                 "resolution": row.get("resolution") or "",
+                 "evidence": list(row.get("resolution_basis_ids") or []),
+                 "confidence": 1.0 if status in {"resolved", "duplicate"} else 0.0,
+                 "owner": row.get("owner") or row.get("decided_by") or "discussion",
+                 "source": row.get("source") or "discussion",
+                 "blocking": is_blocking(row)}
+        if row.get("duplicate_of"):
+            entry.update(duplicate_of=row["duplicate_of"], canonical_id=row.get("canonical_id", row["duplicate_of"]))
+        if row.get("options") is not None:
+            entry["options"] = row["options"]
+        entries.append(entry)
+    report = {"version": 1, "generated_at": now_iso(), "summary": summary, "questions": entries}
     if out_dir is not None:
         (Path(out_dir) / "resolutions.json").write_text(
             json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

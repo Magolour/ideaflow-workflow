@@ -119,6 +119,18 @@ def _rows(value: Any, path: str, *, nonempty: bool = False) -> list:
     return value
 
 
+def normalize_question(value: Any, path: str) -> str | dict[str, Any]:
+    """接受旧版字符串和带显式阻断标记的模型问题。"""
+    if not isinstance(value, dict):
+        return _text(value, path)
+    question: dict[str, Any] = {"text": _text(value.get("text"), f"{path}.text")}
+    if "blocking" in value:
+        if type(value["blocking"]) is not bool:
+            raise ContractError("INVALID_FIELD", "blocking 必须是布尔值", f"{path}.blocking")
+        question["blocking"] = value["blocking"]
+    return question
+
+
 def validate_role_output(payload: Any, *, role_id: str, stage: str,
                          known_claims: set[str] | None = None,
                          known_objections: set[str] | None = None) -> dict[str, Any]:
@@ -184,7 +196,7 @@ def validate_role_output(payload: Any, *, role_id: str, stage: str,
                 "severity": _enum(row.get("severity"), SEVERITY, f"{path}.severity"),
             })
 
-    questions = [_text(item, f"questions[{index}]")
+    questions = [normalize_question(item, f"questions[{index}]")
                  for index, item in enumerate(_rows(payload.get("questions", []), "questions"))]
 
     responses_out: list[dict[str, str]] = []

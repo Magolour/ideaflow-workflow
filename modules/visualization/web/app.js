@@ -4208,6 +4208,7 @@ function confirmDelivery(ok) {
         needReason: false,
         requireText: true,
         textLabel: "如仍要交付，请输入「确认交付」四个字",
+        textValue: "",
         reasonLabel: "备注（可选）",
         onOk: async (note, text) => {
           if ((text || "").trim() !== "确认交付") throw new Error("请输入「确认交付」四个字以确认");
@@ -4311,13 +4312,13 @@ function openModal(opts) {
   $("#modalReason").value = "";
   const textField = $("#modalTextField");
   if (textField) textField.remove();
-  if (textValue !== undefined) {
+  if (textValue !== undefined || (requireText && needReason === false)) {
     const wrap = document.createElement("label");
     wrap.className = "field";
     wrap.id = "modalTextField";
     wrap.innerHTML = `<span>${esc(textLabel || "文本")}</span><textarea id="modalText" rows="4"></textarea>`;
     $("#modalReasonField").before(wrap);
-    wrap.querySelector("textarea").value = textValue;
+    wrap.querySelector("textarea").value = textValue ?? "";
   }
   $("#modalError").hidden = true;
   $("#modalOk").disabled = false;
@@ -4338,7 +4339,12 @@ function openModal(opts) {
     }
   };
   $("#modal").hidden = false;
-  setTimeout(() => { const focus = $("#modalText") || $("#modalReason"); if (focus && !$("#modalReasonField").hidden) focus.focus(); }, 30);
+  setTimeout(() => {
+    if ($("#modal").hidden) return;
+    const textInput = $("#modalText");
+    if (textInput) textInput.focus();
+    else if (!$("#modalReasonField").hidden) $("#modalReason").focus();
+  }, 30);
 }
 function showModalError(text) {
   $("#modalError").textContent = text;

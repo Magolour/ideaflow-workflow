@@ -16,14 +16,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agents import Agent, MockAgent, isolated_context
-from .blackboard import Blackboard, EventLog, _question_topic, now_iso
+from .blackboard import Blackboard, EventLog, _question_key, now_iso
 from .contracts import ContractError, validate_stances, validate_synthesis
 from .convergence import (consensus_from, divergence_map, evaluate_termination,
                           integrity_issues, key_opinions, needs_counterexample,
                           option_support)
 from .proposal import render_proposal
-from .triage import triage_questions
-from .human_gate import prepare_human_gate, apply_gate_answers, plain_question, USER_FACT
+from .triage import is_blocking, merge_duplicates, triage_questions
+from .human_gate import prepare_human_gate, apply_gate_answers
 from .roles import DISCUSSION_ROLES, SYNTHESIZER, role_card
 
 Progress = Callable[[str], None]
@@ -54,15 +54,6 @@ def _claims_view(board: Blackboard) -> list[dict[str, str]]:
              "evidence": row["evidence"]} for row in board.claims]
 
 
-def _dedupe_objections(raw: dict[str, Any], board: Blackboard) -> dict[str, Any]:
-    """同一论点上的同一句话只记一次，用于判断“是否出现新增异议”。"""
-    existing = {(row["target"], row["text"]) for row in board.objections}
-    fresh = [row for row in raw.get("objections", [])
-             if (row.get("target"), row.get("text")) not in existing]
-    return {**raw, "objections": fresh}
-
-
-
 def clarify_questions(idea: str, constraints: list[str] | None = None,
                       agent: Agent | None = None) -> list[dict[str, Any]]:
     """只跑需求分析的首轮澄清，供 Web 端在正式生成前收集人工答复。"""
@@ -72,10 +63,10 @@ def clarify_questions(idea: str, constraints: list[str] | None = None,
     board = Blackboard(idea, constraints)
     raw = agent.respond("clarify", role_card("ba"), isolated_context(idea, board.constraints))
     board.add_role_output(raw, role_id="ba", stage="clarify")
-    for row in board.open_questions:
-        row["blocking"] = True
+    triage_questions(board)
     prepare_human_gate(board, agent, EventLog())
-    return [row for row in board.open_questions if row.get("human_ready")]
+    return [row for row in board.open_questions
+            if row.get("human_ready") and not row.get("duplicate_of")]
 
 
 AnswerGate = Callable[[list[dict[str, Any]]], dict[str, str]]
@@ -248,99 +239,52 @@ def _human_objection(row: dict[str, Any]) -> dict[str, Any]:
             "original": row.get("original", row["text"])}
 
 
-def _objection_view_key(row: dict[str, Any]) -> str:
-    view = _human_objection(row)
-    return re.sub(r"[\s，,。；;：:？?、（）()]+", "",
-                  view["text"]).lower() + "|" + "|".join(
-        option["text"] for option in view["options"])
-
-
-def _dedupe_blocking_objections(board: Blackboard, events: EventLog) -> None:
-    """同一个可裁决问题只保留一条，避免 6 个角色各提一次变成 6 条阻断。"""
-    seen: dict[str, dict[str, Any]] = {}
-    for row in board.objections:
-        if row.get("status") != "open" or row.get("severity") != "blocking":
-            continue
-        key = _objection_view_key(row)
-        if key not in seen:
-            seen[key] = row
-            continue
-        canonical = seen[key]
-        row["status"] = "resolved"
-        row["resolution"] = f"与 {canonical['id']} 重复，合并处理"
-        row["decided_by"] = "system:dedupe"
-        row["outcome"] = "system"
-        row["duplicate_of"] = canonical["id"]
-        events.emit("system", "objection_deduped",
-                    f"{row['id']} 与 {canonical['id']} 重复，已合并",
-                    object_type="objection", object_id=row["id"], version=board.version)
-
-
 def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[dict[str, Any]]:
-    """把待人工处理的项整理成一张清单：阻断项在前，可选的待澄清问题在后。
-
-    两类都给人留了答复位置：澄清问题按文本答复；阻断异议由人裁决后关闭。
-    阻断项不答复就无法继续，可选项答不答都不影响流程。
-    """
+    """只公开已验证的人工题，主项和必要子项仍受阻断门约束。"""
+    merge_duplicates(board)
     answered = {key for key, value in (answers or {}).items() if str(value or "").strip()}
     blocking: list[dict[str, Any]] = []
     optional: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    seen_topics: set[str] = set()
-    questions = {row["id"]: row for row in board.open_questions}
-
-    def has_children(row: dict[str, Any]) -> bool:
-        children = [questions.get(child) for child in row.get("gate_children") or []]
-        return bool(children and all(
-            child and (child.get("blocking") or child.get("resolution"))
-            for child in children))
-
-    def key(text: str) -> str:
-        return re.sub(r"[\s，,。；;：:？?、（）()]+", "", str(text or "")).lower()
-
-    for row in board.open_questions:
-        if row.get("resolution") or row["id"] in answered or has_children(row):
+    for row in board.open_questions + board.unresolved_blocking():
+        if (not row.get("human_ready") or row.get("resolution") or row["id"] in answered
+                or row.get("duplicate_of") or row.get("gate_children")
+                or row.get("triage") in {"needs_discussion", "contract_repair_failed"}):
             continue
-        if not row.get("blocking"):
-            if row.get("triage") in ("needs_discussion", "delegated"):
-                continue
-            if not row.get("human_ready") and not (
-                    USER_FACT.search(row["text"]) and plain_question(row["text"])):
-                continue
-            topic = _question_topic(row["text"])
-            if key(row["text"]) in seen or (topic and topic in seen_topics):
-                continue
-            seen.add(key(row["text"]))
-            if topic:
-                seen_topics.add(topic)
-        item = {"kind": "question", "id": row["id"], "text": row["text"],
-                "blocking": bool(row.get("blocking")),
-                "source": row.get("source", ""), "round": board.round,
-                "options": (list(row["options"]) if row.get("options") is not None
-                            else _clarify_options(row["text"])),
-                "if_undecided": "未知，按假设继续"}
+        objection = row["id"].startswith("OBJ-")
+        item = {"kind": "objection" if objection else "question",
+                "id": row["id"], "text": row["text"], "blocking": is_blocking(row),
+                "source": row.get("source", "discussion"),
+                "round": int(row.get("round") or board.round),
+                "options": list(row["options"]) if row.get("options") is not None else [],
+                "if_undecided": "阻断不解除，讨论无法收敛" if is_blocking(row) else "保持待定"}
+        if objection:
+            item.update(_human_objection(row), severity=row["severity"],
+                        consequence=row.get("consequence", ""))
         (blocking if item["blocking"] else optional).append(item)
-    for row in board.unresolved_blocking():
-        if has_children(row):
-            continue
-        view = _human_objection(row)
-        blocking.append({"kind": "objection", "id": row["id"], "text": view["text"],
-                         "original": view["original"], "options": view["options"],
-                         "blocking": True, "source": "discussion",
-                         "round": int(row.get("round") or board.round),
-                         "severity": row.get("severity", "blocking"),
-                         "consequence": row.get("consequence", ""),
-                         "if_undecided": "阻断不解除，讨论无法收敛"})
-    return blocking + optional[:5]
+    return blocking + optional
 
 
 def require_resolved_blockers(board: Blackboard) -> None:
-    ids = [row["id"] for row in board.unresolved_blocking()]
-    ids.extend(row["id"] for row in board.open_questions
-               if row.get("blocking") and not row.get("resolution"))
-    if ids:
+    rows = {row["id"]: row for row in board.open_questions + board.objections}
+
+    def resolved(identifier: str, visited: frozenset[str] = frozenset()) -> bool:
+        row = rows.get(identifier)
+        if not row or identifier in visited:
+            return False
+        path = visited | {identifier}
+        if row.get("duplicate_of"):
+            return resolved(row["duplicate_of"], path)
+        children = row.get("gate_children", [])
+        return (bool(row.get("resolution"))
+                and row.get("status") != "open"
+                and all(resolved(child, path) for child in children))
+
+    unresolved = [row for row in rows.values() if is_blocking(row) and not resolved(row["id"])]
+    if unresolved:
+        labels = [f"{row['id']}（整理失败）" if row.get("triage") == "contract_repair_failed"
+                  else row["id"] for row in unresolved]
         raise ContractError("UNRESOLVED_BLOCKING",
-                            "仍需人工裁决：" + "、".join(ids), "discussion")
+                            "仍有未解决的阻断：" + "、".join(labels), "discussion")
 
 
 def run(idea: str, *, constraints: list[str] | None = None,
@@ -451,20 +395,25 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 f"实例创建，角色实现 {agent.name}，约束 {len(board.constraints)} 条",
                 object_type="run", object_id=run_id, version=board.version)
 
-    def ask_human(stage_label: str, *, final: bool = False) -> None:
+    def persist_gate() -> None:
+        (target / "blackboard.json").write_text(
+            json.dumps(board.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
+        (target / "events.jsonl").write_text(events.to_jsonl() + "\n", encoding="utf-8")
+
+    def review_human_items() -> None:
+        triage_questions(board, events=events)
+        prepare_human_gate(board, agent, events, persist=persist_gate)
+        triage_questions(board, out_dir=target, events=events)
+        persist_gate()
+
+    def ask_human(stage_label: str) -> None:
         """把待处理的阻断项与待澄清问题交给人工，等答复后再继续。
 
         回调只负责等人；收到什么由这里落到黑板上：澄清问题进答复表，
         阻断异议按人工裁决关闭。没有开启等待时不打扰调用方。
         """
-        prepare_human_gate(board, agent, events)
+        review_human_items()
         items = _pending_items(board, answers)
-        if not final:
-            # 澄清阶段先处理已经明确需要人的问题，技术阻断留到收敛前再兜底。
-            early_questions = {row["id"] for row in board.open_questions
-                               if row.get("human_ready") or not row.get("blocking")}
-            items = [item for item in items
-                     if item["kind"] == "objection" or item["id"] in early_questions]
         if not (await_answers and answer_gate and items):
             return
         blocking = sum(item["blocking"] for item in items)
@@ -488,6 +437,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
             else:
                 answers[item_id] = text
         apply_gate_answers(board, answers)
+        triage_questions(board, out_dir=target, events=events)
+        persist_gate()
         unanswered = [item["id"] for item in items if item["blocking"]
                       and not str(received.get(item["id"]) or "").strip()]
         if unanswered:
@@ -508,26 +459,23 @@ def run(idea: str, *, constraints: list[str] | None = None,
     if clarify is not None:
         clarify_output = safe_output("clarify", role_card("ba"), clarify)
         if clarify_output is not None:
-            blocking = board.open_questions[before:]
-            for row in blocking:
-                row["blocking"] = True
+            blocking = [row for row in board.open_questions[before:] if row.get("blocking")]
+            for row in board.open_questions[before:]:
+                answer = (answers or {}).get(row["id"], "").strip()
+                if answer:
+                    board.resolve_question(row["id"], answer, owner="human")
+                    board.add_decision(scope=f"澄清 {row['id']}", choice=answer,
+                                       reason="人工答复", decider="human")
             events.emit("ba", "clarify_questions", f"提出 {len(blocking)} 个阻断问题",
                         object_type="blackboard", object_id=run_id, version=board.version)
 
-    # 首轮澄清先处理用户事实和明确的业务取舍。
-    triage_questions(board, out_dir=target, events=events)
+    # 首轮澄清同样查依据，并整理待答项。
     ask_human("首轮澄清")
 
-    for row in list(board.open_questions):
-        answer = (answers or {}).get(row["id"], "").strip()
-        if answer:
-            board.resolve_question(row["id"], answer, owner="human")
-            board.add_decision(scope=f"澄清 {row['id']}", choice=answer,
-                               reason="人工答复", decider="human")
-            events.emit("human", "question_answered", f"{row['id']}：{answer}",
-                        object_type="question", object_id=row["id"], version=board.version)
-        elif (not await_answers and isinstance(agent, MockAgent)
-              and row.get("blocking") and row.get("human_ready")):
+    for row in board.open_questions:
+        if (not await_answers and isinstance(agent, MockAgent)
+                and row.get("blocking") and row.get("human_ready")
+                and not row.get("duplicate_of") and not row.get("resolution")):
             board.resolve_question(row["id"], "未知，按假设继续", owner="human:assumed")
             board.add_decision(scope=f"澄清 {row['id']}", choice="未知，按假设继续",
                                reason="未答复，按文档约定标记为假设继续",
@@ -535,6 +483,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
             events.emit("human:assumed", "question_skipped",
                         f"{row['id']} 未答复，按假设继续", object_type="question",
                         object_id=row["id"], version=board.version)
+    apply_gate_answers(board, answers)
     board.checkpoint("clarify")
     emit_progress({"type": "substage_end", "phase": "discussion", "substage": "clarify", "round": 0})
 
@@ -576,6 +525,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
         emit_progress({"type": "substage_start", "phase": "discussion", "substage": "critique", "round": round_no})
         say(f"阶段 3/7 第 {round_no} 轮结构化批判：必须引用论点编号并表态")
         new_objections = 0
+        known_objections = {(row["target"], _question_key(row["text"]), row["severity"])
+                            for row in board.objections}
         for role in DISCUSSION_ROLES:
             say(f"  · 批判：{role.name}（{round_no + 1} 轮）…")
             raw = safe_respond("critique", role,
@@ -583,14 +534,14 @@ def run(idea: str, *, constraints: list[str] | None = None,
                                          "claims": view}))
             if raw is None:
                 continue
-            raw = _dedupe_objections(raw, board)
-            if not raw["claims"] and not raw["objections"] and not raw["questions"]:
-                # 本轮只是重复了已有异议，没有新增内容，按正常情况跳过
-                continue
             output = safe_output("critique", role, raw)
             if output is None:
                 continue
-            new_objections += len(output["objections"])
+            fresh = {(row["target"], _question_key(row["text"]), row["severity"])
+                     for row in output["objections"]}
+            new_objections += len(fresh - known_objections)
+            known_objections.update(fresh)
+        merge_duplicates(board, events)
         events.emit("host", "round_critique",
                     f"第 {round_no} 轮新增 {new_objections} 条异议",
                     object_type="run", object_id=run_id, version=board.version)
@@ -600,7 +551,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         board.stage = "respond"
         events.stage = "respond"
         emit_progress({"type": "substage_start", "phase": "discussion", "substage": "respond", "round": round_no})
-        pending = board.open_objections()
+        pending = [row for row in board.open_objections() if not row.get("duplicate_of")]
         for role in DISCUSSION_ROLES:
             mine = [row for row in pending
                     if board.claim_by_id(row["target"])["role"] == role.id]
@@ -636,7 +587,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         rounds_without_new = 0 if new_objections else rounds_without_new + 1
     board.checkpoint("discussion")
 
-    prepare_human_gate(board, agent, events)
+    review_human_items()
 
     # ---------- 阶段 5：整合 ----------
     board.stage = "synthesize"
@@ -758,7 +709,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         events.emit("system", "integrity_blocked",
                     f"{issue['claim']} 复核失真，已阻断", object_type="objection",
                     object_id=board.objections[-1]["id"], version=board.version)
-    _dedupe_blocking_objections(board, events)
+    merge_duplicates(board, events)
     emit_progress({"type": "substage_end", "phase": "discussion", "substage": "guard", "round": board.round})
 
     # ---------- 人工裁决（可选） ----------
@@ -768,20 +719,11 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     object_type="objection", object_id=objection_id, version=board.version)
 
     # ---------- 收敛前：分诊并交人处理仍未解决的阻断 ----------
-    triage_questions(board, out_dir=target, events=events)
-    ask_human("收敛前", final=True)
-
-    for row in board.open_questions:
-        answer = (answers or {}).get(row["id"], "").strip()
-        if not answer or row.get("resolution"):
-            continue
-        board.resolve_question(row["id"], answer, owner="human")
-        board.add_decision(scope=f"澄清 {row['id']}", choice=answer,
-                           reason="人工答复", decider="human")
-        events.emit("human", "question_answered", f"{row['id']}：{answer}",
-                    object_type="question", object_id=row["id"], version=board.version)
+    ask_human("收敛前")
 
     apply_gate_answers(board, answers)
+    triage_questions(board, out_dir=target, events=events)
+    persist_gate()
 
     # ---------- 收敛判定与 Proposal ----------
     if await_answers:

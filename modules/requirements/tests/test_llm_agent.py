@@ -122,6 +122,23 @@ class LLMAgentTest(unittest.TestCase):
         self.assertEqual(data["assumptions"], [])
         self.assertEqual(data["questions"], ["由谁验收？"])
 
+    def test_model_question_objects_preserve_explicit_false(self):
+        from ideaflow.agents import LLMAgent
+        from ideaflow.blackboard import Blackboard
+        from ideaflow.roles import role_card
+
+        client = LLMAgent(api_key="fixture", model="stub")
+        role = role_card("ba")
+        payload = {"questions": [{"text": "  要保留哪些字段？  ", "blocking": False},
+                                 {"text": "错误类型", "blocking": "false"}]}
+        output = client._postprocess("clarify", role, {}, payload)
+        self.assertEqual(output["questions"], [{"text": "要保留哪些字段？", "blocking": False}])
+        self.assertTrue(output["question_diagnostics"])
+        board = Blackboard("导出记录", [])
+        board.add_role_output(output, role_id="ba", stage="clarify")
+        self.assertIs(board.open_questions[0]["blocking"], False)
+        self.assertEqual(board.open_questions[0]["text"], "要保留哪些字段？")
+
     def test_clarify_hint_does_not_ask_for_claims(self) -> None:
         self.assertNotIn('"claims"', STAGE_HINTS["clarify"])
         self.assertIn("questions", STAGE_HINTS["clarify"])

@@ -204,6 +204,67 @@ class WorkbenchPageTest(unittest.TestCase):
         self.assertIn('data-mode="replay"', self.css, "回放态应有只读视觉")
         self.assertIn("if (S.mode === \"replay\") return;", self.js, "回放时应暂停实时轮询")
 
+    def test_risky_delivery_modal_provides_a_required_focused_text_field(self):
+        risk_modal = self.js.split('title: "交付存在风险，需要二次确认"', 1)[1]
+        risk_modal = risk_modal.split("onOk:", 1)[0]
+        self.assertIn('textValue: ""', risk_modal)
+        self.assertIn("textValue !== undefined || (requireText && needReason === false)", self.js)
+        self.assertIn('const textInput = $("#modalText")', self.js)
+        self.assertIn("if (textInput) textInput.focus()", self.js)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证交付风险弹窗")
+    def test_risky_delivery_rejects_wrong_text_then_submits_once(self):
+        js = self.js
+        delivery = js[js.index("function confirmDelivery("):js.index("async function sendEvent(")]
+        modal = js[js.index("let modalHandler"):js.index("let toastTimer")]
+        script = """
+const assert = require("node:assert/strict");
+const nodes = new Map();
+let focused;
+const $ = key => nodes.get(key);
+for (const id of ["modalTitle", "modalHint", "modalReasonField", "modalReasonLabel",
+                  "modalReason", "modalError", "modalOk", "modal"]) nodes.set("#" + id, {});
+$("#modalReasonField").before = wrap => nodes.set("#" + wrap.id, wrap);
+const document = {createElement() {
+  const input = {focus() { focused = this; }};
+  return {set innerHTML(_value) { nodes.set("#modalText", input); },
+          querySelector() { return input; },
+          remove() { nodes.delete("#modalTextField"); nodes.delete("#modalText"); }};
+}};
+const setTimeout = callback => callback();
+const esc = text => text;
+const S = {mode: "live"};
+const delivery = () => ({delivery_id: "DLV-001"});
+const progressStats = () => ({risky: true});
+const deliveryRiskText = () => "存在未验证项";
+const errorMessage = error => error.message;
+const sent = [];
+const sendEvent = async packet => { sent.push(packet); };
+""" + delivery + modal + """
+(async () => {
+  confirmDelivery(true);
+  assert.equal(focused, $("#modalText"));
+  await modalHandler();
+  assert.equal(sent.length, 0);
+  $("#modalText").value = "确认";
+  await modalHandler();
+  assert.equal(sent.length, 0);
+  assert.match($("#modalError").textContent, /请输入/);
+  $("#modalText").value = "确认交付";
+  await modalHandler();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].target_type, "delivery");
+  assert.match(sent[0].reason, /风险二次确认/);
+  assert.equal($("#modal").hidden, true);
+  openModal({requireText: true, needReason: false, onOk() {}});
+  assert.ok($("#modalTextField"));
+  assert.equal(focused, $("#modalText"));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     def test_old02_placeholder_stats_and_delivery_warning(self):
         """OLD-02：执行/交付页展示占位、未验证、真实产物；有风险时交付要二次确认。"""
         for token in ("manual_placeholder_count", "unverified_count", "generated_file_count",

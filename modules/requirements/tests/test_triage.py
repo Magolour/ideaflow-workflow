@@ -30,8 +30,8 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(by_id[decimal["id"]]["resolution"], "")
         self.assertNotIn("计算器", by_id[decimal["id"]]["resolution"])
         self.assertEqual(by_id[duplicate["id"]]["status"], "duplicate")
-        self.assertEqual(by_id[owner["id"]]["status"], "needs_human")
-        self.assertEqual(saved["summary"], {"resolved": 0, "duplicates": 1, "needs_human": 2})
+        self.assertEqual(by_id[owner["id"]]["status"], "needs_human_candidate")
+        self.assertEqual(saved["summary"], {"resolved": 0, "duplicates": 1, "needs_human": 0})
         self.assertIsNone(blocking["resolution"])
         self.assertTrue(blocking["blocking"])
         self.assertIsNone(decimal["resolution"])
@@ -61,11 +61,11 @@ class TriageTest(unittest.TestCase):
         zero = board.add_question(
             "除零错误应输出到 stderr 还是 stdout，期望退出码是什么？", source="diverge")
         report = triage_questions(board)
-        self.assertEqual(report["summary"]["needs_human"], 1)
+        self.assertEqual(report["summary"]["needs_human"], 0)
         self.assertIsNone(version["resolution"])
         self.assertEqual(version["triage"], "needs_discussion")
         self.assertIsNone(zero["resolution"])
-        self.assertEqual(zero["triage"], "needs_human")
+        self.assertEqual(zero["triage"], "needs_human_candidate")
         self.assertTrue(zero["blocking"])
 
     def test_business_tradeoffs_override_internal_triage(self):
@@ -77,9 +77,36 @@ class TriageTest(unittest.TestCase):
             row["triage"] = "needs_discussion"
         triage_questions(board)
         for row in board.open_questions:
-            self.assertEqual(row["triage"], "needs_human", row["text"])
-            self.assertTrue(row["human_ready"], row["text"])
+            self.assertEqual(row["triage"], "needs_human_candidate", row["text"])
+            self.assertFalse(row.get("human_ready"), row["text"])
             self.assertTrue(row["blocking"], row["text"])
+
+    def test_merges_normalized_equivalents_with_blocking_and_provenance(self):
+        from ideaflow.human_gate import apply_gate_answers
+        from ideaflow.pipeline import require_resolved_blockers
+        from ideaflow.contracts import ContractError
+
+        board = Blackboard("审批归档", [])
+        first = board.add_question("交付日期是什么时候？", source="clarify")
+        second = board.add_question("请问，交付时间是何时？", source="review", blocking=True)
+        third = board.add_question("数据保留时长是多久？", source="review", blocking=True)
+        board.objections.append({"id": "OBJ-001", "text": "项目交付日期是什么时候？",
+                                 "severity": "blocking", "status": "open", "target": "CLM-001"})
+        first.update(human_ready=True, options=[])
+        third.update(human_ready=True, options=[])
+        report = triage_questions(board)
+        self.assertEqual(report["summary"]["duplicates"], 2)
+        self.assertEqual(second["duplicate_of"], first["id"])
+        self.assertEqual(board.objections[0]["duplicate_of"], first["id"])
+        self.assertTrue(first["blocking"])
+        self.assertNotIn("duplicate_of", third)
+        self.assertIsNone(second["resolution"])
+        with self.assertRaises(ContractError):
+            require_resolved_blockers(board)
+        apply_gate_answers(board, {first["id"]: "周五", third["id"]: "30 天"})
+        require_resolved_blockers(board)
+        self.assertEqual(second["resolution"], "周五")
+        self.assertEqual(board.objections[0]["resolution"], "周五")
 
     def test_resolution_does_not_inject_calculator_rules(self) -> None:
         board = Blackboard("做一个可配置的库存规则引擎", ["规则必须可审计"])

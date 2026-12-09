@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -52,23 +53,22 @@ class EventLog:
 
 
 def _question_key(text: str) -> str:
-    """问题的稳定指纹：忽略标点、空白、问答后果和大小写。"""
-    value = re.split(r"[？?]", str(text or ""), maxsplit=1)[0]
-    value = re.split(r"如果不回答|不回答后果|不回答时", value, maxsplit=1)[0]
-    return re.sub(r"[\s，,。；;：:？?、（）()]+", "", value).lower()
+    """保留子问句、数值和运算符，只归一化文本形式。"""
+    value = unicodedata.normalize("NFKC", str(text or "")).casefold().strip()
+    return re.sub(r"\s+", " ", value).rstrip("?.。!").strip()
 
 
 def _question_topic(text: str) -> str:
-    """同一主题只保留一个待答问题，避免跨阶段重复追问。"""
-    value = str(text or "")
-    if re.search(r"目标用户|目标人群|用户是谁|使用者|终端用户|用户群体|哪类用户", value):
-        return "user"
-    if re.search(r"验收|负责人|谁负责|谁验收|由谁确认|签收", value):
-        return "owner"
-    if re.search(r"期限|截止|何时|多久|上线时间|交付时间", value):
-        return "deadline"
-    if re.search(r"预算|成本|费用|报价", value):
-        return "budget"
+    """仅归并有明确对象和独立答复维度的项目事实问法。"""
+    value = re.sub(r"^(?:请问[,，]?\s*)?(?:本|这个)?(?:项目|想法)?(?:的)?", "", _question_key(text))
+    scope = "first_release" if value.startswith("首版") else "project"
+    value = re.sub(r"^首版的?", "", value)
+    if re.fullmatch(r"交付(?:日期|时间|期限)(?:(?:是|为)?(?:哪天|何时|什么时候)|尚未明确|未确定)", value):
+        return f"{scope}_delivery_date"
+    if re.fullmatch(r"(?:最终)?(?:由谁验收|谁来?验收|验收人是谁)", value):
+        return f"{scope}_acceptor"
+    if re.fullmatch(r"(?:目标用户|目标人群)(?:是(?:谁|哪些人)|有哪些)", value):
+        return f"{scope}_target_users"
     return ""
 
 
@@ -160,8 +160,16 @@ class Blackboard:
                 "status": "open",
             })
 
-        for text in output["questions"]:
-            self.add_question(text, source=stage)
+        question_ids = []
+        for question in output["questions"]:
+            fields = question if isinstance(question, dict) else {"text": question}
+            row = self.add_question(fields["text"], source=stage,
+                                    blocking=fields.get("blocking", stage == "clarify"))
+            if "blocking" in fields:
+                row["blocking_declared"] = fields["blocking"]
+            row["role"] = role_id
+            row["round"] = self.round
+            question_ids.append(row["id"])
 
         if output["position_changed"]:
             self.stance_changes.append({
@@ -170,21 +178,11 @@ class Blackboard:
                 **output["position_changed"],
             })
 
-        return {**output, "assumption_ids": assumption_ids, "claim_ids": claim_ids}
+        return {**output, "assumption_ids": assumption_ids, "claim_ids": claim_ids,
+                "question_ids": question_ids}
 
     def add_question(self, text: str, *, source: str, blocking: bool = False,
                      owner: str = "human") -> dict[str, Any]:
-        key = _question_key(text)
-        topic = _question_topic(text)
-        for row in self.open_questions:
-            if row.get("resolution"):
-                continue
-            if _question_key(row["text"]) == key:
-                return row
-            if topic and _question_topic(row["text"]) == topic:
-                if blocking:
-                    row["blocking"] = True
-                return row
         row = {
             "id": new_id("Q", self.open_questions),
             "text": text,

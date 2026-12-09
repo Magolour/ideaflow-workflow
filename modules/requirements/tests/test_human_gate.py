@@ -21,13 +21,12 @@ class ReviewAgent(MockAgent):
 
 
 class HumanGateTest(unittest.TestCase):
-    def test_unresolved_technical_blocker_is_visible_as_free_text(self):
+    def test_unresolved_technical_blocker_stays_outside_human_panel(self):
         board = Blackboard('处理库存规则', ['允许从标准输入读取数据'])
         row = board.add_question('argv 和 stdin 的输入优先级是什么？', source='critique', blocking=True)
         prepare_human_gate(board, MockAgent(), EventLog())
         items = _pending_items(board, {})
-        self.assertEqual([item["id"] for item in items], [row["id"]])
-        self.assertEqual(items[0]["options"], [])
+        self.assertEqual(items, [])
         self.assertIsNone(row['resolution'])
         self.assertTrue(row['blocking'])
 
@@ -57,15 +56,94 @@ class HumanGateTest(unittest.TestCase):
         self.assertEqual(objection['status'], 'resolved')
         self.assertEqual(objection['outcome'], 'human')
 
-    def test_invalid_review_still_exposes_blocker(self):
+    def test_invalid_review_preserves_blocker_without_exposing_invalid_text(self):
         class Broken(MockAgent):
             def respond(self, *args):
                 raise RuntimeError('unavailable')
         board = Blackboard('库存规则', [])
         row = board.add_question('数据库协议应该如何选择？', source='critique', blocking=True)
         prepare_human_gate(board, Broken(), EventLog())
-        self.assertEqual([item["id"] for item in _pending_items(board, {})], [row["id"]])
+        self.assertEqual(_pending_items(board, {}), [])
+        self.assertEqual(row['triage'], 'contract_repair_failed')
         self.assertIsNone(row['resolution'])
+
+    def test_authoritative_business_rule_is_resolved_during_clarify(self):
+        from ideaflow.triage import triage_questions
+
+        class EvidenceAgent(MockAgent):
+            def respond(self, stage, role, context):
+                return {"items": [{"id": i["id"], "action": "resolved",
+                                   "resolution": "除零写入 stderr，非零退出",
+                                   "basis_ids": ["IDEA"]} for i in context["items"]]}
+
+        board = Blackboard("除零写入 stderr，非零退出", [])
+        board.stage = "clarify"
+        row = board.add_question("除零错误应输出到哪里，退出码怎么定义？", source="clarify")
+        triage_questions(board)
+        self.assertTrue(row["blocking"])
+        self.assertFalse(row.get("human_ready"))
+        prepare_human_gate(board, EvidenceAgent(), EventLog())
+        self.assertEqual(row["resolution"], board.idea)
+        self.assertEqual(row["resolution_basis_ids"], ["IDEA"])
+        self.assertEqual(triage_questions(board)["summary"]["resolved"], 1)
+        self.assertEqual(_pending_items(board, {}), [])
+
+    def test_review_batches_are_bounded_and_mirrored_child_does_not_alias_parent(self):
+        class BatchAgent(MockAgent):
+            sizes = []
+
+            def respond(self, stage, role, context):
+                self.sizes.append(len(context["items"]))
+                return {"items": [{"id": row["id"], "action": "human", "questions": [
+                    {"text": row["text"], "options": []}]} for row in context["items"]]}
+
+        board, agent = Blackboard("批量导出", []), BatchAgent()
+        for index in range(17):
+            board.add_question(f"第{index}组记录保留多少条？", source="review", blocking=True)
+        checkpoints = []
+        prepare_human_gate(board, agent, EventLog(), persist=lambda: checkpoints.append(
+            sum(bool(row.get("gate_children")) for row in board.open_questions)))
+        self.assertEqual(agent.sizes, [8, 8, 1])
+        self.assertEqual(checkpoints, list(range(1, 18)))
+        items = _pending_items(board, {})
+        self.assertEqual(len(items), 17)
+        self.assertTrue(all(item["blocking"] for item in items))
+
+    def test_partial_review_commits_good_rows_and_bounds_single_item_retries(self):
+        from ideaflow.pipeline import require_resolved_blockers
+
+        class Partial(MockAgent):
+            batches = []
+
+            def respond(self, stage, role, context):
+                identifiers = [row["id"] for row in context["items"]]
+                self.batches.append(identifiers)
+                return {"items": [
+                    {"id": identifier, "action": "human", "questions": [
+                        {"text": "argv 与 CI 应如何取舍？" if identifier == bad["id"]
+                         else "命令行表达式应返回哪个退出码？", "options": []}]}
+                    for identifier in identifiers
+                ]}
+
+        board = Blackboard("明确命令行、表达式与退出码要求", [])
+        bad = board.add_question("复核 argv 接入条件", source="review", blocking=True)
+        good = board.add_question("明确运行行为", source="review", blocking=True)
+        agent, events = Partial(), EventLog()
+        prepare_human_gate(board, agent, events)
+        self.assertEqual(agent.batches, [[bad["id"], good["id"]], [bad["id"]], [bad["id"]]])
+        self.assertEqual(bad["triage"], "contract_repair_failed")
+        self.assertIn("contract_repair_failed", {event["action"] for event in events.events})
+        self.assertEqual([item["id"] for item in _pending_items(board, {})], good["gate_children"])
+        with self.assertRaisesRegex(ContractError, bad["id"]):
+            require_resolved_blockers(board)
+
+    def test_existing_but_unrelated_or_contradictory_basis_is_rejected(self):
+        context = {"items": [{"id": "Q-001", "text": "订单保留多少天？"}],
+                   "evidence": {"IDEA": "订单保留30天", "C-0": "通知发送7次"}}
+        for basis, resolution in (("C-0", "通知发送7次"), ("IDEA", "订单保留7天")):
+            with self.subTest(basis=basis), self.assertRaises(ContractError):
+                validate_review({"items": [{"id": "Q-001", "action": "resolved",
+                                            "resolution": resolution, "basis_ids": [basis]}]}, context)
 
     def test_invalid_options_and_unfounded_resolutions_are_rejected(self):
         context = {'items': [{'id': 'Q-001'}], 'evidence': {'IDEA': '库存规则'}}
@@ -83,7 +161,7 @@ class HumanGateTest(unittest.TestCase):
                                    'resolution': '按明确要求从标准输入读取数据', 'basis_ids': ['C-0']}
                                   for r in context['items']]}
         board = Blackboard('批量库存导入', ['从标准输入读取数据'])
-        row = board.add_question('是否读取 stdin？', source='critique', blocking=True)
+        row = board.add_question('是否读取标准输入（stdin）？', source='critique', blocking=True)
         board.stage = 'respond'
         prepare_human_gate(board, Resolved(), EventLog())
         self.assertEqual(row['resolution'], '按明确要求从标准输入读取数据')
@@ -106,10 +184,10 @@ class HumanGateTest(unittest.TestCase):
                 self.stages.append(stage)
                 if stage == 'clarify':
                     return {'role': role.id, 'claims': [], 'assumptions': [], 'objections': [],
-                            'questions': ['应该从 stdin 还是 argv 导入库存？']}
+                            'questions': ['应该从标准输入（stdin）还是 argv 读取库存？']}
                 if stage == 'human_review':
                     return {'items': [{'id': r['id'], 'action': 'resolved',
-                                      'resolution': '按要求从标准输入导入库存', 'basis_ids': ['C-0']}
+                                      'resolution': '必须从标准输入读取库存', 'basis_ids': ['C-0']}
                                      for r in context['items']]}
                 return super().respond(stage, role, context)
 
@@ -120,7 +198,7 @@ class HumanGateTest(unittest.TestCase):
                          out_dir=folder, await_answers=True,
                          answer_gate=lambda items: shown.extend(items) or {r['id']: '管理员' for r in items})
         original = result.board.open_questions[0]
-        self.assertEqual(original['resolution'], '按要求从标准输入导入库存')
+        self.assertEqual(original['resolution'], '必须从标准输入读取库存')
         self.assertFalse(any('stdin' in r['text'] or 'argv' in r['text'] for r in shown))
         self.assertIn('respond', agent.stages)
         self.assertEqual(original['owner'], 'system:discussion')
