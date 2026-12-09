@@ -18,7 +18,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from .contracts import ContractError, validate_stances, validate_synthesis
+from .contracts import ContractError, normalize_question, validate_stances, validate_synthesis
 from .features import normalize_features
 from .roles import DISCUSSION_ROLES, Role
 
@@ -54,8 +54,14 @@ class MockAgent:
 
     def respond(self, stage: str, role: Role, context: dict[str, Any]) -> dict[str, Any]:
         if stage == "human_review":
-            return {"items": [{"id": row["id"], "action": "discuss"}
-                              for row in context["items"]]}
+            # 离线澄清夹具只能整理自身提出的两个事实题。
+            facts = set(self._clarify(role)["questions"])
+            return {"items": [
+                {"id": row["id"], "action": "human",
+                 "questions": [{"text": row["text"], "options": []}]}
+                if context.get("stage") == "clarify" and row["text"] in facts
+                else {"id": row["id"], "action": "discuss"}
+                for row in context["items"]]}
         if stage == "clarify":
             return self._clarify(role)
         if stage == "features":
@@ -140,7 +146,7 @@ class MockAgent:
                 {"text": "目标用户集中在同一组织或社群内，需求频次稳定",
                  "verify_by": "访谈 5 名目标用户，记录最近一次同类行为"},
             ],
-            "questions": ["由谁负责最终确认需求范围与验收目标？"],
+            "questions": [],  # 首轮澄清已收集验收责任。
         }
 
     @staticmethod
@@ -457,8 +463,8 @@ class MockAgent:
 # ---------------------------------------------------------------- 真实模型
 
 STAGE_HINTS: dict[str, str] = {
-    "human_review": '{"items":[{"id":"原编号","action":"resolved|human|discuss",'
-                    '"resolution":"具体内部结论","basis_ids":["给定依据编号"],'
+    "human_review": '{"items":[{"id":"原编号","action":"resolved|engineering|human|merge|discuss","target_id":"已有待答卡编号",'
+                    '"resolution":"具体内部结论","reason":"工程取舍理由","basis_ids":["给定依据编号"],'
                     '"questions":[{"text":"一个普通人能判断的业务问题？","options":["具体选择及影响"]}]}]}',
 
     "clarify": '{"role":"<role id>","questions":["没有答复就无法继续的问题"]}',
@@ -504,10 +510,16 @@ STAGE_HINTS: dict[str, str] = {
 
 STAGE_RULES = {
     "human_review": "逐项整理待答问题和阻断异议，禁止针对任何特定项目写死答案。"
-                    "实现技术问题必须在内部讨论解决，用 resolved 给出具体结论和给定依据编号；"
-                    "必须遵守明确约束和人工答复，不得用最小实现等空话结案。无法确定或证据不足用 discuss，保留内部未决。"
+                    "纯内部实现且确需工程取舍时可用 engineering，填写具体决定、相关依据编号和理由；"
+                    "不得改变对外行为或已确认约束。收敛前应给出可核验的裁决或需要人工答复的问题。"
+                    "resolved 必须逐字摘录 IDEA、约束或已确认人工答复中能完整回答问题的原文。"
+                    "证据不足、相互冲突或只回答部分时用 discuss，保留内部未决。"
+                    "先查 answered_questions；已由人工答复覆盖时用 resolved，原样引用答案和对应编号。"
+                    "等价于 pending_cards 中的待答卡时用 merge 并给出 target_id，不重复生成卡片。"
+                    "对象、条件或所需决策不同就不能合并。默认只生成一道人工题；"
+                    "仅当原题确含多个独立业务决策时拆为最多三道。"
                     "只有用户独有的事实或影响外部行为的业务取舍才用 human。"
-                    "每个问题只问一件事，混合目标人群与使用场景必须拆开；使用日常语言，禁止技术术语、命令、代码和实现细节。"
+                    "每个问题只问一件事；可以沿用原始要求的领域词，禁止增加内部命令、代码和实现细节。"
                     "选项须同一维度、互不重叠，明确各自对用户的影响；不得把人群与场景混为选项。"
                     "不得使用最小范围/完整范围/待定等模板，不得把终端用户与非技术用户当成互斥类别。"
                     "数量、日期、负责人等填写题或无法形成可靠互斥选项时 options 返回空数组，允许自由填写。",
@@ -602,7 +614,8 @@ class LLMAgent:
         ]
         temperature = 0.2 if stage in ("synthesize", "draft") else role.temperature
         last_error = ""
-        for attempt in range(self.retries + 1):
+        retries = 0 if stage == "human_review" else self.retries
+        for attempt in range(retries + 1):
             started = time.perf_counter()
             try:
                 content, usage = self._chat(messages, temperature, stage)
@@ -611,7 +624,7 @@ class LLMAgent:
             except ContractError as error:
                 last_error = f"{error.code}: {error.message}"
                 self._log(stage, role, attempt, "invalid", started, usage={}, error=last_error)
-                if attempt >= self.retries:
+                if attempt >= retries:
                     break
                 messages = messages[:2] + [
                     {"role": "assistant", "content": content if "content" in locals() else ""},
@@ -623,12 +636,13 @@ class LLMAgent:
             except (urllib.error.URLError, TimeoutError, OSError) as error:
                 last_error = f"LLM_UNAVAILABLE: {error}"
                 self._log(stage, role, attempt, "error", started, usage={}, error=last_error)
-                if attempt >= self.retries:
+                if attempt >= retries:
                     raise ContractError("LLM_UNAVAILABLE",
                                         f"模型调用失败：{error}", "transport") from None
                 time.sleep(min(2 ** attempt, 4))
                 continue
-            self._log(stage, role, attempt, "ok", started, usage=usage)
+            diagnostics = data.get("question_diagnostics", [])
+            self._log(stage, role, attempt, "ok", started, usage=usage, error=" | ".join(diagnostics))
             return data
         raise ContractError("LLM_BAD_OUTPUT",
                             f"{stage} 阶段输出未通过校验：{last_error}", stage)
@@ -701,14 +715,15 @@ class LLMAgent:
     def _postprocess(self, stage: str, role: Role, context: dict[str, Any],
                      data: dict[str, Any]) -> dict[str, Any]:
         if stage == "human_review":
-            from .human_gate import validate_review
-            return validate_review(data, context)
+            # 行级校验和有限重试由人工门负责，保留同批合法结果。
+            return data
         if stage == "features":
             return self._normalize_features(data, context)
         if stage == "synthesize":
             known = {row["id"] for row in context.get("claims", [])}
-            return validate_synthesis(self._normalize_synthesis(data, known),
-                                      known_claims=known)
+            normalized = self._normalize_synthesis(data, known)
+            return {**validate_synthesis(normalized, known_claims=known),
+                    "question_diagnostics": normalized["question_diagnostics"]}
         if stage == "sign":
             known = {row["id"] for row in context.get("options", [])}
             rows = []
@@ -764,7 +779,8 @@ class LLMAgent:
             row["consequence"] = str(row.get("consequence") or "").strip() or "未说明后果"
             objections.append(row)
         data["objections"] = objections
-        data["questions"] = [str(row).strip() for row in data["questions"] if str(row).strip()]
+        questions, diagnostics = self._normalize_questions(data["questions"], "questions")
+        data.update(questions=questions, question_diagnostics=diagnostics)
 
         if stage == "draft":
             return data
@@ -774,11 +790,9 @@ class LLMAgent:
             # 模型常把 claims 写成字符串数组；澄清阶段不产生主张，直接丢弃非对象项
             for key in ("claims", "assumptions", "objections"):
                 data[key] = [row for row in data.get(key) or [] if isinstance(row, dict)]
-            questions = [str(row).strip() for row in data.get("questions") or []
-                         if str(row).strip()]
             if not questions:
-                raise ContractError("EMPTY_CLARIFY", "澄清阶段没有提出问题", "questions")
-            data["questions"] = questions[:3]
+                raise ContractError("EMPTY_CLARIFY",
+                                    "澄清阶段没有有效问题 " + " | ".join(diagnostics), "questions")
         if stage == "critique":
             known = {row["id"] for row in context.get("claims", [])}
             kept = []
@@ -835,6 +849,19 @@ class LLMAgent:
     @staticmethod
     def _normalize_features(data: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         return normalize_features(data, context)
+
+    @staticmethod
+    def _normalize_questions(rows, field):
+        questions, diagnostics = [], []
+        if not isinstance(rows, list):
+            return questions, [f"{field}: INVALID_FIELD 必须是数组"]
+        for index, row in enumerate(rows):
+            path = f"{field}[{index}]"
+            try:
+                questions.append(normalize_question(row, path))
+            except ContractError as error:
+                diagnostics.append(f"{path}: {error.code} {error.message}")
+        return questions, diagnostics
 
     @staticmethod
     def _normalize_synthesis(data: dict[str, Any], known: set[str]) -> dict[str, Any]:
@@ -912,8 +939,9 @@ class LLMAgent:
                          "optimistic": 1.0, "likely": 2.0, "pessimistic": 4.0}]
         data["work_packages"] = packages
 
-        data["open_questions"] = [text(item) for item in (data.get("open_questions") or [])
-                                  if text(item)]
+        questions, diagnostics = LLMAgent._normalize_questions(data.get("open_questions", []),
+                                                               "open_questions")
+        data.update(open_questions=questions, question_diagnostics=diagnostics)
         return data
 
     @staticmethod

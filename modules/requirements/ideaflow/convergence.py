@@ -114,6 +114,12 @@ def evaluate_termination(board: Blackboard, *, max_rounds: int,
                 "reason": "internal_discussion",
                 "label": f"仍有 {len(internal_pending)} 条内部阻断问题需要讨论解决"}
 
+    human_pending = [row for row in board.open_questions
+                     if row.get("blocking") and row.get("human_ready")
+                     and not (row.get("resolution") or row.get("duplicate_of"))]
+    if human_pending:
+        return {**base, "stop": True, "reason": "human_decision",
+                "label": f"仍有 {len(human_pending)} 条阻断问题需人工答复"}
     if value_open:
         return {**base, "stop": True, "reason": "human_decision",
                 "label": f"存在价值取向分歧，需人工裁决（{value_open[0]['id']}）"}

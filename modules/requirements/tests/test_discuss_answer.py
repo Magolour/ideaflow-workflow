@@ -146,7 +146,7 @@ class DiscussGateTest(unittest.TestCase):
         self.assertFalse(any("是谁" in row["text"] or "明确" in row["text"]
                              for row in rows))
 
-    def test_duplicate_user_questions_share_one_slot(self) -> None:
+    def test_compound_user_questions_with_different_choices_stay_distinct(self) -> None:
         from ideaflow.blackboard import Blackboard
         board = Blackboard("做一个命令行计算器", [])
         first = board.add_question(
@@ -155,12 +155,15 @@ class DiscussGateTest(unittest.TestCase):
         second = board.add_question(
             "目标用户是谁？是脚本开发者、普通终端用户、教学演示，还是其他人群？",
             source="respond", blocking=True)
-        self.assertEqual(first["id"], second["id"])
-        self.assertEqual(len(board.open_questions), 1)
+        from ideaflow.triage import triage_questions
+        triage_questions(board)
+        self.assertNotIn("duplicate_of", second)
+        self.assertNotEqual(first["id"], second["id"])
 
-    def test_repeated_blocking_objections_are_merged(self) -> None:
+    def test_distinct_blocking_objections_hold_for_review(self) -> None:
         from ideaflow.blackboard import Blackboard, EventLog
-        from ideaflow.pipeline import _dedupe_blocking_objections, _pending_items
+        from ideaflow.pipeline import _pending_items
+        from ideaflow.triage import merge_duplicates
         board = Blackboard("做一个命令行计算器", [])
         for text in ("表达式的优先级和括号处理未定义。",
                      "命令行参数解析方式未定义，无法确定 argv 结构。"):
@@ -169,15 +172,15 @@ class DiscussGateTest(unittest.TestCase):
                 "round": 0, "target": "CLM-001", "text": text,
                 "consequence": "必须确认输入方式", "severity": "blocking",
                 "status": "open"})
-        _dedupe_blocking_objections(board, EventLog())
+        merge_duplicates(board, EventLog())
         self.assertEqual([row["status"] for row in board.objections],
                          ["open", "open"])
         self.assertNotIn("duplicate_of", board.objections[1])
         items = _pending_items(board, {})
-        self.assertEqual([item["id"] for item in items], ["OBJ-001", "OBJ-002"])
-        self.assertTrue(all(item["blocking"] for item in items))
+        self.assertEqual(items, [])
+        self.assertEqual(len(board.unresolved_blocking()), 2)
 
-    def test_unresolved_legacy_questions_are_visible_until_resolved(self) -> None:
+    def test_unresolved_legacy_questions_require_review_before_display(self) -> None:
         from ideaflow.blackboard import Blackboard
         from ideaflow.pipeline import _pending_items
         board = Blackboard("做一个命令行计算器", [])
@@ -189,8 +192,9 @@ class DiscussGateTest(unittest.TestCase):
              "resolution": None},
         ])
         items = _pending_items(board, {})
-        self.assertEqual([item["id"] for item in items if item["kind"] == "question"],
-                         ["Q-001", "Q-002"])
+        self.assertEqual(items, [])
+        self.assertTrue(all(row["blocking"] and row["resolution"] is None
+                            for row in board.open_questions))
 
     def test_convergence_refuses_to_skip_unanswered_blockers(self) -> None:
         from unittest.mock import patch
@@ -200,13 +204,13 @@ class DiscussGateTest(unittest.TestCase):
 
         shown = []
 
-        def prepare(board, agent, events):
+        def prepare(board, agent, events, **kwargs):
             if board.round:
                 board.objections.append({
                     "id": "OBJ-LATE", "severity": "blocking", "status": "open",
                     "text": "必须明确数据更新冲突的处理方式",
                 })
-            prepare_human_gate(board, agent, events)
+            prepare_human_gate(board, agent, events, **kwargs)
 
         def gate(items):
             shown.extend(items)
@@ -219,7 +223,8 @@ class DiscussGateTest(unittest.TestCase):
                              agent=MockAgent(), await_answers=True, answer_gate=gate)
             self.assertEqual(failure.exception.code, "UNRESOLVED_BLOCKING")
             self.assertIn("OBJ-LATE", str(failure.exception))
-            self.assertTrue(any(item["id"] == "OBJ-LATE" and item["blocking"] for item in shown))
+            self.assertTrue(any(item["id"] == "OBJ-LATE" and item["repair_fallback"] for item in shown))
+            self.assertTrue(list(Path(folder).rglob("events.jsonl")))
             self.assertFalse(list(Path(folder).rglob("snapshot.json")))
             self.assertFalse(list(Path(folder).rglob("spec.json")))
 

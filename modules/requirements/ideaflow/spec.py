@@ -607,6 +607,25 @@ def _would_cycle(start: str, goal: str,
     return False
 
 
+def _dedupe_module_write_paths(modules: list[dict[str, Any]]) -> None:
+    """同一规格内避免多个模块共用同一个 .py 写入路径，防止下游编排触发跨任务写冲突。"""
+    claimed: set[str] = set()
+    for module in modules:
+        kept: list[str] = []
+        for raw in module.get("write_paths") or []:
+            path = str(raw).strip()
+            if not path:
+                continue
+            if path.lower().endswith(".py"):
+                key = path.replace("\\", "/").lstrip("./").casefold()
+                if key in claimed:
+                    continue
+                claimed.add(key)
+            if path not in kept:
+                kept.append(path)
+        module["write_paths"] = kept
+
+
 def _assign_dependencies(modules: list[dict[str, Any]]) -> None:
     """给功能之间补最小依赖，避免编排器把整张图退化成串行链。"""
     graph: dict[str, list[str]] = {module["id"]: [] for module in modules}
@@ -727,6 +746,7 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
                 if line not in module["acceptance_items"]:
                     module["acceptance_items"] = list(module["acceptance_items"]) + [line]
 
+    _dedupe_module_write_paths(modules)
     _assign_dependencies(modules)
     for index, row in enumerate(acceptance, 1):
         row["id"] = f"ACC-{index:02d}"

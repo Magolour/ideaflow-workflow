@@ -585,7 +585,15 @@ function confirmSpecAndSubmit() {
       };
       render(true);
       /* 每秒刷新一次计时与分步状态（后端 start 是同步长调用，只能靠轮询看到阶段） */
-      const ticker = setInterval(() => { if (handoffTrack) render(true); }, 1000);
+      const ticker = setInterval(() => {
+        if (!handoffTrack) return;
+        const el = $("#handoffElapsed");
+        if (el && handoffTrack.stage !== "error" && handoffTrack.stage !== "ready") {
+          const sec = Math.max(0, Math.round((Date.now() - handoffTrack.startedAt) / 1000));
+          el.textContent = `${sec}s${sec > 90 ? " · 较慢，请稍候" : ""}`;
+        }
+        render(true);
+      }, 1000);
       try {
         if (currentSpecOf().status !== "confirmed") {
           const confirmed = await postJson("/api/spec/confirm", {
@@ -677,9 +685,12 @@ function handoffStrip() {
     const color = { done: "#1F9D63", active: "#2F6FED", failed: "#D64545", pending: "#9AA4B2" }[state];
     return `<span style="color:${color};font-weight:600" title="${esc(step.detail)}">${mark} ${esc(step.label)}</span>`;
   }).join('<span style="color:#C9CED6"> → </span>');
+  const elapsedLabel = failed
+    ? `已失败（${elapsed}s）`
+    : `${elapsed}s${elapsed > 90 ? " · 较慢，请稍候" : ""}`;
   return `<div class="gate-banner handoff-strip">
-    <span>${chips}<span class="muted" style="margin-left:10px">${elapsed}s${elapsed > 90 && !failed ? " · 较慢，请稍候" : ""}</span></span>
-    ${failed ? `<span class="muted">${esc(handoffTrack.error || "提交失败")}</span>` : ""}</div>`;
+    <span>${chips}<span id="handoffElapsed" class="muted" style="margin-left:10px">${elapsedLabel}</span></span>
+    ${failed ? `<span style="color:#D64545;font-weight:600">失败原因：${esc(handoffTrack.error || "提交失败")}</span>` : ""}</div>`;
 }
 
 async function loadHealth() {
@@ -4208,6 +4219,7 @@ function confirmDelivery(ok) {
         needReason: false,
         requireText: true,
         textLabel: "如仍要交付，请输入「确认交付」四个字",
+        textValue: "",
         reasonLabel: "备注（可选）",
         onOk: async (note, text) => {
           if ((text || "").trim() !== "确认交付") throw new Error("请输入「确认交付」四个字以确认");
@@ -4311,13 +4323,13 @@ function openModal(opts) {
   $("#modalReason").value = "";
   const textField = $("#modalTextField");
   if (textField) textField.remove();
-  if (textValue !== undefined) {
+  if (textValue !== undefined || (requireText && needReason === false)) {
     const wrap = document.createElement("label");
     wrap.className = "field";
     wrap.id = "modalTextField";
     wrap.innerHTML = `<span>${esc(textLabel || "文本")}</span><textarea id="modalText" rows="4"></textarea>`;
     $("#modalReasonField").before(wrap);
-    wrap.querySelector("textarea").value = textValue;
+    wrap.querySelector("textarea").value = textValue ?? "";
   }
   $("#modalError").hidden = true;
   $("#modalOk").disabled = false;
@@ -4338,7 +4350,12 @@ function openModal(opts) {
     }
   };
   $("#modal").hidden = false;
-  setTimeout(() => { const focus = $("#modalText") || $("#modalReason"); if (focus && !$("#modalReasonField").hidden) focus.focus(); }, 30);
+  setTimeout(() => {
+    if ($("#modal").hidden) return;
+    const textInput = $("#modalText");
+    if (textInput) textInput.focus();
+    else if (!$("#modalReasonField").hidden) $("#modalReason").focus();
+  }, 30);
 }
 function showModalError(text) {
   $("#modalError").textContent = text;
@@ -4786,8 +4803,14 @@ async function init() {
   setInterval(loadHealth, 5000);
   setInterval(() => {
     const age = $("#syncAge");
-    if (!age || !S.lastSync) return;
-    age.textContent = `同步 ${((Date.now() - S.lastSync) / 1000).toFixed(1)}s 前`;
+    if (age && S.lastSync) {
+      age.textContent = `同步 ${((Date.now() - S.lastSync) / 1000).toFixed(1)}s 前`;
+    }
+    const elapsedEl = $("#handoffElapsed");
+    if (elapsedEl && handoffTrack && handoffTrack.stage !== "error" && handoffTrack.stage !== "ready") {
+      const sec = Math.max(0, Math.round((Date.now() - handoffTrack.startedAt) / 1000));
+      elapsedEl.textContent = `${sec}s${sec > 90 ? " · 较慢，请稍候" : ""}`;
+    }
   }, 1000);
 }
 const modelRoles = {
