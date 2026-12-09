@@ -478,5 +478,149 @@ class FixtureContractTest(unittest.TestCase):
             fx.human_op({"type": "human_op", "action": "reject", "operator": "tester"})
 
 
+
+class FullReplayTest(unittest.TestCase):
+    def test_full_replay_splices_sources_and_preserves_legacy_proxy(self):
+        import importlib.util
+        import threading
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        from urllib.parse import parse_qs, urlsplit
+        from urllib.request import build_opener, ProxyHandler
+
+        loader = importlib.util.spec_from_file_location(
+            "full_replay_server", ROOT / "modules/visualization/server.py")
+        module = importlib.util.module_from_spec(loader)
+        loader.loader.exec_module(module)
+        spec_ref = {"spec_id": "SPEC-1", "version": 1, "hash": "a" * 64}
+        timestamp = "2026-12-09T07:00:00+00:00"
+        req = [{"seq": seq, "ts": timestamp, "stage": stage, "action": action, "summary": action}
+               for seq, (stage, action) in enumerate([("discussion", "run_created"),
+                                                       ("spec", "spec_confirmed")])]
+        orch = [{"seq": seq, "ts": timestamp, "object_type": kind, "action": action,
+                 "detail": action, "object_id": object_id}
+                for seq, kind, action, object_id in [(1, "instance", "created", "INST-1"),
+                    (2, "decision", "decision_recorded", "D-1"),
+                    (3, "delivery", "delivery_confirmed", "DEL-1")]]
+
+        def upstream(method, url, payload=None, timeout=None):
+            route = urlsplit(url)
+            params = parse_qs(route.query)
+            seq = int(params["seq"][0]) if "seq" in params else None
+            if route.path == "/api/req/replay":
+                if params.get("run_id") == ["unrelated"]:
+                    return 200, {"frames": req, "total": len(req),
+                                 "spec_ref": {**spec_ref, "hash": "b" * 64}}
+                if params.get("run_id") != ["req-1"]:
+                    return 200, {"frames": [], "total": 0}
+                if seq is None:
+                    return 200, {"frames": req, "total": len(req), "spec_ref": spec_ref}
+                return 200, {**req[seq], "state": {"id": "req-1", "human_confirmed": seq == 1}}
+            if route.path == "/api/progress":
+                return 200, {"event_log": orch, "has_more": False, "plan_id": "PLAN-1",
+                             "spec_ref": spec_ref, "decisions": [{"decision_id": "D-1",
+                                                                  "action": "approve", "target_type": "plan"}]}
+            if route.path == "/api/replay":
+                return 200, {"state": {"total": seq, "spec_ref": spec_ref}, "edges": [], "at": timestamp}
+            raise AssertionError(url)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), module.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            opener = build_opener(ProxyHandler({}))
+
+            def get(path):
+                try:
+                    with opener.open(f"http://127.0.0.1:{server.server_port}{path}", timeout=4) as response:
+                        return response.status, json.load(response)
+                except HTTPError as error:
+                    with error:
+                        return error.code, json.load(error)
+
+            try:
+                with patch.object(module, "_http_json", side_effect=upstream):
+                    status, index = get("/api/full-replay/index?run_id=req-1")
+                    self.assertEqual(status, 200)
+                    self.assertEqual((index["total"], index["req_count"], index["orch_count"]), (6, 2, 4))
+                    self.assertEqual([row["global_seq"] for row in index["frames"]], list(range(6)))
+                    self.assertEqual(index["milestones"], {"spec_confirm": 1, "plan_approval": 4,
+                                                           "delivery_confirm": 5})
+                    frame = get("/api/full-replay?run_id=req-1&seq=0")[1]
+                    self.assertEqual(frame["source"], "requirements")
+                    self.assertEqual(frame["orch_state"]["total"], 0)
+                    self.assertFalse(frame["req_state"]["human_confirmed"])
+                    frame = get("/api/full-replay?run_id=req-1&seq=5")[1]
+                    self.assertEqual(frame["orch_state"]["total"], 3)
+                    self.assertTrue(frame["req_state"]["human_confirmed"])
+                    for query in ("", "?run_id=old"):
+                        index = get("/api/full-replay/index" + query)[1]
+                        self.assertEqual(index["req_count"], 0)
+                        self.assertEqual(index["total"], 4)
+                    other = get("/api/full-replay/index?run_id=unrelated")[1]
+                    self.assertEqual((other["req_count"], other["orch_count"]), (2, 0))
+                    self.assertEqual(get("/api/full-replay?seq=4")[0], 400)
+                    with patch.object(module.Handler, "_proxy", autospec=True) as proxy:
+                        proxy.side_effect = lambda handler, method: handler._json(200, {"legacy": method})
+                        self.assertEqual(get("/api/replay?seq=2"), (200, {"legacy": "GET"}))
+            finally:
+                server.shutdown()
+                thread.join(timeout=4)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证回放状态")
+    def test_full_replay_keeps_live_state_and_ignores_stale_frames(self):
+        js = (ROOT / "modules/visualization/web/app.js").read_text(encoding="utf-8")
+        start = js.index("async function enterReplay(")
+        end = js.index("const tasks = ", start)
+        script = """
+const assert = require("node:assert/strict");
+const progress = {instance_id: "live", total: 99};
+const runDetail = {id: "req-1", spec: {status: "confirmed"}};
+const S = {progress, runDetail, job: null, jobResult: null, mode: "live", events: [],
+           stage: "execution", view: "stage", selected: null};
+const STAGES = [{key: "discussion"}, {key: "execution"}];
+const STAGE_INDEX = {discussion: 0, execution: 1};
+let workspaceGeneration = 1;
+const runIdOf = () => "req-1";
+const document = {body: {dataset: {}}};
+const $ = () => null;
+const render = () => {};
+const toast = () => {};
+let release;
+let delay = false;
+const getJson = async url => {
+  if (url.includes("/index")) return {total: 2, frames: [{stage:"discussion"}, {stage:"execution"}]};
+  if (delay) await new Promise(resolve => { release = resolve; });
+  return url.includes("seq=0") ? {source:"requirements", stage:"discussion",
+    req_state:{id:"req-1", idea:"historic"}, orch_state:{total:0}, edges:[]}
+    : {source:"orchestrator", stage:"execution", req_state:{id:"req-1"}, orch_state:{total:5}, edges:[]};
+};
+""" + js[start:end] + """
+(async () => {
+  await enterReplay(0);
+  assert.equal(viewState().total, 0);
+  assert.equal(S.stage, "discussion");
+  assert.equal(getResult().idea, "historic");
+  await enterReplay(1);
+  assert.equal(viewState().total, 5);
+  assert.equal(S.progress, progress);
+  assert.equal(S.runDetail, runDetail);
+  delay = true;
+  const stale = enterReplay(0);
+  await new Promise(setImmediate);
+  exitReplay();
+  release();
+  await stale;
+  assert.equal(S.mode, "live");
+  assert.equal(S.stage, "execution");
+  assert.equal(viewState(), progress);
+  assert.equal(getResult(), runDetail);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+
 if __name__ == "__main__":
     unittest.main()

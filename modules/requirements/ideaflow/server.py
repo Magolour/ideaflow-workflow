@@ -60,6 +60,9 @@ STATUS_LABEL = {"open": "未解决", "resolved": "已关闭"}
 OUTCOME_LABEL = {"accept": "已接受", "refute": "已反驳"}
 
 
+from . import replay as requirement_replay
+
+
 class ApiError(Exception):
     def __init__(self, status: int, code: str, message: str) -> None:
         super().__init__(message)
@@ -130,6 +133,8 @@ class Job:
     error: dict[str, str] | None = None
     result: dict[str, Any] | None = None
     run_dir: Path | None = None
+    replay_run_id: str | None = None
+    replay_root: Path | None = field(default=None, repr=False)
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     _lock: threading.Lock | None = field(default=None, repr=False, compare=False)
@@ -252,6 +257,15 @@ class Job:
                 "actor": actor or "human", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "run_id": self.id, "state_version": self.state_version + 1,
             }
+            if self.replay_root is not None:
+                remaining = [row for row in self.pending_questions
+                             if row["id"] != question_id and row["id"] not in self.received_answers]
+                try:
+                    requirement_replay.append(
+                        self.replay_root, "discussion", "answers_submitted", f"已提交 {question_id} 的答复",
+                        pending_questions=remaining, answered_questions=[*self.answered_questions, record])
+                except OSError as error:
+                    raise ContractError("REPLAY_WRITE_FAILED", "暂无法保存答复回放，请重试", "question_id") from error
             self.received_answers[question_id] = record
             self.answered_questions.append(record)
             self.state_version += 1
@@ -273,6 +287,10 @@ class Job:
         def _apply() -> None:
             lp = self.live_progress
             etype = event.get("type", "")
+            if etype == "replay_available":
+                self.replay_run_id = event["run_id"]
+                if store is not None:
+                    self.replay_root = store.runs_dir / self.replay_run_id
             phase = event.get("phase")
             if phase:
                 lp["phase"] = phase
@@ -360,6 +378,8 @@ class Job:
             "live_progress": lp_copy,
             "elapsed_ms": round(((self.finished_at or time.time()) - self.started_at) * 1000),
         }
+        if self.replay_run_id:
+            payload["replay_run_id"] = self.replay_run_id
         if self.error:
             payload["error"] = self.error
         if include_result and self.result:
@@ -997,6 +1017,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     self._handle_job_events(parse_qs(route.query))
                 elif route.path == "/api/runs":
                     self._send_json(HTTPStatus.OK, {"runs": scan_runs(base)})
+                elif route.path == "/api/req/replay":
+                    self._handle_replay(parse_qs(route.query, keep_blank_values=True))
                 elif route.path == "/api/run":
                     query = parse_qs(route.query)
                     run_id = (query.get("id") or [""])[0]
@@ -1115,6 +1137,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                           "INVALID_TEXT": 422}.get(error.code, 400)
                 self._send_error(ApiError(status, error.code, error.message))
                 return
+            requirement_replay.record_spec(directory, "spec_updated")
             store.refresh_spec_status(run_id, status=result["status"],
                                       version=result["version"], hash_value=result["hash"])
             self._send_json(HTTPStatus.OK, result)
@@ -1160,7 +1183,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 status = {"JOB_TERMINAL": 409, "STALE_STATE": 409,
                           "STALE_QUESTION": 409, "QUESTION_ALREADY_ANSWERED": 409,
                           "NOT_AWAITING": 409, "INVALID_OPTION": 400,
-                          "INVALID_BODY": 400}.get(error.code, 400)
+                          "REPLAY_WRITE_FAILED": 500, "INVALID_BODY": 400}.get(error.code, 400)
                 raise ApiError(status, error.code, error.message) from error
             self._send_json(HTTPStatus.OK, {
                 "job_id": job.id, "status": "accepted",
@@ -1242,11 +1265,34 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 status = {"INVALID_BODY": 400, "UNKNOWN_RUN": 404, "NO_AUTO_FIX": 422,
                           "MANUAL_REVISION_REQUIRED": 422}.get(error.code, 409)
                 raise ApiError(status, error.code, error.message) from error
+            requirement_replay.record_spec(directory, "spec_updated")
             spec = result.get("spec") or {}
             store.refresh_spec_status(run_id, status=result["status"],
                                       version=spec.get("version", 0),
                                       hash_value=spec.get("hash", ""))
             self._send_json(HTTPStatus.OK, result)
+
+        def _handle_replay(self, query: dict[str, list[str]]) -> None:
+            run_id = query.get("run_id", [""])[0]
+            if not run_id:
+                raise ApiError(400, "MISSING_RUN_ID", "需要 run_id")
+            directory = _safe_run_dir(base, run_id)
+            if directory is None:
+                raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
+            try:
+                timeline = requirement_replay.index(directory)
+                if "seq" not in query:
+                    self._send_json(200, timeline)
+                    return
+                if not timeline["total"]:
+                    raise ApiError(404, "REPLAY_NOT_FOUND", "该运行没有回放")
+                seq = int(query["seq"][0])
+                payload = requirement_replay.frame(directory, seq)
+            except (IndexError, ValueError):
+                raise ApiError(400, "SEQ_OUT_OF_RANGE", "回放序号超出范围") from None
+            except OSError:
+                raise ApiError(404, "REPLAY_NOT_FOUND", "找不到回放帧") from None
+            self._send_json(200, payload)
 
         def _handle_case(self, query: dict[str, list[str]]) -> None:
             name = (query.get("name") or [""])[0]

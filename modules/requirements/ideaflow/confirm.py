@@ -12,6 +12,7 @@ from .snapshot import load as load_snapshot
 from .spec import load_spec
 from .spec_review import finalize_review, save_reviewed_spec
 from .storage import now_iso, read_json, write_json
+from .replay import record_spec
 
 
 def confirm_spec(run_dir: str | Path, *, actor: str, reason: str) -> dict[str, Any]:
@@ -24,8 +25,9 @@ def confirm_spec(run_dir: str | Path, *, actor: str, reason: str) -> dict[str, A
 
     spec = load_spec(root)
     if spec.status == "confirmed":
+        record_spec(root, "spec_confirmed", actor=actor, reason=reason)
         return {"spec_id": spec.spec_id, "version": spec.version,
-                "status": spec.status, "already": True}
+                "hash": spec.hash, "status": spec.status, "already": True}
     if spec.escalation:
         raise ContractError("UNRESOLVED_QUESTION", "仍有待人工决策的问题", "question")
     audit = read_json(root / "audit.json") if (root / "audit.json").exists() else {}
@@ -52,6 +54,7 @@ def confirm_spec(run_dir: str | Path, *, actor: str, reason: str) -> dict[str, A
         flow["confirmed_by"] = actor
         flow["confirmed_reason"] = reason
         write_json(flow_path, flow)
+    record_spec(root, "spec_confirmed", actor=actor, reason=reason)
     return {"spec_id": confirmed.spec_id, "version": confirmed.version,
             "status": confirmed.status, "hash": confirmed.hash,
             "confirmed_by": actor, "reason": reason}

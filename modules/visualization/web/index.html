@@ -110,10 +110,15 @@
     <div class="replay-bar" id="replayBar" hidden>
       <span class="replay-tag">回放（只读）</span>
       <button class="btn ghost small" id="replayPrev" title="上一个事件">◀</button>
-      <input type="range" id="replayRange" min="0" max="0" value="0" />
+      <input type="range" id="replayRange" aria-label="全链路回放位置" min="0" max="0" value="0" />
       <button class="btn ghost small" id="replayNext" title="下一个事件">▶</button>
-      <button class="btn ghost small" id="replayJump" title="回到计划批准前">跳到开始</button>
+      <button class="btn ghost small" id="replayJump" title="跳到最早的回放帧">跳到开始</button>
       <span class="mono" id="replayPos">seq — / —</span>
+      <span id="replayMilestones">
+        <button class="btn ghost small" data-replay-milestone="spec_confirm" hidden>规格确认</button>
+        <button class="btn ghost small" data-replay-milestone="plan_approval" hidden>计划审批</button>
+        <button class="btn ghost small" data-replay-milestone="delivery_confirm" hidden>交付确认</button>
+      </span>
       <button class="btn primary small" id="btnReplayExit">返回实时</button>
     </div>
   </section>

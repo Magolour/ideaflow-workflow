@@ -24,6 +24,7 @@ from .convergence import (consensus_from, divergence_map, evaluate_termination,
 from .proposal import render_proposal
 from .triage import is_blocking, merge_duplicates, triage_questions
 from .human_gate import prepare_human_gate, apply_gate_answers
+from .replay import append as append_replay
 from .roles import DISCUSSION_ROLES, SYNTHESIZER, role_card
 
 Progress = Callable[[str], None]
@@ -301,7 +302,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
         on_progress_event: Callable[[dict[str, Any]], None] | None = None,
         wait_if_paused: Callable[[], None] | None = None,
         await_answers: bool = False,
-        answer_gate: AnswerGate | None = None) -> RunResult:
+        answer_gate: AnswerGate | None = None,
+        replay_root: Path | None = None) -> RunResult:
     if not idea.strip():
         raise ContractError("EMPTY_IDEA", "想法不能为空", "idea")
     if max_rounds < 1:
@@ -313,6 +315,10 @@ def run(idea: str, *, constraints: list[str] | None = None,
     def emit_progress(event):
         if wait_if_paused and event["type"] in {"substage_start", "role_start"}:
             wait_if_paused()
+        if event["type"] == "substage_end":
+            substage = event["substage"]
+            completed_substages.add(substage)
+            record_discussion(f"{substage}_completed", f"{substage} · 第 {board.round} 轮", substage)
         if on_progress_event:
             on_progress_event(event)
     warnings: list[dict[str, Any]] = []
@@ -400,6 +406,38 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 f"实例创建，角色实现 {agent.name}，约束 {len(board.constraints)} 条",
                 object_type="run", object_id=run_id, version=board.version)
 
+    replay_target = replay_root or target
+    if replay_root is None:
+        append_replay(target, "discussion", "run_created", "收到原始需求",
+                      idea=idea, constraints=board.constraints)
+        emit_progress({"type": "replay_available", "run_id": run_id})
+    completed_substages: set[str] = set()
+    replay_answers: dict[str, dict] = {}
+
+    def record_discussion(action, summary, substage=None, *, pending=None):
+        state = board.snapshot()
+        discussion = {key: state[key] for key in (
+            "stage", "round", "claims", "assumptions", "objections", "responses", "options",
+            "stances", "decisions", "open_questions", "termination", "consensus") if key in state}
+        discussion["events"] = events.events[-50:]
+        discussion["stages"] = [{"key": key, "done": True} for key in sorted(completed_substages)]
+        discussion["roles"] = [
+            {"id": role.id, "name": role.name,
+             "claims": sum(row.get("role") == role.id for row in board.claims),
+             "objections": sum(row.get("role") == role.id for row in board.objections),
+             "stances": len(board.stances.get(role.id, {})),
+             "participated": any(row.get("role") == role.id for row in board.claims)}
+            for role in DISCUSSION_ROLES
+        ]
+        blocking = sum(is_blocking(row) and not (row.get("resolution") or row.get("duplicate_of")
+                                                or row.get("gate_children"))
+                       for row in board.open_questions + board.unresolved_blocking())
+        append_replay(replay_target, "discussion", action, summary, discussion=discussion,
+                      counts={"claims": len(board.claims), "questions": len(board.open_questions),
+                              "blocking": blocking},
+                      substage=substage or board.stage, round=board.round,
+                      pending_questions=pending or [], answered_questions=list(replay_answers.values()))
+
     def persist_gate() -> None:
         (target / "blackboard.json").write_text(
             json.dumps(board.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
@@ -427,6 +465,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         events.emit("human", "questions_pending",
                     f"等待人工处理 {len(items)} 项（阻断 {blocking} 项）",
                     object_type="run", object_id=run_id, version=board.version)
+        record_discussion("questions_pending", f"等待人工答复 {len(items)} 项", pending=items)
         received = answer_gate(items) or {}
         by_id = {item["id"]: item for item in items}
         for item_id, value in received.items():
@@ -434,6 +473,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
             item = by_id.get(item_id)
             if not text or item is None:
                 continue
+            replay_answers[item_id] = {"question_id": item_id, "answer": text,
+                                       "text": item["text"], "created_at": now_iso()}
             if item["kind"] == "objection":
                 board.resolve_objection(item_id, text)
                 events.emit("human", "objection_resolved",
@@ -445,6 +486,9 @@ def run(idea: str, *, constraints: list[str] | None = None,
         apply_gate_answers(board, answers)
         triage_questions(board, out_dir=target, events=events)
         persist_gate()
+        if any(identifier in by_id and str(value or "").strip() for identifier, value in received.items()):
+            remaining = [item for item in items if item["id"] not in replay_answers]
+            record_discussion("answers_submitted", "人工答复已提交", pending=remaining)
         unanswered = [item["id"] for item in items if item["blocking"]
                       and not str(received.get(item["id"]) or "").strip()]
         if unanswered:
@@ -469,6 +513,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
             for row in board.open_questions[before:]:
                 answer = (answers or {}).get(row["id"], "").strip()
                 if answer:
+                    replay_answers[row["id"]] = {"question_id": row["id"], "answer": answer,
+                                                  "text": row["text"], "created_at": now_iso()}
                     board.resolve_question(row["id"], answer, owner="human")
                     board.add_decision(scope=f"澄清 {row['id']}", choice=answer,
                                        reason="人工答复", decider="human")
@@ -748,6 +794,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 f"共识状态：{consensus['state']}（{consensus['reason']}）",
                 object_type="run", object_id=run_id, version=board.version)
     say(f"阶段 7/7 收敛判定：{consensus['state']} —— {consensus['reason']}")
+    record_discussion("discussion_completed", "讨论和人工裁决已归档")
 
     proposal = render_proposal(board, run_id=run_id, created_at=created_at,
                                agent_name=agent.name)

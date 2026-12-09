@@ -1,0 +1,137 @@
+openapi: 3.1.0
+info:
+  title: IdeaFlow 工作台全链路回放
+  version: "1.0"
+paths:
+  /api/req/replay:
+    get:
+      summary: 读取需求运行的里程碑索引或指定帧
+      parameters:
+        - { name: run_id, in: query, required: true, schema: { type: string } }
+        - $ref: "#/components/parameters/Seq"
+      responses:
+        "200":
+          description: 索引或需求帧。旧运行无索引时返回空索引。
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/RequirementIndex"
+                  - $ref: "#/components/schemas/RequirementFrame"
+        "400": { description: SEQ_OUT_OF_RANGE 或 MISSING_RUN_ID }
+        "404": { description: UNKNOWN_RUN 或 REPLAY_NOT_FOUND }
+  /api/full-replay/index:
+    get:
+      summary: 需求帧在前，编排帧在后，统一序号从零开始
+      parameters:
+        - $ref: "#/components/parameters/Run"
+      responses:
+        "200":
+          description: 统一索引。无需求回放时直接从编排帧开始。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Timeline" }
+        "502": { description: 回放上游不可用且没有可用轨道 }
+  /api/full-replay:
+    get:
+      summary: 读取统一序号对应的只读帧
+      parameters:
+        - $ref: "#/components/parameters/Run"
+        - { name: seq, in: query, required: true, schema: { type: integer, minimum: 0 } }
+      responses:
+        "200":
+          description: 需求帧携带未移交编排初态。编排帧携带交接时的已确认需求状态。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FullFrame" }
+        "400": { description: SEQ_OUT_OF_RANGE }
+        "502": { description: 所选帧所在的上游不可用 }
+components:
+  parameters:
+    Seq: { name: seq, in: query, schema: { type: integer, minimum: 0 } }
+    Run: { name: run_id, in: query, schema: { type: string } }
+  schemas:
+    Metadata:
+      type: object
+      required: [ts, stage, action, summary]
+      properties:
+        ts: { type: string, format: date-time }
+        stage: { enum: [discussion, snapshot, draft, review, spec, plan, graph, execution, delivery] }
+        action: { type: string }
+        summary: { type: string }
+    RequirementMetadata:
+      allOf:
+        - $ref: "#/components/schemas/Metadata"
+        - type: object
+          required: [seq]
+          properties:
+            seq: { type: integer, minimum: 0 }
+    RequirementIndex:
+      type: object
+      required: [run_id, total, frames]
+      properties:
+        run_id: { type: string }
+        total: { type: integer, minimum: 0 }
+        frames:
+          type: array
+          items: { $ref: "#/components/schemas/RequirementMetadata" }
+    RequirementState:
+      type: object
+      required: [id, stage, idea, counts, pending_questions, answered_questions]
+      properties:
+        id: { type: string }
+        stage: { type: string }
+        idea: { type: string }
+        counts: { type: object }
+        pending_questions: { type: array, items: { type: object } }
+        answered_questions: { type: array, items: { type: object } }
+        discussion: { type: object }
+        snapshot: { type: object }
+        drafts: { type: array, items: { type: object } }
+        reviews: { type: object }
+        spec: { type: object }
+    RequirementFrame:
+      allOf:
+        - $ref: "#/components/schemas/RequirementMetadata"
+        - type: object
+          required: [state]
+          properties:
+            state: { $ref: "#/components/schemas/RequirementState" }
+    FramePosition:
+      allOf:
+        - $ref: "#/components/schemas/Metadata"
+        - type: object
+          required: [global_seq, source, local_seq]
+          properties:
+            global_seq: { type: integer, minimum: 0 }
+            source: { enum: [requirements, orchestrator] }
+            local_seq: { type: integer, minimum: 0 }
+    Timeline:
+      type: object
+      required: [total, req_count, orch_count, frames, milestones]
+      properties:
+        total: { type: integer, minimum: 0 }
+        req_count: { type: integer, minimum: 0 }
+        orch_count: { type: integer, minimum: 0 }
+        frames:
+          type: array
+          items: { $ref: "#/components/schemas/FramePosition" }
+        milestones:
+          type: object
+          required: [spec_confirm, plan_approval, delivery_confirm]
+          properties:
+            spec_confirm: { type: [integer, "null"] }
+            plan_approval: { type: [integer, "null"] }
+            delivery_confirm: { type: [integer, "null"] }
+    FullFrame:
+      allOf:
+        - $ref: "#/components/schemas/FramePosition"
+        - type: object
+          required: [req_state, orch_state, edges]
+          properties:
+            req_state:
+              anyOf:
+                - $ref: "#/components/schemas/RequirementState"
+                - type: "null"
+            orch_state: { type: object }
+            edges: { type: array, items: { type: object } }

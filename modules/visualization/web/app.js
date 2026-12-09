@@ -462,6 +462,7 @@ async function pollProgress() {
   try {
     const data = await getJson(`/api/progress?since=${S.cursor}&limit=200`);
     if (generation !== workspaceGeneration) return;
+    if (S.mode === "replay") return;
     S.progress = data;
     if (["completed", "blocked", "aborted"].includes(data.status)) void loadSummary();
     S.lastSync = Date.now();
@@ -490,7 +491,7 @@ async function pollProgress() {
 
 let jobLoading = false;
 async function loadJob(force = true) {
-  if (switchingSave || (jobLoading && !force)) return;
+  if (S.mode === "replay" || switchingSave || (jobLoading && !force)) return;
   const generation = workspaceGeneration;
   const runId = runIdFromUrl();
   const jobId = jobIdFromUrl();
@@ -500,7 +501,7 @@ async function loadJob(force = true) {
     jobLoading = true;
     try {
       const detail = await getJson(`/api/run?id=${encodeURIComponent(runId)}`);
-      if (generation !== workspaceGeneration) return;
+      if (generation !== workspaceGeneration || S.mode === "replay") return;
       S.runDetail = detail;
       setError("job", null);
     } catch (error) {
@@ -522,7 +523,7 @@ async function loadJob(force = true) {
   jobLoading = true;
   try {
     const data = await getJson(`/api/job?id=${encodeURIComponent(jobId)}`);
-    if (generation !== workspaceGeneration) return;
+    if (generation !== workspaceGeneration || S.mode === "replay") return;
     S.job = (data && data.job) || null;
     S.jobResult = (S.job && S.job.result) || null;
     setError("job", null);
@@ -539,7 +540,7 @@ async function loadJob(force = true) {
     if (doneRunId) {
       try {
         const detail = await getJson(`/api/run?id=${encodeURIComponent(doneRunId)}`);
-        if (generation !== workspaceGeneration) return;
+        if (generation !== workspaceGeneration || S.mode === "replay") return;
         S.runDetail = detail;
       } catch (error) {
         setError("run", error);
@@ -595,19 +596,14 @@ function confirmSpecAndSubmit() {
         render(true);
       }, 1000);
       try {
-        if (currentSpecOf().status !== "confirmed") {
-          const confirmed = await postJson("/api/spec/confirm", {
-            run_id: runId, actor: "human:web", reason: reason || "人工核对确认"
-          });
-          if (S.runDetail?.spec) Object.assign(S.runDetail.spec, {
-            status: confirmed.status, version: confirmed.version, hash: confirmed.hash || spec.hash
-          });
-          if (S.jobResult?.spec) Object.assign(S.jobResult.spec, {
-            status: confirmed.status, version: confirmed.version, hash: confirmed.hash || spec.hash
-          });
-        }
+        const confirmed = await postJson("/api/spec/confirm", {
+          run_id: runId, actor: "human:web", reason: reason || "人工核对确认"
+        });
         if (generation !== workspaceGeneration || runId !== runIdOf())
           throw new Error("当前运行已切换，请重新核对");
+        const edition = {status: confirmed.status, version: confirmed.version, hash: confirmed.hash || spec.hash};
+        if (S.runDetail?.spec) Object.assign(S.runDetail.spec, edition);
+        if (S.jobResult?.spec) Object.assign(S.jobResult.spec, edition);
         /* 规格确认已成事实：先关弹窗、就地渲染「已确认」，再等计划生成 */
         handoffTrack.stage = "start";
         closeModal();
@@ -727,61 +723,114 @@ async function loadSummary() {
   render();
 }
 
-async function enterReplay(seq, fallback = null) {
+async function enterReplay(seq = null, fallback = null) {
+  const request = S.replayRequest = (S.replayRequest || 0) + 1;
+  const generation = workspaceGeneration;
+  const current = () => S.replayRequest === request && generation === workspaceGeneration;
   try {
-    let data = null;
-    let target = seq;
-    for (let step = 0; step <= 8 && target >= 0; step += 1) {
+    const previous = S.mode === "replay" ? S.replay : null;
+    const runId = previous?.full ? previous.runId : (runIdOf() || S.job?.replay_run_id || "");
+    const runQuery = runId ? "&run_id=" + encodeURIComponent(runId) : "";
+    let index = previous?.index || null;
+    if (!previous) {
       try {
-        data = await getJson(`/api/replay?seq=${target}`);
-        break;
-      } catch (error) {
-        const missing = (error.body && error.body.error) || error.code;
-        if (target === 0 && fallback === 1 && (error.status === 404 || (error.status === 400 && missing === "SEQ_OUT_OF_RANGE"))) {
-          target = fallback;
-          fallback = null;
-          continue;
+        const candidate = await getJson("/api/full-replay/index" + (runQuery ? "?" + runQuery.slice(1) : ""));
+        if (Array.isArray(candidate.frames) && candidate.total === candidate.frames.length && candidate.total) {
+          index = candidate;
         }
+      } catch (_) {
+        // Older aggregate servers only expose the orchestrator replay.
+      }
+    }
+    if (!current()) return;
+    let data;
+    if (index) {
+      seq = seq ?? index.total - 1;
+      if (!Number.isInteger(seq) || seq < 0 || seq >= index.total) throw new Error("回放序号超出范围");
+      data = await getJson(`/api/full-replay?seq=${seq}${runQuery}`);
+      if (!data.orch_state) throw new Error("统一回放帧缺少编排状态");
+      const expected = index.frames[seq];
+      if (expected.source && (expected.source !== data.source || expected.local_seq !== data.local_seq)) {
+        throw new Error("回放时间轴已更新，请重新进入回放");
+      }
+      data = { ...data, full: true, index, runId, state: data.orch_state };
+    } else {
+      seq = seq ?? S.events.at(-1)?.seq ?? 0;
+      data = await loadLegacyReplay(seq, fallback);
+      seq = data.seq;
+    }
+    if (!current()) return;
+    if (S.mode !== "replay") {
+      S.replayPresentation = {stage: S.stage, view: S.view, selected: S.selected};
+    }
+    S.replay = { ...data, seq };
+    S.mode = "replay";
+    if (data.full && STAGE_INDEX[data.stage] != null) {
+      S.stage = data.stage;
+      S.selected = null;
+    }
+    document.body.dataset.mode = "replay";
+    render(true);
+  } catch (error) {
+    if (current()) toast(`回放失败：${error.message}`, "error");
+  }
+}
+
+async function loadLegacyReplay(seq, fallback) {
+  let target = seq;
+  for (let step = 0; step <= 8 && target >= 0; step += 1) {
+    try {
+      return { ...await getJson(`/api/replay?seq=${target}`), seq: target };
+    } catch (error) {
+      const code = error.body?.error || error.code;
+      if (target === 0 && fallback === 1 && (error.status === 404 || code === "SEQ_OUT_OF_RANGE")) {
+        target = fallback;
+        fallback = null;
+      } else {
         if (error.status !== 404 || step === 8) throw error;
         target -= 1;
       }
     }
-    if (!data) throw new Error("没有可回放的状态");
-    seq = target;
-    S.replay = { ...data, seq };
-    S.mode = "replay";
-    document.body.dataset.mode = "replay";
-    const range = $("#replayRange");
-    if (range) {
-      range.max = String(S.progress && S.progress.total ? (S.events.length ? S.events[S.events.length - 1].seq : seq) : seq);
-      range.value = String(seq);
-    }
-    render();
-  } catch (error) {
-    const code = (error.body && error.body.error) || error.code;
-    if (code === "SEQ_OUT_OF_RANGE") {
-      const max = error.body && error.body.details && error.body.details.max;
-      toast(`seq 超出范围${max != null ? `（0–${max}）` : ""}`, "error");
-    } else if (error.status === 404) {
-      toast("回放接口不可用（GET /api/replay）", "error");
-    } else {
-      toast(`回放失败：${error.message}`, "error");
-    }
   }
+  throw new Error("没有可回放的状态");
 }
+
 function exitReplay() {
+  S.replayRequest = (S.replayRequest || 0) + 1;
+  if (S.replayPresentation) Object.assign(S, S.replayPresentation);
+  S.replayPresentation = null;
   S.mode = "live";
   S.replay = null;
   delete document.body.dataset.mode;
-  render();
+  render(true);
 }
 
-/* ---------------------------------------------------------------- 4. 派生数据 */
-/* 回放与实时不混用（文档 5.2）：所有展示都从 viewState() 取，同一屏不混两份数据 */
-const viewState = () => (S.mode === "replay" && S.replay && S.replay.state)
-  ? S.replay.state : (S.progress || {});
-/* 需求侧数据源：?job= 取 result，?run= 取历史运行详情（字段名不同，按来源判断） */
-const getResult = () => S.jobResult || S.runDetail || null;
+const fullReplay = () => S.mode === "replay" && S.replay?.full ? S.replay : null;
+const viewState = () => S.mode === "replay" && S.replay ? (S.replay.state || {}) : (S.progress || {});
+const viewRunDetail = () => fullReplay() ? S.replay.req_state : S.runDetail;
+const viewJobResult = () => fullReplay() ? null : S.jobResult;
+const getResult = () => viewJobResult() || viewRunDetail() || null;
+const viewJob = () => {
+  if (!fullReplay()) return S.job;
+  const req = S.replay.req_state;
+  if (!req) return null;
+  const stages = req.discussion?.stages || [];
+  return {
+    idea: req.idea,
+    state: req.spec ? "done" : req.pending_questions?.length ? "awaiting_human" : "running",
+    pending_questions: req.pending_questions,
+    answered_questions: req.answered_questions,
+    live_progress: {phase: req.stage, substage: req.substage, round: req.round,
+      spec_step: req.stage === "draft" ? "drafts" : req.stage,
+      completed_substages: stages.filter(row => row.done).map(row => row.key)},
+  };
+};
+const viewEvents = () => fullReplay()
+  ? S.replay.index.frames.slice(0, S.replay.seq + 1).map(row => ({
+      ...row, seq: row.global_seq, detail: row.summary, object_type: row.object_type || row.stage,
+    }))
+  : S.mode === "replay" && S.replay ? S.events.filter(row => row.seq <= S.replay.seq) : S.events;
+const replayMax = () => fullReplay() ? S.replay.index.total - 1 : (S.events.at(-1)?.seq ?? 0);
 const tasks = () => { const s = viewState(); return Array.isArray(s.tasks) ? s.tasks : []; };
 const edges = () => {
   if (S.mode === "replay" && S.replay) {
@@ -842,9 +891,10 @@ const graphLayers = () => {
 };
 
 function totalSeconds() {
-  const started = S.progress && S.progress.started_at;
+  const started = viewState() && viewState().started_at;
   if (!started) return null;
-  const end = (S.progress.finished_at) || (S.summary && S.summary.duration && S.summary.duration.end);
+  const end = viewState().finished_at || (S.mode === "replay" ? S.replay?.ts || S.replay?.at
+    : S.summary?.duration?.end);
   const t0 = new Date(started).getTime();
   const t1 = end ? new Date(end).getTime() : Date.now();
   if (Number.isNaN(t0) || Number.isNaN(t1)) return null;
@@ -866,8 +916,8 @@ const PAUSED_TEXT = "已暂停（可观察当前状态与产物）";
 let pauseBusy = false;
 
 function pauseTargets() {
-  const p = S.progress || {};
-  const j = S.job;
+  const p = viewState() || {};
+  const j = viewJob();
   return {
     job: j && !j.detached && ["queued", "running"].includes(j.state) ? j : null,
     orch: p.total && !["completed", "blocked", "aborted", "error"].includes(p.status) ? p : null
@@ -908,16 +958,15 @@ async function toggleGlobalPause() {
 
 function computeStages() {
   const result = getResult() || {};
-  const jobState = S.job ? S.job.state : (Object.keys(result).length ? "done" : "");
-  const jobMissing = !S.job && !S.runDetail;
-  const events = (S.mode === "replay" && S.replay)
-    ? S.events.filter((row) => row.seq <= S.replay.seq) : S.events;
+  const jobState = viewJob() ? viewJob().state : (Object.keys(result).length ? "done" : "");
+  const jobMissing = !viewJob() && !viewRunDetail();
+  const events = viewEvents();
   const seen = (action) => events.some((e) => e.action === action);
   const firstAt = (action) => { const e = events.find((x) => x.action === action); return e ? e.ts : null; };
   const lastAt = (action) => { const list = events.filter((x) => x.action === action); return list.length ? list[list.length - 1].ts : null; };
   const progress = viewState() || {};
   const waiting = progress.waiting_on || null;
-  const snapshotResult = result.snapshot || (S.runDetail && S.runDetail.snapshot) || null;
+  const snapshotResult = result.snapshot || (viewRunDetail() && viewRunDetail().snapshot) || null;
   const counts = (snapshotResult && snapshotResult.counts) || {};
   const items = (snapshotResult && Array.isArray(snapshotResult.items)) ? snapshotResult.items : [];
   const drafts = Array.isArray(result.drafts) ? result.drafts : [];
@@ -933,7 +982,7 @@ function computeStages() {
   if (jobMissing) {
     stages.slice(0, 5).forEach((s) => { s.state = "pending"; s.meta = "未开始"; });
   } else {
-    const lp = (S.job && S.job.live_progress) || null;
+    const lp = (viewJob() && viewJob().live_progress) || null;
     const lpDoneSteps = new Set((lp && lp.completed_spec_steps) || []);
     const lpStep = (lp && lp.spec_step) || "";
     const lpActiveRoles = (lp && Array.isArray(lp.active_roles)) ? lp.active_roles : [];
@@ -1003,7 +1052,7 @@ function computeStages() {
     ? ([progress.plan_version != null ? `v${progress.plan_version}` : null,
         waiting && waiting.gate_type === "plan_approval" ? "已生成 · 可审阅" : null].filter(Boolean).join(" · ") || "已生成")
     : "未开始";
-  const discussionActive = !!(S.job && ["running", "queued", "awaiting_human"].includes(S.job.state));
+  const discussionActive = !!(viewJob() && ["running", "queued", "awaiting_human"].includes(viewJob().state));
   const specStage = by("spec");
   const specConfirmed = specStage.state === "done"
     && specStage.meta !== "未开始" && !discussionActive;
@@ -1058,6 +1107,29 @@ function computeStages() {
     if (target.state === "pending" && !["graph", "execution"].includes(phase)) target.state = "running";
     target.phaseHint = true;
   }
+  const replay = fullReplay();
+  if (replay?.source === "requirements") {
+    const current = STAGE_INDEX[replay.stage];
+    for (const [ordinal, stage] of stages.entries()) {
+      if (ordinal > current) {
+        Object.assign(stage, {state: "pending", meta: ordinal >= 5 ? "未移交" : "未开始", blocked: null});
+      }
+    }
+    if (replay.stage === "discussion") {
+      Object.assign(by("discussion"), {
+        state: replay.req_state?.pending_questions?.length ? "waiting"
+          : replay.action === "discussion_completed" ? "done" : "running",
+        meta: replay.summary, at: replay.ts,
+      });
+    }
+  } else if (replay && !replay.req_state) {
+    stages.slice(0, 5).forEach(stage => Object.assign(stage, {state: "skipped", meta: "入口 2 跳过"}));
+    if (planDone) by("plan").state = "done";
+  }
+  if (replay) {
+    const active = by(replay.stage);
+    if (active) active.phaseHint = true;
+  }
   function seeAction(action) { return seen(action); }
   return stages;
 }
@@ -1069,8 +1141,8 @@ function gateSummary() {
   const rows = [];
   rows.push({
     key: "contract", label: "契约",
-    state: S.errors.progress ? "unknown" : "ok",
-    detail: S.errors.progress ? "编排器不可用" : "已连接",
+    state: !fullReplay() && S.errors.progress ? "unknown" : "ok",
+    detail: fullReplay() ? "已加载回放帧" : S.errors.progress ? "编排器不可用" : "已连接",
   });
   const liveSpec = viewState().spec || null;
   if (liveSpec && liveSpec.audit_counts) {
@@ -1260,7 +1332,7 @@ function renderTopbar() {
 function forcePlanIdleUntilSpec(stages) {
   const spec = stages.find((row) => row.key === "spec");
   const plan = stages.find((row) => row.key === "plan");
-  if (spec && plan && spec.state !== "done") {
+  if (spec && plan && !["done", "skipped"].includes(spec.state)) {
     plan.state = "pending";
     plan.meta = "未开始";
     plan.blocked = null;
@@ -1269,7 +1341,7 @@ function forcePlanIdleUntilSpec(stages) {
 
 function renderRail() {
   const stages = computeStages();
-  if (!S.job && !S.runDetail) stages.forEach((stage) => {
+  if (!fullReplay() && !viewJob() && !viewRunDetail()) stages.forEach((stage) => {
     stage.state = "pending";
     stage.meta = "未开始";
     stage.blocked = null;
@@ -1314,9 +1386,9 @@ function renderMainHead() {
 function renderSignature() {
   const p = viewState() || {};
   const rows = (p.tasks || []).map((t) => `${t.task_id}:${t.status}:${(t.evidence || []).length}`).join(",");
-  const logs = S.job && Array.isArray(S.job.logs) ? S.job.logs : [];
+  const logs = viewJob() && Array.isArray(viewJob().logs) ? viewJob().logs : [];
   const lastLog = logs.length ? logs[logs.length - 1] : null;
-  const lp = S.job && S.job.live_progress;
+  const lp = viewJob() && viewJob().live_progress;
   const lpSig = lp
     ? [
         lp.phase || "", lp.substage || "",
@@ -1328,12 +1400,12 @@ function renderSignature() {
         (lp.completed_spec_steps || []).join(","),
       ].join(";")
     : "";
-  const jobSig = S.job
-    ? `${S.job.id || ""}:${S.job.state || ""}:${S.job.state_version || 0}:`
-      + `${(S.job.pending_questions || []).map((row) => row.id).join(",")}:`
-      + `${(S.job.answered_questions || []).length}:`
+  const jobSig = viewJob()
+    ? `${viewJob().id || ""}:${viewJob().state || ""}:${viewJob().state_version || 0}:`
+      + `${(viewJob().pending_questions || []).map((row) => row.id).join(",")}:`
+      + `${(viewJob().answered_questions || []).length}:`
       + `${logs.length}:${lastLog ? (lastLog.at + ":" + (lastLog.text || "").slice(0, 40)) : ""}:`
-      + `${S.job.error ? (S.job.error.code || S.job.error.message || "") : ""}:${lpSig}`
+      + `${viewJob().error ? (viewJob().error.code || viewJob().error.message || "") : ""}:${lpSig}`
     : "";
   const sigOf = (obj) => obj ? [
     obj.run_id || obj.id || "",
@@ -1341,11 +1413,11 @@ function renderSignature() {
     obj.spec ? `${obj.spec.version || ""}:${obj.spec.status || ""}:${obj.spec.escalation ? obj.spec.escalation.id : ""}` : "",
     Array.isArray(obj.events) ? obj.events.length : "",
   ].join(":") : "";
-  const resSig = `${sigOf(S.jobResult)}/${sigOf(S.runDetail)}`;
+  const resSig = `${sigOf(viewJobResult())}/${sigOf(viewRunDetail())}`;
   const wsSig = S.workspace && Array.isArray(S.workspace.files) ? S.workspace.files.length : "";
   const errSig = `${S.errors.progress ? S.errors.progress.message : ""}:${S.errors.job ? S.errors.job.message : ""}`;
   const healthSig = `${S.health && S.health.orchestrator ? (S.health.orchestrator.ok ? 1 : 0) : ""}:${S.health && S.health.requirements ? (S.health.requirements.ok ? 1 : 0) : ""}`;
-  return [S.stage, S.view, p.paused, p.paused_tasks?.join(","), S.job?.paused, S.overviewMode, S.panZoom, S.handoffError,
+  return [S.stage, S.view, p.paused, p.paused_tasks?.join(","), viewJob()?.paused, S.overviewMode, S.panZoom, S.handoffError,
     handoffTrack ? `${handoffTrack.stage}:${handoffTrack.done}:${handoffTrack.error || ""}` : "",
     JSON.stringify(models), S.mode, S.replay ? S.replay.seq : "",
     p.status, p.waiting_on ? p.waiting_on.object_id : "",
@@ -1451,14 +1523,14 @@ function renderStageHead() {
     return;
   }
   const stages = computeStages();
-  if (!S.job && !S.runDetail) stages.forEach((row) => {
+  if (!fullReplay() && !viewJob() && !viewRunDetail()) stages.forEach((row) => {
     row.state = "pending";
     row.meta = "未开始";
   });
   forcePlanIdleUntilSpec(stages);
   const stage = stages.find((row) => row.key === S.stage) || stages[0];
   const labels = { done: "已完成", running: "进行中", waiting: "等待人工",
-    failed: "失败", blocked: "阻塞", pending: "未开始" };
+    failed: "失败", blocked: "阻塞", pending: "未开始", skipped: "跳过" };
   const wait = stageWaitingGate();
   const waitStage = { plan_approval: "graph", task_execution: "execution",
     task_failed: "execution", delivery_confirm: "delivery" }[wait && wait.gate_type] || "plan";
@@ -1586,15 +1658,15 @@ function runNewSpecBtn() {
 }
 
 function reqMissing() {
-  return !S.job && !S.runDetail;
+  return !viewJob() && !viewRunDetail();
 }
 
 function jobLogs() {
-  return (S.job && Array.isArray(S.job.logs)) ? S.job.logs : [];
+  return (viewJob() && Array.isArray(viewJob().logs)) ? viewJob().logs : [];
 }
 
 function jobRunning() {
-  return !!(S.job && ["running", "queued", "pending", "starting"].includes(S.job.state));
+  return !!(viewJob() && ["running", "queued", "pending", "starting"].includes(viewJob().state));
 }
 
 /* 需求分析进行中：把 job 日志当实时进度，别让页面看起来卡死 */
@@ -1747,8 +1819,8 @@ function collapsibleDisagreements(group, rows) {
 function currentAudits() {
   const byVersion = new Map();
   const spec = currentSpecOf();
-  for (const audit of [...(S.jobResult?.audits || []), ...(S.runDetail?.audits || []),
-    spec?.review?.audit, S.runDetail?.audit]) {
+  for (const audit of [...(viewJobResult()?.audits || []), ...(viewRunDetail()?.audits || []),
+    spec?.review?.audit, viewRunDetail()?.audit]) {
     if (!audit) continue;
     const version = audit.spec_version ?? audit.spec_ref?.version;
     if (version == null && byVersion.has("unknown")) continue;
@@ -1827,6 +1899,13 @@ function pageDiscussion() {
   if (reqMissing()) return stageEmpty("本次没有走需求分析", "从规格入口进入时，讨论、快照、草案、评审这四步不参与；用需求文本运行入口 1 才能看到六角色讨论。", runNewIdeaBtn() + runNewSpecBtn());
   const res = getResult() || {};
   const disc = res.discussion;
+  if (fullReplay() && !disc && res.idea) {
+    return `<div class="page">${pageHero("需求输入", "收到原始需求")}
+      ${stageDataCard("原始需求", `<p style="white-space:pre-wrap">${esc(res.idea)}</p>`)}
+      ${(res.constraints || []).length
+        ? stageDataCard("约束", `<ul>${res.constraints.map(text => `<li>${esc(text)}</li>`).join("")}</ul>`)
+        : ""}</div>`;
+  }
   if (!disc) {
     /* 讨论停在人工这一步时还没有 discussion 结果，此时该给答复入口而不是「数据没保存」。 */
     if (pendingCard) {
@@ -1938,11 +2017,11 @@ function pageDiscussion() {
 }
 
 function runIdOf() {
-  return (S.jobResult && S.jobResult.run_id) || (S.runDetail && S.runDetail.id) || "";
+  return (viewJobResult() && viewJobResult().run_id) || (viewRunDetail() && viewRunDetail().id) || "";
 }
 function currentSpecOf() {
-  const rdSpec = S.runDetail && S.runDetail.spec;
-  const jrSpec = S.jobResult && S.jobResult.spec;
+  const rdSpec = viewRunDetail() && viewRunDetail().spec;
+  const jrSpec = viewJobResult() && viewJobResult().spec;
   if (rdSpec && jrSpec) {
     return Number(rdSpec.version || 0) >= Number(jrSpec.version || 0) ? rdSpec : jrSpec;
   }
@@ -1951,8 +2030,8 @@ function currentSpecOf() {
 function escalationOf() {
   const spec = currentSpecOf();
   if (spec && spec.escalation) return spec.escalation;
-  if (S.runDetail && S.runDetail.spec && S.runDetail.spec.escalation) return S.runDetail.spec.escalation;
-  if (!S.runDetail?.spec && S.jobResult?.question?.status !== "answered") return S.jobResult?.question || null;
+  if (viewRunDetail() && viewRunDetail().spec && viewRunDetail().spec.escalation) return viewRunDetail().spec.escalation;
+  if (!viewRunDetail()?.spec && viewJobResult()?.question?.status !== "answered") return viewJobResult()?.question || null;
   return null;
 }
 const SPEC_HUMAN_GATE = "硬门 1 · 规格人工核对确认";
@@ -1960,9 +2039,12 @@ const SPEC_HUMAN_GATE = "硬门 1 · 规格人工核对确认";
 function specHumanGate() {
   const p = viewState();
   const spec = currentSpecOf();
-  const audit = (currentAudits().slice(-1)[0] || [])[1] || S.runDetail?.audit || null;
+  const audit = (currentAudits().slice(-1)[0] || [])[1] || viewRunDetail()?.audit || null;
+  if (fullReplay() && viewRunDetail()?.human_confirmed) {
+    return {state: "done", ready: false, audit, text: "规格已人工确认"};
+  }
   if (p.total && p.spec) return {state: "done", ready: false, audit, text: "已确认并提交"};
-  if (!spec || !runIdOf() || (S.job && S.job.state !== "done")) return {state: "pending", ready: false, audit, text: "待审查"};
+  if (!spec || !runIdOf() || (viewJob() && viewJob().state !== "done")) return {state: "pending", ready: false, audit, text: "待审查"};
   if (audit?.passed === true || spec.status === "confirmed")
     return {state: "waiting", ready: true, audit, text: "自审查已通过，等待人工核对后提交"};
   if (audit?.counts?.blocking > 0 || audit?.passed === false)
@@ -2000,6 +2082,7 @@ function specRefOf() {
   return { spec_id: spec.spec_id || spec.id || "", version: spec.version, hash: spec.hash || "" };
 }
 async function editSnapshotItem(itemId) {
+  if (S.mode === "replay") return;
   const res = getResult() || {};
   const item = ((res.snapshot || {}).items || []).find((row) => row.id === itemId);
   if (!item) return;
@@ -2029,6 +2112,7 @@ async function editSnapshotItem(itemId) {
   });
 }
 async function answerEscalation(option) {
+  if (S.mode === "replay") return;
   const question = escalationOf();
   if (!question) { toast("当前没有待回答的问题", "error"); return; }
   if (question.type && question.type !== "SCHEDULE_CONFLICT") {
@@ -2058,13 +2142,13 @@ async function answerEscalation(option) {
 /* 讨论停在人工这一步时，把待处理项摆到页面上：阻断项不答无法继续，待澄清项可答可不答。
    两类都走同一个答复入口，差别只在 blocking 标记与是否允许跳过。 */
 function pendingHumanItems() {
-  const items = S.job && S.job.pending_questions;
+  const items = viewJob() && viewJob().pending_questions;
   if (!Array.isArray(items) || !items.length) return [];
   return items.filter((row) => row && row.id);
 }
 
 function answeredHumanCard() {
-  const rows = S.job && Array.isArray(S.job.answered_questions) ? S.job.answered_questions : [];
+  const rows = viewJob() && Array.isArray(viewJob().answered_questions) ? viewJob().answered_questions : [];
   if (!rows.length) return "";
   return `<div class="card">
     <h4>${icon("check")}已提交的答复<span class="count">${rows.length} 条</span></h4>
@@ -2087,7 +2171,7 @@ function pendingHumanCard() {
       ? (row.consequence || "该异议不解除，讨论无法收敛")
       : "";
     const options = Array.isArray(row.options) ? row.options : [];
-    const optionButtons = options.map((option) => `<button class="btn ghost small"
+    const optionButtons = (S.mode === "replay" ? [] : options).map((option) => `<button class="btn ghost small"
       data-pending-option="${esc(option.key)}" data-pending-id="${esc(row.id)}"
       data-pending-text="${esc(option.text)}">${esc(option.key)} · ${esc(option.text)}</button>`).join("");
     return `<li class="pending-item${row.blocking ? " is-blocking" : ""}">
@@ -2096,13 +2180,13 @@ function pendingHumanCard() {
       ${hint ? `<p class="pending-hint">${esc(hint)}</p>` : ""}
       ${optionButtons ? `<div class="row-actions pending-options">${optionButtons}</div>` : ""}
       ${row.original ? `<details class="pending-original"><summary>查看原始异议</summary><p>${esc(row.original)}</p></details>` : ""}
-      <button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "自定义裁决" : "自定义答复"}</button>
+      ${S.mode === "live" ? `<button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "自定义裁决" : "自定义答复"}</button>` : ""}
     </li>`;
   };
   const blockingRows = blockingItems.map(rowOf).join("") || '<p class="muted">当前没有阻断项。</p>';
   const optionalRows = optionalItems.map(rowOf).join("");
-  const canContinue = !blockingItems.length && S.job && S.job.can_continue;
-  const skipButton = optionalItems.length
+  const canContinue = S.mode === "live" && !blockingItems.length && S.job?.can_continue;
+  const skipButton = S.mode === "live" && optionalItems.length
     ? `<button class="btn ghost small" data-skip-optional>一键跳过 ${optionalItems.length} 项非阻断</button>`
     : "";
   const continueButton = canContinue
@@ -2147,6 +2231,7 @@ function applyAnswerResult(res, questionId, answer) {
 }
 
 async function answerPendingOption(itemId, option, optionText) {
+  if (S.mode === "replay") return;
   const item = pendingHumanItems().find((row) => row.id === itemId);
   if (!item || !S.job) return;
   markAnswerLocally(itemId, optionText);
@@ -2170,6 +2255,7 @@ async function answerPendingOption(itemId, option, optionText) {
 }
 
 async function answerPendingItem(itemId) {
+  if (S.mode === "replay") return;
   const item = pendingHumanItems().find((row) => row.id === itemId);
   if (!item) { toast("该问题已不在待处理列表", "error"); await loadJob(true); return; }
   openModal({
@@ -2201,6 +2287,7 @@ async function answerPendingItem(itemId) {
   });
 }
 async function continueDiscussion() {
+  if (S.mode === "replay") return;
   if (!S.job) return;
   try {
     await postJson("/api/job/answer", {
@@ -2224,8 +2311,8 @@ async function continueDiscussion() {
 
 function pageSnapshot() {
   if (reqMissing()) return stageEmpty("本次没有需求快照", "规格入口直接带着已审定的规格进入，跳过了快照确认。", runNewIdeaBtn());
-  const snap = S.runDetail?.snapshot ?? S.jobResult?.snapshot;
-  const features = S.runDetail?.features ?? S.jobResult?.features;
+  const snap = viewRunDetail()?.snapshot ?? viewJobResult()?.snapshot;
+  const features = viewRunDetail()?.features ?? viewJobResult()?.features;
   if (!snap) return jobRunning() ? stageRunning("需求快照") : stageEmpty("快照没有被保存", "重新跑一次入口 1，快照会写入运行目录。", runNewIdeaBtn());
   const groups = [["requirement", "明确要求"], ["constraint", "约束"], ["open", "待澄清"]];
   const body = groups.map(([type, label]) => {
@@ -2265,7 +2352,7 @@ function pageDraft() {
   const drafts = res.drafts || [];
   if (!drafts.length) return jobRunning() ? stageRunning("方案草案") : stageEmpty("草案没有被保存", "重新跑一次入口 1，草案会写入运行目录的 drafts/。", runNewIdeaBtn());
   const base = currentSpecOf()?.base_draft || "";
-  const tradeoffs = S.jobResult?.tradeoffs ?? S.runDetail?.tradeoffs;
+  const tradeoffs = viewJobResult()?.tradeoffs ?? viewRunDetail()?.tradeoffs;
   const cards = drafts.map((draft) => {
     const isBase = draft.group === base || draft.draft_id === base;
     const decsCard = collapsibleCard(
@@ -2346,8 +2433,8 @@ function pageSpec() {
       <td class="mono">${(m.interfaces || []).length}</td><td class="mono">${esc(m.estimate_days)} 天</td>
       <td class="mono">${esc((m.write_paths || []).join(" ")) || "—"}</td>
       <td>${esc((m.acceptance_items || [])[0] || "")}</td></tr>`).join("");
-  const runId = (S.jobResult && S.jobResult.run_id) || (S.runDetail && S.runDetail.id);
-  const prdCard = runId ? `<div class="card prd-card">
+  const runId = (viewJobResult() && viewJobResult().run_id) || (viewRunDetail() && viewRunDetail().id);
+  const prdCard = runId && !fullReplay() ? `<div class="card prd-card">
       <h4>${icon("prd")}需求文档 PRD</h4>
       <p>与规格同源：讨论结束后由同一个 board 渲染。</p>
       <div class="row-actions">
@@ -2356,7 +2443,7 @@ function pageSpec() {
       </div></div>` : "";
   const specVersions = ((getResult() || {}).history || {}).spec || [];
   const versionsText = specVersions.length > 1 ? ` · 版本 ${specVersions.map((v) => `v${v}`).join(" → ")}` : "";
-  const exports = runId ? `<div class="row-actions">
+  const exports = runId && !fullReplay() ? `<div class="row-actions">
       <a class="btn ghost" href="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=spec-md" download>导出规格 Markdown</a>
       <a class="btn ghost" href="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=spec-input" download>导出 JSON</a>
     </div>` : "";
@@ -2495,8 +2582,8 @@ function pageExecution() {
       pageDetails("execution-evidence-" + t.task_id, "查看最新命令与输出", commandEvidenceDetail(ev)) : ""}
     </div>`;
   }).join("");
-  if (!S.workspace && !S.workspaceLoaded) loadWorkspace();
-  const files = (S.workspace && S.workspace.files) || [];
+  if (S.mode === "live" && !S.workspace && !S.workspaceLoaded) loadWorkspace();
+  const files = fullReplay() ? [] : ((S.workspace && S.workspace.files) || []);
   return `<div class="page">
     ${pageHero("执行", `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成`, "")}
     ${S.retryError ? `<div class="gate-banner risk-banner" data-retry-error>${icon("alert")}<span>${esc(S.retryError)}</span></div>` : ""}
@@ -2508,7 +2595,7 @@ function pageExecution() {
       ${files.length ? `<div class="file-list">${fileRows(files)}</div>` : `<p class="muted">还没有产物。代码任务完成后这里会出现生成的文件。</p>`}
     </div>
     <div class="card"><h4>${icon("clock")}最近事件</h4>
-      <ul class="claim-list">${(S.mode === "replay" && S.replay ? S.events.filter((e) => e.seq <= S.replay.seq) : S.events).slice(-10).reverse().map((e) => `<li><span class="mono">#${e.seq}</span><span>${esc(e.action)} · ${esc(e.detail || "")}</span></li>`).join("") || '<li class="muted">还没有事件</li>'}</ul>
+      <ul class="claim-list">${viewEvents().slice(-10).reverse().map((e) => `<li><span class="mono">#${e.seq}</span><span>${esc(e.action)} · ${esc(e.detail || "")}</span></li>`).join("") || '<li class="muted">还没有事件</li>'}</ul>
     </div>
   </div>`;
 }
@@ -2516,7 +2603,7 @@ function pageExecution() {
 function pageDelivery() {
   const dlv = delivery();
   if (!dlv) return stageEmpty("还没有交付记录", "计划批准、全部任务终态后才会生成交付清单。", "")
-    + (S.summary ? summaryBlock() : "");
+    + (S.summary && !fullReplay() ? summaryBlock() : "");
   const rows = (dlv.items || []).map((item) => {
     const task = taskById(item.task_id);
     const ev = task?.evidence;
@@ -2540,11 +2627,11 @@ function pageDelivery() {
 /* 空 / 加载 / 错误三态 */
 function renderOverlay() {
   const overlay = $("#overlay");
-  const hasRun = !!(S.progress && S.progress.total);
-  const job = S.job || null;
+  const hasRun = !!(viewState() && viewState().total);
+  const job = viewJob() || null;
   const jobRunning = !!(job && ["running", "queued", "pending", "starting", "awaiting_human"].includes(job.state));
   let show = false, title = "", text = "", retry = false;
-  if (S.errors.progress && !S.progress) {
+  if (S.mode === "live" && S.errors.progress && !S.progress) {
     show = true;
     title = "编排器不可用";
     text = `${S.errors.progress.message}。请确认编排器已启动（python modules/orchestrator/python/agent.py serve）。`;
@@ -2893,7 +2980,8 @@ function summaryBlock() {
     return `<section class="section"><header><h3>运行总结</h3></header>
       <div class="body"><p class="insp-empty">运行尚未进入终态（409 NOT_TERMINAL），总结要等全部任务结束或交付确认后生成。</p></div></section>`;
   }
-  const s = S.mode === "replay" && !["completed", "blocked", "aborted"].includes(p.status) ? null : S.summary;
+  const s = fullReplay() || (S.mode === "replay" && !["completed", "blocked", "aborted"].includes(p.status))
+    ? null : S.summary;
   if (!s) {
     return `<section class="section"><header><h3>运行总结</h3></header>
       <div class="body"><p class="insp-empty">未提供：GET /api/summary 未返回${S.summaryState === "error" ? "（接口报错，见顶栏健康状态）" : ""}。</p></div></section>`;
@@ -2944,8 +3032,8 @@ function boardKpis() {
   const total = p.total || 0;
   const done = p.done || 0;
   const waiting = p.waiting_on ? 1 : 0;
-  const interventions = (S.events || []).filter((e) => e.action === "human_gate_exited").length;
-  const coverage = S.summary && S.summary.coverage;
+  const interventions = viewEvents().filter((e) => e.action === "human_gate_exited").length;
+  const coverage = !fullReplay() && S.summary?.coverage;
   const coverageText = (coverage && typeof coverage === "object")
     ? ` · 覆盖 ${coverage.with_evidence ?? "—"}/${coverage.requirements ?? "—"}`
     : (coverage === "not_applicable" ? " · 覆盖 not_applicable" : "");
@@ -2961,7 +3049,7 @@ function boardKpis() {
 function discussionBlock() {
   const disc = discussion();
   const events = (disc && Array.isArray(disc.events)) ? disc.events : null;
-  const logs = (S.job && Array.isArray(S.job.logs)) ? S.job.logs : null;
+  const logs = (viewJob() && Array.isArray(viewJob().logs)) ? viewJob().logs : null;
   const rows = [];
   if (events) {
     events.slice(-40).forEach((e) => rows.push({
@@ -2976,7 +3064,7 @@ function discussionBlock() {
   }
   const head = disc
     ? `第 ${esc(disc.round ?? "—")} 轮 · 阶段 ${esc(disc.stage || "未提供")}`
-    : (S.job ? `job ${esc(S.job.state)}` : "需求模块未提供");
+    : (viewJob() ? `job ${esc(viewJob().state)}` : "需求模块未提供");
   return `<section class="section"><header><h3>讨论时间线</h3><span class="grow"></span>
       <span class="muted">${head}</span></header>
     <div class="body">${rows.length
@@ -3029,7 +3117,7 @@ function consensusMatrix() {
   const r = getResult() || {};
   const disc = discussion() || {};
   return r.consensus_matrix
-    || (S.runDetail && S.runDetail.consensus_matrix)
+    || (viewRunDetail() && viewRunDetail().consensus_matrix)
     || disc.consensus_matrix
     || null;
 }
@@ -3170,7 +3258,7 @@ function snapshotBlock() {
         <td>${esc(item.text)}</td>
         <td class="muted" style="max-width:280px">${esc((item.source && (item.source.excerpt || item.source.section)) || "未提供")}</td>
         <td><button class="btn ghost small" data-edit-item="${esc(item.id)}"
-          ${noEdit || !S.job ? "disabled" : ""} ${noEdit ? 'title="回放只读"' : ""}>改文本</button></td>
+          ${noEdit || !viewJob() ? "disabled" : ""} ${noEdit ? 'title="回放只读"' : ""}>改文本</button></td>
       </tr>`).join("")}</tbody></table>`
     : `<p class="insp-empty">未提供：/api/job 尚无 snapshot.items。</p>`;
   const snapshotMeta = (getResult() && getResult().snapshot) || null;
@@ -3323,7 +3411,7 @@ function submitAnswer() {
   if (!picked) { toast("请选择一个选项（A/B/C）", "error"); return; }
   const reason = ($("#qReason") && $("#qReason").value.trim()) || "";
   if (!reason) { toast("理由必填", "error"); return; }
-  const runId = (getResult() && (getResult().run_id || getResult().id)) || (S.job && S.job.id) || runIdFromUrl();
+  const runId = (getResult() && (getResult().run_id || getResult().id)) || (viewJob() && viewJob().id) || runIdFromUrl();
   postJson("/api/spec/answer", {
     run_id: runId, question_id: question.id, option: picked.value,
     answer: reason, actor: "human:web",
@@ -3348,8 +3436,8 @@ function inspectItem(type, id) {
 }
 
 function discussionData() {
-  const detail = S.runDetail;
-  const result = S.jobResult || detail;
+  const detail = viewRunDetail();
+  const result = viewJobResult() || detail;
   const disc = result?.discussion || detail?.discussion;
   const board = detail?.board || result?.board;
   return {
@@ -3551,7 +3639,7 @@ function inspectorHeader(type, title, subHtml = "") {
 
 function renderContentInspector(sel) {
   const {type, id} = sel;
-  const result = {...S.jobResult, ...S.runDetail};
+  const result = {...viewJobResult(), ...viewRunDetail()};
   const data = discussionData();
   let title = id, body;
   switch (type) {
@@ -3670,12 +3758,11 @@ function renderRunOverview() {
   const stages = computeStages();
   const done = stages.filter((s) => s.state === "done").length;
   const gates = gateSummary();
-  const visibleEvents = (S.mode === "replay" && S.replay)
-    ? S.events.filter((e) => e.seq <= S.replay.seq) : S.events;
+  const visibleEvents = viewEvents();
   const recent = visibleEvents.slice(-5).reverse();
   $("#inspector").innerHTML = `
     <div class="insp-topbar"><span class="badge kind">运行概览</span></div>
-    <div class="insp-title">${esc(p.instance_id || "未绑定运行")}</div>
+    <div class="insp-title">${esc(p.instance_id || viewRunDetail()?.id || "未绑定运行")}</div>
     <div class="insp-sub">${esc(INSTANCE_LABEL[p.status] || p.status || "—")} · ${done}/9 阶段完成</div>
     <div class="insp-section"><h4>运行</h4>
       <dl class="insp-kv">
@@ -3717,11 +3804,11 @@ const STAGE_COND = {
 function renderStageInspector(stageKey) {
   const stage = computeStages()[STAGE_INDEX[stageKey]];
   const cond = STAGE_COND[stageKey] || {};
-  const related = (S.mode === "replay" && S.replay ? S.events.filter((e) => e.seq <= S.replay.seq) : S.events)
+  const related = viewEvents()
     .filter((e) => ACTION_STAGE[e.action] === stageKey).slice(-8).reverse();
   const host = $("#inspector");
   const sourceNote = stage.src === "req"
-    ? (S.job ? "数据来自 /api/job（需求模块）"
+    ? (viewJob() ? "数据来自 /api/job（需求模块）"
       : ((loadRunContext() || {}).entry === "idea"
         ? "需求分析结果已不在服务端内存（重启会丢失），运行详情仍可查看；需要重建请重新发起需求分析"
         : "本次从规格入口进入，需求分析未参与（无 /api/job）"))
@@ -3775,7 +3862,7 @@ function renderTaskInspector(taskId) {
     return;
   }
   const evidence = Array.isArray(task.evidence) ? task.evidence : null;
-  const related = (S.mode === "replay" && S.replay ? S.events.filter((e) => e.seq <= S.replay.seq) : S.events)
+  const related = viewEvents()
     .filter((e) => e.object_id === task.task_id || task.artifact_ids?.includes(e.object_id)).reverse();
   const relatedDecisions = (decisions() || []).filter((d) => d.target_id === task.task_id);
   const ops = OP_MATRIX[task.status] || [];
@@ -3880,7 +3967,7 @@ function renderStatusbar() {
     : `<span class="bad">●</span> 编排器不可用`;
   $("#sbBackend").innerHTML = `后端 ${backend} · 需求模块 ${req && req.ok ? '<span class="ok">●</span> 在线' : '<span class="bad">●</span> 不可用'}`;
 
-  const storage = p.storage || S.summary && S.summary.storage;
+  const storage = p.storage || (!fullReplay() && S.summary?.storage);
   $("#sbStorage").textContent = `存储 ${storage || "未启用"}`;
   const phaseLabel = p.phase ? ` · 阶段 ${p.phase}` : "";
   $("#sbPlan").textContent = `计划 ${p.plan_id || "未提供"}${p.plan_version != null ? " v" + p.plan_version : ""}${phaseLabel}`;
@@ -3904,7 +3991,7 @@ function renderStatusbar() {
 
   const stale = S.lastSync ? (Date.now() - S.lastSync) / 1000 : null;
   $("#sbSync").innerHTML = S.mode === "replay"
-    ? `回放位置 seq ${esc(S.replay ? S.replay.seq : "—")} / ${esc(S.events.length ? S.events[S.events.length - 1].seq : "—")}`
+    ? `回放位置 seq ${esc(S.replay ? S.replay.seq : "—")} / ${replayMax()}`
     : (stale == null ? "同步 —"
       : `<span class="${stale > 15 ? "bad" : stale > 5 ? "warn" : "ok"}">同步 ${stale.toFixed(1)}s 前</span>`);
 }
@@ -3913,7 +4000,7 @@ function renderReplayBar() {
   const banner = $("#replayBanner");
   if (banner) {
     if (S.mode === "replay" && S.replay) {
-      const max = S.events.length ? S.events[S.events.length - 1].seq : S.replay.seq;
+      const max = replayMax();
       banner.hidden = false;
       banner.innerHTML = `${icon("clock")}<span>正在回放 <b>seq ${S.replay.seq} / ${max}</b> 的历史状态：页面只展示当时的数据，不能操作。</span>
         <button class="btn primary small" id="replayExitInline">返回实时</button>`;
@@ -3926,13 +4013,20 @@ function renderReplayBar() {
   const bar = $("#replayBar");
   if (S.mode !== "replay") { bar.hidden = true; return; }
   bar.hidden = false;
-  const maxSeq = S.events.length ? S.events[S.events.length - 1].seq : 0;
+  const maxSeq = replayMax();
   const range = $("#replayRange");
   range.max = String(maxSeq);
   range.value = String(S.replay ? S.replay.seq : 0);
   const seq = S.replay?.seq;
-  const action = seq === 0 ? "初始态" : S.events.find(event => event.seq === seq)?.action;
-  $("#replayPos").textContent = `seq ${seq ?? "—"}${action ? " · " + action : ""} / ${maxSeq}`;
+  const replay = fullReplay();
+  const action = replay?.action || (seq === 0 ? "初始态" : viewEvents().find(event => event.seq === seq)?.action);
+  const stage = replay && STAGES[STAGE_INDEX[replay.stage]];
+  $("#replayPos").textContent = [`seq ${seq ?? "—"} / ${maxSeq}`, stage?.label, action].filter(Boolean).join(" · ");
+  for (const button of $("#replayMilestones").querySelectorAll("button")) {
+    const marker = replay?.index.milestones?.[button.dataset.replayMilestone];
+    button.hidden = marker == null;
+    button.onclick = marker == null ? null : () => enterReplay(marker);
+  }
 }
 
 /* ---------------------------------------------------------------- 9. 交互 */
@@ -4585,20 +4679,18 @@ function bindStaticEvents() {
   });
   $("#btnGlobalPause").onclick = toggleGlobalPause;
   $("#btnLive").addEventListener("click", exitReplay);
-  $("#btnReplayMode").addEventListener("click", () => {
-    const maxSeq = S.events.length ? S.events[S.events.length - 1].seq : 0;
-    if (!maxSeq) { toast("还没有事件可回放", "error"); return; }
-    enterReplay(maxSeq);
-  });
+  $("#btnReplayMode").addEventListener("click", () => enterReplay());
   $("#btnReplayExit").addEventListener("click", exitReplay);
   let replayTimer = null;
   $("#replayRange").addEventListener("input", (ev) => {
     const seq = Number(ev.target.value);
     clearTimeout(replayTimer);
-    replayTimer = setTimeout(() => enterReplay(seq), 200);
+    replayTimer = setTimeout(() => { if (S.mode === "replay") enterReplay(seq); }, 200);
   });
-  $("#replayRange").addEventListener("change", (ev) => enterReplay(Number(ev.target.value)));
-  const replayMax = () => (S.events.length ? S.events[S.events.length - 1].seq : 0);
+  $("#replayRange").addEventListener("change", (ev) => {
+    clearTimeout(replayTimer);
+    if (S.mode === "replay") enterReplay(Number(ev.target.value));
+  });
   $("#replayPrev").addEventListener("click", () => enterReplay(Math.max(0, (S.replay ? S.replay.seq : replayMax()) - 1)));
   $("#replayNext").addEventListener("click", () => enterReplay(Math.min(replayMax(), (S.replay ? S.replay.seq : 0) + 1)));
   $("#replayJump").addEventListener("click", () => enterReplay(0, 1));
@@ -4686,8 +4778,7 @@ function bindStaticEvents() {
       const gates = gateSummary();
       toast(gates.map((g) => `${g.label}${g.state === "ok" ? "✓" : g.state === "warn" ? "△" : "?"}（${g.detail}）`).join(" · "), "ok");
     } else if (entry.dataset.obs === "replay") {
-      const maxSeq = S.events.length ? S.events[S.events.length - 1].seq : 0;
-      if (maxSeq) enterReplay(maxSeq); else toast("还没有事件可回放", "error");
+      enterReplay();
     }
   });
   $("#overlayRetry").addEventListener("click", () => { pollProgress(); loadHealth(); loadJob(); });
@@ -5144,12 +5235,10 @@ function panContext() {
   const stages = Object.fromEntries(stageList.map((s) => [s.key, { ...s }]));
   const p = viewState() || {};
   const res = getResult() || {};
-  const lp = (S.job && S.job.live_progress) || null;
-  const visibleEvents = (S.mode === "replay" && S.replay)
-    ? S.events.filter((e) => e.seq <= S.replay.seq)
-    : S.events;
+  const lp = viewJob()?.live_progress || null;
+  const visibleEvents = viewEvents();
   const hasOrch = Boolean(p.total || p.spec || p.plan_id || (p.tasks && p.tasks.length));
-  const entry1Active = Boolean(S.job || S.runDetail);
+  const entry1Active = Boolean(viewJob() || viewRunDetail());
   const entry2Active = !entry1Active && hasOrch;
   if (entry2Active) {
     ["discussion", "snapshot", "draft", "review", "spec"].forEach((k) => {
@@ -5165,7 +5254,7 @@ function panContext() {
   if (failedTasks.length && stages.execution.state !== "done") {
     stages.execution.state = "failed";
   }
-  if (S.job && S.job.state === "error" && stages.discussion.state !== "done") {
+  if (viewJob() && viewJob().state === "error" && stages.discussion.state !== "done") {
     stages.discussion.state = "failed";
   }
   const waiting = p.waiting_on || null;

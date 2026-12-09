@@ -186,6 +186,7 @@ ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/llm", "requirements"),
     ("/api/runs", "requirements"),
     ("/api/run", "requirements"),
+    ("/api/req/replay", "requirements"),
     ("/api/progress", "orchestrator"),
     ("/api/saves", "orchestrator"),
     ("/api/start", "orchestrator"),
@@ -248,6 +249,89 @@ def _http_json(method: str, url: str, payload: dict | None = None,
         return error.code, _read_json(error.read() or b"")
     except (urllib.error.URLError, socket.timeout, ConnectionError):
         return 0, None
+
+
+def _replay_get(upstream, path, **query):
+    suffix = "?" + urllib.parse.urlencode(query) if query else ""
+    return _http_json("GET", Config.upstream(upstream).rstrip("/") + path + suffix,
+                      timeout=Config.timeout)
+
+
+def _orchestrator_frames():
+    events = []
+    since = 0
+    first = None
+    while True:
+        status, data = _replay_get("orchestrator", "/api/progress", since=since, limit=1000)
+        if status != 200 or not isinstance(data, dict) or not isinstance(data.get("event_log"), list):
+            return None, []
+        if first is None:
+            first = data
+        events.extend(data["event_log"])
+        if not data.get("has_more"):
+            break
+        cursor = data.get("next_since")
+        if type(cursor) is not int or cursor <= since:
+            return None, []
+        since = cursor
+    if not events:
+        return first, []
+    approvals = {row.get("decision_id") for row in first.get("decisions") or []
+                 if row.get("target_type") == "plan" and row.get("action") == "approve"}
+    frames = []
+    status, initial = _replay_get("orchestrator", "/api/replay", seq=0)
+    if status == 200 and isinstance(initial, dict):
+        frames.append({"local_seq": 0, "stage": "plan", "action": "initial",
+                       "ts": initial["at"], "summary": "编排实例初态"})
+    stage = "plan"
+    for event in events:
+        action = event["action"]
+        kind = event.get("object_type")
+        if action == "decision_recorded" and event.get("object_id") in approvals:
+            action = "plan_approved"
+            stage = "graph"
+        elif kind == "graph" or action == "dependency_confirmed":
+            stage = "graph"
+        elif kind == "plan" and action != "plan_validated":
+            stage = "plan"
+        elif kind in {"task", "artifact"}:
+            stage = "execution"
+        elif kind == "delivery":
+            stage = "delivery"
+        frames.append({"local_seq": event["seq"], "stage": stage, "action": action,
+                       "ts": event["ts"], "summary": event.get("detail") or action,
+                       "object_type": kind, "object_id": event.get("object_id")})
+    return first, frames
+
+
+def _full_timeline(run_id):
+    req = {}
+    if run_id:
+        status, payload = _replay_get("requirements", "/api/req/replay", run_id=run_id)
+        if status == 200 and isinstance(payload, dict):
+            req = payload
+    frames = [{"source": "requirements", "local_seq": row["seq"],
+               **{key: row[key] for key in ("stage", "action", "ts", "summary")}}
+              for row in req.get("frames", [])]
+    req_count = len(frames)
+    spec_ref = req.get("spec_ref")
+    progress, orch = (None, []) if req_count and not spec_ref else _orchestrator_frames()
+    # A run ID in the URL can point to any historical requirements run. Join only its
+    # confirmed edition and the plan built from that edition (SPEC-001 alone is shared).
+    if req_count and (not spec_ref or not progress or progress.get("spec_ref") != spec_ref):
+        orch = []
+    if progress is None and not frames:
+        return None
+    frames.extend({"source": "orchestrator", **row} for row in orch)
+    milestones = dict.fromkeys(("spec_confirm", "plan_approval", "delivery_confirm"))
+    marker = {"spec_confirmed": "spec_confirm", "plan_approved": "plan_approval",
+              "delivery_confirmed": "delivery_confirm"}
+    for seq, row in enumerate(frames):
+        row["global_seq"] = seq
+        if row["action"] in marker:
+            milestones[marker[row["action"]]] = seq
+    return {"total": len(frames), "req_count": req_count, "orch_count": len(orch),
+            "frames": frames, "milestones": milestones}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -372,6 +456,49 @@ class Handler(BaseHTTPRequestHandler):
             self._error(502, "UPSTREAM_UNAVAILABLE", "编排器不可用",
                         reason=str(getattr(error, "reason", error)))
 
+    def _full_replay(self, path, query):
+        run_id = query.get("run_id", [""])[0]
+        if path == "/api/full-replay":
+            try:
+                seq = int(query.get("seq", [""])[0])
+            except ValueError:
+                self._error(400, "SEQ_OUT_OF_RANGE", "seq 必须是整数")
+                return
+        timeline = _full_timeline(run_id)
+        if timeline is None:
+            self._error(502, "UPSTREAM_UNAVAILABLE", "回放服务不可用")
+            return
+        if path.endswith("/index"):
+            self._json(200, timeline)
+            return
+        if not 0 <= seq < timeline["total"]:
+            self._error(400, "SEQ_OUT_OF_RANGE", "回放序号超出范围", total=timeline["total"])
+            return
+
+        position = timeline["frames"][seq]
+        requirements = position["source"] == "requirements"
+        req_state = None
+        if timeline["req_count"]:
+            local = position["local_seq"] if requirements else timeline["frames"][timeline["req_count"] - 1]["local_seq"]
+            status, frame = _replay_get("requirements", "/api/req/replay", run_id=run_id, seq=local)
+            if status != 200 or not isinstance(frame, dict) or not isinstance(frame.get("state"), dict):
+                self._error(502, "UPSTREAM_UNAVAILABLE", "需求回放帧不可用")
+                return
+            req_state = frame["state"]
+
+        if requirements:
+            state = {"status": "created", "phase": "", "started": False, "handed_off": False,
+                     "total": 0, "done": 0, "running": 0, "pending": 0, "tasks": [],
+                     "edges": [], "layers": [], "decisions": [], "waiting_on": None}
+            edges = []
+        else:
+            status, frame = _replay_get("orchestrator", "/api/replay", seq=position["local_seq"])
+            if status != 200 or not isinstance(frame, dict) or not isinstance(frame.get("state"), dict):
+                self._error(502, "UPSTREAM_UNAVAILABLE", "编排回放帧不可用")
+                return
+            state, edges = frame["state"], frame.get("edges", [])
+        self._json(200, {**position, "req_state": req_state, "orch_state": state, "edges": edges})
+
     # ---------------------------------------------------------------- 聚合健康
     def _agg_health(self) -> None:
         result = {}
@@ -400,6 +527,8 @@ class Handler(BaseHTTPRequestHandler):
             if not all(SYNC.get(m) for m in llm_profiles.ROLES):
                 model_config()
             self._agg_health()
+        elif path in {"/api/full-replay", "/api/full-replay/index"}:
+            self._full_replay(path, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
         elif path == "/api/start-from-run":
             self._start_from_run(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
         elif path.startswith("/api/"):
