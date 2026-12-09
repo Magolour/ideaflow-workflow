@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -23,8 +26,51 @@ from .convergence import (consensus_from, divergence_map, evaluate_termination,
                           option_support)
 from .proposal import render_proposal
 from .triage import is_blocking, merge_duplicates, triage_questions
-from .human_gate import prepare_human_gate, apply_gate_answers
+from .human_gate import (gate_cover_from_answers, gate_failure_message,
+                         prepare_human_gate, apply_gate_answers)
+from .gate_ledger import GateLedger
 from .roles import DISCUSSION_ROLES, SYNTHESIZER, role_card
+from .storage import replace_with_retry
+
+PUBLIC_QUESTION_FIELDS = ("id", "text", "blocking", "consequence", "options", "resolution")
+PUBLIC_DECISION_FIELDS = ("id", "scope", "choice", "reason", "based_on", "decider")
+
+
+def _public_questions(rows):
+    """只暴露产品问题本身，不暴露 review_error/triage/repair 等内部诊断。"""
+    return [{key: deepcopy(row.get(key)) for key in PUBLIC_QUESTION_FIELDS if key in row}
+            for row in rows]
+
+
+def _public_decisions(rows):
+    """只暴露已形成的决定，不暴露内部字段。"""
+    return [{key: deepcopy(row.get(key)) for key in PUBLIC_DECISION_FIELDS if key in row}
+            for row in rows]
+
+
+def _unanswered_questions(rows):
+    """已回答的问题不再作为“待问”抛给后续角色，答案只通过决定列表传递。"""
+    return _public_questions([row for row in rows if not row.get("resolution")])
+
+
+def _diverge_context(idea, constraints, decisions):
+    """发散阶段所有角色共享同一份冻结上下文。"""
+    return {**isolated_context(idea, constraints), "decisions": _public_decisions(decisions)}
+
+
+def _technical_errors(board):
+    rows = board.open_questions + board.objections
+    return [row for row in rows if row.get("triage") == "technical_error"]
+
+
+def _technical_error_message(rows: list[dict[str, Any]]) -> str:
+    """技术故障对外只给一条信息：这不是用户要回答的业务问题。"""
+    ids = "、".join(row["id"] for row in rows[:8])
+    more = "…" if len(rows) > 8 else ""
+    return (f"内部整理失败（{len(rows)} 项：{ids}{more}）。"
+            "这些不是需要你回答的业务问题；点「重试」会复用已完成的讨论继续整理。")
+
+
 
 Progress = Callable[[str], None]
 
@@ -248,7 +294,7 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
     for row in board.open_questions + board.unresolved_blocking():
         if (not row.get("human_ready") or row.get("resolution") or row["id"] in answered
                 or row.get("duplicate_of") or row.get("gate_children")
-                or row.get("triage") in {"needs_discussion", "contract_repair_failed"}):
+                or row.get("triage") in {"needs_discussion", "contract_repair_failed", "technical_error", "technical_deferred"}):
             continue
         objection = row["id"].startswith("OBJ-")
         item = {"kind": "objection" if objection else "question",
@@ -266,7 +312,41 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
     return blocking + optional
 
 
+def save_checkpoint(target: Path, board: Blackboard, events: EventLog, *,
+                    idea: str, constraints: list[str], answers: dict[str, str],
+                    options: list[dict[str, Any]], max_rounds: int, threshold: float,
+                    created_at: str, agent_name: str,
+                    warnings: list[dict[str, Any]],
+                    resolutions: dict[str, str] | None = None) -> Path:
+    """最终门前落盘；恢复入口只加载这一份状态，不重跑已完成阶段。"""
+    payload = {
+        "schema_version": 1,
+        "stage": board.stage,
+        "idea": idea,
+        "constraints": list(constraints),
+        "answers": dict(answers),
+        "resolutions": dict(resolutions or {}),
+        "options": deepcopy(options),
+        "max_rounds": max_rounds,
+        "threshold": threshold,
+        "created_at": created_at,
+        "agent_name": agent_name,
+        "warnings": deepcopy(warnings),
+        "board": board.snapshot(),
+        "events": deepcopy(events.events),
+    }
+    path = target / "checkpoint.json"
+    tmp = target / "checkpoint.json.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    replace_with_retry(tmp, path)
+    return path
+
+
 def require_resolved_blockers(board: Blackboard) -> None:
+    technical = _technical_errors(board)
+    if technical:
+        raise ContractError("TECHNICAL_ERROR", _technical_error_message(technical),
+                            "discussion")
     rows = {row["id"]: row for row in board.open_questions + board.objections}
 
     def unanswered(identifier: str, visited: frozenset[str] = frozenset()) -> set[str]:
@@ -301,7 +381,11 @@ def run(idea: str, *, constraints: list[str] | None = None,
         on_progress_event: Callable[[dict[str, Any]], None] | None = None,
         wait_if_paused: Callable[[], None] | None = None,
         await_answers: bool = False,
-        answer_gate: AnswerGate | None = None) -> RunResult:
+        answer_gate: AnswerGate | None = None,
+        on_run_dir: Callable[[Path], None] | None = None,
+        cache_path: str | Path | None = None,
+        target_dir: str | Path | None = None,
+        gate_ledger_path: str | Path | None = None) -> RunResult:
     if not idea.strip():
         raise ContractError("EMPTY_IDEA", "想法不能为空", "idea")
     if max_rounds < 1:
@@ -316,6 +400,40 @@ def run(idea: str, *, constraints: list[str] | None = None,
         if on_progress_event:
             on_progress_event(event)
     warnings: list[dict[str, Any]] = []
+    cache_file = Path(cache_path) if cache_path else None
+    cache: dict[str, Any] = {}
+    if cache_file and cache_file.is_file():
+        try:
+            cache = json.loads(cache_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cache = {}
+    pending_cache: dict[int, str] = {}
+
+    def cache_key(stage: str, role_id: str, context: dict[str, Any]) -> str:
+        payload = {"stage": stage, "role": role_id, "round": board.round,
+                   "context": context}
+        return hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+    def save_cache() -> None:
+        if cache_file is None:
+            return
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_name(cache_file.name + ".tmp")
+        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        replace_with_retry(tmp, cache_file)
+
+    def remember(stage: str, role_id: str, context: dict[str, Any],
+                 raw: dict[str, Any] | None) -> None:
+        """契约校验通过后才落缓存，失败或半成品输出不参与重放。"""
+        if cache_file is None or raw is None:
+            return
+        cache[cache_key(stage, role_id, context)] = raw
+        save_cache()
+
+    def replay(stage: str, role_id: str, context: dict[str, Any]) -> dict[str, Any] | None:
+        return cache.get(cache_key(stage, role_id, context))
 
     def warn(stage: str, role: Any, error: ContractError) -> None:
         warnings.append({"stage": stage, "role": role.id,
@@ -335,6 +453,14 @@ def run(idea: str, *, constraints: list[str] | None = None,
             "role": role.id,
             "round": board.round,
         })
+        key = cache_key(stage, role.id, context)
+        if key in cache:
+            raw = cache[key]
+            emit_progress({
+                "type": "role_done", "phase": "discussion", "substage": board.stage,
+                "role": role.id, "round": board.round,
+            })
+            return raw
         try:
             raw = agent.respond(stage, role, context)
         except ContractError as error:
@@ -347,6 +473,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 "round": board.round,
             })
             return None
+        if raw is not None:
+            pending_cache[id(raw)] = key
         emit_progress({
             "type": "role_done",
             "phase": "discussion",
@@ -362,7 +490,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
             return None
         try:
             out = board.add_role_output(raw, role_id=role.id, stage=stage)
+            key = pending_cache.pop(id(raw), None)
+            if key:
+                cache[key] = raw
+                save_cache()
         except ContractError as error:
+            pending_cache.pop(id(raw), None)
             warn(stage, role, error)
             emit_progress({
                 "type": "role_failed",
@@ -381,16 +514,78 @@ def run(idea: str, *, constraints: list[str] | None = None,
             "claims_count": _role_claims_count(role.id),
         })
         return out
+
+
+    workers = int(os.getenv("IDEAFLOW_ROLE_WORKERS", "3") or "3")
+
+    def respond_all(stage: str, entries: list[tuple[Any, dict[str, Any]]]) -> list[dict[str, Any] | None]:
+        """同一阶段内互不依赖的角色并发调用；按输入顺序返回，缓存与提交仍在主线程。"""
+        raws: list[dict[str, Any] | None] = [None] * len(entries)
+        keys: list[str | None] = [None] * len(entries)
+        misses: list[int] = []
+        for index, (role, context) in enumerate(entries):
+            emit_progress({"type": "role_start", "phase": "discussion",
+                           "substage": board.stage, "role": role.id,
+                           "round": board.round})
+            key = cache_key(stage, role.id, context)
+            if key in cache:
+                raws[index] = cache[key]
+                emit_progress({"type": "role_done", "phase": "discussion",
+                               "substage": board.stage, "role": role.id,
+                               "round": board.round})
+            else:
+                keys[index] = key
+                misses.append(index)
+
+        def call(index: int):
+            role, context = entries[index]
+            try:
+                return agent.respond(stage, role, context), None
+            except ContractError as error:
+                return None, error
+
+        outcomes: dict[int, tuple[Any, ContractError | None]] = {}
+        if misses:
+            if workers > 1 and len(misses) > 1:
+                with ThreadPoolExecutor(max_workers=min(workers, len(misses))) as pool:
+                    for index, outcome in zip(misses, pool.map(call, misses)):
+                        outcomes[index] = outcome
+            else:
+                for index in misses:
+                    outcomes[index] = call(index)
+        for index in misses:
+            raw, error = outcomes[index]
+            role = entries[index][0]
+            if error is not None:
+                warn(stage, role, error)
+                emit_progress({"type": "role_failed", "phase": "discussion",
+                               "substage": board.stage, "role": role.id,
+                               "round": board.round})
+                continue
+            raws[index] = raw
+            if raw is not None:
+                pending_cache[id(raw)] = keys[index]
+            emit_progress({"type": "role_done", "phase": "discussion",
+                           "substage": board.stage, "role": role.id,
+                           "round": board.round})
+        return raws
     created_at = now_iso()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    run_id = f"{stamp}-{slugify(idea)}"
-    target = Path(out_dir) / run_id
-    suffix = 2
-    while target.exists():  # 同一秒内多次运行也不覆盖旧结果
-        target = Path(out_dir) / f"{run_id}-{suffix}"
-        suffix += 1
-    run_id = target.name
-    target.mkdir(parents=True, exist_ok=False)
+    if target_dir is not None:
+        target = Path(target_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        run_id = target.name
+    else:
+        run_id = f"{stamp}-{slugify(idea)}"
+        target = Path(out_dir) / run_id
+        suffix = 2
+        while target.exists():  # 同一秒内多次运行也不覆盖旧结果
+            target = Path(out_dir) / f"{run_id}-{suffix}"
+            suffix += 1
+        run_id = target.name
+        target.mkdir(parents=True, exist_ok=False)
+    if on_run_dir is not None:
+        on_run_dir(target)
     if hasattr(agent, "bind_run"):
         agent.bind_run(target)
 
@@ -400,15 +595,21 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 f"实例创建，角色实现 {agent.name}，约束 {len(board.constraints)} 条",
                 object_type="run", object_id=run_id, version=board.version)
 
+    ledger_path = Path(gate_ledger_path) if gate_ledger_path else target / "gate_ledger.json"
+    gate = GateLedger.load(ledger_path)
+
     def persist_gate() -> None:
         (target / "blackboard.json").write_text(
             json.dumps(board.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
         (target / "events.jsonl").write_text(events.to_jsonl() + "\n", encoding="utf-8")
+        gate.save()
 
     def review_human_items(*, final: bool) -> None:
         triage_questions(board, events=events)
-        prepare_human_gate(board, agent, events, persist=persist_gate, final=final)
+        prepare_human_gate(board, agent, events, persist=persist_gate, final=final,
+                           ledger=gate)
         triage_questions(board, out_dir=target, events=events)
+        gate_cover_from_answers(board, gate)
         persist_gate()
 
     def ask_human(stage_label: str, *, final: bool) -> None:
@@ -419,39 +620,45 @@ def run(idea: str, *, constraints: list[str] | None = None,
         """
         review_human_items(final=final)
         apply_gate_answers(board, answers)
+        gate_cover_from_answers(board, gate)
         items = _pending_items(board, answers)
-        if not (await_answers and answer_gate and items):
-            return
-        blocking = sum(item["blocking"] for item in items)
-        say(f"等待人工处理：{stage_label} {len(items)} 项（阻断 {blocking} 项）")
-        events.emit("human", "questions_pending",
-                    f"等待人工处理 {len(items)} 项（阻断 {blocking} 项）",
-                    object_type="run", object_id=run_id, version=board.version)
-        received = answer_gate(items) or {}
-        by_id = {item["id"]: item for item in items}
-        for item_id, value in received.items():
-            text = str(value or "").strip()
-            item = by_id.get(item_id)
-            if not text or item is None:
-                continue
-            if item["kind"] == "objection":
-                board.resolve_objection(item_id, text)
-                events.emit("human", "objection_resolved",
-                            f"{item_id} 由人工裁决：{text}",
-                            object_type="objection", object_id=item_id,
-                            version=board.version)
-            else:
-                answers[item_id] = text
-        apply_gate_answers(board, answers)
-        triage_questions(board, out_dir=target, events=events)
-        persist_gate()
-        unanswered = [item["id"] for item in items if item["blocking"]
-                      and not str(received.get(item["id"]) or "").strip()]
-        if unanswered:
-            raise ContractError("UNRESOLVED_BLOCKING",
-                                "仍需人工裁决：" + "、".join(unanswered), "discussion")
-        say("收到人工答复，继续讨论" if received.get("__timeout__") != "1"
-            else "可选问题等待超时，继续讨论")
+        if await_answers and answer_gate and items:
+            blocking = sum(item["blocking"] for item in items)
+            say(f"等待人工处理：{stage_label} {len(items)} 项（阻断 {blocking} 项）")
+            events.emit("human", "questions_pending",
+                        f"等待人工处理 {len(items)} 项（阻断 {blocking} 项）",
+                        object_type="run", object_id=run_id, version=board.version)
+            received = answer_gate(items) or {}
+            by_id = {item["id"]: item for item in items}
+            for item_id, value in received.items():
+                text = str(value or "").strip()
+                item = by_id.get(item_id)
+                if not text or item is None:
+                    continue
+                if item["kind"] == "objection":
+                    board.resolve_objection(item_id, text)
+                    events.emit("human", "objection_resolved",
+                                f"{item_id} 由人工裁决：{text}",
+                                object_type="objection", object_id=item_id,
+                                version=board.version)
+                else:
+                    answers[item_id] = text
+            apply_gate_answers(board, answers)
+            gate_cover_from_answers(board, gate)
+            triage_questions(board, out_dir=target, events=events)
+            persist_gate()
+            unanswered = [item["id"] for item in items if item["blocking"]
+                          and not str(received.get(item["id"]) or "").strip()]
+            if unanswered:
+                raise ContractError("UNRESOLVED_BLOCKING",
+                                    "仍需人工裁决：" + "、".join(unanswered), "discussion")
+            say("收到人工答复，继续讨论" if received.get("__timeout__") != "1"
+                else "可选问题等待超时，继续讨论")
+        if final:
+            failures = gate.failures()
+            if failures:
+                raise ContractError("TECHNICAL_ERROR", gate_failure_message(failures),
+                                    "discussion")
 
     # ---------- 阶段 1：首轮澄清 ----------
     board.stage = "clarify"
@@ -500,11 +707,10 @@ def run(idea: str, *, constraints: list[str] | None = None,
     events.round = 1
     emit_progress({"type": "substage_start", "phase": "discussion", "substage": "diverge", "round": 1})
     say("阶段 2/7 独立发散：6 个角色并行、互不可见")
-    for role in DISCUSSION_ROLES:
-        # 每次都给一份全新上下文，只含原始输入，杜绝互相污染
-        raw = safe_respond("diverge", role,
-                           deepcopy({**isolated_context(idea, board.constraints),
-                                     "open_questions": board.open_questions, "decisions": board.decisions}))
+    diverge_context = _diverge_context(idea, board.constraints, board.decisions)
+    raws = respond_all("diverge", [(role, deepcopy(diverge_context))
+                                   for role in DISCUSSION_ROLES])
+    for role, raw in zip(DISCUSSION_ROLES, raws):
         if raw is None:
             continue
         output = safe_output("diverge", role, raw)
@@ -533,11 +739,13 @@ def run(idea: str, *, constraints: list[str] | None = None,
         new_objections = 0
         known_objections = {(row["target"], _question_key(row["text"]), row["severity"])
                             for row in board.objections}
-        for role in DISCUSSION_ROLES:
-            say(f"  · 批判：{role.name}（{round_no + 1} 轮）…")
-            raw = safe_respond("critique", role,
-                               deepcopy({"idea": idea, "constraints": board.constraints,
-                                         "claims": view}))
+        say(f"  · 批判：6 个角色并发（{round_no + 1} 轮）…")
+        raws = respond_all("critique", [
+            (role, deepcopy({"idea": idea, "constraints": board.constraints,
+                             "claims": view}))
+            for role in DISCUSSION_ROLES
+        ])
+        for role, raw in zip(DISCUSSION_ROLES, raws):
             if raw is None:
                 continue
             output = safe_output("critique", role, raw)
@@ -558,6 +766,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         events.stage = "respond"
         emit_progress({"type": "substage_start", "phase": "discussion", "substage": "respond", "round": round_no})
         pending = [row for row in board.open_objections() if not row.get("duplicate_of")]
+        entries = []
         for role in DISCUSSION_ROLES:
             mine = [row for row in pending
                     if board.claim_by_id(row["target"])["role"] == role.id]
@@ -567,10 +776,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
                         "target_role": role.id, "text": row["text"],
                         "severity": row["severity"],
                         "divergence": board.divergence.get(row["id"], "")} for row in mine]
-            raw = safe_respond("respond", role,
-                               deepcopy({"idea": idea, "objections": payload,
-                                         "round": round_no, "constraints": board.constraints,
-                                         "open_questions": board.open_questions, "decisions": board.decisions}))
+            entries.append((role, deepcopy({"idea": idea, "objections": payload,
+                                            "round": round_no, "constraints": board.constraints,
+                                            "open_questions": _unanswered_questions(board.open_questions),
+                                            "decisions": _public_decisions(board.decisions)})))
+        raws = respond_all("respond", entries)
+        for (role, _payload), raw in zip(entries, raws):
             if raw is None:
                 continue
             signed = safe_output("respond", role, raw)
@@ -599,15 +810,19 @@ def run(idea: str, *, constraints: list[str] | None = None,
     emit_progress({"type": "substage_start", "phase": "discussion", "substage": "synthesize", "round": board.round})
     say("阶段 4/7 方案整合：保留来源与少数意见，生成候选方案与估算")
     emit_progress({"type": "role_start", "phase": "discussion", "substage": "synthesize", "role": SYNTHESIZER.id, "round": board.round})
+    synthesis_context = deepcopy({"idea": idea, "constraints": board.constraints,
+                                  "claims": view, "open_questions": _unanswered_questions(board.open_questions),
+                                  "decisions": _public_decisions(board.decisions),
+                                  "objections": board.objections})
     try:
-        raw = agent.respond("synthesize", SYNTHESIZER,
-                            deepcopy({"idea": idea, "constraints": board.constraints,
-                                      "claims": view, "open_questions": board.open_questions,
-                                      "decisions": board.decisions, "objections": board.objections}))
+        raw = replay("synthesize", SYNTHESIZER.id, synthesis_context)
+        if raw is None:
+            raw = agent.respond("synthesize", SYNTHESIZER, synthesis_context)
         synthesis = validate_synthesis(raw, known_claims={row["id"] for row in board.claims})
     except Exception:
         emit_progress({"type": "role_failed", "phase": "discussion", "substage": "synthesize", "role": SYNTHESIZER.id, "round": board.round})
         raise
+    remember("synthesize", SYNTHESIZER.id, synthesis_context, raw)
     emit_progress({"type": "role_done", "phase": "discussion", "substage": "synthesize", "role": SYNTHESIZER.id, "round": board.round})
     for row in synthesis["options"]:
         board.add_option(**row)
@@ -637,9 +852,11 @@ def run(idea: str, *, constraints: list[str] | None = None,
     say("阶段 5/7 立场签署：赞同／有条件赞同／反对／未评审")
     option_view = [{"id": row["id"], "key": row["key"], "name": row["name"]}
                    for row in board.options]
-    for role in DISCUSSION_ROLES:
-        say(f"  · 签署：{role.name}…")
-        raw = safe_respond("sign", role, deepcopy({"idea": idea, "options": option_view}))
+    entries = [(role, deepcopy({"idea": idea, "options": option_view}))
+               for role in DISCUSSION_ROLES]
+    say("  · 签署：6 个角色并发…")
+    raws = respond_all("sign", entries)
+    for (role, _context), raw in zip(entries, raws):
         if raw is None:
             continue
         try:
@@ -649,6 +866,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
             warn("sign", role, error)
             emit_progress({"type": "role_failed", "phase": "discussion", "substage": "sign", "role": role.id, "round": board.round})
             continue
+        remember("sign", role.id, {"idea": idea, "options": option_view}, raw)
         for item in signed["stances"]:
             board.record_stance(role.id, item["option"], item["stance"],
                                 reason=item["reason"], condition=item["condition"])
@@ -686,20 +904,24 @@ def run(idea: str, *, constraints: list[str] | None = None,
 
     adopted = [claim_id for row in board.decisions for claim_id in row.get("based_on", [])]
     not_adopted = [row["claim"] for row in board.not_adopted]
+    entries = []
     for role in DISCUSSION_ROLES:
         own = [{"id": row["id"], "text": row["text"], "evidence": row["evidence"]}
                for row in board.claims if row["role"] == role.id]
         if not own:
             continue
-        say(f"  · 复核：{role.name}…")
-        raw = safe_respond("review", role,
-                           deepcopy({"claims": own, "adopted": adopted,
-                                     "not_adopted": not_adopted}))
+        entries.append((role, deepcopy({"claims": own, "adopted": adopted,
+                                        "not_adopted": not_adopted})))
+    if entries:
+        say("  · 复核：有主张的角色并发…")
+    raws = respond_all("review", entries)
+    for (role, _context), raw in zip(entries, raws):
         if raw is None:
             continue
         review_output = safe_output("review", role, raw)
         if review_output is None:
             continue
+        own = [{"id": row["id"]} for row in board.claims if row["role"] == role.id]
         own_ids = {row["id"] for row in own}
         reviews = [row for row in review_output["reviews"] if row["claim"] in own_ids]
         if not reviews:
@@ -727,6 +949,10 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     object_type="objection", object_id=objection_id, version=board.version)
 
     # ---------- 收敛前：分诊并交人处理仍未解决的阻断 ----------
+    save_checkpoint(target, board, events, idea=idea, constraints=board.constraints,
+                    answers=answers, options=board.options, max_rounds=max_rounds,
+                    threshold=threshold, created_at=created_at, agent_name=agent.name,
+                    warnings=warnings, resolutions=resolutions)
     ask_human("收敛前", final=True)
 
     apply_gate_answers(board, answers)

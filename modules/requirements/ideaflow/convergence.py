@@ -36,6 +36,7 @@ TERMINATION_LABEL = {
     "insufficient_info": "事实缺口待验证",
     "consensus": "达成共识",
     "conditional": "有条件通过",
+    "technical_error": "内部整理失败，需技术处理",
 }
 
 
@@ -106,6 +107,11 @@ def evaluate_termination(board: Blackboard, *, max_rounds: int,
             "blocking": len(blocking), "value_open": len(value_open),
             "fact_open": len(fact_open), "max_rounds": max_rounds}
 
+    technical_pending = [row for row in board.open_questions
+                         if row.get("triage") == "technical_error"]
+    if technical_pending:
+        return {**base, "stop": True, "reason": "technical_error",
+                "label": f"仍有 {len(technical_pending)} 条内部整理失败需技术处理"}
     internal_pending = [row for row in board.open_questions
                         if row.get("triage") == "needs_discussion"
                         and row.get("blocking") and not row.get("resolution")]
@@ -150,6 +156,8 @@ def consensus_from(board: Blackboard, termination: dict[str, Any]) -> dict[str, 
     if reason == "human_decision":
         return {"state": "no_consensus",
                 "reason": "存在需要真人决定的价值取舍，Agent 不代为选择"}
+    if reason == "technical_error":
+        return {"state": "no_consensus", "reason": termination["label"]}
     if reason == "max_rounds":
         return {"state": "no_consensus", "reason": termination["label"]}
     if reason == "no_new_issues" and termination["blocking"]:

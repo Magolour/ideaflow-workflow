@@ -31,7 +31,7 @@ class TriageTest(unittest.TestCase):
         self.assertNotIn("计算器", by_id[decimal["id"]]["resolution"])
         self.assertEqual(by_id[duplicate["id"]]["status"], "duplicate")
         self.assertEqual(by_id[owner["id"]]["status"], "advisory")
-        self.assertEqual(saved["summary"], {"resolved": 0, "duplicates": 1, "needs_human": 0})
+        self.assertEqual(saved["summary"], {"resolved": 0, "duplicates": 1, "needs_human": 0, "technical_errors": 0})
         self.assertIsNone(blocking["resolution"])
         self.assertTrue(blocking["blocking"])
         self.assertIsNone(decimal["resolution"])

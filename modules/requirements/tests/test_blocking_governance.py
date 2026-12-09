@@ -24,12 +24,14 @@ class BlockingGovernanceTest(unittest.TestCase):
         for text, state in zip(texts, states):
             board.add_question(text, source="review", blocking=True)["triage"] = state
         prepare_human_gate(board, Discuss(), EventLog())
-        pending = _pending_items(board, {})
-        self.assertEqual({i["id"] for i in pending if i["blocking"]},
-                         {row["id"] for row in board.open_questions})
-        self.assertEqual(pending[-1]["text"], "归档读取失败时怎样提示？")
-        self.assertTrue(board.open_questions[-1]["repair_fallback"])
-        apply_gate_answers(board, {i["id"]: "由审核人确认的规则" for i in pending})
+        items = _pending_items(board, {})
+        self.assertEqual(len(items), 3)
+        self.assertFalse(any(row.get("triage") == "technical_error"
+                             for row in board.open_questions))
+        with self.assertRaises(ContractError) as failure:
+            require_resolved_blockers(board)
+        self.assertEqual(failure.exception.code, "UNRESOLVED_BLOCKING")
+        apply_gate_answers(board, {item["id"]: "按业务约定" for item in items})
         require_resolved_blockers(board)
         self.assertEqual(_pending_items(board, {}), [])
 
@@ -158,11 +160,17 @@ class BlockingGovernanceTest(unittest.TestCase):
         for index in range(220):
             board.add_question(f"第{index}组归档字段怎样确定？", source="review", blocking=index < 48)
         prepare_human_gate(board, agent, EventLog())
-        pending = _pending_items(board, {})
-        self.assertEqual(agent.calls, 12)
-        self.assertEqual(len(pending), 48)
-        apply_gate_answers(board, {item["id"]: "由审核人确认" for item in pending})
-        require_resolved_blockers(board)
+        self.assertEqual(agent.calls, 4)
+        self.assertEqual(_pending_items(board, {}), [])
+        self.assertEqual(sum(row.get("triage") == "technical_error"
+                             for row in board.open_questions), 48)
+        self.assertFalse(any(row.get("triage") == "technical_deferred"
+                             for row in board.open_questions))
+        self.assertTrue(all(row.get("review_error") for row in board.open_questions
+                            if row.get("triage") == "technical_error"))
+        with self.assertRaises(ContractError) as failure:
+            require_resolved_blockers(board)
+        self.assertEqual(failure.exception.code, "TECHNICAL_ERROR")
 
     def test_nonblocking_internal_questions_do_not_spend_review_calls(self):
         class Reviewer(MockAgent):

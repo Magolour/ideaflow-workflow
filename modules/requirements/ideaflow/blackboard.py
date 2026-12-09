@@ -182,9 +182,12 @@ class Blackboard:
                 "question_ids": question_ids}
 
     def add_question(self, text: str, *, source: str, blocking: bool = False,
-                     owner: str = "human") -> dict[str, Any]:
+                     owner: str = "human", question_id: str | None = None) -> dict[str, Any]:
+        identifier = question_id or new_id("Q", self.open_questions)
+        if any(row["id"] == identifier for row in self.open_questions):
+            identifier = new_id("Q", self.open_questions)
         row = {
-            "id": new_id("Q", self.open_questions),
+            "id": identifier,
             "text": text,
             "source": source,
             "blocking": blocking,
@@ -390,6 +393,23 @@ class Blackboard:
                 "reason": self.consensus_reason(),
             },
         }
+
+    @classmethod
+    def from_snapshot(cls, data: dict[str, Any]) -> "Blackboard":
+        """从持久快照恢复，只恢复数据，不重新推导决定。"""
+        if not isinstance(data, dict) or not isinstance(data.get("idea"), str):
+            raise ContractError("INVALID_SNAPSHOT", "黑板快照缺少 idea", "snapshot")
+        board = cls(data["idea"], data.get("constraints") or [])
+        for attr in ("assumptions", "claims", "objections", "options", "stances",
+                     "decisions", "non_goals", "not_adopted", "open_questions",
+                     "work_packages", "narrative", "stance_changes", "divergence",
+                     "responses", "reviews", "termination", "pseudo_check", "history"):
+            if attr in data:
+                setattr(board, attr, deepcopy(data[attr]))
+        board.stage = str(data.get("stage") or "guard")
+        board.round = int(data.get("round") or 0)
+        board.version = int(data.get("version") or 1)
+        return board
 
     def claim_by_id(self, claim_id: str) -> dict[str, Any]:
         for claim in self.claims:

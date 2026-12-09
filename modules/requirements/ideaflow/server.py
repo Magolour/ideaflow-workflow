@@ -38,6 +38,7 @@ from .resolutions import answer_question
 from .roles import ALL_ROLES, DISCUSSION_ROLES
 from .spec import load_spec
 from .spec_edit import edit_spec_item
+from .resume import resume_final_gate
 from .specflow import CASE_NAMES, load_case, run as run_spec
 from .storage import content_hash, read_json, write_json
 
@@ -130,6 +131,7 @@ class Job:
     error: dict[str, str] | None = None
     result: dict[str, Any] | None = None
     run_dir: Path | None = None
+    checkpoint: Path | None = None
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     _lock: threading.Lock | None = field(default=None, repr=False, compare=False)
@@ -503,7 +505,8 @@ class JobStore:
                          threshold=job.threshold, progress=progress, agent=agent,
                          on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait,
                          await_answers=job.await_answers,
-                         answer_gate=job.wait_for_answers)
+                         answer_gate=job.wait_for_answers,
+                         on_run_dir=lambda path: self.attach_run(job, path.name, path))
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)
             return
@@ -540,7 +543,8 @@ class JobStore:
                               discuss=True, answers=job.answers,
                               on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait,
                               await_answers=job.await_answers,
-                         answer_gate=job.wait_for_answers)
+                              answer_gate=job.wait_for_answers,
+                              on_run_dir=lambda path: self.attach_run(job, path.name, path))
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)
             return
@@ -563,8 +567,87 @@ class JobStore:
     def _fail(self, job: Job, code: str, message: str, path: str) -> None:
         job.log(f"失败：{code} {message}", self)
         job.error = {"code": code, "message": message, "path": path}
+        checkpoint = job.run_dir / "checkpoint.json" if job.run_dir else None
+        job.checkpoint = checkpoint if checkpoint and checkpoint.is_file() else None
         job.finished_at = time.time()
         job.state = "error"
+
+    def retry(self, job: Job) -> None:
+        """失败任务重跑：有最终门检查点只跑最终门；规格任务用模型输出缓存复用已完成部分。"""
+        if job.state != "error":
+            raise ContractError("NOT_FAILED", "该任务当前不在失败状态", "job_id")
+        recoverable = (self._retry_cache(job) is not None if job.flow == "spec"
+                       else job.checkpoint is not None)
+        if not recoverable:
+            raise ContractError("NO_CHECKPOINT", "该任务没有可恢复的检查点或模型输出缓存", "job_id")
+        with self.lock:
+            job.state = "running"
+            job.error = None
+            job.finished_at = None
+            job.state_version += 1
+        threading.Thread(target=self._retry_execute, args=(job,), daemon=True).start()
+
+    @staticmethod
+    def _retry_cache(job: Job) -> Path | None:
+        if job.run_dir is None:
+            return None
+        path = job.run_dir / "model_cache.json"
+        return path if path.is_file() else None
+
+    def _retry_execute(self, job: Job) -> None:
+        agent = None
+        if job.live:
+            try:
+                agent = self._agent(job)
+            except ContractError as error:
+                self._fail(job, error.code, error.message, error.path)
+                return
+        if job.flow == "spec":
+            self._retry_spec(job, agent)
+            return
+        try:
+            result = resume_final_gate(job.checkpoint, agent=agent, answers=job.answers,
+                                       await_answers=job.await_answers,
+                                       progress=lambda message: job.log(message, self))
+            payload = _result_payload(result)
+        except ContractError as error:
+            self._fail(job, error.code, error.message, error.path)
+            return
+        except Exception as error:  # noqa: BLE001
+            self._fail(job, "INTERNAL_ERROR", f"{type(error).__name__}: {error}", "")
+            return
+        self.attach_run(job, result.run_id, result.out_dir)
+        self.record_answers(job)
+        job.log("恢复完成：文档已写入运行目录", self)
+        job.finished_at = time.time()
+        job.result = payload
+        job.state = "done"
+
+    def _retry_spec(self, job: Job, agent: Any) -> None:
+        """写回同一运行目录：已完成的模型输出从缓存重放，只重跑失败及之后的步骤。"""
+        cache = self._retry_cache(job)
+        try:
+            raw = load_case(job.case) if job.case else job.idea
+            result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
+                              case_name=job.case, progress=lambda message: job.log(message, self),
+                              agent=agent, discuss=True, answers=job.answers,
+                              await_answers=job.await_answers,
+                              answer_gate=job.wait_for_answers,
+                              on_run_dir=lambda path: self.attach_run(job, path.name, path),
+                              target_dir=job.run_dir, cache_path=cache)
+            payload = result.payload
+        except ContractError as error:
+            self._fail(job, error.code, error.message, error.path)
+            return
+        except Exception as error:  # noqa: BLE001
+            self._fail(job, "INTERNAL_ERROR", f"{type(error).__name__}: {error}", "")
+            return
+        self.attach_run(job, result.run_id, result.out_dir)
+        self.record_answers(job)
+        job.log("恢复完成：规格与审查记录已写入运行目录", self)
+        job.finished_at = time.time()
+        job.result = payload
+        job.state = "done"
 
 
 
@@ -1017,11 +1100,23 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             try:
                 if route.path not in ("/api/generate", "/api/spec/answer", "/api/clarify",
                                       "/api/spec/confirm", "/api/llm/config", "/api/llm/test",
-                                      "/api/job/pause", "/api/job/resume", "/api/job/answer"):
+                                      "/api/job/pause", "/api/job/resume", "/api/job/answer",
+                                      "/api/job/retry"):
                     raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
                 payload = self._read_json()
                 if route.path == "/api/job/answer":
                     self._handle_job_answer(payload)
+                    return
+                if route.path == "/api/job/retry":
+                    job_id = payload.get("job_id") if isinstance(payload, dict) else None
+                    job = store.get(job_id) if isinstance(job_id, str) else None
+                    if job is None:
+                        raise ApiError(404, "UNKNOWN_JOB", "找不到需求任务")
+                    try:
+                        store.retry(job)
+                    except ContractError as error:
+                        raise ApiError(409, error.code, error.message) from error
+                    self._send_json(200, {"job_id": job.id, "state": job.state})
                     return
                 if route.path in {"/api/job/pause", "/api/job/resume"}:
                     job_id = payload.get("job_id") if isinstance(payload, dict) else None
