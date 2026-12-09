@@ -180,3 +180,31 @@ class BlockingGovernanceTest(unittest.TestCase):
         prepare_human_gate(board, agent, EventLog())
         self.assertEqual(agent.calls, 0)
         self.assertEqual(len(board.open_questions), 100)
+
+    def test_merge_accepts_verbose_discussion_question_into_concise_card(self):
+        result = validate_review(
+            {"items": [{"id": "Q-002", "action": "merge", "target_id": "Q-001"}]},
+            {"items": [{"id": "Q-002", "text": "首版是否接受“仅支持整数、不支持负数和小数”作为明确限制？如果不接受，负号如何定义？"}],
+             "pending_cards": [{"id": "Q-001", "text": "算式里的数字需要支持小数和负数吗？"}],
+             "evidence": {}},
+        )
+        self.assertEqual(result["items"][0]["target_id"], "Q-001")
+
+    def test_final_gate_rejects_deferred_discuss_and_commits_retry_merge(self):
+        class RetryingReviewer(MockAgent):
+            def respond(self, stage, role, context):
+                item = context["items"][0]
+                if not context.get("repair_errors"):
+                    return {"items": [{"id": item["id"], "action": "discuss"}]}
+                return {"items": [{"id": item["id"], "action": "merge",
+                                   "target_id": context["pending_cards"][0]["id"]}]}
+
+        board = Blackboard("命令行工具", [])
+        card = board.add_question("目标平台是否包含 Windows 终端？", source="discussion", blocking=True)
+        card.update(human_ready=True, options=[])
+        dup = board.add_question("目标平台是否包含 Windows cmd/PowerShell？若包含，引号与通配符由谁处理？",
+                                 source="respond", blocking=True)
+        prepare_human_gate(board, RetryingReviewer(), EventLog(), final=True)
+        self.assertEqual(dup.get("duplicate_of"), card["id"])
+        self.assertFalse(dup.get("repair_fallback"))
+

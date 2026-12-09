@@ -56,6 +56,39 @@ def _relevant(question, basis):
     return bool(shared and all(shared) and len(set().union(*shared)) >= 2)
 
 
+OPPOSITE_CONDITIONS = (
+    ("成功", "失败"),
+    ("提前", "逾期"),
+    ("离线", "在线"),
+    ("上线前", "上线后"),
+)
+
+
+def _merge_compatible(question, target):
+    """校验模型提出的 merge 归并：允许长讨论原句归并到精炼主卡片，拦截对立条件与不同实体误合并。"""
+    if _equivalent(question, target):
+        return True
+    left, right = _question_key(question), _question_key(target)
+    for pos, neg in OPPOSITE_CONDITIONS:
+        left_pos, left_neg = pos in left, neg in left
+        right_pos, right_neg = pos in right, neg in right
+        if (left_pos and not left_neg and right_neg and not right_pos) or (
+                left_neg and not left_pos and right_pos and not right_neg):
+            return False
+    # 两个短单句且主语完全无交集时（如“归档记录”vs“备份记录”），禁止跨实体合并。
+    if not MULTIPLE_PARTS.search(left) and not MULTIPLE_PARTS.search(right):
+        left_subject, right_subject = (
+            re.sub(r"[的\s]", "", SUBJECT_END.split(re.sub(r"^请问[,，]?\s*", "", text), 1)[0])
+            for text in (left, right))
+        if (left_subject and right_subject and left_subject != right_subject
+                and left_subject not in right_subject and right_subject not in left_subject):
+            return False
+    left_terms, right_terms = _terms(left), _terms(right)
+    shared = len(left_terms & right_terms)
+    smaller = min(len(left_terms), len(right_terms))
+    return shared >= 2 and (shared >= 3 or (smaller > 0 and shared / smaller >= 0.35))
+
+
 def _equivalent(question, target):
     left, right = _question_key(question), _question_key(target)
     if left == right:
@@ -147,7 +180,7 @@ def _validate_item(row, item, context):
     elif action == "merge":
         target = next((card for card in context.get("pending_cards", [])
                        if card["id"] == row.get("target_id")), None)
-        if not target or target["id"] == item["id"] or not _equivalent(item["text"], target["text"]):
+        if not target or target["id"] == item["id"] or not _merge_compatible(item["text"], target["text"]):
             raise ValueError("须指向内容等价的已有待答卡片")
     elif action == "human":
         questions = row.get("questions")
@@ -322,8 +355,10 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True):
                 if result is None:
                     raise ValueError("缺失或重复的评审编号")
                 _validate_item(result, item, context)
-                if final and result["action"] == "discuss" and _internal_implementation(row["text"]):
-                    raise ValueError("收敛前请给出带依据的工程取舍或明确需要外部决定的问题")
+                if final and result["action"] == "discuss":
+                    if _internal_implementation(row["text"]):
+                        raise ValueError("收敛前请给出带依据的工程取舍或明确需要外部决定的问题")
+                    raise ValueError("最终人工门不能再保留 discuss，请合并到已有待答卡片(merge)、引用依据裁决(resolved)或整理为清晰人工题(human)")
             except ValueError as error:
                 failed[identifier] = str(error)
                 continue
