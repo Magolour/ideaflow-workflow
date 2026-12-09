@@ -223,7 +223,7 @@ class DiscussGateTest(unittest.TestCase):
                              agent=MockAgent(), await_answers=True, answer_gate=gate)
             self.assertEqual(failure.exception.code, "UNRESOLVED_BLOCKING")
             self.assertIn("OBJ-LATE", str(failure.exception))
-            self.assertFalse(any(item["id"] == "OBJ-LATE" for item in shown))
+            self.assertTrue(any(item["id"] == "OBJ-LATE" and item["repair_fallback"] for item in shown))
             self.assertTrue(list(Path(folder).rglob("events.jsonl")))
             self.assertFalse(list(Path(folder).rglob("snapshot.json")))
             self.assertFalse(list(Path(folder).rglob("spec.json")))

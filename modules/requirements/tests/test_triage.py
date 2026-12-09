@@ -30,13 +30,13 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(by_id[decimal["id"]]["resolution"], "")
         self.assertNotIn("计算器", by_id[decimal["id"]]["resolution"])
         self.assertEqual(by_id[duplicate["id"]]["status"], "duplicate")
-        self.assertEqual(by_id[owner["id"]]["status"], "needs_human_candidate")
+        self.assertEqual(by_id[owner["id"]]["status"], "advisory")
         self.assertEqual(saved["summary"], {"resolved": 0, "duplicates": 1, "needs_human": 0})
         self.assertIsNone(blocking["resolution"])
         self.assertTrue(blocking["blocking"])
         self.assertIsNone(decimal["resolution"])
         self.assertIsNone(owner["resolution"])
-        self.assertTrue(owner["blocking"])
+        self.assertFalse(owner["blocking"])
 
     def test_cli_and_expression_questions_stay_for_discussion(self) -> None:
         board = Blackboard("做一个命令行计算器", [])

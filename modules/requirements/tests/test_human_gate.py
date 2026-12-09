@@ -21,10 +21,10 @@ class ReviewAgent(MockAgent):
 
 
 class HumanGateTest(unittest.TestCase):
-    def test_unresolved_technical_blocker_stays_outside_human_panel(self):
+    def test_technical_blocker_is_deferred_at_the_preliminary_gate(self):
         board = Blackboard('处理库存规则', ['允许从标准输入读取数据'])
         row = board.add_question('argv 和 stdin 的输入优先级是什么？', source='critique', blocking=True)
-        prepare_human_gate(board, MockAgent(), EventLog())
+        prepare_human_gate(board, MockAgent(), EventLog(), final=False)
         items = _pending_items(board, {})
         self.assertEqual(items, [])
         self.assertIsNone(row['resolution'])
@@ -46,7 +46,7 @@ class HumanGateTest(unittest.TestCase):
 
     def test_objection_is_closed_only_after_all_business_answers(self):
         board = Blackboard('处理库存规则', [])
-        objection = {'id': 'OBJ-001', 'text': '命令行的使用场景尚不清楚', 'status': 'open', 'severity': 'blocking'}
+        objection = {'id': 'OBJ-001', 'text': '谁使用这个工具，通常一次处理多少条任务？', 'status': 'open', 'severity': 'blocking'}
         board.objections.append(objection)
         prepare_human_gate(board, ReviewAgent(), EventLog())
         items = _pending_items(board, {})
@@ -56,15 +56,17 @@ class HumanGateTest(unittest.TestCase):
         self.assertEqual(objection['status'], 'resolved')
         self.assertEqual(objection['outcome'], 'human')
 
-    def test_invalid_review_preserves_blocker_without_exposing_invalid_text(self):
+    def test_invalid_review_exposes_the_cleaned_blocker_as_free_text(self):
         class Broken(MockAgent):
             def respond(self, *args):
                 raise RuntimeError('unavailable')
         board = Blackboard('库存规则', [])
         row = board.add_question('数据库协议应该如何选择？', source='critique', blocking=True)
         prepare_human_gate(board, Broken(), EventLog())
-        self.assertEqual(_pending_items(board, {}), [])
-        self.assertEqual(row['triage'], 'contract_repair_failed')
+        pending = _pending_items(board, {})
+        self.assertEqual([item['id'] for item in pending], [row['id']])
+        self.assertTrue(pending[0]['repair_fallback'])
+        self.assertEqual(pending[0]['options'], [])
         self.assertIsNone(row['resolution'])
 
     def test_authoritative_business_rule_is_resolved_during_clarify(self):
@@ -103,7 +105,7 @@ class HumanGateTest(unittest.TestCase):
         checkpoints = []
         prepare_human_gate(board, agent, EventLog(), persist=lambda: checkpoints.append(
             sum(bool(row.get("gate_children")) for row in board.open_questions)))
-        self.assertEqual(agent.sizes, [8, 8, 1])
+        self.assertEqual(agent.sizes, [12, 5])
         self.assertEqual(checkpoints, list(range(1, 18)))
         items = _pending_items(board, {})
         self.assertEqual(len(items), 17)
@@ -131,9 +133,11 @@ class HumanGateTest(unittest.TestCase):
         agent, events = Partial(), EventLog()
         prepare_human_gate(board, agent, events)
         self.assertEqual(agent.batches, [[bad["id"], good["id"]], [bad["id"]], [bad["id"]]])
-        self.assertEqual(bad["triage"], "contract_repair_failed")
+        self.assertTrue(bad["repair_fallback"])
+        self.assertTrue(bad["review_error"])
         self.assertIn("contract_repair_failed", {event["action"] for event in events.events})
-        self.assertEqual([item["id"] for item in _pending_items(board, {})], good["gate_children"])
+        self.assertEqual([item["id"] for item in _pending_items(board, {})],
+                         [bad["id"], *good["gate_children"]])
         with self.assertRaisesRegex(ContractError, bad["id"]):
             require_resolved_blockers(board)
 
@@ -173,7 +177,7 @@ class HumanGateTest(unittest.TestCase):
         row = board.add_question('数据库协议如何选择？', source='critique', blocking=True)
         prepare_human_gate(board, MockAgent(), EventLog())
         result = evaluate_termination(board, max_rounds=1, threshold=0)
-        self.assertEqual(result['reason'], 'internal_discussion')
+        self.assertEqual(result['reason'], 'human_decision')
         self.assertEqual(consensus_from(board, result)['state'], 'no_consensus')
 
     def test_pipeline_discusses_technical_question_before_human_gate(self):

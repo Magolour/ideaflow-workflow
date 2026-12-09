@@ -257,6 +257,8 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
                 "round": int(row.get("round") or board.round),
                 "options": list(row["options"]) if row.get("options") is not None else [],
                 "if_undecided": "阻断不解除，讨论无法收敛" if is_blocking(row) else "保持待定"}
+        if row.get("repair_fallback"):
+            item["repair_fallback"] = True
         if objection:
             item.update(_human_objection(row), severity=row["severity"],
                         consequence=row.get("consequence", ""))
@@ -267,24 +269,27 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
 def require_resolved_blockers(board: Blackboard) -> None:
     rows = {row["id"]: row for row in board.open_questions + board.objections}
 
-    def resolved(identifier: str, visited: frozenset[str] = frozenset()) -> bool:
+    def unanswered(identifier: str, visited: frozenset[str] = frozenset()) -> set[str]:
         row = rows.get(identifier)
         if not row or identifier in visited:
-            return False
+            return {identifier}
         path = visited | {identifier}
         if row.get("duplicate_of"):
-            return resolved(row["duplicate_of"], path)
-        children = row.get("gate_children", [])
-        return (bool(row.get("resolution"))
-                and row.get("status") != "open"
-                and all(resolved(child, path) for child in children))
+            return unanswered(row["duplicate_of"], path)
+        missing_children = set()
+        for child in row.get("gate_children", []):
+            missing_children.update(unanswered(child, path))
+        if missing_children:
+            return missing_children
+        return set() if row.get("resolution") and row.get("status") != "open" else {identifier}
 
-    unresolved = [row for row in rows.values() if is_blocking(row) and not resolved(row["id"])]
-    if unresolved:
-        labels = [f"{row['id']}（整理失败）" if row.get("triage") == "contract_repair_failed"
-                  else row["id"] for row in unresolved]
+    missing = set()
+    for row in rows.values():
+        if is_blocking(row):
+            missing.update(unanswered(row["id"]))
+    if missing:
         raise ContractError("UNRESOLVED_BLOCKING",
-                            "仍有未解决的阻断：" + "、".join(labels), "discussion")
+                            "仍有未解决的阻断：" + "、".join(sorted(missing)), "discussion")
 
 
 def run(idea: str, *, constraints: list[str] | None = None,
@@ -400,19 +405,20 @@ def run(idea: str, *, constraints: list[str] | None = None,
             json.dumps(board.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
         (target / "events.jsonl").write_text(events.to_jsonl() + "\n", encoding="utf-8")
 
-    def review_human_items() -> None:
+    def review_human_items(*, final: bool) -> None:
         triage_questions(board, events=events)
-        prepare_human_gate(board, agent, events, persist=persist_gate)
+        prepare_human_gate(board, agent, events, persist=persist_gate, final=final)
         triage_questions(board, out_dir=target, events=events)
         persist_gate()
 
-    def ask_human(stage_label: str) -> None:
+    def ask_human(stage_label: str, *, final: bool) -> None:
         """把待处理的阻断项与待澄清问题交给人工，等答复后再继续。
 
         回调只负责等人；收到什么由这里落到黑板上：澄清问题进答复表，
         阻断异议按人工裁决关闭。没有开启等待时不打扰调用方。
         """
-        review_human_items()
+        review_human_items(final=final)
+        apply_gate_answers(board, answers)
         items = _pending_items(board, answers)
         if not (await_answers and answer_gate and items):
             return
@@ -470,7 +476,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                         object_type="blackboard", object_id=run_id, version=board.version)
 
     # 首轮澄清同样查依据，并整理待答项。
-    ask_human("首轮澄清")
+    ask_human("首轮澄清", final=False)
 
     for row in board.open_questions:
         if (not await_answers and isinstance(agent, MockAgent)
@@ -587,8 +593,6 @@ def run(idea: str, *, constraints: list[str] | None = None,
         rounds_without_new = 0 if new_objections else rounds_without_new + 1
     board.checkpoint("discussion")
 
-    review_human_items()
-
     # ---------- 阶段 5：整合 ----------
     board.stage = "synthesize"
     events.stage = "synthesize"
@@ -614,8 +618,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
         board.add_non_goal(row["item"], row["reason"])
     board.narrative = synthesis["narrative"]
     board.work_packages = synthesis["work_packages"]
-    for text in synthesis["open_questions"]:
-        board.add_question(text, source="synthesizer")
+    for question in synthesis["open_questions"]:
+        fields = question if isinstance(question, dict) else {"text": question}
+        row = board.add_question(fields["text"], source="synthesizer",
+                                 blocking=fields.get("blocking", False))
+        if "blocking" in fields:
+            row["blocking_declared"] = fields["blocking"]
     events.emit("synthesizer", "options_created",
                 f"生成 {len(synthesis['options'])} 个候选方案、"
                 f"{len(synthesis['work_packages'])} 个工作包",
@@ -719,7 +727,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     object_type="objection", object_id=objection_id, version=board.version)
 
     # ---------- 收敛前：分诊并交人处理仍未解决的阻断 ----------
-    ask_human("收敛前")
+    ask_human("收敛前", final=True)
 
     apply_gate_answers(board, answers)
     triage_questions(board, out_dir=target, events=events)

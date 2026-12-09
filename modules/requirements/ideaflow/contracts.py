@@ -12,6 +12,9 @@
 
 from __future__ import annotations
 
+import ast
+import json
+import re
 from typing import Any, Iterable
 
 # 立场四态（文档 3.2）
@@ -121,9 +124,33 @@ def _rows(value: Any, path: str, *, nonempty: bool = False) -> list:
 
 def normalize_question(value: Any, path: str) -> str | dict[str, Any]:
     """接受旧版字符串和带显式阻断标记的模型问题。"""
+    wrapped = isinstance(value, str) and (value.strip().startswith("{") and value.strip().endswith("}")
+               or re.match(r"""\s*\{\s*['"](?:text|question|prompt|content|title|blocking)['"]\s*:""", value))
+    if wrapped:
+        if len(value) > 8192:
+            raise ContractError("INVALID_FIELD", "结构化题干过长", path)
+        try:
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                parsed = ast.parse(value.strip(), mode="eval").body
+                if isinstance(parsed, ast.Dict):
+                    for index, (key, field) in enumerate(zip(parsed.keys, parsed.values)):
+                        if (isinstance(key, ast.Constant) and key.value == "blocking"
+                                and isinstance(field, ast.Name) and field.id in {"true", "false"}):
+                            parsed.values[index] = ast.Constant(value=field.id == "true")
+                value = ast.literal_eval(parsed)
+        except (ValueError, SyntaxError, RecursionError):
+            raise ContractError("INVALID_FIELD", "无法解析结构化题干", path) from None
+        if not isinstance(value, dict):
+            raise ContractError("INVALID_FIELD", "结构化题干必须是对象", path)
     if not isinstance(value, dict):
         return _text(value, path)
-    question: dict[str, Any] = {"text": _text(value.get("text"), f"{path}.text")}
+    text = next((value[key].strip() for key in ("text", "question", "prompt", "content", "title")
+                 if isinstance(value.get(key), str) and value[key].strip()), None)
+    question: dict[str, Any] = {"text": _text(text, f"{path}.text")}
+    if question["text"].startswith("{") and question["text"].endswith("}"):
+        raise ContractError("INVALID_FIELD", "题干不能嵌套结构化对象", f"{path}.text")
     if "blocking" in value:
         if type(value["blocking"]) is not bool:
             raise ContractError("INVALID_FIELD", "blocking 必须是布尔值", f"{path}.blocking")
@@ -394,7 +421,7 @@ def validate_synthesis(payload: Any, *, known_claims: set[str]) -> dict[str, Any
             "pessimistic": pessimistic,
         })
 
-    questions = [_text(item, f"open_questions[{index}]")
+    questions = [normalize_question(item, f"open_questions[{index}]")
                  for index, item in enumerate(_rows(payload.get("open_questions", []), "open_questions"))]
 
     return {"options": options, "decisions": decisions, "not_adopted": not_adopted,

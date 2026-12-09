@@ -463,8 +463,8 @@ class MockAgent:
 # ---------------------------------------------------------------- 真实模型
 
 STAGE_HINTS: dict[str, str] = {
-    "human_review": '{"items":[{"id":"原编号","action":"resolved|human|discuss",'
-                    '"resolution":"具体内部结论","basis_ids":["给定依据编号"],'
+    "human_review": '{"items":[{"id":"原编号","action":"resolved|engineering|human|merge|discuss","target_id":"已有待答卡编号",'
+                    '"resolution":"具体内部结论","reason":"工程取舍理由","basis_ids":["给定依据编号"],'
                     '"questions":[{"text":"一个普通人能判断的业务问题？","options":["具体选择及影响"]}]}]}',
 
     "clarify": '{"role":"<role id>","questions":["没有答复就无法继续的问题"]}',
@@ -510,9 +510,14 @@ STAGE_HINTS: dict[str, str] = {
 
 STAGE_RULES = {
     "human_review": "逐项整理待答问题和阻断异议，禁止针对任何特定项目写死答案。"
-                    "实现技术问题必须在内部讨论解决，用 resolved 给出具体结论和给定依据编号；"
+                    "纯内部实现且确需工程取舍时可用 engineering，填写具体决定、相关依据编号和理由；"
+                    "不得改变对外行为或已确认约束。收敛前应给出可核验的裁决或需要人工答复的问题。"
                     "resolved 必须逐字摘录 IDEA、约束或已确认人工答复中能完整回答问题的原文。"
                     "证据不足、相互冲突或只回答部分时用 discuss，保留内部未决。"
+                    "先查 answered_questions；已由人工答复覆盖时用 resolved，原样引用答案和对应编号。"
+                    "等价于 pending_cards 中的待答卡时用 merge 并给出 target_id，不重复生成卡片。"
+                    "对象、条件或所需决策不同就不能合并。默认只生成一道人工题；"
+                    "仅当原题确含多个独立业务决策时拆为最多三道。"
                     "只有用户独有的事实或影响外部行为的业务取舍才用 human。"
                     "每个问题只问一件事；可以沿用原始要求的领域词，禁止增加内部命令、代码和实现细节。"
                     "选项须同一维度、互不重叠，明确各自对用户的影响；不得把人群与场景混为选项。"
@@ -716,8 +721,9 @@ class LLMAgent:
             return self._normalize_features(data, context)
         if stage == "synthesize":
             known = {row["id"] for row in context.get("claims", [])}
-            return validate_synthesis(self._normalize_synthesis(data, known),
-                                      known_claims=known)
+            normalized = self._normalize_synthesis(data, known)
+            return {**validate_synthesis(normalized, known_claims=known),
+                    "question_diagnostics": normalized["question_diagnostics"]}
         if stage == "sign":
             known = {row["id"] for row in context.get("options", [])}
             rows = []
@@ -773,15 +779,8 @@ class LLMAgent:
             row["consequence"] = str(row.get("consequence") or "").strip() or "未说明后果"
             objections.append(row)
         data["objections"] = objections
-        questions, diagnostics = [], []
-        for index, row in enumerate(data["questions"]):
-            path = f"questions[{index}]"
-            try:
-                questions.append(normalize_question(row, path))
-            except ContractError as error:
-                diagnostics.append(f"{path}: {error.code} {error.message}")
-        data["questions"] = questions
-        data["question_diagnostics"] = diagnostics
+        questions, diagnostics = self._normalize_questions(data["questions"], "questions")
+        data.update(questions=questions, question_diagnostics=diagnostics)
 
         if stage == "draft":
             return data
@@ -850,6 +849,19 @@ class LLMAgent:
     @staticmethod
     def _normalize_features(data: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         return normalize_features(data, context)
+
+    @staticmethod
+    def _normalize_questions(rows, field):
+        questions, diagnostics = [], []
+        if not isinstance(rows, list):
+            return questions, [f"{field}: INVALID_FIELD 必须是数组"]
+        for index, row in enumerate(rows):
+            path = f"{field}[{index}]"
+            try:
+                questions.append(normalize_question(row, path))
+            except ContractError as error:
+                diagnostics.append(f"{path}: {error.code} {error.message}")
+        return questions, diagnostics
 
     @staticmethod
     def _normalize_synthesis(data: dict[str, Any], known: set[str]) -> dict[str, Any]:
@@ -927,8 +939,9 @@ class LLMAgent:
                          "optimistic": 1.0, "likely": 2.0, "pessimistic": 4.0}]
         data["work_packages"] = packages
 
-        data["open_questions"] = [text(item) for item in (data.get("open_questions") or [])
-                                  if text(item)]
+        questions, diagnostics = LLMAgent._normalize_questions(data.get("open_questions", []),
+                                                               "open_questions")
+        data.update(open_questions=questions, question_diagnostics=diagnostics)
         return data
 
     @staticmethod

@@ -37,9 +37,12 @@ class ClarifyTest(unittest.TestCase):
     def test_unanswered_questions_stay_assumptions(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             result = run("做一个校园二手书交易小程序", out_dir=folder, agent=MockAgent())
-            question = result.board.open_questions[0]
+            identifier = self.questions[0]["id"]
+            question = next(row for row in result.board.open_questions if row["id"] == identifier)
             self.assertEqual(question["resolution"], "未知，按假设继续")
             self.assertEqual(question["owner"], "human:assumed")
+            advisory = next(row for row in result.board.open_questions if row["triage"] == "advisory")
+            self.assertIsNone(advisory["resolution"])
 
 
 if __name__ == "__main__":
