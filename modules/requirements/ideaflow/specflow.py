@@ -22,6 +22,7 @@ from .proposal import render_proposal
 from .pipeline import slugify
 from .race import run_race, save_race
 from .reviews import review_all
+from .replay import append as append_replay, record_spec
 from .roles import DISCUSSION_ROLES
 from .revisions import save_revisions, scope_revision
 from .snapshot import build, save
@@ -107,6 +108,9 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         suffix += 1
     run_id = target.name
     target.mkdir(parents=True, exist_ok=False)
+    append_replay(target, "discussion", "run_created", "收到原始需求",
+                  idea=raw_text, constraints=list(constraints or []))
+    emit_progress({"type": "replay_available", "run_id": run_id})
     if agent is not None and hasattr(agent, "bind_run"):
         agent.bind_run(target)
 
@@ -124,7 +128,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                                     answers=answers, on_progress_event=on_progress_event,
                                     wait_if_paused=wait_if_paused,
                                     await_answers=needs_resolution,
-                                    answer_gate=answer_gate if await_answers else None)
+                                    answer_gate=answer_gate if await_answers else None,
+                                    replay_root=target)
         board = discussion.board
         require_resolved_blockers(board)
         _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")
@@ -142,6 +147,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     snapshot = build(raw_text, constraints=constraints, board=board).confirm(confirm)
     save(snapshot, target)
     counts = snapshot.counts()
+    append_replay(target, "snapshot", "snapshot_created", f"快照 {snapshot.snapshot_id} v{snapshot.version}",
+                  snapshot={**snapshot.to_json(), "id": snapshot.snapshot_id, "counts": counts})
     say(f"快照 {snapshot.snapshot_id} v{snapshot.version}："
         f"{counts['requirement']} 条要求、{counts['constraint']} 条约束、"
         f"{counts['open']} 个待澄清")
@@ -168,12 +175,17 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         raise ContractError("GROUP_FAILED",
                             "方案组未能完成：" + "；".join(details), "groups")
     save_race(race, target)
+    append_replay(target, "draft", "draft_created", f"{len(race.drafts)} 组草案已生成",
+                  drafts=[{**draft.to_json(), "attempts": race.groups[group].attempts}
+                          for group, draft in sorted(race.drafts.items())],
+                  tradeoffs=build_tradeoffs(snapshot, race.drafts), features=feature_payload)
     say("两组草案：" + " ｜ ".join(
         f"{group} {draft.commit_days} 天" for group, draft in sorted(race.drafts.items())))
     emit_progress({"type": "spec_step_end", "phase": "draft", "spec_step": "drafts"})
 
     emit_progress({"type": "spec_step_start", "phase": "review", "spec_step": "review"})
     reviews = review_all(snapshot, race.drafts)
+    append_replay(target, "review", "review_completed", "多角色评审已完成", reviews=reviews)
     emit_progress({"type": "spec_step_end", "phase": "review", "spec_step": "review"})
 
     emit_progress({"type": "spec_step_start", "phase": "spec", "spec_step": "spec"})
@@ -260,6 +272,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     if proposal_markdown:
         texts["proposal.md"] = proposal_markdown
     deliver(target, snapshot, race.drafts, extras=extras, texts=texts)
+    record_spec(target, "spec_generated")
     emit_progress({"type": "spec_step_end", "phase": "spec", "spec_step": "audit"})
     emit_progress({"type": "spec_step_start", "phase": "done", "spec_step": "done"})
     emit_progress({"type": "spec_step_end", "phase": "done", "spec_step": "done"})
