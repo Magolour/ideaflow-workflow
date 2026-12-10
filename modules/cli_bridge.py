@@ -116,6 +116,8 @@ def main(argv=None) -> int:
         else:
             output = parse_json(_file_in(workspace, "schema.json").read_text(encoding="utf-8"))
             if args.action == "submit":
+                if args.stdin and sys.stdin is None:
+                    raise ValueError("--stdin requires an open standard input stream")
                 raw = sys.stdin.read() if args.stdin else _file_in(workspace, args.file).read_text(encoding="utf-8")
                 payload = parse_json(raw)
                 errors = schema_errors(payload, output)
@@ -134,5 +136,6 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     for stream in (sys.stdin, sys.stdout, sys.stderr):
-        stream.reconfigure(encoding="utf-8")
+        if stream is not None:
+            stream.reconfigure(encoding="utf-8")
     raise SystemExit(main())

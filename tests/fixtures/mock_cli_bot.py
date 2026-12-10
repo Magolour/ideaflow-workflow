@@ -11,7 +11,8 @@ def flow(action, *args, data=None):
     return subprocess.run(
         [os.environ["FLOW_PYTHON"], "-m", "modules.cli_bridge", action,
          "--workspace", os.environ["FLOW_WORKSPACE"], *args],
-        input=data, capture_output=True, encoding="utf-8", check=False,
+        stdin=subprocess.DEVNULL if data is None else None, input=data,
+        capture_output=True, encoding="utf-8", check=False,
     )
 
 
