@@ -23,6 +23,6 @@ result = dispatcher.run(
 
 CLI Profile 使用 `mode: "cli"` 和 `cli_config`，优先用数组设置 `command`。字符串采用 POSIX 引号规则。缺省超时 180 秒，进程失败可重试两次。将凭据留在宿主环境，仅通过 `env_allowlist` 放行 Bot 需要的变量。
 
-Bot 在 `FLOW_WORKSPACE` 中运行，可用 `FLOW_PYTHON` 指向的 Python 执行 `-m modules.cli_bridge --help`。四个子命令都接收 `--workspace <dir>`。用 `context --json` 读取授权信息，`schema` 查看约束，`submit --stdin` 或 `submit --file <relative.json>` 提交，`status` 查看执行状态和重试次数。Schema 错误通过 stderr 返回 JSON Pointer，Bot 可在同一进程中修正重交。宿主业务校验失败后，下一次进程启动可在 `status.last_error` 看到原因。
+Bot 在 `FLOW_WORKSPACE` 中运行，可用 `FLOW_PYTHON` 指向的 Python 执行 `-m modules.cli_bridge --help`。四个子命令都接收 `--workspace <dir>`。用 `context --json` 读取授权信息，`schema` 查看约束，`submit --stdin` 或 `submit --file <relative.json>` 提交，`status` 查看执行状态和重试次数。Bot 启动子命令时可用管道传入 JSON 或空输入。Schema 错误通过 stderr 返回 JSON Pointer，Bot 可在同一进程中修正重交。宿主业务校验失败后，下一次进程启动可在 `status.last_error` 看到原因。
 
 默认通过 Windows AppContainer 或 Linux Landlock ABI 3+ 限制角色文件的读写和目录枚举。支持当前 Python 的单文件脚本及自包含可执行程序，系统运行时目录在 Linux 上可读。第三方 CLI 需要额外用户目录或运行时文件时，应先打包为独立程序，或在明确受信的部署中设置 `isolated_workspace: false`。运行依赖为 `jsonschema`，测试可安装 `requirements-dev.txt`。用 `on_attempt` 接收耗时和日志，调试时可用 `keep_workspace=True` 留存临时目录。[Windows AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer) · [Linux Landlock](https://kernel.org/doc/html/v6.11/userspace-api/landlock.html)
