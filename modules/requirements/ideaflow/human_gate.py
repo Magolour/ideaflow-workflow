@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from copy import deepcopy
 
 from .blackboard import _question_key, _question_topic
 from .contracts import ContractError, normalize_question
+from .gate_ledger import unmapped_clauses
 from .roles import role_card
+from .storage import now_iso
 from .triage import is_blocking, link_duplicate, merge_duplicates
 
 
@@ -38,6 +41,15 @@ def plain_question(text, vocabulary=""):
             and all(match.group().casefold() in allowed for match in TECHNICAL.finditer(text))
             and len(re.findall(r"[？?]", text)) <= 1
             and not re.search(r"[；;]|[，,].*(?:谁|是否|还是|另外|同时还|多少|什么|如何|为何|哪[个些])", text))
+
+
+def plain_field_question(text, vocabulary=""):
+    """字段题干只拦内部实现词；是否复合由字段拆解和补问处理。"""
+    if not isinstance(text, str) or not 2 <= len(text.strip()) <= 160:
+        return False
+    allowed = {match.group().casefold() for match in TECHNICAL.finditer(vocabulary)}
+    return (not INTERNAL.search(text)
+            and all(match.group().casefold() in allowed for match in TECHNICAL.finditer(text)))
 
 
 def _terms(text):
@@ -112,8 +124,26 @@ def _equivalent(question, target):
 
 
 def _source_statements(text):
-    return {_question_key(re.sub(r"^(?:按(?:明确)?要求|必须)", "", line.strip()))
-            for line in re.split(r"[\n。；;！!]", text) if line.strip() and not re.search(r"[？?]", line)}
+    return {_canonical_decision(re.sub(r"^(?:按(?:明确)?要求|必须)", "", line.strip()))
+            for line in re.split(r"[。；;！!]" + "|" + chr(10), text)
+            if line.strip() and not re.search(r"[？?]", line)}
+
+QUESTION_PART = re.compile(r"谁|哪些|是否|还是|怎样|如何|什么|多少|哪[个些种]|怎么|处理|显示|支持|采用|输出|返回|定义|保留|选择|纳入|限制")
+
+
+def is_compound_question(text):
+    """只有多个独立问句/决策维度才算复合题；单个逗号不能自动判复合。"""
+    parts = [part.strip() for part in re.split(r"[，,；;]", str(text or "")) if part.strip()]
+    if len(parts) < 2:
+        return False
+    return sum(1 for part in parts if QUESTION_PART.search(part)) >= 2
+
+
+def _canonical_decision(text):
+    """只做形式归一化；是否等价由类型化决策决定，不靠词义相似度。"""
+    value = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    value = re.sub(r"^(?:按(?:明确)?要求|必须|应当|应该)", "", value.strip())
+    return re.sub(r"[\s，。；;、,.:：()（）\[\]【】!?？]+", "", value)
 
 
 def _resolution(row, item, context):
@@ -125,10 +155,12 @@ def _resolution(row, item, context):
             or any(not isinstance(ref, str) or ref not in evidence for ref in basis)
             or re.search(r"按最小范围继续|采用最小实现|按假设继续|待确认|待定|可考虑|尚未明确", resolution)):
         raise ValueError("裁决须引用已确认依据")
-    statement = _question_key(re.sub(r"^(?:按(?:明确)?要求|必须)", "", resolution.strip()))
+    statement = _canonical_decision(re.sub(r"^(?:按(?:明确)?要求|必须)", "", resolution.strip()))
     scope = context.get("evidence_scope", {})
-    matched = [ref for ref in basis if statement in _source_statements(evidence[ref])
-               and _relevant(item["text"], scope.get(ref, "") + " " + evidence[ref])]
+    matched = [ref for ref in basis
+               if statement in _source_statements(evidence[ref])
+               and (ref == "IDEA" or ref.startswith(("Q-", "OBJ-"))
+                    or _relevant(item["text"], scope.get(ref, "") + " " + evidence[ref]))]
     if len(matched) != len(basis) or any(
             ref.startswith(("Q-", "OBJ-")) and not _equivalent(item["text"], scope[ref])
             for ref in basis if ref in scope):
@@ -143,7 +175,7 @@ def _resolution(row, item, context):
         if ref in basis:
             continue
         for alternative in _source_statements(value):
-            if alternative == statement or len(_terms(alternative) & _terms(statement)) < 2:
+            if _canonical_decision(alternative) == statement or len(_terms(alternative) & _terms(statement)) < 2:
                 continue
             other_numbers = re.findall(r"\d+(?:\.\d+)?", alternative)
             if (numbers and other_numbers and numbers != other_numbers
@@ -184,10 +216,11 @@ def _validate_item(row, item, context):
             raise ValueError("须指向内容等价的已有待答卡片")
     elif action == "human":
         questions = row.get("questions")
-        max_questions = 3 if MULTIPLE_PARTS.search(_question_key(item.get("text", ""))) else 1
-        if not isinstance(questions, list) or not 1 <= len(questions) <= max_questions:
-            raise ValueError("默认只生成一道人工题，必要时拆成至多三道")
-        vocabulary = " ".join(context["evidence"].values())
+        if not isinstance(questions, list) or not 1 <= len(questions) <= 3:
+            raise ValueError("人工门最多拆成三道独立问题")
+        vocabulary = (" ".join(context["evidence"].values()) + " "
+                      + str(item.get("text") or "") + " "
+                      + " ".join(card.get("text", "") for card in context.get("pending_cards", [])))
         for question in questions:
             if not isinstance(question, dict):
                 raise ValueError("人工题干必须是结构化对象")
@@ -195,12 +228,12 @@ def _validate_item(row, item, context):
                 text = normalize_question(question, "questions.text")["text"]
             except ContractError as error:
                 raise ValueError(error.message) from error
-            if not plain_question(text, vocabulary):
-                raise ValueError("人工题干必须是可理解的单一问题")
+            if not plain_field_question(text, vocabulary):
+                raise ValueError("人工题干必须是不含内部实现细节的业务问题")
             question["text"] = text
             options = question.get("options", [])
             if not isinstance(options, list) or any(
-                    not plain_question(option, vocabulary)
+                    not plain_field_question(option, vocabulary)
                     or re.search(r"最小范围|完整范围|待定|终端用户|非技术用户", option)
                     for option in options):
                 raise ValueError("选项不得包含内部术语或空泛范围模板")
@@ -253,7 +286,7 @@ def _review_evidence(board):
     return evidence, scope
 
 
-def _commit_review(board, row, result, events, by_id):
+def _commit_review(board, row, result, events, by_id, ledger=None):
     action = result["action"]
     if action in {"resolved", "engineering"}:
         engineering = action == "engineering"
@@ -267,18 +300,34 @@ def _commit_review(board, row, result, events, by_id):
             reason += "。取舍：" + result["reason"].strip()
         board.add_decision(scope=f"{'工程' if engineering else '讨论'}裁决 {row['id']}",
                            choice=row["resolution"], reason=reason, decider=owner)
+        if ledger is not None:
+            ledger.set_fields(row["id"], [{"key": "decision", "text": row["text"],
+                                           "impact": str(result.get("impact") or "")}])
+            ledger.cover(row["id"], "decision",
+                         kind="evidence" if not engineering else "engineering",
+                         value=row["resolution"],
+                         ref=",".join(result["basis_ids"]), actor=owner)
+            ledger.mark(row["id"], "covered")
+            ledger.save()
     elif action == "merge":
         link_duplicate(row, by_id[result["target_id"]], by_id, board, events)
+        if ledger is not None:
+            ledger.mark(row["id"], "merged")
+            ledger.save()
     elif action == "human":
-        row.update(gate_children=[], triage="delegated")
-        for question in result["questions"]:
-            child = board.add_question(question["text"], source="discussion", blocking=is_blocking(row))
-            child.update(human_ready=True, parent_id=row["id"], original=row["text"],
-                         options=[{"key": chr(65 + i), "text": text}
-                                  for i, text in enumerate(question.get("options", []))])
-            by_id[child["id"]] = child
-            row["gate_children"].append(child["id"])
-        merge_duplicates(board, events)
+        if ledger is None:
+            row.update(gate_children=[], triage="delegated")
+            for question in result["questions"]:
+                child = board.add_question(question["text"], source="discussion",
+                                           blocking=is_blocking(row))
+                child.update(human_ready=True, parent_id=row["id"], original=row["text"],
+                             options=[{"key": chr(65 + i), "text": text}
+                                      for i, text in enumerate(question.get("options", []))])
+                by_id[child["id"]] = child
+                row["gate_children"].append(child["id"])
+            merge_duplicates(board, events)
+        else:
+            _commit_human_fields(ledger, board, row, result, by_id, events)
     else:
         row["triage"] = "needs_discussion"
         row["reviewed_stage"] = board.stage
@@ -294,8 +343,163 @@ def _clean_question(row):
                   "", text).strip() or f"请补充 {row['id']} 对应的待确认要求。"
 
 
-def prepare_human_gate(board, agent, events, *, persist=None, final=True):
-    """收敛前给每个未裁决的阻断项安排可答的人工入口。"""
+def _settled(row):
+    return bool(row.get("resolution") or row.get("status") == "resolved"
+                or row.get("duplicate_of"))
+
+
+def _gate_pending(ledger, item_id):
+    return any(row["item_id"] == item_id and row["status"] == "pending"
+               for row in ledger.data["requests"].values())
+
+
+def gate_cover_from_answers(board, ledger):
+    """把人工答复回填到账本；按请求编号对应，重复提交幂等。"""
+    if ledger is None:
+        return
+    rows = {row["id"]: row for row in board.open_questions + board.objections}
+    changed = False
+    for request in list(ledger.data["requests"].values()):
+        if request["status"] != "pending":
+            continue
+        row = rows.get(request["id"])
+        if row is None or not row.get("resolution"):
+            continue
+        try:
+            ledger.answer(request["id"], row["resolution"])
+            changed = True
+        except (KeyError, ValueError):
+            continue
+    if changed:
+        ledger.save()
+
+
+def gate_failure_message(failures):
+    ids = "、".join(row["item_id"] for row in failures[:8])
+    more = "…" if len(failures) > 8 else ""
+    return (f"内部整理未完成：{len(failures)} 项（{ids}{more}）。"
+            "这些不是需要你回答的业务问题；点「重试」只会重做这些条目，"
+            "已确认的答复不会重复询问。")
+
+
+def _ensure_gate_child(board, parent, field, by_id):
+    """按账本字段建立或用同一个编号重建子问题，保证重试后答复仍能对上。"""
+    child = by_id.get(str(field.get("child_id") or ""))
+    if child is None:
+        known = {row["id"] for row in board.open_questions}
+        forced = str(field.get("child_id") or "")
+        child = board.add_question(field["text"], source="gate",
+                                   blocking=is_blocking(parent),
+                                   question_id=forced if forced and forced not in known else None)
+        child.update(human_ready=True, parent_id=parent["id"],
+                     original=parent["text"],
+                     options=[{"key": chr(65 + i), "text": text}
+                              for i, text in enumerate(field.get("options") or [])])
+        by_id[child["id"]] = child
+    field["child_id"] = child["id"]
+    children = parent.setdefault("gate_children", [])
+    if child["id"] not in children:
+        children.append(child["id"])
+    parent.update(triage="delegated")
+    return child
+
+
+def _ensure_gate_request(ledger, field, child_id, item_id, text=None):
+    if field.get("coverage"):
+        return
+    request = ledger.data["requests"].get(child_id)
+    if request is None:
+        ledger.data["requests"][child_id] = {
+            "id": child_id, "item_id": item_id, "field_key": field["key"],
+            "text": text or field["text"], "options": [],
+            "status": "pending", "created_at": now_iso(),
+        }
+        ledger.data["version"] += 1
+
+
+def _apply_ledger_state(board, ledger, by_id, events, persist):
+    """重试时先恢复账本：待答字段重建卡片，已覆盖条目直接复用决定。"""
+    for item_id, entry in list(ledger.data["items"].items()):
+        row = by_id.get(item_id)
+        if row is None or _settled(row):
+            continue
+        pending = [field for field in entry.get("fields", [])
+                   if not field.get("coverage")
+                   and ledger.data["requests"].get(str(field.get("child_id") or ""), {}).get("status") == "pending"]
+        if pending:
+            for field in pending:
+                if str(field.get("child_id") or "") == item_id:
+                    row.update(human_ready=True, triage="needs_human")
+                    continue
+                child = _ensure_gate_child(board, row, field, by_id)
+                _ensure_gate_request(ledger, field, child["id"], item_id)
+        elif ledger.is_covered(item_id):
+            values = [field["coverage"]["value"] for field in entry["fields"]
+                      if field.get("coverage")]
+            row.update(resolution="；".join(values), owner="system:gate", triage="resolved")
+            if item_id.startswith("OBJ-"):
+                row.update(status="resolved", outcome="discussion", decided_by="system:gate")
+            events.emit("system", "gate_coverage_reused",
+                        f"{item_id} 复用已有字段决定",
+                        object_type="question", object_id=item_id, version=board.version)
+        if persist:
+            persist()
+
+
+def _register_single_field(ledger, row, *, key="answer"):
+    """没有模型拆解的条目（事实题、fallback）也按一个字段记账。"""
+    stored = ledger.set_fields(row["id"], [{"key": key, "text": row["text"],
+                                           "impact": "原始条目未拆解"}])
+    if not stored:
+        return
+    field = stored[0]
+    field["child_id"] = row["id"]
+    _ensure_gate_request(ledger, field, row["id"], row["id"], text=row["text"])
+    ledger.mark(row["id"], "delegated")
+    ledger.save()
+
+
+def _commit_human_fields(ledger, board, row, result, by_id, events):
+    questions = result.get("questions") or []
+    fields = [{"key": str(item.get("key") or ""), "text": item["text"],
+               "impact": str(item.get("impact") or ""),
+               "options": list(item.get("options") or [])}
+              for item in questions if isinstance(item, dict) and item.get("text")]
+    gaps = unmapped_clauses(row["text"], [field["text"] for field in fields])
+    for gap in gaps:
+        fields.append({"key": "", "text": gap, "impact": "原文片段未被拆解", "fallback": True})
+    if not fields:
+        fields = [{"key": "", "text": row["text"], "impact": "模型未给出字段", "fallback": True}]
+    stored = ledger.set_fields(row["id"], fields)
+    ledger.set_unmapped(row["id"], [])
+    row.update(gate_children=[], triage="delegated")
+    for field in stored:
+        if field.get("coverage"):
+            continue
+        child = _ensure_gate_child(board, row, field, by_id)
+        _ensure_gate_request(ledger, field, child["id"], row["id"])
+    merge_duplicates(board, events)
+    ledger.mark(row["id"], "covered" if ledger.is_covered(row["id"]) else "delegated")
+    ledger.save()
+
+
+def _fail_row(ledger, row, events, reason, persist):
+    if ledger is not None:
+        ledger.fail(row["id"], reason)
+        ledger.save()
+    row.update(triage="technical_error", review_error=str(reason))
+    events.emit("system", "gate_item_failed", f"{row['id']} 内部整理失败：{reason}",
+                object_type="question", object_id=row["id"])
+    if persist:
+        persist()
+
+
+def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger=None):
+    """收敛前给每个未裁决的阻断项安排可答的人工入口。
+
+    模型只提出候选拆解；程序用账本判断“必需字段是否都有覆盖”。
+    整理失败的条目单独记为技术故障，不伪装成业务卡，也不挡住同批已通过的决定。
+    """
     by_id = {row["id"]: row for row in board.open_questions + board.objections}
     for row in by_id.values():
         if not row.get("resolution"):
@@ -304,29 +508,43 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True):
     evidence, scope = _review_evidence(board)
     vocabulary = " ".join(evidence.values())
 
+    blocking_rows = [row for row in by_id.values() if is_blocking(row) and not _settled(row)]
+    if ledger is not None:
+        ledger.sync_items(blocking_rows)
+        ledger.save()
+        _apply_ledger_state(board, ledger, by_id, events, persist)
+        gate_cover_from_answers(board, ledger)
+
     def ready_cards():
         return [row for row in by_id.values() if row.get("human_ready") and not (
             row.get("resolution") or row.get("duplicate_of") or row.get("gate_children"))]
 
     def eligible(row):
-        return not (row.get("resolution") or row.get("status") == "resolved"
-                    or row.get("gate_children") or row.get("human_ready") or row.get("duplicate_of"))
+        return not (_settled(row) or row.get("gate_children") or row.get("human_ready")
+                    or row.get("duplicate_of"))
 
     candidates = []
     for row in by_id.values():
         if not eligible(row) or row.get("triage") == "advisory":
             continue
+        if ledger is not None:
+            if ledger.is_covered(row["id"]) or _gate_pending(ledger, row["id"]):
+                continue
+            if ledger.item(row["id"]) and ledger.item(row["id"]).get("status") == "merged":
+                continue
+            ledger.clear_failure(row["id"])
         text = row["text"]
         if (row["id"].startswith("Q-") and USER_FACT.search(text)
                 and plain_question(text, vocabulary) and not re.search(r"还是|或者|或是|是否", text)
                 and not any(_terms(text) & _terms(scope.get(ref, "") + " " + value)
                             for ref, value in evidence.items())):
             row.update(triage="needs_human", human_ready=True, options=[])
+            if ledger is not None:
+                _register_single_field(ledger, row)
             if persist:
                 persist()
             continue
-        if (is_blocking(row) and row.get("triage") != "contract_repair_failed"
-                and row.get("reviewed_stage") != board.stage):
+        if is_blocking(row):
             candidates.append(row)
 
     def submit(batch, errors=None):
@@ -343,28 +561,72 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True):
         try:
             raw = agent.respond("human_review", role_card("tech"), deepcopy(context))
         except Exception as error:
-            return {row["id"]: type(error).__name__ for row in batch}
+            reason = f"模型调用失败：{type(error).__name__}: {error}"
+            for row in batch:
+                _fail_row(ledger, row, events, reason, persist)
+            return {}
         results = _review_rows(raw, {row["id"] for row in batch})
+        if not results:
+            for row in batch:
+                _fail_row(ledger, row, events, "模型未返回任何可识别的评审项", persist)
+            return {}
         failed = {}
         for row, item in zip(batch, context["items"]):
             if not eligible(row):
                 continue
             identifier = row["id"]
             result = results.get(identifier)
+            if result is None:
+                failed[identifier] = "模型未返回该条目"
+                continue
+            action = result.get("action")
+            if action == "discuss":
+                if not final:
+                    row["triage"] = "needs_discussion"
+                    if persist:
+                        persist()
+                    continue
+                if identifier.startswith("OBJ-"):
+                    failed[identifier] = "异议缺少可核验的裁决依据"
+                    continue
+                if not errors:
+                    failed[identifier] = ("收敛前不能保留 discuss：请合并到已有卡片、"
+                                          "引用依据裁决或整理为人工题")
+                    continue
+                row["triage"] = "delegated"
+                fallback = {"action": "human",
+                            "questions": [{"text": row["text"],
+                                           "impact": "模型未能拆解为字段"}]}
+                if ledger is not None:
+                    _commit_human_fields(ledger, board, row, fallback, by_id, events)
+                else:
+                    _commit_review(board, row, fallback, events, by_id, None)
+                if persist:
+                    persist()
+                continue
             try:
-                if result is None:
-                    raise ValueError("缺失或重复的评审编号")
                 _validate_item(result, item, context)
-                if final and result["action"] == "discuss":
-                    if _internal_implementation(row["text"]):
-                        raise ValueError("收敛前请给出带依据的工程取舍或明确需要外部决定的问题")
-                    raise ValueError("最终人工门不能再保留 discuss，请合并到已有待答卡片(merge)、引用依据裁决(resolved)或整理为清晰人工题(human)")
             except ValueError as error:
+                if action == "merge" and "内容等价" in str(error):
+                    # 合并建议无把握：两个候选都保留，交给用户分别确认。
+                    row["triage"] = "delegated"
+                    fallback = {"action": "human",
+                                "questions": [{"text": row["text"],
+                                               "impact": "无法确认与已有卡片等价"}]}
+                    if ledger is not None:
+                        _commit_human_fields(ledger, board, row, fallback, by_id, events)
+                    else:
+                        _commit_review(board, row, fallback, events, by_id, None)
+                    if persist:
+                        persist()
+                    continue
                 failed[identifier] = str(error)
                 continue
-            _commit_review(board, row, result, events, by_id)
-            events.emit("architect", "human_reviewed", f"{identifier}：{result['action']}",
-                        object_type="question", object_id=identifier, version=board.version)
+            try:
+                _commit_review(board, row, result, events, by_id, ledger)
+            except (KeyError, ValueError) as error:
+                failed[identifier] = f"提交失败：{error}"
+                continue
             if persist:
                 persist()
         return failed
@@ -379,34 +641,13 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True):
             if not retry:
                 break
             errors = submit(retry, errors)
-        for identifier, error in errors.items():
-            row = by_id[identifier]
-            if not eligible(row):
-                continue
-            row.update(triage="contract_repair_failed", review_error=error)
-            events.emit("system", "contract_repair_failed", f"{identifier}：{error}",
-                        object_type="question", object_id=identifier, version=board.version)
-            if persist:
-                persist()
+        for row in batch:
+            if row["id"] in errors and eligible(row):
+                _fail_row(ledger, row, events, errors[row["id"]], persist)
 
-    if final:
-        for row in by_id.values():
-            if not eligible(row) or not is_blocking(row):
-                continue
-            # 只自动归并题干完全相同的卡片。无把握的条目保留其原意并交人工答复。
-            canonical = next((card for card in ready_cards()
-                              if _question_key(card["text"]) == _question_key(row["text"])
-                              and not card.get("options")), None)
-            if canonical:
-                link_duplicate(row, canonical, by_id, board, events)
-            else:
-                row.update(triage="needs_human", human_ready=True, options=[], repair_fallback=True)
-                if "original" in row:
-                    row["original"] = _clean_question({**row, "text": row["original"]})
-                events.emit("system", "human_review_fallback", f"{row['id']} 需要人工答复",
-                            object_type="question", object_id=row["id"], version=board.version)
-            if persist:
-                persist()
+    if ledger is not None:
+        _apply_ledger_state(board, ledger, by_id, events, persist)
+        ledger.save()
     merge_duplicates(board, events)
     apply_gate_answers(board, {})
 

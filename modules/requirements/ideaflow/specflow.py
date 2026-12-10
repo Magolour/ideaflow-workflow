@@ -79,7 +79,11 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         on_progress_event: Callable[[dict[str, Any]], None] | None = None,
         wait_if_paused: Callable[[], None] | None = None,
         await_answers: bool = False,
-        answer_gate: Callable[[list[dict[str, Any]]], dict[str, str]] | None = None) -> SpecFlowResult:
+        answer_gate: Callable[[list[dict[str, Any]]], dict[str, str]] | None = None,
+        on_run_dir: Callable[[Path], None] | None = None,
+        cache_path: str | Path | None = None,
+        target_dir: str | Path | None = None,
+        gate_ledger_path: str | Path | None = None) -> SpecFlowResult:
     say = progress or (lambda message: None)
     def emit_progress(event):
         if wait_if_paused and event["type"] == "spec_step_start":
@@ -100,17 +104,29 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     slug = slugify(raw_text, limit=16)
-    run_id = f"{stamp}-spec-{slug}"
-    target = Path(out_dir) / run_id
-    suffix = 2
-    while target.exists():
-        target = Path(out_dir) / f"{run_id}-{suffix}"
-        suffix += 1
-    run_id = target.name
-    target.mkdir(parents=True, exist_ok=False)
-    append_replay(target, "discussion", "run_created", "收到原始需求",
-                  idea=raw_text, constraints=list(constraints or []))
+    if target_dir is not None:
+        target = Path(target_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        run_id = target.name
+    else:
+        run_id = f"{stamp}-spec-{slug}"
+        target = Path(out_dir) / run_id
+        suffix = 2
+        while target.exists():
+            target = Path(out_dir) / f"{run_id}-{suffix}"
+            suffix += 1
+        run_id = target.name
+        target.mkdir(parents=True, exist_ok=False)
+    if on_run_dir is not None:
+        on_run_dir(target)
+    if not (target / "replay.jsonl").exists():
+        append_replay(target, "discussion", "run_created", "收到原始需求",
+                      idea=raw_text, constraints=list(constraints or []))
     emit_progress({"type": "replay_available", "run_id": run_id})
+    if cache_path is None:
+        cache_path = target / "model_cache.json"
+    if gate_ledger_path is None:
+        gate_ledger_path = target / "gate_ledger.json"
     if agent is not None and hasattr(agent, "bind_run"):
         agent.bind_run(target)
 
@@ -129,7 +145,9 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                                     wait_if_paused=wait_if_paused,
                                     await_answers=needs_resolution,
                                     answer_gate=answer_gate if await_answers else None,
-                                    replay_root=target)
+                                    replay_root=target,
+                                    cache_path=cache_path,
+                                    gate_ledger_path=gate_ledger_path)
         board = discussion.board
         require_resolved_blockers(board)
         _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")

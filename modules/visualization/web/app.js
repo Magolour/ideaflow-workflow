@@ -1,4 +1,4 @@
-﻿/* =====================================================================
+/* =====================================================================
    IdeaFlow 工作台前端
    数据来源（全部同源，经 modules/visualization/server.py 代理）：
      /api/progress   编排器：快照 + edges + 事件增量（成员 3 装配）
@@ -987,39 +987,47 @@ function computeStages() {
     const lpStep = (lp && lp.spec_step) || "";
     const lpActiveRoles = (lp && Array.isArray(lp.active_roles)) ? lp.active_roles : [];
     const lpRunning = jobState === "running";
+    const errStage = jobState === "error"
+      ? (["snapshot", "features"].includes(lpStep) ? "snapshot"
+        : (lpStep === "drafts" ? "draft"
+          : (lpStep === "review" ? "review"
+            : (["spec", "audit"].includes(lpStep) ? "spec" : "discussion"))))
+      : "";
     const snapshotDone = !!snapshotResult;
     const snapConfirmed = seeAction("snapshot_confirmed") || (spec && spec.snapshot_confirmed);
     const discDone = snapshotDone || lpDoneSteps.has("discussion");
     const discRunning = !discDone && lpRunning && (lpStep === "discussion" || !lpStep || (lp && lp.phase === "discussion"));
     const discMeta = discDone
       ? "已生成快照"
-      : (discRunning
-        ? ([lp && lp.substage, lpActiveRoles.length ? lpActiveRoles.join(",") : ""].filter(Boolean).join(" · ") || "进行中")
-        : "未开始");
+      : (errStage === "discussion" ? "失败"
+        : (discRunning
+          ? ([lp && lp.substage, lpActiveRoles.length ? lpActiveRoles.join(",") : ""].filter(Boolean).join(" · ") || "进行中")
+          : "未开始"));
     Object.assign(by("discussion"), {
-      state: jobState === "error" && !discDone ? "failed" : (discDone ? "done" : (discRunning ? "running" : "pending")),
+      state: jobState === "error" && !discDone && errStage === "discussion" ? "failed"
+        : (discDone ? "done" : (discRunning ? "running" : "pending")),
       meta: discMeta,
       at: firstAt("snapshot_created"),
     });
     const snapStepDone = snapshotDone || lpDoneSteps.has("snapshot");
     const snapStepRunning = !snapStepDone && lpRunning && (lpStep === "snapshot" || lpStep === "features" || (!lp && jobState === "running"));
     Object.assign(by("snapshot"), {
-      state: snapStepDone ? "done" : (snapStepRunning ? "running" : "pending"),
-      meta: snapshotDone ? `${items.length} 条目` : (snapStepRunning ? "解析中" : "未开始"),
+      state: snapStepDone ? "done" : (errStage === "snapshot" ? "failed" : (snapStepRunning ? "running" : "pending")),
+      meta: snapshotDone ? `${items.length} 条目` : (errStage === "snapshot" ? "失败" : (snapStepRunning ? "解析中" : "未开始")),
       count: items.length, at: firstAt("snapshot_created"),
     });
     const draftDone = drafts.length >= 2 || lpDoneSteps.has("drafts");
     const draftRunning = !draftDone && (lpStep === "drafts" || (snapshotDone && lpRunning));
     Object.assign(by("draft"), {
-      state: draftDone ? "done" : (draftRunning ? "running" : "pending"),
-      meta: drafts.length ? `${drafts.length} 组 · ${drafts.reduce((n, d) => n + (d.attempts || 0), 0)} 次重试` : (draftRunning ? "出案中" : "未开始"),
+      state: draftDone ? "done" : (errStage === "draft" ? "failed" : (draftRunning ? "running" : "pending")),
+      meta: drafts.length ? `${drafts.length} 组 · ${drafts.reduce((n, d) => n + (d.attempts || 0), 0)} 次重试` : (errStage === "draft" ? "失败" : (draftRunning ? "出案中" : "未开始")),
       at: null,
     });
     const reviewDone = !!result.reviews || lpDoneSteps.has("review");
     const reviewRunning = !reviewDone && (lpStep === "review" || (drafts.length >= 2 && lpRunning));
     Object.assign(by("review"), {
-      state: reviewDone ? "done" : (reviewRunning ? "running" : "pending"),
-      meta: result.reviews ? "已评审" : (reviewRunning ? "评审中" : "未开始"),
+      state: reviewDone ? "done" : (errStage === "review" ? "failed" : (reviewRunning ? "running" : "pending")),
+      meta: result.reviews ? "已评审" : (errStage === "review" ? "失败" : (reviewRunning ? "评审中" : "未开始")),
     });
     /* 规格状态以 Progress.spec 为准（编排器按当前 spec.json 装配），缺失时才回落到需求模块 */
     const liveSpec = progress.spec || null;
@@ -1033,8 +1041,8 @@ function computeStages() {
     Object.assign(by("spec"), {
       state: specStatus ? (specStatus === "awaiting_human" ? "waiting"
         : (specStatus === "confirmed" ? "done" : (specStatus === "blocked" ? "failed" : "running")))
-        : (specStepRunning ? "running" : "pending"),
-      meta: specVersion != null ? `v${specVersion} · ${specLabel || specStatus}` : (specStepRunning ? (lpStep === "audit" ? "自审查中" : "生成中") : "未开始"),
+        : (errStage === "spec" ? "failed" : (specStepRunning ? "running" : "pending")),
+      meta: specVersion != null ? `v${specVersion} · ${specLabel || specStatus}` : (errStage === "spec" ? "失败" : (specStepRunning ? (lpStep === "audit" ? "自审查中" : "生成中") : "未开始")),
       at: firstAt("spec_generated"),
     });
   }
@@ -2639,7 +2647,10 @@ function renderOverlay() {
   } else if (job && job.state === "error") {
     show = true;
     title = "需求分析失败";
-    text = `${(job.error && job.error.message) || "需求模块报错"}。可以点重试重新跑；也可以取消勾选「走真实模型」用离线模板。`;
+    const reason = (job.error && job.error.message) || "需求模块报错";
+    text = reason.includes("重试")
+      ? reason
+      : `${reason}。可以点重试重新跑；也可以取消勾选「走真实模型」用离线模板。`;
     retry = true;
   } else if (jobRunning || (job && job.state === "done" && !hasRun) || Boolean(getResult())) {
     /* 需求分析进行中/刚完成待提交/已读档历史需求运行：空态会盖住进度，别显示 */
@@ -4781,7 +4792,28 @@ function bindStaticEvents() {
       enterReplay();
     }
   });
-  $("#overlayRetry").addEventListener("click", () => { pollProgress(); loadHealth(); loadJob(); });
+  $("#overlayRetry").addEventListener("click", async () => {
+    if (S.job && S.job.state === "error") {
+      try {
+        const response = await fetch("/api/job/retry", {
+          method: "POST",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({ job_id: S.job.id }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(payload?.error?.message || `服务返回 ${response.status}`);
+        }
+        toast("已开始重试：复用已完成步骤", "ok");
+      } catch (error) {
+        toast(`重试失败：${error.message}`, "error");
+        return;
+      }
+    }
+    pollProgress();
+    loadHealth();
+    loadJob();
+  });
   $("#modalCancel").addEventListener("click", closeModal);
   $("#modalOk").addEventListener("click", () => { if (modalHandler) modalHandler(); });
   $("#modal").addEventListener("click", (ev) => { if (ev.target.id === "modal") closeModal(); });

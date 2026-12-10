@@ -108,7 +108,7 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
                 and PROCESS_ADVICE.search(text) and not PRODUCT_CONTRACT.search(text)):
             row.update(blocking=False, human_ready=False, triage="advisory")
             continue
-        if row.get("human_ready") or row.get("triage") == "contract_repair_failed":
+        if row.get("human_ready") or row.get("triage") in {"contract_repair_failed", "technical_error", "technical_deferred"}:
             continue
         business = bool(BUSINESS_DECISION.search(text))
         user_fact = bool(USER_FACT.search(text))
@@ -118,7 +118,7 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
         row["triage"] = "needs_human_candidate" if candidate else "needs_discussion"
     merge_duplicates(board, events)
 
-    summary = {"resolved": 0, "duplicates": 0, "needs_human": 0}
+    summary = {"resolved": 0, "duplicates": 0, "needs_human": 0, "technical_errors": 0}
     entries = []
     for row in rows:
         status = row.get("triage", "needs_discussion")
@@ -131,6 +131,11 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
         elif row.get("human_ready"):
             status = "needs_human"
             summary["needs_human"] += 1
+        elif row.get("triage") == "technical_error":
+            status = "technical_error"
+            summary["technical_errors"] += 1
+        elif row.get("triage") == "technical_deferred":
+            status = "technical_deferred"
         entry = {"question_id": row["id"], "status": status,
                  "resolution": row.get("resolution") or "",
                  "evidence": list(row.get("resolution_basis_ids") or []),

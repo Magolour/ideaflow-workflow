@@ -560,6 +560,35 @@ async function generate() {
   }
 }
 
+async function retryJob() {
+  if (!state.jobId) {
+    generate();
+    return;
+  }
+  setBusy(true);
+  state.result = null;
+  state.pendingVersion = -1;
+  els.timeline.innerHTML = "";
+  els.runTitle.textContent = "正在复用已完成步骤重试";
+  showOnly(els.runPanel);
+  startClock();
+  try {
+    const response = await fetch("/api/job/retry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ job_id: state.jobId }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(payload?.error?.message || `服务返回 ${response.status}`);
+    }
+    watchJobEvents(state.jobId);
+    pollJob();
+  } catch (error) {
+    showError({ code: error.code || "RETRY_FAILED", message: error.message });
+  }
+}
+
 function closeJobEvents() {
   if (state.jobSource) {
     state.jobSource.close();
@@ -1945,7 +1974,7 @@ function bind() {
   });
 
 
-  els.retry.addEventListener("click", () => generate());
+  els.retry.addEventListener("click", () => retryJob());
   els.btnHelp.addEventListener("click", () => els.help.showModal());
 }
 

@@ -6,6 +6,7 @@ from ideaflow.agents import MockAgent
 from ideaflow.blackboard import Blackboard, EventLog
 from ideaflow.contracts import ContractError
 from ideaflow.human_gate import prepare_human_gate, apply_gate_answers, validate_review
+from ideaflow.triage import triage_questions
 from ideaflow.pipeline import _pending_items, run
 from ideaflow.convergence import evaluate_termination, consensus_from
 
@@ -56,22 +57,20 @@ class HumanGateTest(unittest.TestCase):
         self.assertEqual(objection['status'], 'resolved')
         self.assertEqual(objection['outcome'], 'human')
 
-    def test_invalid_review_exposes_the_cleaned_blocker_as_free_text(self):
+    def test_invalid_review_becomes_technical_error_not_human_question(self):
         class Broken(MockAgent):
             def respond(self, *args):
                 raise RuntimeError('unavailable')
         board = Blackboard('库存规则', [])
         row = board.add_question('数据库协议应该如何选择？', source='critique', blocking=True)
-        prepare_human_gate(board, Broken(), EventLog())
-        pending = _pending_items(board, {})
-        self.assertEqual([item['id'] for item in pending], [row['id']])
-        self.assertTrue(pending[0]['repair_fallback'])
-        self.assertEqual(pending[0]['options'], [])
+        events = EventLog()
+        prepare_human_gate(board, Broken(), events)
+        self.assertEqual(_pending_items(board, {}), [])
+        self.assertEqual(row['triage'], 'technical_error')
+        self.assertIn('gate_item_failed', {event['action'] for event in events.events})
         self.assertIsNone(row['resolution'])
 
     def test_authoritative_business_rule_is_resolved_during_clarify(self):
-        from ideaflow.triage import triage_questions
-
         class EvidenceAgent(MockAgent):
             def respond(self, stage, role, context):
                 return {"items": [{"id": i["id"], "action": "resolved",
@@ -133,11 +132,11 @@ class HumanGateTest(unittest.TestCase):
         agent, events = Partial(), EventLog()
         prepare_human_gate(board, agent, events)
         self.assertEqual(agent.batches, [[bad["id"], good["id"]], [bad["id"]], [bad["id"]]])
-        self.assertTrue(bad["repair_fallback"])
+        self.assertEqual(bad["triage"], "technical_error")
         self.assertTrue(bad["review_error"])
-        self.assertIn("contract_repair_failed", {event["action"] for event in events.events})
+        self.assertIn("gate_item_failed", {event["action"] for event in events.events})
         self.assertEqual([item["id"] for item in _pending_items(board, {})],
-                         [bad["id"], *good["gate_children"]])
+                         [*good["gate_children"]])
         with self.assertRaisesRegex(ContractError, bad["id"]):
             require_resolved_blockers(board)
 
@@ -179,6 +178,83 @@ class HumanGateTest(unittest.TestCase):
         result = evaluate_termination(board, max_rounds=1, threshold=0)
         self.assertEqual(result['reason'], 'human_decision')
         self.assertEqual(consensus_from(board, result)['state'], 'no_consensus')
+        self.assertTrue(_pending_items(board, {}))
+
+    def test_stdout_and_stderr_are_not_equivalent(self):
+        context = {"items": [{"id": "Q-001", "text": "错误输出到哪里？"}],
+                   "evidence": {"IDEA": "错误输出到 stdout"}}
+        with self.assertRaises(ContractError):
+            validate_review({"items": [{"id": "Q-001", "action": "resolved",
+                                        "resolution": "错误输出到 stderr",
+                                        "basis_ids": ["IDEA"]}]}, context)
+
+    def test_positive_and_negative_are_not_equivalent(self):
+        context = {"items": [{"id": "Q-001", "text": "首版是否支持负数？"}],
+                   "evidence": {"IDEA": "必须支持负数"}}
+        with self.assertRaises(ContractError):
+            validate_review({"items": [{"id": "Q-001", "action": "resolved",
+                                        "resolution": "不必支持负数",
+                                        "basis_ids": ["IDEA"]}]}, context)
+
+    def test_single_decision_with_comma_is_not_treated_as_compound(self):
+        context = {"items": [{"id": "Q-001", "text": "库存规则，按标准库实现？"}],
+                   "evidence": {"IDEA": "库存规则只用标准库"}}
+        result = validate_review({"items": [{"id": "Q-001", "action": "human", "questions": [
+            {"text": "是否只用标准库？", "options": []}]}]}, context)
+        self.assertEqual("human", result["items"][0]["action"])
+
+    def test_empty_clarify_is_allowed(self):
+        from ideaflow.agents import LLMAgent
+        agent = LLMAgent(api_key="fixture", model="stub")
+        result = agent._postprocess("clarify", __import__("ideaflow.roles", fromlist=["role_card"]).role_card("ba"),
+                                    {}, {"questions": []})
+        self.assertEqual(result["questions"], [])
+
+    def test_paraphrased_decision_is_not_silently_reused(self):
+        class EvidenceAgent(MockAgent):
+            def respond(self, stage, role, context):
+                return {"items": [{"id": item["id"], "action": "resolved",
+                                   "resolution": "写入 stderr，返回非零退出码",
+                                   "basis_ids": ["IDEA"]} for item in context["items"]]}
+
+        board = Blackboard("向标准错误输出提示，并以非零状态结束", [])
+        board.stage = "clarify"
+        row = board.add_question("错误应输出到哪里，退出码怎么定义？", source="clarify")
+        triage_questions(board)
+        prepare_human_gate(board, EvidenceAgent(), EventLog())
+        self.assertIsNone(row["resolution"])
+        self.assertEqual("technical_error", row["triage"])
+
+    def test_compound_question_with_one_child_keeps_missing_field_open(self):
+        from pathlib import Path
+
+        from ideaflow.gate_ledger import GateLedger
+
+        class OneChild(MockAgent):
+            def respond(self, stage, role, context):
+                return {"items": [{"id": row["id"], "action": "human",
+                                   "questions": [{"text": "浮点结果怎样显示？",
+                                                  "options": []}]}
+                                  for row in context["items"]]}
+
+        board = Blackboard("计算器", [])
+        row = board.add_question("浮点结果怎样显示，除零怎样处理？", source="review", blocking=True)
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = GateLedger(Path(folder) / "gate.json")
+            prepare_human_gate(board, OneChild(), EventLog(), ledger=ledger)
+            fields = ledger.item(row["id"])["fields"]
+            self.assertGreaterEqual(len(fields), 2)
+            self.assertFalse(ledger.is_covered(row["id"]))
+
+    def test_divergence_context_is_frozen_and_excludes_internal_errors(self):
+        from ideaflow.pipeline import _diverge_context
+
+        context = _diverge_context("计算器", ["标准库"], [
+            {"id": "DEC-001", "scope": "范围", "choice": "只做 CLI",
+             "reason": "人工决定", "decider": "human", "triage": "internal"}])
+        self.assertNotIn("open_questions", context)
+        self.assertEqual(context["decisions"][0]["choice"], "只做 CLI")
+        self.assertNotIn("triage", context["decisions"][0])
 
     def test_pipeline_discusses_technical_question_before_human_gate(self):
         class TechnicalAgent(MockAgent):

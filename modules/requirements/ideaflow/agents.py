@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -465,6 +466,7 @@ class MockAgent:
 STAGE_HINTS: dict[str, str] = {
     "human_review": '{"items":[{"id":"原编号","action":"resolved|engineering|human|merge|discuss","target_id":"已有待答卡编号",'
                     '"resolution":"具体内部结论","reason":"工程取舍理由","basis_ids":["给定依据编号"],'
+                    '"fields":[{"key":"output.format","question":"一句话业务问题","impact":"影响哪条验收或对外行为","condition":"适用条件"}],'
                     '"questions":[{"text":"一个普通人能判断的业务问题？","options":["具体选择及影响"]}]}]}',
 
     "clarify": '{"role":"<role id>","questions":["没有答复就无法继续的问题"]}',
@@ -510,6 +512,9 @@ STAGE_HINTS: dict[str, str] = {
 
 STAGE_RULES = {
     "human_review": "逐项整理待答问题和阻断异议，禁止针对任何特定项目写死答案。"
+                    "human 动作必须同时给出 fields：每个字段说明它解决哪个具体决策、影响哪条验收或对外行为；"
+                    "fields 的 key 用小写英文与点号，同一字段在多次整理中保持同一个 key。"
+                    "questions 只是给用户看的题干，需与 fields 一一对应；原题含多个独立决策时必须拆成多个字段。"
                     "纯内部实现且确需工程取舍时可用 engineering，填写具体决定、相关依据编号和理由；"
                     "不得改变对外行为或已确认约束。收敛前应给出可核验的裁决或需要人工答复的问题。"
                     "resolved 必须逐字摘录 IDEA、约束或已确认人工答复中能完整回答问题的原文。"
@@ -522,6 +527,7 @@ STAGE_RULES = {
                     "每个问题只问一件事；可以沿用原始要求的领域词，禁止增加内部命令、代码和实现细节。"
                     "选项须同一维度、互不重叠，明确各自对用户的影响；不得把人群与场景混为选项。"
                     "不得使用最小范围/完整范围/待定等模板，不得把终端用户与非技术用户当成互斥类别。"
+                    "不得遗漏原题中任何一个需要裁决的维度；漏掉的片段会被程序补问。"
                     "数量、日期、负责人等填写题或无法形成可靠互斥选项时 options 返回空数组，允许自由填写。",
 
     "clarify": "只问必须由人回答、且用业务语言表述的问题，最多 2 个；"
@@ -633,7 +639,7 @@ class LLMAgent:
                                                 f"必须符合这个形状：{STAGE_HINTS[stage]}"},
                 ]
                 continue
-            except (urllib.error.URLError, TimeoutError, OSError) as error:
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
                 last_error = f"LLM_UNAVAILABLE: {error}"
                 self._log(stage, role, attempt, "error", started, usage={}, error=last_error)
                 if attempt >= retries:
@@ -790,9 +796,7 @@ class LLMAgent:
             # 模型常把 claims 写成字符串数组；澄清阶段不产生主张，直接丢弃非对象项
             for key in ("claims", "assumptions", "objections"):
                 data[key] = [row for row in data.get(key) or [] if isinstance(row, dict)]
-            if not questions:
-                raise ContractError("EMPTY_CLARIFY",
-                                    "澄清阶段没有有效问题 " + " | ".join(diagnostics), "questions")
+            # 信息充分时允许零澄清问题，不再强制模型制造问题。
         if stage == "critique":
             known = {row["id"] for row in context.get("claims", [])}
             kept = []

@@ -221,9 +221,9 @@ class DiscussGateTest(unittest.TestCase):
                 with self.assertRaises(ContractError) as failure:
                     run_spec("做一个预约系统", out_dir=folder, discuss=True,
                              agent=MockAgent(), await_answers=True, answer_gate=gate)
-            self.assertEqual(failure.exception.code, "UNRESOLVED_BLOCKING")
+            self.assertEqual(failure.exception.code, "TECHNICAL_ERROR")
             self.assertIn("OBJ-LATE", str(failure.exception))
-            self.assertTrue(any(item["id"] == "OBJ-LATE" and item["repair_fallback"] for item in shown))
+            self.assertFalse(any(item["id"] == "OBJ-LATE" for item in shown))
             self.assertTrue(list(Path(folder).rglob("events.jsonl")))
             self.assertFalse(list(Path(folder).rglob("snapshot.json")))
             self.assertFalse(list(Path(folder).rglob("spec.json")))
