@@ -66,7 +66,7 @@ def model_config(update=None):
             if SYNC.get(module) is True:
                 continue
             status, _ = _http_json("POST", Config.upstream(module) + "/api/llm/config",
-                                   llm_profiles.resolve(data, module))
+                                   llm_profiles.resolve(data, module, api_only=True))
             SYNC[module] = status == 200
         return dict(llm_profiles.public(data), sync=dict(SYNC))
 
