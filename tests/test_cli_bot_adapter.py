@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from jsonschema import Draft202012Validator
 
-from modules import llm_profiles
+from modules import cli_bridge, llm_profiles
 from modules.cli_bot_adapter import CLIBotError, CLIBotTimeoutError, DualModeDispatcher, run_cli_role
 
 
@@ -34,6 +34,26 @@ class CLIBotAdapterTest(unittest.TestCase):
         return run_cli_role(role(scenario), prompt="Return a short title",
                             context={"title": "归档记录"}, schema=SCHEMA,
                             validator=validate, **kwargs)
+
+    def test_bridge_uses_bound_workspace_without_resolving_private_ancestors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "role"
+            workspace.mkdir()
+            cli_bridge.atomic_json(workspace / "status.json", {"status": "pending", "retry_count": 0})
+            cli_bridge.atomic_json(workspace / "schema.json", SCHEMA)
+            cli_bridge.atomic_json(workspace / "draft.json", {"title": "inside"})
+            cli_bridge.atomic_json(Path(temp) / "draft.json", {"title": "outside"})
+            with (patch.dict(os.environ, {"FLOW_WORKSPACE": str(workspace)}),
+                  patch.object(Path, "resolve", side_effect=PermissionError("private ancestor")),
+                  patch("sys.stdout"), patch("sys.stderr")):
+                status = ["status", "--workspace", str(workspace)]
+                submit = ["submit", "--workspace", str(workspace), "--file"]
+                self.assertEqual(cli_bridge.main(status), 0)
+                self.assertEqual(cli_bridge.main(submit + ["../draft.json"]), 2)
+                self.assertFalse((workspace / "submission.json").exists())
+                self.assertEqual(cli_bridge.main(submit + ["draft.json"]), 0)
+                self.assertEqual(json.loads((workspace / "submission.json").read_text()),
+                                 {"title": "inside"})
 
     def test_cli_submission_matches_api_result(self):
         dispatcher = DualModeDispatcher({}, api_call=lambda **params: {"title": params["context"]["title"]})

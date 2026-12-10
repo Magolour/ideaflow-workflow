@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 
@@ -66,18 +67,31 @@ def schema_errors(payload, schema) -> list[dict]:
 
 
 def _workspace(path: str) -> Path:
-    workspace = Path(path).resolve(strict=True)
     bound = os.getenv("FLOW_WORKSPACE")
-    if bound and workspace != Path(bound).resolve():
-        raise ValueError("--workspace does not match the assigned role workspace")
-    if not (workspace / "status.json").is_file():
-        raise ValueError("--workspace has no role status metadata")
-    return workspace
+    if bound:
+        # The host already resolved this directory. Resolving it again inside
+        # AppContainer can require reading private ancestor directories.
+        workspace = Path(bound)
+        if Path(os.path.abspath(path)) != workspace:
+            raise ValueError("--workspace does not match the assigned role workspace")
+        return workspace
+    return Path(path).resolve(strict=True)
 
 
 def _file_in(workspace: Path, name: str) -> Path:
-    path = (workspace / name).resolve(strict=True)
-    if not path.is_relative_to(workspace) or not path.is_file():
+    path = Path(os.path.abspath(workspace / name))
+    if not path.is_relative_to(workspace) or path == workspace:
+        raise ValueError("--file must be a file inside --workspace")
+    # Walk only the role's directory entries. A symlink or Windows junction
+    # can otherwise redirect a lexically valid path outside the workspace.
+    current = workspace
+    for part in path.relative_to(workspace).parts:
+        current /= part
+        metadata = current.lstat()
+        if (stat.S_ISLNK(metadata.st_mode)
+                or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("--file must not use symbolic links or reparse points")
+    if not stat.S_ISREG(metadata.st_mode):
         raise ValueError("--file must be a file inside --workspace")
     return path
 
@@ -102,6 +116,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         workspace = _workspace(args.workspace)
+        _file_in(workspace, "status.json")
         if args.action == "status":
             output = _status(workspace)
             if output["status"] == "pending" and (workspace / "submission.json").is_file():
