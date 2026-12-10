@@ -2,6 +2,8 @@
 import json
 import math
 import os
+import re
+import shlex
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -35,6 +37,48 @@ def connection(value):
     return dict(result, timeout=timeout, extra_body=extra)
 
 
+def cli_config(value):
+    """Validate and normalize the portable argv and isolation options."""
+    fields = {"command", "timeout_seconds", "max_retries", "isolated_workspace", "env_allowlist"}
+    if not isinstance(value, dict) or set(value) - fields:
+        raise ValueError("cli_config 必须为对象，且只能包含已声明字段")
+    command = value.get("command")
+    if isinstance(command, str):
+        command = shlex.split(command)
+    if (not isinstance(command, list) or not command
+            or any(not isinstance(arg, str) or "\x00" in arg for arg in command)
+            or not command[0].strip()):
+        raise ValueError("cli_config.command 必须指定可执行命令")
+    timeout = value.get("timeout_seconds", 180)
+    retries = value.get("max_retries", 2)
+    isolated = value.get("isolated_workspace", True)
+    allowlist = value.get("env_allowlist", [])
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("cli_config.timeout_seconds 必须为正数")
+    if type(retries) is not int or retries < 0:
+        raise ValueError("cli_config.max_retries 必须为非负整数")
+    if type(isolated) is not bool:
+        raise ValueError("cli_config.isolated_workspace 必须为布尔值")
+    if (not isinstance(allowlist, list)
+            or any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+                   for name in allowlist)
+            or len(set(allowlist)) != len(allowlist)):
+        raise ValueError("cli_config.env_allowlist 必须为不重复的环境变量名列表")
+    return dict(command=list(command), timeout_seconds=timeout, max_retries=retries,
+                isolated_workspace=isolated, env_allowlist=list(allowlist))
+
+
+def role_runtime(value):
+    if not isinstance(value, dict):
+        raise ValueError("角色运行配置必须为对象")
+    mode = value.get("mode", "api")
+    if mode == "api":
+        return connection(value)
+    if mode == "cli":
+        return {"mode": mode, "cli_config": cli_config(value.get("cli_config"))}
+    raise ValueError("mode 必须为 api 或 cli")
+
+
 def runtime(value, module):
     if not isinstance(value, dict) or not isinstance(value.get("roles", {}), dict):
         raise ValueError("角色配置格式无效")
@@ -57,11 +101,12 @@ def normalize(data, previous):
         if not isinstance(pid, str) or not pid or pid in profiles or not isinstance(name, str) or not name.strip():
             raise ValueError("配置 ID 必须唯一且名称不能为空")
         values = dict(row)
-        if not values.get("api_key") and pid in old:
-            if str(values.get("base_url", "")).rstrip("/") != old[pid]["base_url"]:
+        prior = old.get(pid, {})
+        if values.get("mode", "api") == "api" and not values.get("api_key") and prior.get("api_key"):
+            if str(values.get("base_url", "")).rstrip("/") != prior["base_url"]:
                 raise ValueError("更换服务地址须重新输入 Key")
-            values["api_key"] = old[pid]["api_key"]
-        profiles[pid] = dict(id=pid, name=name.strip(), **connection(values))
+            values["api_key"] = prior["api_key"]
+        profiles[pid] = dict(id=pid, name=name.strip(), **role_runtime(values))
     bindings = {}
     for module, roles in ROLES.items():
         group = data["bindings"].get(module, {})
@@ -117,15 +162,18 @@ def public(data):
     rows = []
     for profile in data["profiles"]:
         row = dict(profile)
-        key = row.pop("api_key")
-        row.update(has_key=bool(key), api_key_masked=key[:5] + "..." + key[-4:] if len(key)>12 else "••••")
+        key = row.pop("api_key", "")
+        masked = key[:5] + "..." + key[-4:] if len(key) > 12 else "••••" if key else ""
+        row.update(has_key=bool(key), api_key_masked=masked)
         rows.append(row)
     return {"profiles": rows, "bindings": data["bindings"]}
 
 
-def resolve(data, module):
-    profiles = {p["id"]: p for p in data["profiles"]}
+def resolve(data, module, *, api_only=False):
+    profiles = {p["id"]: p for p in data["profiles"]
+                if not api_only or p.get("mode", "api") == "api"}
     group = data["bindings"][module]
-    return {"default": connection(profiles[group["default"]]) if group["default"] else {},
-            "roles": {r: connection(profiles[group[r]]) for r in ROLES[module] if group[r]}}
+    resolved = {role: role_runtime(profiles[group[role]])
+                for role in ("default", *ROLES[module]) if group.get(role) in profiles}
+    return {"default": resolved.pop("default", {}), "roles": resolved}
 

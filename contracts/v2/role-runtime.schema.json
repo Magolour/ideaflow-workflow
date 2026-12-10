@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "IdeaFlow role runtime",
+  "type": "object",
+  "properties": {
+    "mode": {
+      "enum": [
+        "api",
+        "cli"
+      ],
+      "default": "api"
+    },
+    "cli_config": {
+      "$ref": "#/$defs/cli_config"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "const": "cli"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "cli_config"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "cli_config": {
+      "type": "object",
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "oneOf": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string"
+              },
+              "prefixItems": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          ]
+        },
+        "timeout_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 180
+        },
+        "max_retries": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 2
+        },
+        "isolated_workspace": {
+          "type": "boolean",
+          "default": true
+        },
+        "env_allowlist": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          }
+        }
+      }
+    }
+  }
+}
