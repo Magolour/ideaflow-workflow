@@ -22,6 +22,7 @@ def main():
         time.sleep(30)
         return 0
     status = flow("status")
+    assert status.returncode == 0, (status.returncode, status.stderr)
     assert json.loads(status.stdout)["status"] == "pending", status.stderr
     context = flow("context", "--json")
     schema = flow("schema")
@@ -55,8 +56,11 @@ def main():
         result = flow("submit", "--stdin", data=answer)
     if result.returncode:
         print(result.stderr, file=sys.stderr)
-    assert json.loads(flow("status").stdout)["status"] == "submitted", result.stderr
-    return result.returncode
+    assert result.returncode == 0, (result.returncode, result.stderr)
+    status = flow("status")
+    assert status.returncode == 0, (status.returncode, status.stderr)
+    assert json.loads(status.stdout)["status"] == "submitted", status.stderr
+    return 0
 
 
 if __name__ == "__main__":
