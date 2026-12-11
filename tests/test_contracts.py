@@ -22,6 +22,8 @@ FILES = {
     "features": "features.schema.json",
     "evidence": "evidence.schema.json",
     "summary": "summary.schema.json",
+    "app_manifest": "app-manifest.schema.json",
+    "scaffold_contract": "scaffold-contract.schema.json",
 }
 
 NORMAL = {
@@ -37,6 +39,8 @@ NORMAL = {
     "features": "features.normal.json",
     "evidence": "evidence.normal.json",
     "summary": "summary.normal.json",
+    "app_manifest": "app-manifest.normal.json",
+    "scaffold_contract": "scaffold-contract.normal.json",
 }
 
 # 每份异常样例要触发的具体规则，避免 schema 松动后样例"因别的原因"误过
@@ -53,6 +57,8 @@ EXPECTED_FAILURE = {
     "features": "source_refs",
     "evidence": "required",
     "summary": "minimum",
+    "app_manifest": "verification",
+    "scaffold_contract": "non-empty",
 }
 
 INVALID = {
@@ -68,6 +74,8 @@ INVALID = {
     "features": "features.invalid.json",
     "evidence": "evidence.invalid.json",
     "summary": "summary.invalid.json",
+    "app_manifest": "app-manifest.invalid.json",
+    "scaffold_contract": "scaffold-contract.invalid.json",
 }
 
 

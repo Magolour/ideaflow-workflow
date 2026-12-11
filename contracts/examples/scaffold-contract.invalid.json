@@ -1,0 +1,54 @@
+{
+  "schema_version": "v2",
+  "scaffold_id": "SCF-TASKPAD-002",
+  "spec_id": "SPEC-TASKPAD-001",
+  "revision": 1,
+  "root_package": "src/taskpad",
+  "directories": [
+    "src/taskpad",
+    "tests"
+  ],
+  "testing": {
+    "test_dir": "tests",
+    "framework": "unittest",
+    "unit_command": [
+      "python",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests"
+    ],
+    "integration_command": [
+      "python",
+      "-m",
+      "unittest",
+      "tests.test_integration"
+    ],
+    "allow_test_mutation_in_heal": false
+  },
+  "modules": [
+    {
+      "module_id": "MOD-STORE",
+      "file_path": "src/taskpad/store.py",
+      "import_path": "taskpad.store",
+      "test_file": "tests/test_store.py",
+      "responsibility": "任务读写",
+      "exports": [
+        {
+          "name": "list_tasks",
+          "kind": "function",
+          "signature": "def list_tasks(path: Path) -> list[dict]"
+        }
+      ],
+      "allowed_imports": []
+    }
+  ],
+  "assembly": {
+    "entry_file": "src/taskpad/cli.py",
+    "integration_test_file": "tests/test_integration.py",
+    "must_import_modules": [],
+    "manifest_path": "app_manifest.json"
+  },
+  "created_at": "2026-12-11T03:00:00Z"
+}
