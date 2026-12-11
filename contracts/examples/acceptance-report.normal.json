@@ -1,0 +1,103 @@
+{
+  "schema_version": "1.0",
+  "report_id": "TACC-20261211-0001",
+  "attempt_id": "attempt-0001",
+  "status": "passed",
+  "exit_code": 0,
+  "spec_ref": {
+    "spec_id": "SPEC-CALC-001",
+    "version": 1,
+    "hash": "877a46e4bccc57f3ee86ec2c93b72902b9ee646e4ed35587936ef744b25fe59e"
+  },
+  "policy_ref": {
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 1,
+    "hash": "3a6f1c2d4e5b6a7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+  },
+  "subject": {
+    "workspace_sha256": "6f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    "scaffold_revision": 1,
+    "manifest_sha256": "7a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9"
+  },
+  "baseline_ref": {
+    "baseline_id": "BASELINE-CALC-001",
+    "version": 1,
+    "hash": "9c1d2e3f4a5b60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+    "status": "frozen"
+  },
+  "environment": {
+    "platform": "win32",
+    "python_version": "3.13.5",
+    "dependency_lock_sha256": ""
+  },
+  "checks": [
+    {
+      "id": "functional_check",
+      "status": "passed",
+      "code": "OK",
+      "message": "6 条核心 ACC 的正常/边界/异常用例全部通过",
+      "evidence": "functional_report.json",
+      "affected_acceptance_ids": ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"],
+      "affected_modules": ["M-01", "M-02", "M-03", "M-04"]
+    },
+    {
+      "id": "g1_engineering",
+      "status": "passed",
+      "code": "OK",
+      "message": "干净 venv、依赖安装、入口导入与探活通过",
+      "evidence": "g1_report.json",
+      "affected_acceptance_ids": [],
+      "affected_modules": ["M-01", "M-02", "M-03", "M-04"]
+    },
+    {
+      "id": "coverage",
+      "status": "passed",
+      "code": "OK",
+      "message": "ACC 覆盖 6/6，场景覆盖 18/18",
+      "evidence": "coverage.json",
+      "affected_acceptance_ids": ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"],
+      "affected_modules": []
+    },
+    {
+      "id": "baseline",
+      "status": "passed",
+      "code": "OK",
+      "message": "测试基线 v1 已冻结并与报告哈希一致",
+      "evidence": "baseline.json",
+      "affected_acceptance_ids": [],
+      "affected_modules": []
+    },
+    {
+      "id": "anti_shell",
+      "status": "passed",
+      "code": "OK",
+      "message": "入口真实 import 并调用全部上游模块",
+      "evidence": "ast_report.json",
+      "affected_acceptance_ids": [],
+      "affected_modules": ["M-01", "M-02", "M-03", "M-04"]
+    }
+  ],
+  "coverage": {
+    "required_acceptance_ids": ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"],
+    "core_acceptance_ids": ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"],
+    "covered_acceptance_ids": ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"],
+    "missing_acceptance_ids": [],
+    "required_cases": 18,
+    "executed_cases": 18
+  },
+  "failures": [],
+  "evidence": [
+    {
+      "kind": "functional_report",
+      "path": "functional_report.json",
+      "sha256": "8b1c2d3e4f5a60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9"
+    },
+    {
+      "kind": "g1_report",
+      "path": "g1_report.json",
+      "sha256": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"
+    }
+  ],
+  "started_at": "2026-12-11T12:00:00+08:00",
+  "finished_at": "2026-12-11T12:00:30+08:00"
+}

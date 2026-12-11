@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "test-case.schema.json",
+  "title": "IdeaFlow T-ACC Case Mapping",
+  "description": "固定位置的 case 映射文件（tests/t_acc_cases.json），把 ACC 映射到可执行测试与结构化预期。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "cases"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/case"}
+    }
+  },
+  "$defs": {
+    "acceptanceId": {
+      "type": "string",
+      "pattern": "^ACC-[A-Za-z0-9_-]+$"
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "case_id",
+        "acceptance_ids",
+        "category",
+        "level",
+        "framework",
+        "test_ref",
+        "expected",
+        "oracle_ref",
+        "timeout_seconds"
+      ],
+      "properties": {
+        "case_id": {"type": "string", "pattern": "^CASE-[A-Za-z0-9_-]+$"},
+        "acceptance_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/acceptanceId"}
+        },
+        "category": {"enum": ["normal", "boundary", "error"]},
+        "level": {"enum": ["unit", "integration", "external"]},
+        "framework": {"enum": ["unittest", "pytest"]},
+        "test_ref": {
+          "type": "string",
+          "minLength": 3,
+          "description": "unittest 用 package.module.Class.test_method；pytest 用 tests/test_x.py::test_name"
+        },
+        "expected": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "stdout": {"type": "string"},
+            "stderr": {"type": "string"},
+            "exit_code": {"type": "integer"},
+            "exception": {"type": "string"},
+            "json_path": {
+              "type": "object",
+              "minProperties": 1
+            },
+            "state": {"type": "string"}
+          }
+        },
+        "oracle_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "预期来源：规格 ACC、已批准样例或独立参考实现"
+        },
+        "timeout_seconds": {"type": "number", "exclusiveMinimum": 0}
+      }
+    }
+  }
+}

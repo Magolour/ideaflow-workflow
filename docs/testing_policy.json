@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0",
+  "policy_id": "POLICY-IDEAFLOW-TACC",
+  "version": 1,
+  "frozen_at": "2026-12-11T12:00:00+08:00",
+  "frameworks": ["unittest", "pytest"],
+  "default_framework": "unittest",
+  "core_selection": "all",
+  "core_acceptance_ids": [],
+  "required_categories": ["normal", "boundary", "error"],
+  "assertion_rules": {
+    "require_expected_output": true,
+    "reject_empty_assertions": true,
+    "reject_exit_code_only": true,
+    "reject_constant_result": true
+  },
+  "execution_rules": {
+    "zero_cases_fails": true,
+    "skipped_required_fails": true,
+    "timeout_fails": true,
+    "per_case_timeout_seconds": 60,
+    "total_timeout_seconds": 600
+  },
+  "mutation_rules": {
+    "freeze_before_first_heal": true,
+    "protected_paths": ["tests/", "testing_policy.json"],
+    "test_change_requires_approval": true
+  },
+  "limits": {
+    "max_top_level_cases": 200,
+    "max_samples": 2000
+  },
+  "approval_record": {
+    "status": "approved",
+    "approved_by": "human:member6",
+    "approved_at": "2026-12-11T12:00:00+08:00",
+    "version": 1
+  }
+}

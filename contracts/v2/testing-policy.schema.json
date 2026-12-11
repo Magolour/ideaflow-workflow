@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "testing-policy.schema.json",
+  "title": "IdeaFlow Testing Policy v1",
+  "description": "T-ACC 统一测试考纲：核心验收项、用例质量、执行与防放水规则。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "policy_id",
+    "version",
+    "frozen_at",
+    "frameworks",
+    "default_framework",
+    "core_selection",
+    "core_acceptance_ids",
+    "required_categories",
+    "assertion_rules",
+    "execution_rules",
+    "mutation_rules",
+    "limits",
+    "approval_record"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "policy_id": {
+      "type": "string",
+      "pattern": "^POLICY-[A-Za-z0-9_-]+$"
+    },
+    "version": {"type": "integer", "minimum": 1},
+    "frozen_at": {"type": "string", "format": "date-time"},
+    "frameworks": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"enum": ["unittest", "pytest"]}
+    },
+    "default_framework": {"enum": ["unittest", "pytest"]},
+    "core_selection": {
+      "enum": ["all", "explicit"],
+      "description": "all=规格里的全部 ACC 都是核心；explicit=只把 core_acceptance_ids 里列出的当核心。"
+    },
+    "core_acceptance_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^ACC-[A-Za-z0-9_-]+$"}
+    },
+    "required_categories": {
+      "type": "array",
+      "minItems": 3,
+      "uniqueItems": true,
+      "items": {"enum": ["normal", "boundary", "error"]}
+    },
+    "assertion_rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "require_expected_output",
+        "reject_empty_assertions",
+        "reject_exit_code_only",
+        "reject_constant_result"
+      ],
+      "properties": {
+        "require_expected_output": {"const": true},
+        "reject_empty_assertions": {"const": true},
+        "reject_exit_code_only": {"const": true},
+        "reject_constant_result": {"const": true}
+      }
+    },
+    "execution_rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "zero_cases_fails",
+        "skipped_required_fails",
+        "timeout_fails",
+        "per_case_timeout_seconds",
+        "total_timeout_seconds"
+      ],
+      "properties": {
+        "zero_cases_fails": {"const": true},
+        "skipped_required_fails": {"const": true},
+        "timeout_fails": {"const": true},
+        "per_case_timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "total_timeout_seconds": {"type": "number", "exclusiveMinimum": 0}
+      }
+    },
+    "mutation_rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "freeze_before_first_heal",
+        "protected_paths",
+        "test_change_requires_approval"
+      ],
+      "properties": {
+        "freeze_before_first_heal": {"const": true},
+        "protected_paths": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1},
+          "description": "只保护测试文件、测试发现配置、case 数据与考纲；契约用 revision/approval 链保护。"
+        },
+        "test_change_requires_approval": {"const": true}
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_top_level_cases", "max_samples"],
+      "properties": {
+        "max_top_level_cases": {"type": "integer", "minimum": 1},
+        "max_samples": {"type": "integer", "minimum": 1}
+      }
+    },
+    "approval_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "version"],
+      "properties": {
+        "status": {"enum": ["pending", "approved"]},
+        "approved_by": {"type": "string", "minLength": 1},
+        "approved_at": {"type": "string", "format": "date-time"},
+        "version": {"type": "integer", "minimum": 1}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"status": {"const": "approved"}}},
+          "then": {"required": ["approved_by", "approved_at"]}
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"core_selection": {"const": "all"}}},
+      "then": {"properties": {"core_acceptance_ids": {"maxItems": 0}}}
+    },
+    {
+      "if": {"properties": {"core_selection": {"const": "explicit"}}},
+      "then": {"properties": {"core_acceptance_ids": {"minItems": 1}}}
+    }
+  ]
+}
