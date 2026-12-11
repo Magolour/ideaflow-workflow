@@ -159,6 +159,9 @@ py -3 modules/orchestrator/python/build_project.py `
 - 集成级返修同样做 AST 防套壳/关系校验，目标必须在白名单内，防越界写文件；
 - 返修记录全部落 `repair_log.json`（层级、轮次、目标、哈希、根因）。
 
+返修闭环演练证据：`deliverables/calculator-auto-evidence/repair-drill/`
+（故意把求值模块的加减写反 → 关闭返修时失败取证 → 开启返修后单模块修复、复跑通过、清单 verified）。
+
 ---
 
 ## 6. 本次交付的自动装配产物（验收 B 候选）
@@ -166,7 +169,7 @@ py -3 modules/orchestrator/python/build_project.py `
 | 产物 | 说明 |
 | --- | --- |
 | `deliverables/calculator-auto/` | 自动装配的独立计算器工程：3 个兄弟模块（parser→ops、formatting）、3 份配对单测、集成测试、入口、README、两份契约、G1 清单 |
-| `deliverables/calculator-auto-evidence/` | 构建证据：阶段日志、单测/集成测试输出、自检、功能验收报告（6 CLI + 400 题 + 有限值 + 工程自带测试）、G1 报告、T-ACC 输入验收报告、规格/画像/回放记录 |
+| `deliverables/calculator-auto-evidence/` | 构建证据：阶段日志、单测/集成测试输出、自检、功能验收报告（6 CLI + 400 题 + 有限值 + 工程自带测试）、G1 报告、T-ACC 输入验收报告、规格/画像/回放记录、返修闭环演练 |
 | `deliverables/wordcount-auto/` | 非计算器规格（文本统计工具）试跑产物，用于证明零计算器硬编码 |
 | `deliverables/wordcount-auto-evidence/` | 同上证据 |
 
