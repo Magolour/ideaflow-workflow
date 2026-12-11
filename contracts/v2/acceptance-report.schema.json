@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "acceptance-report.schema.json",
+  "title": "IdeaFlow T-ACC Acceptance Report",
+  "description": "T-ACC 唯一验收报告：结论、覆盖、基线、失败分类与证据引用。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "report_id",
+    "attempt_id",
+    "status",
+    "exit_code",
+    "subject",
+    "baseline_ref",
+    "environment",
+    "checks",
+    "coverage",
+    "failures",
+    "evidence",
+    "started_at",
+    "finished_at"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "report_id": {"type": "string", "pattern": "^TACC-[A-Za-z0-9_-]+$"},
+    "attempt_id": {"type": "string", "minLength": 1},
+    "status": {"enum": ["passed", "failed", "error"]},
+    "exit_code": {"enum": [0, 1, 2, 3]},
+    "spec_ref": {"$ref": "#/$defs/specRef"},
+    "policy_ref": {"$ref": "#/$defs/policyRef"},
+    "subject": {"$ref": "#/$defs/subject"},
+    "baseline_ref": {"$ref": "#/$defs/baselineRef"},
+    "environment": {"$ref": "#/$defs/environment"},
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/check"}
+    },
+    "coverage": {"$ref": "#/$defs/coverage"},
+    "failures": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/failure"}
+    },
+    "evidence": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/evidence"}
+    },
+    "started_at": {"type": "string", "format": "date-time"},
+    "finished_at": {"type": "string", "format": "date-time"}
+  },
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^(?:sha256:)?[a-f0-9]{64}$"
+    },
+    "optionalHash": {
+      "oneOf": [
+        {"const": ""},
+        {"$ref": "#/$defs/hash"}
+      ]
+    },
+    "acceptanceId": {
+      "type": "string",
+      "pattern": "^ACC-[A-Za-z0-9_-]+$"
+    },
+    "specRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["spec_id", "version", "hash"],
+      "properties": {
+        "spec_id": {"type": "string", "minLength": 1},
+        "version": {"type": "integer", "minimum": 0},
+        "hash": {"$ref": "#/$defs/optionalHash"}
+      }
+    },
+    "policyRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy_id", "version", "hash"],
+      "properties": {
+        "policy_id": {"type": "string", "pattern": "^POLICY-[A-Za-z0-9_-]+$"},
+        "version": {"type": "integer", "minimum": 0},
+        "hash": {"$ref": "#/$defs/optionalHash"}
+      }
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_sha256", "scaffold_revision", "manifest_sha256"],
+      "properties": {
+        "workspace_sha256": {"$ref": "#/$defs/optionalHash"},
+        "scaffold_revision": {"type": "integer", "minimum": 0},
+        "manifest_sha256": {"$ref": "#/$defs/optionalHash"}
+      }
+    },
+    "baselineRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseline_id", "version", "hash", "status"],
+      "properties": {
+        "baseline_id": {"type": "string", "minLength": 1},
+        "version": {"type": "integer", "minimum": 0},
+        "hash": {"$ref": "#/$defs/optionalHash"},
+        "status": {"enum": ["frozen", "not_frozen"]}
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["platform", "python_version", "dependency_lock_sha256"],
+      "properties": {
+        "platform": {"type": "string", "minLength": 1},
+        "python_version": {"type": "string", "minLength": 1},
+        "dependency_lock_sha256": {"$ref": "#/$defs/optionalHash"}
+      }
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status", "code", "message"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "status": {"enum": ["passed", "failed", "error", "skipped"]},
+        "code": {"type": "string", "minLength": 1},
+        "message": {"type": "string"},
+        "evidence": {"type": "string"},
+        "affected_acceptance_ids": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/acceptanceId"},
+          "uniqueItems": true
+        },
+        "affected_modules": {
+          "type": "array",
+          "items": {"type": "string"},
+          "uniqueItems": true
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required_acceptance_ids",
+        "core_acceptance_ids",
+        "covered_acceptance_ids",
+        "missing_acceptance_ids",
+        "required_cases",
+        "executed_cases"
+      ],
+      "properties": {
+        "required_acceptance_ids": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/acceptanceId"},
+          "uniqueItems": true
+        },
+        "core_acceptance_ids": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/acceptanceId"},
+          "uniqueItems": true
+        },
+        "covered_acceptance_ids": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/acceptanceId"},
+          "uniqueItems": true
+        },
+        "missing_acceptance_ids": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/acceptanceId"},
+          "uniqueItems": true
+        },
+        "required_cases": {"type": "integer", "minimum": 0},
+        "executed_cases": {"type": "integer", "minimum": 0}
+      }
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "category", "target", "retryable"],
+      "properties": {
+        "code": {"type": "string", "minLength": 1},
+        "category": {
+          "enum": ["behavior", "coverage", "integration", "contract", "environment"]
+        },
+        "target": {"type": "string", "minLength": 1},
+        "expected": {"type": "string"},
+        "actual": {"type": "string"},
+        "retryable": {"type": "boolean"}
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "path", "sha256"],
+      "properties": {
+        "kind": {"type": "string", "minLength": 1},
+        "path": {"type": "string", "minLength": 1},
+        "sha256": {"$ref": "#/$defs/hash"}
+      }
+    }
+  }
+}

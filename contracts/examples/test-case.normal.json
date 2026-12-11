@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "cases": [
+    {
+      "case_id": "CASE-ACC-REAL-NORMAL-01",
+      "acceptance_ids": ["ACC-REAL"],
+      "category": "normal",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_parser.TestParser.test_parse_integer",
+      "expected": {"stdout": "7", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-REAL",
+      "timeout_seconds": 30
+    },
+    {
+      "case_id": "CASE-ACC-REAL-BOUNDARY-01",
+      "acceptance_ids": ["ACC-REAL"],
+      "category": "boundary",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_parser.TestParser.test_parse_whitespace",
+      "expected": {"stdout": "3.5000", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-REAL",
+      "timeout_seconds": 30
+    },
+    {
+      "case_id": "CASE-ACC-REAL-ERROR-01",
+      "acceptance_ids": ["ACC-REAL"],
+      "category": "error",
+      "level": "external",
+      "framework": "pytest",
+      "test_ref": "tests/test_cli.py::test_division_by_zero",
+      "expected": {"stderr": "error: division by zero", "exit_code": 1},
+      "oracle_ref": "spec.json#ACC-REAL",
+      "timeout_seconds": 30
+    }
+  ]
+}

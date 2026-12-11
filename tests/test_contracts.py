@@ -24,6 +24,9 @@ FILES = {
     "summary": "summary.schema.json",
     "app_manifest": "app-manifest.schema.json",
     "scaffold_contract": "scaffold-contract.schema.json",
+    "testing_policy": "testing-policy.schema.json",
+    "acceptance_report": "acceptance-report.schema.json",
+    "test_case": "test-case.schema.json",
 }
 
 NORMAL = {
@@ -41,6 +44,9 @@ NORMAL = {
     "summary": "summary.normal.json",
     "app_manifest": "app-manifest.normal.json",
     "scaffold_contract": "scaffold-contract.normal.json",
+    "testing_policy": "testing-policy.normal.json",
+    "acceptance_report": "acceptance-report.normal.json",
+    "test_case": "test-case.normal.json",
 }
 
 # 每份异常样例要触发的具体规则，避免 schema 松动后样例"因别的原因"误过
@@ -59,6 +65,9 @@ EXPECTED_FAILURE = {
     "summary": "minimum",
     "app_manifest": "verification",
     "scaffold_contract": "non-empty",
+    "testing_policy": "required",
+    "acceptance_report": "is not one of",
+    "test_case": "non-empty",
 }
 
 INVALID = {
@@ -76,6 +85,9 @@ INVALID = {
     "summary": "summary.invalid.json",
     "app_manifest": "app-manifest.invalid.json",
     "scaffold_contract": "scaffold-contract.invalid.json",
+    "testing_policy": "testing-policy.invalid.json",
+    "acceptance_report": "acceptance-report.invalid.json",
+    "test_case": "test-case.invalid.json",
 }
 
 
@@ -91,9 +103,14 @@ class ContractTest(unittest.TestCase):
         cls.by_file["spec-review.schema.json"] = load("spec-review.schema.json")
 
     def inline(self, node):
-        """把跨文件 $ref 展开，避免测试依赖网络或 resolver 版本。"""
+        """把跨文件 $ref 展开，避免测试依赖网络或 resolver 版本。
+
+        文件内部的 #/$defs 引用保留，由 Draft202012Validator 自行解析。
+        """
         if isinstance(node, dict):
             if "$ref" in node:
+                if node["$ref"].startswith("#"):
+                    return {key: self.inline(value) for key, value in node.items()}
                 target = self._resolve(node["$ref"])
                 return self.inline(target)
             return {key: self.inline(value) for key, value in node.items()}

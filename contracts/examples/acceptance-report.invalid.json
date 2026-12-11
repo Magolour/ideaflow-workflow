@@ -1,0 +1,64 @@
+{
+  "schema_version": "1.0",
+  "report_id": "TACC-20261211-0002",
+  "attempt_id": "attempt-0002",
+  "status": "failed",
+  "exit_code": 9,
+  "spec_ref": {
+    "spec_id": "SPEC-CALC-001",
+    "version": 1,
+    "hash": "877a46e4bccc57f3ee86ec2c93b72902b9ee646e4ed35587936ef744b25fe59e"
+  },
+  "policy_ref": {
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 1,
+    "hash": "3a6f1c2d4e5b6a7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+  },
+  "subject": {
+    "workspace_sha256": "6f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    "scaffold_revision": 1,
+    "manifest_sha256": ""
+  },
+  "baseline_ref": {
+    "baseline_id": "BASELINE-CALC-001",
+    "version": 1,
+    "hash": "9c1d2e3f4a5b60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+    "status": "frozen"
+  },
+  "environment": {
+    "platform": "win32",
+    "python_version": "3.13.5",
+    "dependency_lock_sha256": ""
+  },
+  "checks": [
+    {
+      "id": "functional_check",
+      "status": "failed",
+      "code": "COVERAGE_MISSING",
+      "message": "ACC-04 缺少 error 场景用例",
+      "affected_acceptance_ids": ["ACC-04"],
+      "affected_modules": ["M-02"]
+    }
+  ],
+  "coverage": {
+    "required_acceptance_ids": ["ACC-01", "ACC-04"],
+    "core_acceptance_ids": ["ACC-01", "ACC-04"],
+    "covered_acceptance_ids": ["ACC-01"],
+    "missing_acceptance_ids": ["ACC-04"],
+    "required_cases": 6,
+    "executed_cases": 5
+  },
+  "failures": [
+    {
+      "code": "COVERAGE_MISSING",
+      "category": "coverage",
+      "target": "ACC-04",
+      "expected": "error 场景用例",
+      "actual": "缺失",
+      "retryable": true
+    }
+  ],
+  "evidence": [],
+  "started_at": "2026-12-11T12:05:00+08:00",
+  "finished_at": "2026-12-11T12:05:10+08:00"
+}
