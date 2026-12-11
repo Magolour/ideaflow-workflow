@@ -36,17 +36,34 @@
       "status": "failed",
       "code": "COVERAGE_MISSING",
       "message": "ACC-04 缺少 error 场景用例",
-      "affected_acceptance_ids": ["ACC-04"],
-      "affected_modules": ["M-02"]
+      "affected_acceptance_ids": [
+        "ACC-04"
+      ],
+      "affected_modules": [
+        "M-02"
+      ]
     }
   ],
   "coverage": {
-    "required_acceptance_ids": ["ACC-01", "ACC-04"],
-    "core_acceptance_ids": ["ACC-01", "ACC-04"],
-    "covered_acceptance_ids": ["ACC-01"],
-    "missing_acceptance_ids": ["ACC-04"],
+    "required_acceptance_ids": [
+      "ACC-01",
+      "ACC-04"
+    ],
+    "core_acceptance_ids": [
+      "ACC-01",
+      "ACC-04"
+    ],
+    "covered_acceptance_ids": [
+      "ACC-01"
+    ],
+    "missing_acceptance_ids": [
+      "ACC-04"
+    ],
     "required_cases": 6,
-    "executed_cases": 5
+    "executed_cases": 5,
+    "missing_scenarios": [
+      "ACC-04:error"
+    ]
   },
   "failures": [
     {

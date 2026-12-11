@@ -5,13 +5,20 @@
   "description": "固定位置的 case 映射文件（tests/t_acc_cases.json），把 ACC 映射到可执行测试与结构化预期。",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "cases"],
+  "required": [
+    "schema_version",
+    "cases"
+  ],
   "properties": {
-    "schema_version": {"const": "1.0"},
+    "schema_version": {
+      "const": "1.0"
+    },
     "cases": {
       "type": "array",
       "minItems": 1,
-      "items": {"$ref": "#/$defs/case"}
+      "items": {
+        "$ref": "#/$defs/case"
+      }
     }
   },
   "$defs": {
@@ -34,16 +41,38 @@
         "timeout_seconds"
       ],
       "properties": {
-        "case_id": {"type": "string", "pattern": "^CASE-[A-Za-z0-9_-]+$"},
+        "case_id": {
+          "type": "string",
+          "pattern": "^CASE-[A-Za-z0-9_-]+$"
+        },
         "acceptance_ids": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": {"$ref": "#/$defs/acceptanceId"}
+          "items": {
+            "$ref": "#/$defs/acceptanceId"
+          }
         },
-        "category": {"enum": ["normal", "boundary", "error"]},
-        "level": {"enum": ["unit", "integration", "external"]},
-        "framework": {"enum": ["unittest", "pytest"]},
+        "category": {
+          "enum": [
+            "normal",
+            "boundary",
+            "error"
+          ]
+        },
+        "level": {
+          "enum": [
+            "unit",
+            "integration",
+            "external"
+          ]
+        },
+        "framework": {
+          "enum": [
+            "unittest",
+            "pytest"
+          ]
+        },
         "test_ref": {
           "type": "string",
           "minLength": 3,
@@ -54,15 +83,25 @@
           "additionalProperties": false,
           "minProperties": 1,
           "properties": {
-            "stdout": {"type": "string"},
-            "stderr": {"type": "string"},
-            "exit_code": {"type": "integer"},
-            "exception": {"type": "string"},
+            "stdout": {
+              "type": "string"
+            },
+            "stderr": {
+              "type": "string"
+            },
+            "exit_code": {
+              "type": "integer"
+            },
+            "exception": {
+              "type": "string"
+            },
             "json_path": {
               "type": "object",
               "minProperties": 1
             },
-            "state": {"type": "string"}
+            "state": {
+              "type": "string"
+            }
           }
         },
         "oracle_ref": {
@@ -70,7 +109,49 @@
           "minLength": 1,
           "description": "预期来源：规格 ACC、已批准样例或独立参考实现"
         },
-        "timeout_seconds": {"type": "number", "exclusiveMinimum": 0}
+        "timeout_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "module_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "export_refs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "execution": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "command"
+          ],
+          "properties": {
+            "command": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "stdin": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            }
+          }
+        }
       }
     }
   }

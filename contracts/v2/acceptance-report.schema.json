@@ -22,32 +22,77 @@
     "finished_at"
   ],
   "properties": {
-    "schema_version": {"const": "1.0"},
-    "report_id": {"type": "string", "pattern": "^TACC-[A-Za-z0-9_-]+$"},
-    "attempt_id": {"type": "string", "minLength": 1},
-    "status": {"enum": ["passed", "failed", "error"]},
-    "exit_code": {"enum": [0, 1, 2, 3]},
-    "spec_ref": {"$ref": "#/$defs/specRef"},
-    "policy_ref": {"$ref": "#/$defs/policyRef"},
-    "subject": {"$ref": "#/$defs/subject"},
-    "baseline_ref": {"$ref": "#/$defs/baselineRef"},
-    "environment": {"$ref": "#/$defs/environment"},
+    "schema_version": {
+      "const": "1.0"
+    },
+    "report_id": {
+      "type": "string",
+      "pattern": "^TACC-[A-Za-z0-9_-]+$"
+    },
+    "attempt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "passed",
+        "failed",
+        "error"
+      ]
+    },
+    "exit_code": {
+      "enum": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    "spec_ref": {
+      "$ref": "#/$defs/specRef"
+    },
+    "policy_ref": {
+      "$ref": "#/$defs/policyRef"
+    },
+    "subject": {
+      "$ref": "#/$defs/subject"
+    },
+    "baseline_ref": {
+      "$ref": "#/$defs/baselineRef"
+    },
+    "environment": {
+      "$ref": "#/$defs/environment"
+    },
     "checks": {
       "type": "array",
       "minItems": 1,
-      "items": {"$ref": "#/$defs/check"}
+      "items": {
+        "$ref": "#/$defs/check"
+      }
     },
-    "coverage": {"$ref": "#/$defs/coverage"},
+    "coverage": {
+      "$ref": "#/$defs/coverage"
+    },
     "failures": {
       "type": "array",
-      "items": {"$ref": "#/$defs/failure"}
+      "items": {
+        "$ref": "#/$defs/failure"
+      }
     },
     "evidence": {
       "type": "array",
-      "items": {"$ref": "#/$defs/evidence"}
+      "items": {
+        "$ref": "#/$defs/evidence"
+      }
     },
-    "started_at": {"type": "string", "format": "date-time"},
-    "finished_at": {"type": "string", "format": "date-time"}
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "finished_at": {
+      "type": "string",
+      "format": "date-time"
+    }
   },
   "$defs": {
     "hash": {
@@ -56,8 +101,12 @@
     },
     "optionalHash": {
       "oneOf": [
-        {"const": ""},
-        {"$ref": "#/$defs/hash"}
+        {
+          "const": ""
+        },
+        {
+          "$ref": "#/$defs/hash"
+        }
       ]
     },
     "acceptanceId": {
@@ -67,72 +116,163 @@
     "specRef": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["spec_id", "version", "hash"],
+      "required": [
+        "spec_id",
+        "version",
+        "hash"
+      ],
       "properties": {
-        "spec_id": {"type": "string", "minLength": 1},
-        "version": {"type": "integer", "minimum": 0},
-        "hash": {"$ref": "#/$defs/optionalHash"}
+        "spec_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hash": {
+          "$ref": "#/$defs/optionalHash"
+        }
       }
     },
     "policyRef": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["policy_id", "version", "hash"],
+      "required": [
+        "policy_id",
+        "version",
+        "hash"
+      ],
       "properties": {
-        "policy_id": {"type": "string", "pattern": "^POLICY-[A-Za-z0-9_-]+$"},
-        "version": {"type": "integer", "minimum": 0},
-        "hash": {"$ref": "#/$defs/optionalHash"}
+        "policy_id": {
+          "type": "string",
+          "pattern": "^POLICY-[A-Za-z0-9_-]+$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hash": {
+          "$ref": "#/$defs/optionalHash"
+        }
       }
     },
     "subject": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["workspace_sha256", "scaffold_revision", "manifest_sha256"],
+      "required": [
+        "workspace_sha256",
+        "scaffold_revision",
+        "manifest_sha256"
+      ],
       "properties": {
-        "workspace_sha256": {"$ref": "#/$defs/optionalHash"},
-        "scaffold_revision": {"type": "integer", "minimum": 0},
-        "manifest_sha256": {"$ref": "#/$defs/optionalHash"}
+        "workspace_sha256": {
+          "$ref": "#/$defs/optionalHash"
+        },
+        "scaffold_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "manifest_sha256": {
+          "$ref": "#/$defs/optionalHash"
+        }
       }
     },
     "baselineRef": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["baseline_id", "version", "hash", "status"],
+      "required": [
+        "baseline_id",
+        "version",
+        "hash",
+        "status"
+      ],
       "properties": {
-        "baseline_id": {"type": "string", "minLength": 1},
-        "version": {"type": "integer", "minimum": 0},
-        "hash": {"$ref": "#/$defs/optionalHash"},
-        "status": {"enum": ["frozen", "not_frozen"]}
+        "baseline_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hash": {
+          "$ref": "#/$defs/optionalHash"
+        },
+        "status": {
+          "enum": [
+            "frozen",
+            "not_frozen"
+          ]
+        }
       }
     },
     "environment": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["platform", "python_version", "dependency_lock_sha256"],
+      "required": [
+        "platform",
+        "python_version",
+        "dependency_lock_sha256"
+      ],
       "properties": {
-        "platform": {"type": "string", "minLength": 1},
-        "python_version": {"type": "string", "minLength": 1},
-        "dependency_lock_sha256": {"$ref": "#/$defs/optionalHash"}
+        "platform": {
+          "type": "string",
+          "minLength": 1
+        },
+        "python_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dependency_lock_sha256": {
+          "$ref": "#/$defs/optionalHash"
+        }
       }
     },
     "check": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "status", "code", "message"],
+      "required": [
+        "id",
+        "status",
+        "code",
+        "message"
+      ],
       "properties": {
-        "id": {"type": "string", "minLength": 1},
-        "status": {"enum": ["passed", "failed", "error", "skipped"]},
-        "code": {"type": "string", "minLength": 1},
-        "message": {"type": "string"},
-        "evidence": {"type": "string"},
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "passed",
+            "failed",
+            "error",
+            "skipped"
+          ]
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        },
         "affected_acceptance_ids": {
           "type": "array",
-          "items": {"$ref": "#/$defs/acceptanceId"},
+          "items": {
+            "$ref": "#/$defs/acceptanceId"
+          },
           "uniqueItems": true
         },
         "affected_modules": {
           "type": "array",
-          "items": {"type": "string"},
+          "items": {
+            "type": "string"
+          },
           "uniqueItems": true
         }
       }
@@ -146,56 +286,114 @@
         "covered_acceptance_ids",
         "missing_acceptance_ids",
         "required_cases",
-        "executed_cases"
+        "executed_cases",
+        "missing_scenarios"
       ],
       "properties": {
         "required_acceptance_ids": {
           "type": "array",
-          "items": {"$ref": "#/$defs/acceptanceId"},
+          "items": {
+            "$ref": "#/$defs/acceptanceId"
+          },
           "uniqueItems": true
         },
         "core_acceptance_ids": {
           "type": "array",
-          "items": {"$ref": "#/$defs/acceptanceId"},
+          "items": {
+            "$ref": "#/$defs/acceptanceId"
+          },
           "uniqueItems": true
         },
         "covered_acceptance_ids": {
           "type": "array",
-          "items": {"$ref": "#/$defs/acceptanceId"},
+          "items": {
+            "$ref": "#/$defs/acceptanceId"
+          },
           "uniqueItems": true
         },
         "missing_acceptance_ids": {
           "type": "array",
-          "items": {"$ref": "#/$defs/acceptanceId"},
+          "items": {
+            "$ref": "#/$defs/acceptanceId"
+          },
           "uniqueItems": true
         },
-        "required_cases": {"type": "integer", "minimum": 0},
-        "executed_cases": {"type": "integer", "minimum": 0}
+        "required_cases": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "executed_cases": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missing_scenarios": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
       }
     },
     "failure": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["code", "category", "target", "retryable"],
+      "required": [
+        "code",
+        "category",
+        "target",
+        "retryable"
+      ],
       "properties": {
-        "code": {"type": "string", "minLength": 1},
-        "category": {
-          "enum": ["behavior", "coverage", "integration", "contract", "environment"]
+        "code": {
+          "type": "string",
+          "minLength": 1
         },
-        "target": {"type": "string", "minLength": 1},
-        "expected": {"type": "string"},
-        "actual": {"type": "string"},
-        "retryable": {"type": "boolean"}
+        "category": {
+          "enum": [
+            "behavior",
+            "coverage",
+            "integration",
+            "contract",
+            "environment"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected": {
+          "type": "string"
+        },
+        "actual": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        }
       }
     },
     "evidence": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "path", "sha256"],
+      "required": [
+        "kind",
+        "path",
+        "sha256"
+      ],
       "properties": {
-        "kind": {"type": "string", "minLength": 1},
-        "path": {"type": "string", "minLength": 1},
-        "sha256": {"$ref": "#/$defs/hash"}
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        }
       }
     }
   }
