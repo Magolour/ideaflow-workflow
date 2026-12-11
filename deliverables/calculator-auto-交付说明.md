@@ -82,7 +82,9 @@ finalize_manifest passed  stage=verified
 - 单测：19 个用例全绿（15 个模块单测 + 4 个集成测试，`unit_command` 通配收集）；
 - 集成测试：4 个用例全绿（入口 AST 防套壳、上游模块可导入、全部使用示例、子进程黑盒）；
 - 探活：`python main.py "3 + 4"` → `7`，退出码 0；
-- 定向返修：0 次（首次全绿；返修通道见 `tests.test_build_project` 的负向用例）。
+- 定向返修：正式产物 0 次（首次全绿）；另有**故意注入错误模块**的返修闭环演练
+  （失败取证 → 单模块返修 → 复跑通过），证据在
+  `deliverables/calculator-auto-evidence/repair-drill/`。
 
 ### 2. 功能验收：6 条 CLI + 400 题 + 有限值 + 工程自带测试
 
