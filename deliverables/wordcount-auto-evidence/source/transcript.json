@@ -1,0 +1,14 @@
+{
+  "codegen:MOD-M-01": {
+    "code_file": "replies/wordcount/tokenizer.py",
+    "notes": "按字母数字切词并转小写，非字符串输入抛 TypeError"
+  },
+  "codegen:MOD-M-02": {
+    "code_file": "replies/wordcount/stats.py",
+    "notes": "复用 tokenizer.split_words 统计单词数与字符数"
+  },
+  "codegen:MOD-M-03": {
+    "code_file": "replies/wordcount/formatting.py",
+    "notes": "把统计字典渲染成 words=<n> chars=<n>，缺字段抛 ValueError"
+  }
+}

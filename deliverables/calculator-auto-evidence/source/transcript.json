@@ -1,0 +1,26 @@
+{
+  "codegen:MOD-M-01": {
+    "code_file": "replies/calculator/parser.py",
+    "notes": "词法分析：合并一元正负号，拒绝非法字符与悬空运算符"
+  },
+  "codegen:MOD-M-02": {
+    "code_file": "replies/calculator/ops.py",
+    "notes": "递归下降求值：先乘除后加减、支持括号，除零抛 ZeroDivisionError"
+  },
+  "codegen:MOD-M-03": {
+    "code_file": "replies/calculator/formatting.py",
+    "notes": "结果格式化：整数原样输出，非整数四位小数，非有限值拒绝"
+  },
+  "repair:MOD-M-01:1": {
+    "code_file": "replies/calculator/parser.py",
+    "notes": "自愈演练：按失败堆栈重放修复后的词法分析模块"
+  },
+  "repair:MOD-M-02:1": {
+    "code_file": "replies/calculator/ops.py",
+    "notes": "自愈演练：按失败堆栈重放修复后的求值模块"
+  },
+  "repair:MOD-M-03:1": {
+    "code_file": "replies/calculator/formatting.py",
+    "notes": "自愈演练：按失败堆栈重放修复后的格式化模块"
+  }
+}

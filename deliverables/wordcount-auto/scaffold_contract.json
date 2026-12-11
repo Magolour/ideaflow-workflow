@@ -1,0 +1,103 @@
+{
+  "schema_version": "v2",
+  "scaffold_id": "SCF-WORDCOUNT-001",
+  "spec_id": "SPEC-WORDCOUNT-001",
+  "revision": 1,
+  "root_package": "src/textstats",
+  "directories": [
+    "src",
+    "src/textstats",
+    "tests"
+  ],
+  "testing": {
+    "test_dir": "tests",
+    "framework": "unittest",
+    "unit_command": [
+      "python",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-p",
+      "test_*.py",
+      "-v"
+    ],
+    "integration_command": [
+      "python",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-p",
+      "test_integration.py",
+      "-v"
+    ],
+    "allow_test_mutation_in_heal": false
+  },
+  "modules": [
+    {
+      "module_id": "MOD-M-01",
+      "task_id": "T1",
+      "file_path": "src/textstats/tokenizer.py",
+      "import_path": "textstats.tokenizer",
+      "test_file": "tests/test_tokenizer.py",
+      "responsibility": "把文本按字母数字切分成小写单词，非字符串输入抛 TypeError",
+      "exports": [
+        {
+          "name": "split_words",
+          "kind": "function",
+          "signature": "split_words(text)"
+        }
+      ],
+      "allowed_imports": []
+    },
+    {
+      "module_id": "MOD-M-02",
+      "task_id": "T2",
+      "file_path": "src/textstats/stats.py",
+      "import_path": "textstats.stats",
+      "test_file": "tests/test_stats.py",
+      "responsibility": "复用分词模块，统计单词数与字符数并返回字典",
+      "exports": [
+        {
+          "name": "summarize",
+          "kind": "function",
+          "signature": "summarize(text)"
+        }
+      ],
+      "allowed_imports": [
+        "MOD-M-01"
+      ]
+    },
+    {
+      "module_id": "MOD-M-03",
+      "task_id": "T3",
+      "file_path": "src/textstats/formatting.py",
+      "import_path": "textstats.formatting",
+      "test_file": "tests/test_formatting.py",
+      "responsibility": "把统计字典渲染成 words=<n> chars=<n>，缺字段抛 ValueError",
+      "exports": [
+        {
+          "name": "format_summary",
+          "kind": "function",
+          "signature": "format_summary(summary)"
+        }
+      ],
+      "allowed_imports": []
+    }
+  ],
+  "shared_exceptions": [],
+  "assembly": {
+    "entry_file": "main.py",
+    "integration_test_file": "tests/test_integration.py",
+    "must_import_modules": [
+      "MOD-M-01",
+      "MOD-M-02",
+      "MOD-M-03"
+    ],
+    "manifest_path": "app_manifest.json"
+  },
+  "created_at": "2026-12-11T09:25:18Z"
+}

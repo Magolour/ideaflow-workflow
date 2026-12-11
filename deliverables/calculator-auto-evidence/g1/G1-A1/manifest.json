@@ -1,0 +1,91 @@
+{
+  "artifact_type": "cli",
+  "python_version": "3.13",
+  "entry": "main.py",
+  "run_cmd": "{python} main.py",
+  "smoke_cmd": "{python} main.py \"3 + 4\"",
+  "smoke_expect_stdout": "7",
+  "lock_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "files": [
+    {
+      "path": "app_manifest.json",
+      "sha256": "283752b2edfd0a13c036081b1082c6bb819bd88f0b3c13e4a2a14bb0cf1f894b",
+      "size": 2547
+    },
+    {
+      "path": "main.py",
+      "sha256": "db04caf06af95518ba6cd98a64e276bb189d8b460466300169a3ed866ebed32a",
+      "size": 1172
+    },
+    {
+      "path": "README.md",
+      "sha256": "be6342e7c19ac4ce0db335a55cad424771306c37a6f2be501b1f96511b4db061",
+      "size": 1745
+    },
+    {
+      "path": "requirements.lock",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    },
+    {
+      "path": "requirements.txt",
+      "sha256": "ac66dfa2ab91ee86b8caf81f710a36259a76d899fa8ffd11143867555dca6d5c",
+      "size": 59
+    },
+    {
+      "path": "scaffold_contract.json",
+      "sha256": "d1dcece52296e252a52da2e65086308ae2dbde48ca8c102c958c3f9423068eaf",
+      "size": 2591
+    },
+    {
+      "path": "src/calccore/__init__.py",
+      "sha256": "c17383eb92e1ecabd4e7bbda4eb21b0857dd6597da95c18fdbf1acf661819f37",
+      "size": 32
+    },
+    {
+      "path": "src/calccore/formatting.py",
+      "sha256": "54d8122e369e17ad0e5b3b1ddafda3f2f1c81ecf6afc1e8ba18233778fda29fa",
+      "size": 580
+    },
+    {
+      "path": "src/calccore/ops.py",
+      "sha256": "a048d11db19be6af2ae10d837ff24912d50df2705587d6a4f53c07e3c3bca7e9",
+      "size": 2081
+    },
+    {
+      "path": "src/calccore/parser.py",
+      "sha256": "8740af77d9516575adae38bf19e1533bf8f250f28cec7118b7da1b3cd805ad67",
+      "size": 2172
+    },
+    {
+      "path": "tests/__init__.py",
+      "sha256": "ad4b459ce6f1bca938c0c6cb3b6d63056328e756399f71f119450b02a997790e",
+      "size": 25
+    },
+    {
+      "path": "tests/t_acc_cases.json",
+      "sha256": "28f414b434f154727a187ee5f7d0ddd25ededa1d36f87cd184d1536142f59e63",
+      "size": 16373
+    },
+    {
+      "path": "tests/test_formatting.py",
+      "sha256": "f6db37e2b4e847625aac7707a5543ac6728dc3db95ac57cfc0cfe0e639042e51",
+      "size": 1437
+    },
+    {
+      "path": "tests/test_integration.py",
+      "sha256": "b01b38a348daaf4d2aaded02c1bbb20c32a53ce156f95c43ca7eb789289fbfe2",
+      "size": 3670
+    },
+    {
+      "path": "tests/test_ops.py",
+      "sha256": "e4091ad07db60982b3d59178b5d19f8ec1bf8c4f97fb7610cb823da10e800d9f",
+      "size": 2005
+    },
+    {
+      "path": "tests/test_parser.py",
+      "sha256": "08985fbe010e6d30a2cb5ed020d899f7b506169f702b8924d3692d4fff51d3a0",
+      "size": 1034
+    }
+  ]
+}

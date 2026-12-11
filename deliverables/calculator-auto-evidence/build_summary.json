@@ -1,0 +1,60 @@
+{
+  "spec_id": "SPEC-CALC-AUTO-001",
+  "spec_version": 1,
+  "scaffold_id": "SCF-CALC-AUTO-001",
+  "scaffold_revision": 1,
+  "manifest_id": "MAN-CALC-AUTO-001",
+  "manifest_stage": "verified",
+  "entry": "main.py",
+  "policy_ref": {
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 1,
+    "sha256": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782"
+  },
+  "modules": [
+    {
+      "module_id": "MOD-M-01",
+      "file_path": "src/calccore/parser.py",
+      "content_hash": "8740af77d9516575adae38bf19e1533bf8f250f28cec7118b7da1b3cd805ad67",
+      "lines": 54,
+      "test_file": "tests/test_parser.py",
+      "test_hash": "08985fbe010e6d30a2cb5ed020d899f7b506169f702b8924d3692d4fff51d3a0",
+      "notes": "词法分析：合并一元正负号，拒绝非法字符与悬空运算符"
+    },
+    {
+      "module_id": "MOD-M-02",
+      "file_path": "src/calccore/ops.py",
+      "content_hash": "a048d11db19be6af2ae10d837ff24912d50df2705587d6a4f53c07e3c3bca7e9",
+      "lines": 71,
+      "test_file": "tests/test_ops.py",
+      "test_hash": "e4091ad07db60982b3d59178b5d19f8ec1bf8c4f97fb7610cb823da10e800d9f",
+      "notes": "递归下降求值：先乘除后加减、支持括号，除零抛 ZeroDivisionError"
+    },
+    {
+      "module_id": "MOD-M-03",
+      "file_path": "src/calccore/formatting.py",
+      "content_hash": "54d8122e369e17ad0e5b3b1ddafda3f2f1c81ecf6afc1e8ba18233778fda29fa",
+      "lines": 18,
+      "test_file": "tests/test_formatting.py",
+      "test_hash": "f6db37e2b4e847625aac7707a5543ac6728dc3db95ac57cfc0cfe0e639042e51",
+      "notes": "结果格式化：整数原样输出，非整数四位小数，非有限值拒绝"
+    }
+  ],
+  "unit_rounds": 0,
+  "integration_rounds": 0,
+  "provider_calls": [
+    {
+      "request_id": "codegen:MOD-M-01",
+      "ok": true
+    },
+    {
+      "request_id": "codegen:MOD-M-02",
+      "ok": true
+    },
+    {
+      "request_id": "codegen:MOD-M-03",
+      "ok": true
+    }
+  ],
+  "created_at": "2026-12-11T09:25:18Z"
+}

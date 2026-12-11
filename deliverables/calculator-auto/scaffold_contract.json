@@ -1,0 +1,103 @@
+{
+  "schema_version": "v2",
+  "scaffold_id": "SCF-CALC-AUTO-001",
+  "spec_id": "SPEC-CALC-AUTO-001",
+  "revision": 1,
+  "root_package": "src/calccore",
+  "directories": [
+    "src",
+    "src/calccore",
+    "tests"
+  ],
+  "testing": {
+    "test_dir": "tests",
+    "framework": "unittest",
+    "unit_command": [
+      "python",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-p",
+      "test_*.py",
+      "-v"
+    ],
+    "integration_command": [
+      "python",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-p",
+      "test_integration.py",
+      "-v"
+    ],
+    "allow_test_mutation_in_heal": false
+  },
+  "modules": [
+    {
+      "module_id": "MOD-M-01",
+      "task_id": "T1",
+      "file_path": "src/calccore/parser.py",
+      "import_path": "calccore.parser",
+      "test_file": "tests/test_parser.py",
+      "responsibility": "把表达式字符串切分为数字与运算符 token，合并一元正负号，拒绝非法字符与悬空运算符",
+      "exports": [
+        {
+          "name": "tokenize",
+          "kind": "function",
+          "signature": "tokenize(expression)"
+        }
+      ],
+      "allowed_imports": []
+    },
+    {
+      "module_id": "MOD-M-02",
+      "task_id": "T2",
+      "file_path": "src/calccore/ops.py",
+      "import_path": "calccore.ops",
+      "test_file": "tests/test_ops.py",
+      "responsibility": "基于词法 token 做递归下降求值，先乘除后加减并支持括号，除法按实数计算，除零抛错",
+      "exports": [
+        {
+          "name": "evaluate",
+          "kind": "function",
+          "signature": "evaluate(expression)"
+        }
+      ],
+      "allowed_imports": [
+        "MOD-M-01"
+      ]
+    },
+    {
+      "module_id": "MOD-M-03",
+      "task_id": "T3",
+      "file_path": "src/calccore/formatting.py",
+      "import_path": "calccore.formatting",
+      "test_file": "tests/test_formatting.py",
+      "responsibility": "把数值渲染成命令行文本：整数不带小数点，非整数保留四位小数，inf/nan 直接拒绝",
+      "exports": [
+        {
+          "name": "format_result",
+          "kind": "function",
+          "signature": "format_result(value)"
+        }
+      ],
+      "allowed_imports": []
+    }
+  ],
+  "shared_exceptions": [],
+  "assembly": {
+    "entry_file": "main.py",
+    "integration_test_file": "tests/test_integration.py",
+    "must_import_modules": [
+      "MOD-M-01",
+      "MOD-M-02",
+      "MOD-M-03"
+    ],
+    "manifest_path": "app_manifest.json"
+  },
+  "created_at": "2026-12-11T09:25:16Z"
+}

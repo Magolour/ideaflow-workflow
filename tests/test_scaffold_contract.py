@@ -1,0 +1,217 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "modules" / "orchestrator" / "python"))
+
+import scaffold_contract as sc  # noqa: E402
+
+SPECS = ROOT / "cases" / "specs"
+
+
+def load_spec(name: str = "calculator") -> dict:
+    return json.loads((SPECS / f"{name}.spec.json").read_text(encoding="utf-8"))
+
+
+def load_profile(name: str = "calculator") -> dict:
+    return json.loads((SPECS / f"{name}.app.json").read_text(encoding="utf-8"))
+
+
+class ScaffoldContractTest(unittest.TestCase):
+    def test_calculator_spec_is_a_valid_v2_spec(self):
+        errors = sc.validate_contract(load_spec("calculator"), "spec.schema.json")
+        self.assertEqual([], errors)
+        self.assertEqual([], sc.validate_contract(load_spec("wordcount"), "spec.schema.json"))
+
+    def test_contract_matches_frozen_schema(self):
+        contract = sc.build_scaffold_contract(load_spec())
+        self.assertEqual([], sc.validate_contract(contract, "scaffold-contract.schema.json"))
+        self.assertEqual(contract["schema_version"], "v2")
+        self.assertEqual(contract["revision"], 1)
+        self.assertEqual(contract["scaffold_id"], "SCF-CALC-AUTO-001")
+        self.assertEqual(contract["root_package"], "src/calccore")
+        self.assertIn("tests", contract["directories"])
+        self.assertIn("src/calccore", contract["directories"])
+
+    def test_modules_carry_paths_tests_exports_and_imports(self):
+        contract = sc.build_scaffold_contract(load_spec())
+        modules = {module["module_id"]: module for module in contract["modules"]}
+        self.assertEqual(list(modules), ["MOD-M-01", "MOD-M-02", "MOD-M-03"])
+        self.assertEqual(modules["MOD-M-02"]["file_path"], "src/calccore/ops.py")
+        self.assertEqual(modules["MOD-M-02"]["import_path"], "calccore.ops")
+        self.assertEqual(modules["MOD-M-02"]["test_file"], "tests/test_ops.py")
+        self.assertEqual(modules["MOD-M-02"]["allowed_imports"], ["MOD-M-01"])
+        self.assertEqual(modules["MOD-M-01"]["task_id"], "T1")
+        names = [export["name"] for export in modules["MOD-M-02"]["exports"]]
+        self.assertEqual(names, ["evaluate"])
+        test_files = [module["test_file"] for module in contract["modules"]]
+        self.assertEqual(len(test_files), len(set(test_files)))
+
+    def test_assembly_declares_entry_and_anti_shell_list(self):
+        contract = sc.build_scaffold_contract(load_spec())
+        assembly = contract["assembly"]
+        self.assertEqual(assembly["entry_file"], "main.py")
+        self.assertEqual(assembly["integration_test_file"], "tests/test_integration.py")
+        self.assertEqual(assembly["manifest_path"], "app_manifest.json")
+        self.assertEqual(assembly["must_import_modules"],
+                         ["MOD-M-01", "MOD-M-02", "MOD-M-03"])
+
+    def test_testing_layout_forbids_py_compile_and_test_mutation(self):
+        testing = sc.build_scaffold_contract(load_spec())["testing"]
+        self.assertEqual(testing["framework"], "unittest")
+        self.assertFalse(testing["allow_test_mutation_in_heal"])
+        self.assertNotIn("py_compile", " ".join(testing["unit_command"]))
+        self.assertNotIn("py_compile", " ".join(testing["integration_command"]))
+        self.assertIn("unittest", testing["unit_command"])
+
+    def test_manifest_draft_is_schema_valid_and_cites_acceptance(self):
+        spec = load_spec()
+        contract = sc.build_scaffold_contract(spec)
+        manifest = sc.build_manifest_draft(spec, contract, profile=load_profile())
+        self.assertEqual([], sc.validate_contract(manifest, "app-manifest.schema.json"))
+        self.assertEqual(manifest["stage"], "draft")
+        self.assertEqual(manifest["manifest_id"], "MAN-CALC-AUTO-001")
+        self.assertEqual(manifest["entrypoint"]["path"], "main.py")
+        self.assertEqual(manifest["functional_check"]["covers_acceptance_ids"],
+                         ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"])
+        self.assertTrue(manifest["entrypoint"]["usage_examples"][0].startswith("python main.py"))
+
+    def test_manifest_draft_without_profile_stays_generic(self):
+        spec = load_spec("wordcount")
+        contract = sc.build_scaffold_contract(spec)
+        manifest = sc.build_manifest_draft(spec, contract)
+        self.assertEqual([], sc.validate_contract(manifest, "app-manifest.schema.json"))
+        self.assertEqual(manifest["app_type"], "cli")
+        self.assertEqual(manifest["health_check"]["mode"], "import_check")
+        self.assertEqual(manifest["user_journeys"][0]["journey_id"], "UJ-01")
+
+    def test_write_stage1_writes_lf_contracts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = sc.write_stage1(tmp, load_spec(), profile=load_profile())
+            root = Path(tmp)
+            for relative in (result["scaffold_path"], result["manifest_path"]):
+                self.assertTrue((root / relative).is_file())
+            raw = (root / "scaffold_contract.json").read_bytes()
+            self.assertNotIn(b"\r\n", raw)
+            self.assertEqual(json.loads(raw.decode("utf-8"))["revision"], 1)
+
+    def test_revision_proposal_increments_and_records_reason(self):
+        contract = sc.build_scaffold_contract(load_spec())
+        revised = sc.revise_scaffold(contract, "测试要求与验收项冲突")
+        self.assertEqual(revised["revision"], 2)
+        self.assertEqual(revised["revision_reason"], "测试要求与验收项冲突")
+        self.assertEqual(contract["revision"], 1, "原契约不能被原地修改")
+        self.assertEqual([], sc.validate_contract(revised, "scaffold-contract.schema.json"))
+        with self.assertRaisesRegex(sc.ScaffoldError, "BAD_REVISION_REASON"):
+            sc.revise_scaffold(contract, "  ")
+
+    def test_missing_interfaces_reports_gap_instead_of_inventing(self):
+        spec = load_spec()
+        spec["modules"][0]["interfaces"] = []
+        with self.assertRaisesRegex(sc.ScaffoldError, "MISSING_INTERFACES"):
+            sc.build_scaffold_contract(spec)
+
+    def test_multiple_python_paths_rejected(self):
+        spec = load_spec()
+        spec["modules"][0]["write_paths"] = ["src/calccore/parser.py", "src/calccore/lexer.py"]
+        with self.assertRaisesRegex(sc.ScaffoldError, "MULTI_PYTHON_PATH"):
+            sc.build_scaffold_contract(spec)
+
+    def test_unknown_dependency_rejected(self):
+        spec = load_spec()
+        spec["modules"][1]["depends_on"] = ["M-99"]
+        with self.assertRaisesRegex(sc.ScaffoldError, "UNKNOWN_DEPENDENCY"):
+            sc.build_scaffold_contract(spec)
+
+    def test_import_cycle_rejected(self):
+        spec = load_spec()
+        spec["modules"][0]["depends_on"] = ["M-03"]
+        spec["modules"][2]["depends_on"] = ["M-01"]
+        with self.assertRaisesRegex(sc.ScaffoldError, "IMPORT_CYCLE"):
+            sc.build_scaffold_contract(spec)
+
+    def test_duplicate_and_missing_modules_rejected(self):
+        spec = load_spec()
+        spec["modules"].append(dict(spec["modules"][0]))
+        with self.assertRaisesRegex(sc.ScaffoldError, "DUPLICATE_MODULE"):
+            sc.build_scaffold_contract(spec)
+        with self.assertRaisesRegex(sc.ScaffoldError, "MISSING_MODULES"):
+            sc.build_scaffold_contract({"spec_id": "SPEC-X-1", "modules": []})
+
+    def test_unsafe_paths_rejected(self):
+        spec = load_spec()
+        spec["modules"][0]["write_paths"] = ["../evil.py"]
+        with self.assertRaisesRegex(sc.ScaffoldError, "UNSAFE_PATH"):
+            sc.build_scaffold_contract(spec)
+        spec = load_spec()
+        spec["modules"][0]["write_paths"] = ["C:/evil.py"]
+        with self.assertRaisesRegex(sc.ScaffoldError, "UNSAFE_PATH"):
+            sc.build_scaffold_contract(spec)
+
+    def test_bad_spec_id_and_acceptance_rejected(self):
+        spec = load_spec()
+        spec["spec_id"] = "CALC-1"
+        with self.assertRaisesRegex(sc.ScaffoldError, "BAD_SPEC_ID"):
+            sc.build_scaffold_contract(spec)
+        spec = load_spec()
+        spec["acceptance"] = [{"id": "AC-01", "requirement_id": "R-01",
+                               "criterion": "c", "verify": "v"}]
+        with self.assertRaisesRegex(sc.ScaffoldError, "BAD_ACCEPTANCE"):
+            sc.build_scaffold_contract(spec)
+
+    def test_duplicate_test_files_get_distinct_paths(self):
+        spec = load_spec()
+        spec["modules"][1]["write_paths"] = ["src/other/parser.py"]
+        spec["modules"][1]["depends_on"] = []
+        spec["modules"][1]["interfaces"] = ["other(expression)"]
+        contract = sc.build_scaffold_contract(spec)
+        tests = [module["test_file"] for module in contract["modules"]]
+        self.assertEqual(len(tests), len(set(tests)))
+        self.assertIn("tests/test_other_parser.py", tests)
+
+    def test_derived_package_when_write_paths_empty(self):
+        spec = load_spec()
+        for module in spec["modules"]:
+            module["write_paths"] = []
+        contract = sc.build_scaffold_contract(spec, package="demo")
+        self.assertEqual(contract["root_package"], "src/demo")
+        self.assertEqual(contract["modules"][0]["file_path"], "src/demo/m_01.py")
+        self.assertEqual(contract["modules"][0]["import_path"], "demo.m_01")
+
+    def test_shared_exceptions_carry_exit_codes(self):
+        spec = load_spec()
+        spec["modules"][2]["interfaces"] = [
+            "format_result(value)",
+            {
+                "name": "SummaryInputError",
+                "signature": "class SummaryInputError(ValueError)",
+                "description": "input error：参数不合法时抛出",
+            },
+        ]
+        contract = sc.build_scaffold_contract(spec)
+        self.assertEqual(contract["shared_exceptions"][0]["name"], "SummaryInputError")
+        self.assertEqual(contract["shared_exceptions"][0]["defined_in"], "MOD-M-03")
+        self.assertEqual(contract["shared_exceptions"][0]["exit_code"], 2)
+
+    def test_interface_with_def_or_class_prefix_is_parsed(self):
+        spec = load_spec()
+        spec["modules"][0]["interfaces"] = ["def tokenize(expression: str) -> list[str]"]
+        spec["modules"][2]["interfaces"] = ["class FormattingError(ValueError)"]
+        contract = sc.build_scaffold_contract(spec)
+        exports = {module["module_id"]: module["exports"] for module in contract["modules"]}
+        self.assertEqual(exports["MOD-M-01"][0]["name"], "tokenize")
+        self.assertEqual(exports["MOD-M-01"][0]["kind"], "function")
+        self.assertEqual(exports["MOD-M-03"][0]["name"], "FormattingError")
+        self.assertEqual(exports["MOD-M-03"][0]["kind"], "exception")
+
+    def test_normal_example_contract_still_valid(self):
+        example = json.loads((ROOT / "contracts" / "examples" /
+                              "scaffold-contract.normal.json").read_text(encoding="utf-8"))
+        self.assertEqual([], sc.validate_contract(example, "scaffold-contract.schema.json"))
+
+
+if __name__ == "__main__":
+    unittest.main()

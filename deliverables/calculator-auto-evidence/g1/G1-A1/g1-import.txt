@@ -1,0 +1,4 @@
+$ ["C:\\Users\\Lenovo\\AppData\\Local\\Temp\\gate-env-_n4jbrdn\\Scripts\\python.exe", "-c", "import importlib,sys; sys.path.insert(0,sys.argv[1]); [importlib.import_module(n) for n in sys.argv[2:]]; print('import-ok')", "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\gate-project-jgn0sj5x\\project\\src", "calccore", "calccore.formatting", "calccore.ops", "calccore.parser"]
+import-ok
+
+exit=0

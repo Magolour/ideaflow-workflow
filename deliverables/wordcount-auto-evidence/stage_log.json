@@ -1,0 +1,173 @@
+{
+  "stages": [
+    {
+      "stage": "stage1_scaffold",
+      "status": "passed",
+      "at": "2026-12-11T09:25:18Z",
+      "detail": "modules=3 entry=main.py",
+      "scaffold_path": "scaffold_contract.json",
+      "manifest_path": "app_manifest.json",
+      "duration_ms": 129
+    },
+    {
+      "stage": "stage2_encode",
+      "status": "passed",
+      "at": "2026-12-11T09:25:18Z",
+      "detail": "modules=3 cases=12",
+      "generated": [
+        {
+          "module_id": "MOD-M-01",
+          "file_path": "src/textstats/tokenizer.py",
+          "content_hash": "4cf0047f29601cd2ee3845202c72c636d9e86702015960c1c0e111349f374186",
+          "lines": 14,
+          "test_file": "tests/test_tokenizer.py",
+          "test_hash": "0e52e2e4ebff1affbcf99a8dfd1d0b1694c30161eaedf7f270379d8d42678fd7",
+          "notes": "按字母数字切词并转小写，非字符串输入抛 TypeError"
+        },
+        {
+          "module_id": "MOD-M-02",
+          "file_path": "src/textstats/stats.py",
+          "content_hash": "764da21f745aecda9667773bc87e510615d3aa6ea6b8b87139ea08b896957a5a",
+          "lines": 13,
+          "test_file": "tests/test_stats.py",
+          "test_hash": "58c19e9a779c7a0a9aedac817b94c0aa29e4351dfcb07dff1ad3d571b43823e5",
+          "notes": "复用 tokenizer.split_words 统计单词数与字符数"
+        },
+        {
+          "module_id": "MOD-M-03",
+          "file_path": "src/textstats/formatting.py",
+          "content_hash": "024d2807bef6c47aba3d29ef08758a4177e15de79dbc91674f245903c094c95b",
+          "lines": 10,
+          "test_file": "tests/test_formatting.py",
+          "test_hash": "b8a31a61dc2c33651592d0b7ed7fe6ddb99715a492a8dcc3dd6f203b3a6b2b5d",
+          "notes": "把统计字典渲染成 words=<n> chars=<n>，缺字段抛 ValueError"
+        }
+      ],
+      "policy": {
+        "policy_id": "POLICY-IDEAFLOW-TACC",
+        "version": 1,
+        "sha256": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782"
+      },
+      "duration_ms": 7
+    },
+    {
+      "stage": "stage3_assemble",
+      "status": "passed",
+      "at": "2026-12-11T09:25:18Z",
+      "detail": "entry=main.py files=17",
+      "files": [
+        "app_manifest.json",
+        "main.py",
+        "requirements.lock",
+        "requirements.txt",
+        "scaffold_contract.json",
+        "src/textstats/__init__.py",
+        "src/textstats/formatting.py",
+        "src/textstats/stats.py",
+        "src/textstats/tokenizer.py",
+        "tests/__init__.py",
+        "tests/t_acc_cases.json",
+        "tests/test_formatting.py",
+        "tests/test_integration.py",
+        "tests/test_stats.py",
+        "tests/test_tokenizer.py",
+        "README.md",
+        "manifest.json"
+      ],
+      "duration_ms": 79
+    },
+    {
+      "stage": "self_check",
+      "status": "passed",
+      "at": "2026-12-11T09:25:19Z",
+      "detail": "单元/集成/探活全部通过",
+      "unit_exit": 0,
+      "integration_exit": 0,
+      "health_passed": true,
+      "examples": [
+        {
+          "command": [
+            "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+            "main.py",
+            "Hello world"
+          ],
+          "exit_code": 0,
+          "stdout": "words=2 chars=11",
+          "stderr": "",
+          "expected_exit_code": 0,
+          "expected_stdout": "words=2 chars=11",
+          "expected_stderr": "",
+          "passed": true
+        },
+        {
+          "command": [
+            "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+            "main.py",
+            "IdeaFlow rocks"
+          ],
+          "exit_code": 0,
+          "stdout": "words=2 chars=14",
+          "stderr": "",
+          "expected_exit_code": 0,
+          "expected_stdout": "words=2 chars=14",
+          "expected_stderr": "",
+          "passed": true
+        },
+        {
+          "command": [
+            "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+            "main.py",
+            ""
+          ],
+          "exit_code": 0,
+          "stdout": "words=0 chars=0",
+          "stderr": "",
+          "expected_exit_code": 0,
+          "expected_stdout": "words=0 chars=0",
+          "expected_stderr": "",
+          "passed": true
+        },
+        {
+          "command": [
+            "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+            "main.py",
+            "Hello, world! 2026"
+          ],
+          "exit_code": 0,
+          "stdout": "words=3 chars=18",
+          "stderr": "",
+          "expected_exit_code": 0,
+          "expected_stdout": "words=3 chars=18",
+          "expected_stderr": "",
+          "passed": true
+        },
+        {
+          "command": [
+            "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+            "main.py"
+          ],
+          "exit_code": 2,
+          "stdout": "",
+          "stderr": "error: missing text",
+          "expected_exit_code": 2,
+          "expected_stdout": "",
+          "expected_stderr": "error: missing text",
+          "passed": true
+        }
+      ],
+      "duration_ms": 0
+    },
+    {
+      "stage": "finalize_manifest",
+      "status": "passed",
+      "at": "2026-12-11T09:25:19Z",
+      "detail": "stage=verified files_checked=True"
+    },
+    {
+      "stage": "evidence",
+      "status": "passed",
+      "at": "2026-12-11T09:25:19Z",
+      "detail": "阶段日志/测试输出/返修记录/自检结果已落盘"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "exit_code": 0,
+  "exec_status": "ok",
+  "status": null,
+  "body": null,
+  "json": null,
+  "stdout": "9\n",
+  "stderr": "",
+  "duration_ms": 84,
+  "checked": null,
+  "failures": null
+}
