@@ -27,11 +27,22 @@ class OpsTest(unittest.TestCase):
     def test_parentheses_first(self):
         self.assertEqual(evaluate('(1 + 2) * 3'), 9)
 
+    def test_nested_parentheses(self):
+        self.assertEqual(evaluate('((1 + 2)) * 3'), 9)
+
     def test_division_result(self):
         self.assertEqual(evaluate('7 / 2'), 3.5)
 
     def test_tiny_decimal_precision(self):
         self.assertAlmostEqual(evaluate('0.000001 + 0.000002'), 3e-06, places=9)
+
+    def test_zero_numerator(self):
+        self.assertEqual(evaluate('0 / 5'), 0)
+
+    def test_empty_expression(self):
+        with self.assertRaises(ValueError) as ctx:
+            evaluate('')
+        self.assertIn('invalid expression', str(ctx.exception))
 
     def test_division_by_zero(self):
         with self.assertRaises(ZeroDivisionError) as ctx:
@@ -41,4 +52,9 @@ class OpsTest(unittest.TestCase):
     def test_trailing_operator(self):
         with self.assertRaises(ValueError) as ctx:
             evaluate('2 +')
+        self.assertIn('invalid expression', str(ctx.exception))
+
+    def test_unclosed_parenthesis(self):
+        with self.assertRaises(ValueError) as ctx:
+            evaluate('(1 + 2')
         self.assertIn('invalid expression', str(ctx.exception))

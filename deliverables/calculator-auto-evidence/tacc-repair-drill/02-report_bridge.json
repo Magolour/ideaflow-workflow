@@ -1,0 +1,157 @@
+{
+  "schema_version": "1.0",
+  "workspace": "workspace",
+  "report": {
+    "path": "acceptance_report.json",
+    "sha256": "900999990b4d2e70acb142bb5279ec787af5fff16194ac33c054067bd84875c8",
+    "report_id": "TACC-DRILL-INT-001",
+    "attempt_id": "DRILL-INT-A1",
+    "status": "failed",
+    "exit_code": 1
+  },
+  "classification": {
+    "repairable": [
+      {
+        "code": "TEST_FAILED",
+        "category": "behavior",
+        "target": "tests.test_ops.OpsTest.test_integer_addition",
+        "detail": "-1.0"
+      }
+    ],
+    "blocked": [],
+    "module_hints": [
+      "MOD-M-02"
+    ]
+  },
+  "targets": [
+    "MOD-M-02",
+    "MOD-M-01"
+  ],
+  "rounds": [
+    {
+      "round": 1,
+      "target": "MOD-M-02",
+      "tests_sha256_before": "db31a2fc7b9557924dc974ad061a9445c0d0aba6f59dd6aea51794269377b871",
+      "files_before": {
+        "main.py": "db04caf06af95518ba6cd98a64e276bb189d8b460466300169a3ed866ebed32a",
+        "src/calccore/parser.py": "8740af77d9516575adae38bf19e1533bf8f250f28cec7118b7da1b3cd805ad67",
+        "src/calccore/ops.py": "b37a889797fe7021f2c73c5e5401c533bfc887cd6c4f24b37fd63485ac3164b4",
+        "src/calccore/formatting.py": "54d8122e369e17ad0e5b3b1ddafda3f2f1c81ecf6afc1e8ba18233778fda29fa"
+      },
+      "result": "patched",
+      "path": "src/calccore/ops.py",
+      "content_hash": "a048d11db19be6af2ae10d837ff24912d50df2705587d6a4f53c07e3c3bca7e9",
+      "notes": "修复运算符优先级解析",
+      "tests_sha256_after": "db31a2fc7b9557924dc974ad061a9445c0d0aba6f59dd6aea51794269377b871",
+      "files_after": {
+        "main.py": "db04caf06af95518ba6cd98a64e276bb189d8b460466300169a3ed866ebed32a",
+        "src/calccore/parser.py": "8740af77d9516575adae38bf19e1533bf8f250f28cec7118b7da1b3cd805ad67",
+        "src/calccore/ops.py": "a048d11db19be6af2ae10d837ff24912d50df2705587d6a4f53c07e3c3bca7e9",
+        "src/calccore/formatting.py": "54d8122e369e17ad0e5b3b1ddafda3f2f1c81ecf6afc1e8ba18233778fda29fa"
+      },
+      "tests_unchanged": true,
+      "checks_problems": []
+    }
+  ],
+  "final": {
+    "status": "pending_tacc",
+    "detail": "返修后自检通过，但 T-ACC 仍为输入/环境/裁判未完成状态",
+    "tacc": {
+      "command": [
+        "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "<repo>\\scripts\\run_t_acc.py",
+        "--workspace",
+        "<drill-workspace>\\drill\\workspace",
+        "--spec",
+        "<repo>\\cases\\specs\\calculator.spec.json",
+        "--out",
+        "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json",
+        "--attempt-id",
+        "TACC-REPAIR-1796981291",
+        "--policy",
+        "<repo>\\docs\\testing_policy.json",
+        "--cases",
+        "<drill-workspace>\\drill\\workspace\\tests\\t_acc_cases.json",
+        "--baseline",
+        "<drill-workspace>\\drill\\BASELINE.json"
+      ],
+      "exit_code": 3,
+      "report_path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json",
+      "stdout_tail": "acceptance_report: <drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json\nstatus=error exit=3 code=NOT_IMPLEMENTED\n",
+      "stderr_tail": "",
+      "status": "error",
+      "checks": [
+        {
+          "id": "case_execution",
+          "status": "passed",
+          "code": "OK"
+        },
+        {
+          "id": "coverage",
+          "status": "passed",
+          "code": "OK"
+        },
+        {
+          "id": "baseline",
+          "status": "passed",
+          "code": "OK"
+        },
+        {
+          "id": "t_acc_complete",
+          "status": "error",
+          "code": "NOT_IMPLEMENTED"
+        }
+      ]
+    }
+  },
+  "started_at": "2026-12-11T09:28:10Z",
+  "finished_at": "2026-12-11T09:28:15Z",
+  "tacc": {
+    "command": [
+      "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+      "<repo>\\scripts\\run_t_acc.py",
+      "--workspace",
+      "<drill-workspace>\\drill\\workspace",
+      "--spec",
+      "<repo>\\cases\\specs\\calculator.spec.json",
+      "--out",
+      "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json",
+      "--attempt-id",
+      "TACC-REPAIR-1796981291",
+      "--policy",
+      "<repo>\\docs\\testing_policy.json",
+      "--cases",
+      "<drill-workspace>\\drill\\workspace\\tests\\t_acc_cases.json",
+      "--baseline",
+      "<drill-workspace>\\drill\\BASELINE.json"
+    ],
+    "exit_code": 3,
+    "report_path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json",
+    "stdout_tail": "acceptance_report: <drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json\nstatus=error exit=3 code=NOT_IMPLEMENTED\n",
+    "stderr_tail": "",
+    "status": "error",
+    "checks": [
+      {
+        "id": "case_execution",
+        "status": "passed",
+        "code": "OK"
+      },
+      {
+        "id": "coverage",
+        "status": "passed",
+        "code": "OK"
+      },
+      {
+        "id": "baseline",
+        "status": "passed",
+        "code": "OK"
+      },
+      {
+        "id": "t_acc_complete",
+        "status": "error",
+        "code": "NOT_IMPLEMENTED"
+      }
+    ]
+  },
+  "duration_ms": 5109
+}

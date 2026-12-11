@@ -168,7 +168,7 @@
           "export": "evaluate",
           "call": "evaluate('3 + 4')",
           "expect": 7,
-          "acc": ["ACC-01"]
+          "acc": ["ACC-01", "ACC-05"]
         },
         {
           "category": "normal",
@@ -188,11 +188,19 @@
         },
         {
           "category": "boundary",
+          "name": "nested_parentheses",
+          "export": "evaluate",
+          "call": "evaluate('((1 + 2)) * 3')",
+          "expect": 9,
+          "acc": ["ACC-02"]
+        },
+        {
+          "category": "normal",
           "name": "division_result",
           "export": "evaluate",
           "call": "evaluate('7 / 2')",
           "expect": 3.5,
-          "acc": ["ACC-03"]
+          "acc": ["ACC-03", "ACC-04"]
         },
         {
           "category": "boundary",
@@ -202,6 +210,23 @@
           "expect_almost": 3e-06,
           "places": 9,
           "acc": ["ACC-01"]
+        },
+        {
+          "category": "boundary",
+          "name": "zero_numerator",
+          "export": "evaluate",
+          "call": "evaluate('0 / 5')",
+          "expect": 0,
+          "acc": ["ACC-04"]
+        },
+        {
+          "category": "boundary",
+          "name": "empty_expression",
+          "export": "evaluate",
+          "call": "evaluate('')",
+          "raises": "ValueError",
+          "message": "invalid expression",
+          "acc": ["ACC-05"]
         },
         {
           "category": "error",
@@ -219,7 +244,16 @@
           "call": "evaluate('2 +')",
           "raises": "ValueError",
           "message": "invalid expression",
-          "acc": ["ACC-05"]
+          "acc": ["ACC-05", "ACC-01"]
+        },
+        {
+          "category": "error",
+          "name": "unclosed_parenthesis",
+          "export": "evaluate",
+          "call": "evaluate('(1 + 2')",
+          "raises": "ValueError",
+          "message": "invalid expression",
+          "acc": ["ACC-02"]
         }
       ]
     },
@@ -242,6 +276,14 @@
           "acc": ["ACC-03"]
         },
         {
+          "category": "normal",
+          "name": "float_noise_formats_cleanly",
+          "export": "format_result",
+          "call": "format_result(0.1 + 0.2)",
+          "expect": "0.3000",
+          "acc": ["ACC-06"]
+        },
+        {
           "category": "boundary",
           "name": "integer_drops_decimal_point",
           "export": "format_result",
@@ -258,29 +300,89 @@
           "acc": ["ACC-03"]
         },
         {
+          "category": "boundary",
+          "name": "tiny_value_rounds_to_zero",
+          "export": "format_result",
+          "call": "format_result(1e-300)",
+          "expect": "0",
+          "acc": ["ACC-06"]
+        },
+        {
           "category": "error",
           "name": "non_finite_rejected",
           "export": "format_result",
           "call": "format_result(float('inf'))",
           "raises": "ValueError",
           "message": "non-finite result",
-          "acc": ["ACC-06"]
+          "acc": ["ACC-03", "ACC-06"]
         }
       ]
     }
   },
   "external_cases": [
     {
-      "acc": "ACC-06",
+      "acc": "ACC-01",
       "category": "normal",
-      "level": "external",
-      "test_ref": "cases/functional/calculator-auto.case.json#batch-400",
-      "expected": {
-        "stdout": "400/400 passed",
-        "exit_code": 0
-      },
-      "oracle_ref": "cases/functional/calculator-auto.case.json#batch-400",
-      "timeout_seconds": 120
+      "test_ref": "cli:int-add",
+      "execution": {"command": ["python", "main.py", "3 + 4"]},
+      "expected": {"stdout": "7\n", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-01"
+    },
+    {
+      "acc": "ACC-01",
+      "category": "boundary",
+      "test_ref": "cli:negative-decimal",
+      "execution": {"command": ["python", "main.py", "-2.5 * 4"]},
+      "expected": {"stdout": "-10\n", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-01"
+    },
+    {
+      "acc": "ACC-02",
+      "category": "normal",
+      "test_ref": "cli:mixed-precedence",
+      "execution": {"command": ["python", "main.py", "1 + 2 * 3"]},
+      "expected": {"stdout": "7\n", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-02"
+    },
+    {
+      "acc": "ACC-02",
+      "category": "boundary",
+      "test_ref": "cli:paren-precedence",
+      "execution": {"command": ["python", "main.py", "(1 + 2) * 3"]},
+      "expected": {"stdout": "9\n", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-02"
+    },
+    {
+      "acc": "ACC-03",
+      "category": "normal",
+      "test_ref": "cli:division-half",
+      "execution": {"command": ["python", "main.py", "7 / 2"]},
+      "expected": {"stdout": "3.5000\n", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-03"
+    },
+    {
+      "acc": "ACC-03",
+      "category": "boundary",
+      "test_ref": "cli:division-third",
+      "execution": {"command": ["python", "main.py", "1 / 3"]},
+      "expected": {"stdout": "0.3333\n", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-03"
+    },
+    {
+      "acc": "ACC-04",
+      "category": "error",
+      "test_ref": "cli:division-zero",
+      "execution": {"command": ["python", "main.py", "1 / 0"]},
+      "expected": {"stderr": "error: division by zero\n", "exit_code": 1},
+      "oracle_ref": "spec.json#ACC-04"
+    },
+    {
+      "acc": "ACC-05",
+      "category": "error",
+      "test_ref": "cli:invalid-expression",
+      "execution": {"command": ["python", "main.py", "2 +"]},
+      "expected": {"stderr": "error: invalid expression\n", "exit_code": 1},
+      "oracle_ref": "spec.json#ACC-05"
     }
   ]
 }

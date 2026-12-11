@@ -24,11 +24,17 @@ class FormattingTest(unittest.TestCase):
     def test_third_keeps_four_decimals(self):
         self.assertEqual(format_result(0.3333333333333333), '0.3333')
 
+    def test_float_noise_formats_cleanly(self):
+        self.assertEqual(format_result(0.1 + 0.2), '0.3000')
+
     def test_integer_drops_decimal_point(self):
         self.assertEqual(format_result(7.0), '7')
 
     def test_negative_zero_is_zero(self):
         self.assertEqual(format_result(-0.0), '0')
+
+    def test_tiny_value_rounds_to_zero(self):
+        self.assertEqual(format_result(1e-300), '0')
 
     def test_non_finite_rejected(self):
         with self.assertRaises(ValueError) as ctx:

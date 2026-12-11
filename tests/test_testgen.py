@@ -36,11 +36,11 @@ class PlanUnitTestsTest(unittest.TestCase):
         plan = testgen.plan_unit_tests(spec, contract, profile)
         self.assertEqual(list(plan), ["MOD-M-01", "MOD-M-02", "MOD-M-03"])
         self.assertEqual(len(plan["MOD-M-01"]["cases"]), 3)
-        self.assertEqual(len(plan["MOD-M-02"]["cases"]), 7)
-        self.assertEqual(len(plan["MOD-M-03"]["cases"]), 5)
+        self.assertEqual(len(plan["MOD-M-02"]["cases"]), 11)
+        self.assertEqual(len(plan["MOD-M-03"]["cases"]), 7)
         coverage = plan["MOD-M-02"]["coverage"]
         self.assertEqual(coverage["evaluate"],
-                         {"normal": 3, "boundary": 2, "error": 2})
+                         {"normal": 4, "boundary": 4, "error": 3})
         self.assertEqual(plan["MOD-M-01"]["waivers"], [])
 
     def test_plan_is_valid_for_the_second_product_too(self):
@@ -226,6 +226,49 @@ class CaseMappingTest(unittest.TestCase):
                 self.spec, self.contract, self.plan,
                 external_cases=[{"acc": "ACC-99", "category": "normal",
                                  "expected": {"stdout": "x"}}])
+
+    def test_unit_cases_use_member6_runner_contract(self):
+        for entry in self.entries:
+            if entry["level"] == "unit":
+                self.assertEqual({"exit_code": 0}, entry["expected"])
+                self.assertTrue(entry["module_ids"])
+                self.assertTrue(entry["export_refs"])
+            else:
+                self.assertEqual("external", entry["level"])
+                self.assertTrue(entry["execution"]["command"])
+                self.assertTrue(set(entry["expected"]) <= {"stdout", "stderr", "exit_code"})
+
+    def test_external_case_without_execution_is_rejected(self):
+        with self.assertRaisesRegex(testgen.TestgenError, "execution.command"):
+            testgen.case_mapping_entries(
+                self.spec, self.contract, self.plan,
+                external_cases=[{"acc": "ACC-06", "category": "normal",
+                                 "test_ref": "cli:probe",
+                                 "expected": {"exit_code": 0}}])
+
+    def test_missing_acceptance_scenario_is_rejected(self):
+        plan = copy.deepcopy(self.plan)
+        for module_plan in plan.values():
+            module_plan["cases"] = [
+                case for case in module_plan["cases"]
+                if not ("ACC-06" in case["acc"] and case["category"] == "normal")
+            ]
+        with self.assertRaisesRegex(testgen.TestgenError, "COVERAGE_GAP"):
+            testgen.case_mapping_entries(
+                self.spec, self.contract, plan,
+                external_cases=load_profile()["external_cases"])
+
+    def test_same_test_cannot_fake_two_scenarios(self):
+        plan = copy.deepcopy(self.plan)
+        source = next(case for case in plan["MOD-M-02"]["cases"]
+                      if case["acc"] == ["ACC-02"] and case["category"] == "normal")
+        duplicate = copy.deepcopy(source)
+        duplicate["category"] = "error"  # 同一 test_ref 换 category 冒充另一场景
+        plan["MOD-M-02"]["cases"].append(duplicate)
+        with self.assertRaisesRegex(testgen.TestgenError, "SCENARIO_REUSED"):
+            testgen.case_mapping_entries(
+                self.spec, self.contract, plan,
+                external_cases=load_profile()["external_cases"])
 
     def test_write_case_mapping_uses_lf_and_schema(self):
         with tempfile.TemporaryDirectory() as tmp:

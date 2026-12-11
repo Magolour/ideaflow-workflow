@@ -1,0 +1,121 @@
+{
+  "attempt_id": "TACC-REPAIR-1796981291",
+  "baseline_ref": {
+    "baseline_id": "BASELINE-8086c3e7f6723705",
+    "hash": "535492aa2ebf3491ea41c3b9f616f2cecf81cbab860946d9b1962857c86276c1",
+    "status": "frozen",
+    "version": 1
+  },
+  "checks": [
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "case_execution",
+      "message": "33/33 用例通过",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "coverage",
+      "message": "覆盖完整",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "baseline",
+      "message": "基线一致",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "affected_modules": [],
+      "code": "NOT_IMPLEMENTED",
+      "id": "t_acc_complete",
+      "message": "G1、AST 与 functional_check 尚未接入，不能放行。",
+      "status": "error"
+    }
+  ],
+  "coverage": {
+    "core_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "covered_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "executed_cases": 33,
+    "missing_acceptance_ids": [],
+    "missing_scenarios": [],
+    "required_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "required_cases": 33
+  },
+  "environment": {
+    "dependency_lock_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "platform": "win32",
+    "python_version": "3.13.0"
+  },
+  "evidence": [
+    {
+      "kind": "case_results",
+      "path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_cases.json",
+      "sha256": "f1db32a142097f70ccec18dee49609c9f8fd100da43b17c20d3bd37777e33e04"
+    }
+  ],
+  "exit_code": 3,
+  "failures": [],
+  "finished_at": "2026-12-11T17:28:11+08:00",
+  "policy_ref": {
+    "hash": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782",
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 1
+  },
+  "report_id": "TACC-TACC-REPAIR-1796981291",
+  "schema_version": "1.0",
+  "spec_ref": {
+    "hash": "03e887fa93231de9f248bc7a52ab4f3ee00a42017dceeb7334e9653505f26285",
+    "spec_id": "SPEC-CALC-AUTO-001",
+    "version": 1
+  },
+  "started_at": "2026-12-11T17:28:11+08:00",
+  "status": "error",
+  "subject": {
+    "manifest_sha256": "b76417da1f30d82c49d72ff6dc82116f255a0bf1e613dca4679150025aec6a54",
+    "scaffold_revision": 1,
+    "workspace_sha256": "95721af93ffdf1f746c319ad7664b42d6e84835a1128c01f5f996d8089043b19"
+  }
+}

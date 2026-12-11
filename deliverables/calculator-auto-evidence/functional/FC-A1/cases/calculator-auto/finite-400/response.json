@@ -6,7 +6,7 @@
   "json": null,
   "stdout": "{\"planned\": 400, \"executed\": 400, \"failures\": []}\n",
   "stderr": "",
-  "duration_ms": 98,
+  "duration_ms": 103,
   "checked": 400,
   "failures": []
 }

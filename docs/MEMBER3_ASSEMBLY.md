@@ -45,6 +45,8 @@ spec.vN.json
 | `codegen.py`（改造） | 扫描工程目录里的 `scaffold_contract.json`，按图纸定位模块；新增 `{code,test_code}` 双产物协议、公开签名/允许 import 关系校验；旧单文件模式保持兼容 |
 | `assembly.py` | 阶段 3：由产品画像生成主入口（真实 import + 调用 `must_import_modules`）、集成测试、README、填实 `app_manifest.json`、G1 口径 `manifest.json`；提供 AST 防套壳与自检 |
 | `repair.py` | 两级定向返修：报错 → 结构化失败 → 只改业务源码/入口；测试基线冻结，禁止改断言；支持骨架修订提议 |
+| `tacc_repair.py` | 阶段 C：读取成员 6 的 `acceptance_report.json`，校验哈希/状态后把可修复失败映射到白名单目标，≤2 轮返修并重跑自检与完整 T-ACC（fail-closed）|
+| `tacc_baseline.py` | T-ACC 测试基线冻结工具：审批人必填、基线必须在工程目录之外 |
 | `build_project.py` | 总装驱动器：串起三阶段 + 自检 + 返修循环 + 证据落盘；支持 `--provider transcript`（离线回放）与 `--provider live`（真实模型）|
 
 ### 2.1 任务 → 模块的定位规则（`codegen.match_module`）
@@ -136,8 +138,11 @@ py -3 modules/orchestrator/python/build_project.py `
   每个 `export` 必须有 normal/boundary/error 三类；缺类别先报 `COVERAGE_GAP`，
   只有产品画像写明理由的 `waivers` 才允许豁免（并进入映射文件）；
 - 质量门：空断言、恒真断言、`skip`、只断言退出码、用例数不足、语法错误一律拒绝；
-- 映射：`tests/t_acc_cases.json` 按 `contracts/v2/test-case.schema.json` 落盘，
-  每条 ACC 至少一条可执行用例，`test_ref` 精确到 `tests.test_x.Class.test_method`，
+- 映射：`tests/t_acc_cases.json` 按 `contracts/v2/test-case.schema.json` 落盘，并对齐成员 6
+  `scripts/tacc/runner.py` 的执行契约：unit/integration 用例 `expected` 只允许 `{"exit_code":0}`，
+  external 用例必须给 `execution.command` 且 `expected` 只允许 stdout/stderr/exit_code；
+- 场景覆盖：每条核心 ACC 的 normal/boundary/error 必须有**独立 test_ref**（同一测试换
+  category 复用来凑场景会在生成期报 `SCENARIO_REUSED`/`COVERAGE_GAP`）；
   规格外的 ACC 编号直接报错，不允许“编预期”。
 
 ---
@@ -162,14 +167,48 @@ py -3 modules/orchestrator/python/build_project.py `
 返修闭环演练证据：`deliverables/calculator-auto-evidence/repair-drill/`
 （故意把求值模块的加减写反 → 关闭返修时失败取证 → 开启返修后单模块修复、复跑通过、清单 verified）。
 
+### 5.1 T-ACC 失败报告 → 集成返修（阶段 C）
+
+成员 6 的 `run_t_acc.py` 输出唯一 `acceptance_report.json` 后，成员 3 用
+`modules/orchestrator/python/tacc_repair.py` 消费失败明细（不再只登记路径）：
+
+```powershell
+py -3 modules/orchestrator/python/tacc_repair.py `
+  --workspace deliverables/calculator-auto `
+  --report artifacts/acceptance-b/<RUN_ID>/acceptance_report.json `
+  --spec cases/specs/calculator.spec.json `
+  --profile cases/specs/calculator.app.json `
+  --provider live `                 # 离线演练用 --provider transcript --transcript <记录>
+  --cases deliverables/calculator-auto/tests/t_acc_cases.json `
+  --baseline artifacts/acceptance-b/<RUN_ID>/BASELINE.json `
+  --evidence-dir artifacts/acceptance-b/<RUN_ID>/repair --rerun-tacc
+```
+
+桥的判定顺序（fail-closed）：
+
+1. 按 `contracts/v2/acceptance-report.schema.json` 校验报告；`status=error / exit 2/3`、
+   `NOT_IMPLEMENTED`、输入错误直接停止，不送模型；
+2. 校验 `subject.workspace_sha256 / manifest_sha256 / scaffold_revision`、
+   `spec_ref`、`policy_ref` 与当前工程一致；`baseline_ref.status` 必须 `frozen`；
+3. 只有 `behavior / integration` 失败进入返修；`contract / environment / coverage`
+   以及基线类失败整体阻塞（需成员 6 改考纲/基线或成员 1 决策）；
+4. 目标按报告里的 `affected_modules` / 失败文件定位，白名单 = 入口 + 骨架模块；
+   集成级最多 2 轮，每轮前后比对 `tests/` 哈希，改测试直接 `TEST_MUTATION` 拒绝；
+5. 每轮后重跑单测/集成/AST 自检、重写 G1 清单；返修后**必须**用新 attempt 重跑完整
+   T-ACC，非 0 一律保持 `pending_tacc/failed`，不会伪报 `passed`。
+
+演练证据：`deliverables/calculator-auto-evidence/tacc-repair-drill/`
+（真实集成失败 7 条 → 1 轮定向修复 → 自检全绿 → 重跑 T-ACC 得 `pending_tacc`，
+因为成员 6 的 `t_acc_complete` 仍未接入）。
+
 ---
 
 ## 6. 本次交付的自动装配产物（验收 B 候选）
 
 | 产物 | 说明 |
 | --- | --- |
-| `deliverables/calculator-auto/` | 自动装配的独立计算器工程：3 个兄弟模块（parser→ops、formatting）、3 份配对单测、集成测试、入口、README、两份契约、G1 清单 |
-| `deliverables/calculator-auto-evidence/` | 构建证据：阶段日志、单测/集成测试输出、自检、功能验收报告（6 CLI + 400 题 + 有限值 + 工程自带测试）、G1 报告、T-ACC 输入验收报告、规格/画像/回放记录、返修闭环演练 |
+| `deliverables/calculator-auto/` | 自动装配的独立计算器工程：3 个兄弟模块（parser→ops、formatting）、3 份配对单测（21 条）、4 条集成测试、入口、README、两份契约、G1 清单、33 条 T-ACC 用例映射 |
+| `deliverables/calculator-auto-evidence/` | 构建证据：阶段日志、测试输出、自检、功能验收（6 CLI + 400 题 + 有限值 + 工程自带测试）、G1 报告、T-ACC 用例执行/覆盖/基线报告、来源记录、两级返修演练 |
 | `deliverables/wordcount-auto/` | 非计算器规格（文本统计工具）试跑产物，用于证明零计算器硬编码 |
 | `deliverables/wordcount-auto-evidence/` | 同上证据 |
 
@@ -179,8 +218,11 @@ py -3 modules/orchestrator/python/build_project.py `
 - 功能验收：`scripts/functional_check.py` 11/11 步通过（含 `batch-400`、`finite-400`、`project-tests`）；
 - G1：`environment / cross_import / cli_smoke / cli_repeat / manifest_hashes` 全 passed
   （`docker` 按既有口径 `not_verified`）；
-- T-ACC：`scripts/run_t_acc.py` 对骨架/清单/规格/考纲的输入校验通过，退出码 3
-  （`NOT_IMPLEMENTED`，检查器本身归成员 6，尚未实现；本模块不伪造通过）；
+- T-ACC（成员 6 当前实现）：`case_execution` 33/33 passed、`coverage` 6/6 ACC & 18/18 场景
+  passed、`baseline` passed；`t_acc_complete` 仍为 `NOT_IMPLEMENTED`（G1/AST/functional_check
+  未接入），所以整体 `status=error / exit=3`，本模块不伪造通过；
+- 返修：单模块与集成级各有可复跑演练（`repair-drill/`、`tacc-repair-drill/`），
+  返修后 T-ACC 非 0 时桥保持 `pending_tacc`；
 - 换非计算器规格 `wordcount` 重跑，零改核心代码、零计算器关键词。
 
 ---
@@ -214,21 +256,37 @@ py -3 modules/orchestrator/python/release_gate.py g1 --run-id RUN-CALC-AUTO-001 
   --evidence-root deliverables/calculator-auto-evidence/g1 `
   --json deliverables/calculator-auto-evidence/g1/report.json
 
-py -3 scripts/run_t_acc.py --workspace deliverables/calculator-auto `
+# 3) T-ACC（成员 6 的裁判）：先冻结基线，再用 cases+baseline 跑完整门禁
+py -3 modules/orchestrator/python/tacc_baseline.py `
+  --workspace deliverables/calculator-auto `
+  --cases deliverables/calculator-auto/tests/t_acc_cases.json `
   --spec cases/specs/calculator.spec.json `
-  --out deliverables/calculator-auto-evidence/tacc/acceptance_report.json --attempt-id TACC-A1
+  --out deliverables/calculator-auto-evidence/tacc/BASELINE.json `
+  --approved-by human:member6 --reason "v1 冻结"
 
-# 3) 测试
+py -3 scripts/run_t_acc.py --workspace deliverables/calculator-auto `
+  --spec cases/specs/calculator.spec.json --policy docs/testing_policy.json `
+  --cases deliverables/calculator-auto/tests/t_acc_cases.json `
+  --baseline deliverables/calculator-auto-evidence/tacc/BASELINE.json `
+  --out deliverables/calculator-auto-evidence/tacc/TACC-CASES-A1/acceptance_report.json `
+  --attempt-id TACC-CASES-A1
+
+# 4) 测试
 py -3 -m unittest tests.test_scaffold_contract tests.test_testgen tests.test_assembly `
-  tests.test_repair tests.test_codegen tests.test_build_project tests.test_workbench_entry
+  tests.test_repair tests.test_codegen tests.test_build_project tests.test_workbench_entry `
+  tests.test_tacc_repair
 ```
+
+> 现有 `tacc/BASELINE.json` 的审批人是 `human:member3-rehearsal`，只用于离线演练；
+> 正式验收必须由成员 6 用上面的命令重新冻结，旧报告不得复用。
 
 ---
 
 ## 8. 已知限制（交接给成员 1/4/6）
 
-1. **T-ACC 检查器仍是接口桩**：`scripts/run_t_acc.py` 只做输入校验并返回 3，
-   `app_manifest.verification` 的最终判据仍以成员 6 的实现为准；
+1. **T-ACC 仍未收口**：成员 6 已实现 case 执行、覆盖与基线（本工程 33/33、6/6、18/18 全过），
+   但 `t_acc_complete`（G1/AST/functional_check）仍固定 `NOT_IMPLEMENTED`，整体退出码 3；
+   `app_manifest.verification` 的最终判据以成员 6 的实现与成员 1 签收为准；
 2. **本机无模型凭据**：验收 B 候选产物由离线回放 provider 生成（回复内容已入库、
    可审查），换成 `--provider live` + `.env` 即是真实模型路径，流水线代码不需要改；
 3. **单模块单文件**：一个模块对应一个 `.py`，多文件模块需要在规格里拆开（`MULTI_PYTHON_PATH`）；

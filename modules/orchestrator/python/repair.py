@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 from pathlib import Path
 
 from codegen import CodegenError, parse_reply, validate_module_source
@@ -144,12 +145,14 @@ def build_module_repair_prompt(module: dict, scaffold: dict, current_code: str,
 
 def build_integration_repair_prompt(scaffold: dict, entry_source: str,
                                     module_sources: dict[str, str],
-                                    failure: dict | str, *, round_no: int = 1) -> tuple[str, str]:
+                                    failure: dict | str, *, round_no: int = 1,
+                                    preferred_target: str | None = None) -> tuple[str, str]:
     """集成级定向返修提示：可修入口装配或某个兄弟模块，但不许碰测试。"""
     payload = {
         "round": round_no,
         "entry_file": scaffold["assembly"]["entry_file"],
         "must_import_modules": scaffold["assembly"]["must_import_modules"],
+        "preferred_target": preferred_target or "",
         "modules": [
             {"module_id": item["module_id"], "file_path": item["file_path"],
              "import_path": item["import_path"],
@@ -166,6 +169,12 @@ def build_integration_repair_prompt(scaffold: dict, entry_source: str,
         f"### {relative}\n```python\n{source}\n```"
         for relative, source in module_sources.items()
     )
+    target_rule = (
+        f"本轮由 T-ACC 失败报告定位到目标 {preferred_target}，target 必须原样返回 {preferred_target}，"
+        "不得改修其他文件。"
+        if preferred_target else
+        "请只修一个目标（入口或某个模块），target 必须来自 targets 白名单。"
+    )
     user = (
         "集成装配契约（JSON）：\n"
         f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
@@ -173,10 +182,10 @@ def build_integration_repair_prompt(scaffold: dict, entry_source: str,
         f"{entry_source}\n```\n\n"
         "当前兄弟模块源码：\n"
         f"{modules_text}\n\n"
-        "失败信息：\n"
+        "T-ACC 失败信息：\n"
         f"{_failure_brief(failure)}\n\n"
-        "请只修一个目标（入口或某个模块），输出 JSON："
-        '{"target":"entry 或 MOD-xxx","code":"完整文件","notes":"根因"}。'
+        f"{target_rule}"
+        '输出 JSON：{"target":"entry 或 MOD-xxx","code":"完整文件","notes":"根因"}。'
         "禁止修改 tests/ 下的任何文件。"
     )
     return SYSTEM_PROMPT, user
@@ -189,6 +198,16 @@ def _read(path: Path) -> str:
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def purge_bytecode(workspace: str | Path) -> int:
+    """清掉 __pycache__，避免同秒同字节大小的改写被 Python 旧 pyc 掩盖。"""
+    removed = 0
+    for path in Path(workspace).rglob("__pycache__"):
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 def _parse_repair_reply(reply) -> tuple[str, str, str, dict | None]:
@@ -229,6 +248,7 @@ def apply_module_repair(workspace: str | Path, module: dict, scaffold: dict,
     if problems:
         raise RepairError("CONTRACT_VIOLATION", "；".join(problems))
     _write(module_path, code)
+    purge_bytecode(root)
     changed_tests = verify_tests_unchanged(root, scaffold, baseline)
     if changed_tests:
         raise RepairError(
@@ -245,7 +265,8 @@ def apply_module_repair(workspace: str | Path, module: dict, scaffold: dict,
 
 
 def apply_integration_repair(workspace: str | Path, scaffold: dict, failure: dict | str,
-                             chat, *, round_no: int = 1) -> dict:
+                             chat, *, round_no: int = 1,
+                             preferred_target: str | None = None) -> dict:
     """集成级定向返修：只允许改入口或某个业务模块，测试基线必须保持不变。"""
     root = Path(workspace).resolve()
     baseline = snapshot_tests(root, scaffold)
@@ -260,14 +281,20 @@ def apply_integration_repair(workspace: str | Path, scaffold: dict, failure: dic
         targets[module["module_id"]] = module["file_path"]
         module_by_id[module["module_id"]] = module
         module_sources[module["file_path"]] = _read(root / str(module["file_path"]))
+    if preferred_target is not None and preferred_target not in targets:
+        raise RepairError("BAD_TARGET", f"指定返修目标不在白名单内：{preferred_target!r}")
     system, user = build_integration_repair_prompt(
-        scaffold, _read(entry_path), module_sources, failure, round_no=round_no)
+        scaffold, _read(entry_path), module_sources, failure, round_no=round_no,
+        preferred_target=preferred_target)
     reply = chat(system, user)
     target, code, notes, proposal = _parse_repair_reply(reply)
     if proposal is not None:
         return {"proposal": proposal, "round": round_no, "changed": False}
     if target not in targets:
         raise RepairError("BAD_TARGET", f"返修目标不在允许清单内：{target!r}")
+    if preferred_target is not None and target != preferred_target:
+        raise RepairError(
+            "BAD_TARGET", f"本轮 T-ACC 定位到 {preferred_target}，模型却改了 {target}")
     relative = targets[target]
     if relative not in {entry_file, *[item["file_path"] for item in module_by_id.values()]}:
         raise RepairError("BAD_TARGET", f"返修目标越界：{relative}")
@@ -282,6 +309,7 @@ def apply_integration_repair(workspace: str | Path, scaffold: dict, failure: dic
         if problems:
             raise RepairError("CONTRACT_VIOLATION", "；".join(problems))
     _write(root / relative, code)
+    purge_bytecode(root)
     changed_tests = verify_tests_unchanged(root, scaffold, baseline)
     if changed_tests:
         raise RepairError(

@@ -10,6 +10,6 @@ test_entry_runs_as_subprocess (test_integration.IntegrationTest.test_entry_runs_
 test_upstream_modules_are_importable (test_integration.IntegrationTest.test_upstream_modules_are_importable) ... ok
 
 ----------------------------------------------------------------------
-Ran 4 tests in 0.070s
+Ran 4 tests in 0.064s
 
 OK
