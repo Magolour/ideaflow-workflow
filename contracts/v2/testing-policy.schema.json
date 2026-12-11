@@ -15,6 +15,8 @@
     "core_selection",
     "core_acceptance_ids",
     "required_categories",
+    "unit_test_rules",
+    "integration_test_rules",
     "assertion_rules",
     "execution_rules",
     "mutation_rules",
@@ -50,6 +52,39 @@
       "minItems": 3,
       "uniqueItems": true,
       "items": {"enum": ["normal", "boundary", "error"]}
+    },
+    "unit_test_rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "require_test_file_per_module",
+        "required_categories_per_export",
+        "allow_waiver_with_reason"
+      ],
+      "properties": {
+        "require_test_file_per_module": {"const": true},
+        "required_categories_per_export": {
+          "type": "array",
+          "minItems": 3,
+          "uniqueItems": true,
+          "items": {"enum": ["normal", "boundary", "error"]}
+        },
+        "allow_waiver_with_reason": {"type": "boolean"}
+      }
+    },
+    "integration_test_rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "require_entry_call_chain",
+        "require_all_must_import_modules",
+        "allow_waiver_with_reason"
+      ],
+      "properties": {
+        "require_entry_call_chain": {"const": true},
+        "require_all_must_import_modules": {"const": true},
+        "allow_waiver_with_reason": {"type": "boolean"}
+      }
     },
     "assertion_rules": {
       "type": "object",

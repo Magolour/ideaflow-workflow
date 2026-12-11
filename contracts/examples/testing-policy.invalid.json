@@ -8,6 +8,16 @@
   "core_selection": "all",
   "core_acceptance_ids": [],
   "required_categories": ["normal", "boundary", "error"],
+  "unit_test_rules": {
+    "require_test_file_per_module": true,
+    "required_categories_per_export": ["normal", "boundary", "error"],
+    "allow_waiver_with_reason": true
+  },
+  "integration_test_rules": {
+    "require_entry_call_chain": true,
+    "require_all_must_import_modules": true,
+    "allow_waiver_with_reason": true
+  },
   "assertion_rules": {
     "require_expected_output": true,
     "reject_empty_assertions": true,
