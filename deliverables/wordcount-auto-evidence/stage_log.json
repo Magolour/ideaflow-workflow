@@ -3,17 +3,17 @@
     {
       "stage": "stage1_scaffold",
       "status": "passed",
-      "at": "2026-12-11T08:03:25Z",
+      "at": "2026-12-11T09:25:18Z",
       "detail": "modules=3 entry=main.py",
       "scaffold_path": "scaffold_contract.json",
       "manifest_path": "app_manifest.json",
-      "duration_ms": 118
+      "duration_ms": 129
     },
     {
       "stage": "stage2_encode",
       "status": "passed",
-      "at": "2026-12-11T08:03:25Z",
-      "detail": "modules=3 cases=10",
+      "at": "2026-12-11T09:25:18Z",
+      "detail": "modules=3 cases=12",
       "generated": [
         {
           "module_id": "MOD-M-01",
@@ -53,7 +53,7 @@
     {
       "stage": "stage3_assemble",
       "status": "passed",
-      "at": "2026-12-11T08:03:25Z",
+      "at": "2026-12-11T09:25:18Z",
       "detail": "entry=main.py files=17",
       "files": [
         "app_manifest.json",
@@ -74,12 +74,12 @@
         "README.md",
         "manifest.json"
       ],
-      "duration_ms": 61
+      "duration_ms": 79
     },
     {
       "stage": "self_check",
       "status": "passed",
-      "at": "2026-12-11T08:03:26Z",
+      "at": "2026-12-11T09:25:19Z",
       "detail": "单元/集成/探活全部通过",
       "unit_exit": 0,
       "integration_exit": 0,
@@ -160,13 +160,13 @@
     {
       "stage": "finalize_manifest",
       "status": "passed",
-      "at": "2026-12-11T08:03:26Z",
+      "at": "2026-12-11T09:25:19Z",
       "detail": "stage=verified files_checked=True"
     },
     {
       "stage": "evidence",
       "status": "passed",
-      "at": "2026-12-11T08:03:26Z",
+      "at": "2026-12-11T09:25:19Z",
       "detail": "阶段日志/测试输出/返修记录/自检结果已落盘"
     }
   ]

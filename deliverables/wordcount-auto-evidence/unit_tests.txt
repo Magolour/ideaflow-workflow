@@ -19,6 +19,6 @@ test_non_string_rejected (test_tokenizer.TokenizerTest.test_non_string_rejected)
 test_words_are_lowercased (test_tokenizer.TokenizerTest.test_words_are_lowercased) ... ok
 
 ----------------------------------------------------------------------
-Ran 13 tests in 0.061s
+Ran 13 tests in 0.068s
 
 OK

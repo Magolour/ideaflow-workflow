@@ -1,19 +1,25 @@
+test_float_noise_formats_cleanly (test_formatting.FormattingTest.test_float_noise_formats_cleanly) ... ok
 test_half_keeps_four_decimals (test_formatting.FormattingTest.test_half_keeps_four_decimals) ... ok
 test_integer_drops_decimal_point (test_formatting.FormattingTest.test_integer_drops_decimal_point) ... ok
 test_negative_zero_is_zero (test_formatting.FormattingTest.test_negative_zero_is_zero) ... ok
 test_non_finite_rejected (test_formatting.FormattingTest.test_non_finite_rejected) ... ok
 test_third_keeps_four_decimals (test_formatting.FormattingTest.test_third_keeps_four_decimals) ... ok
+test_tiny_value_rounds_to_zero (test_formatting.FormattingTest.test_tiny_value_rounds_to_zero) ... ok
 test_cli_usage_examples (test_integration.IntegrationTest.test_cli_usage_examples) ... FAIL
 test_entry_imports_and_calls_upstream_modules (test_integration.IntegrationTest.test_entry_imports_and_calls_upstream_modules) ... ok
 test_entry_runs_as_subprocess (test_integration.IntegrationTest.test_entry_runs_as_subprocess) ... FAIL
 test_upstream_modules_are_importable (test_integration.IntegrationTest.test_upstream_modules_are_importable) ... ok
 test_division_by_zero (test_ops.OpsTest.test_division_by_zero) ... ok
 test_division_result (test_ops.OpsTest.test_division_result) ... ok
+test_empty_expression (test_ops.OpsTest.test_empty_expression) ... ok
 test_integer_addition (test_ops.OpsTest.test_integer_addition) ... FAIL
 test_multiplication_before_addition (test_ops.OpsTest.test_multiplication_before_addition) ... ERROR
+test_nested_parentheses (test_ops.OpsTest.test_nested_parentheses) ... ERROR
 test_parentheses_first (test_ops.OpsTest.test_parentheses_first) ... ERROR
 test_tiny_decimal_precision (test_ops.OpsTest.test_tiny_decimal_precision) ... FAIL
 test_trailing_operator (test_ops.OpsTest.test_trailing_operator) ... ok
+test_unclosed_parenthesis (test_ops.OpsTest.test_unclosed_parenthesis) ... ok
+test_zero_numerator (test_ops.OpsTest.test_zero_numerator) ... ok
 test_illegal_character (test_parser.ParserTest.test_illegal_character) ... ok
 test_negative_decimal_and_spaces (test_parser.ParserTest.test_negative_decimal_and_spaces) ... ok
 test_tokens_with_precedence (test_parser.ParserTest.test_tokens_with_precedence) ... ok
@@ -22,10 +28,21 @@ test_tokens_with_precedence (test_parser.ParserTest.test_tokens_with_precedence)
 ERROR: test_multiplication_before_addition (test_ops.OpsTest.test_multiplication_before_addition)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "<drill-project>\tests\test_ops.py", line 25, in test_multiplication_before_addition
+  File "<drill-workspace>\no-repair\project\tests\test_ops.py", line 25, in test_multiplication_before_addition
     self.assertEqual(evaluate('1 + 2 * 3'), 7)
                      ~~~~~~~~^^^^^^^^^^^^^
-  File "<drill-project>\src\calccore\ops.py", line 9, in evaluate
+  File "<drill-workspace>\no-repair\project\src\calccore\ops.py", line 9, in evaluate
+    raise ValueError("invalid expression")
+ValueError: invalid expression
+
+======================================================================
+ERROR: test_nested_parentheses (test_ops.OpsTest.test_nested_parentheses)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<drill-workspace>\no-repair\project\tests\test_ops.py", line 31, in test_nested_parentheses
+    self.assertEqual(evaluate('((1 + 2)) * 3'), 9)
+                     ~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "<drill-workspace>\no-repair\project\src\calccore\ops.py", line 9, in evaluate
     raise ValueError("invalid expression")
 ValueError: invalid expression
 
@@ -33,10 +50,10 @@ ValueError: invalid expression
 ERROR: test_parentheses_first (test_ops.OpsTest.test_parentheses_first)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "<drill-project>\tests\test_ops.py", line 28, in test_parentheses_first
+  File "<drill-workspace>\no-repair\project\tests\test_ops.py", line 28, in test_parentheses_first
     self.assertEqual(evaluate('(1 + 2) * 3'), 9)
                      ~~~~~~~~^^^^^^^^^^^^^^^
-  File "<drill-project>\src\calccore\ops.py", line 9, in evaluate
+  File "<drill-workspace>\no-repair\project\src\calccore\ops.py", line 9, in evaluate
     raise ValueError("invalid expression")
 ValueError: invalid expression
 
@@ -44,7 +61,7 @@ ValueError: invalid expression
 FAIL: test_cli_usage_examples (test_integration.IntegrationTest.test_cli_usage_examples)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "<drill-project>\tests\test_integration.py", line 60, in test_cli_usage_examples
+  File "<drill-workspace>\no-repair\project\tests\test_integration.py", line 60, in test_cli_usage_examples
     self.assertEqual(example["stdout"], out, example)
     ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: '7' != '-1'
@@ -56,7 +73,7 @@ AssertionError: '7' != '-1'
 FAIL: test_entry_runs_as_subprocess (test_integration.IntegrationTest.test_entry_runs_as_subprocess)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "<drill-project>\tests\test_integration.py", line 72, in test_entry_runs_as_subprocess
+  File "<drill-workspace>\no-repair\project\tests\test_integration.py", line 72, in test_entry_runs_as_subprocess
     self.assertEqual(example["stdout"], proc.stdout.strip())
     ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: '7' != '-1'
@@ -68,7 +85,7 @@ AssertionError: '7' != '-1'
 FAIL: test_integer_addition (test_ops.OpsTest.test_integer_addition)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "<drill-project>\tests\test_ops.py", line 22, in test_integer_addition
+  File "<drill-workspace>\no-repair\project\tests\test_ops.py", line 22, in test_integer_addition
     self.assertEqual(evaluate('3 + 4'), 7)
     ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: -1.0 != 7
@@ -77,12 +94,12 @@ AssertionError: -1.0 != 7
 FAIL: test_tiny_decimal_precision (test_ops.OpsTest.test_tiny_decimal_precision)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "<drill-project>\tests\test_ops.py", line 34, in test_tiny_decimal_precision
+  File "<drill-workspace>\no-repair\project\tests\test_ops.py", line 37, in test_tiny_decimal_precision
     self.assertAlmostEqual(evaluate('0.000001 + 0.000002'), 3e-06, places=9)
     ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: -1e-06 != 3e-06 within 9 places (4e-06 difference)
 
 ----------------------------------------------------------------------
-Ran 19 tests in 0.071s
+Ran 25 tests in 0.071s
 
-FAILED (failures=4, errors=2)
+FAILED (failures=4, errors=3)

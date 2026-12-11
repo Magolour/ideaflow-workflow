@@ -200,15 +200,27 @@
   "external_cases": [
     {
       "acc": "ACC-04",
+      "category": "normal",
+      "test_ref": "cli:hello-world",
+      "execution": {"command": ["python", "main.py", "Hello world"]},
+      "expected": {"stdout": "words=2 chars=11\n", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-04"
+    },
+    {
+      "acc": "ACC-04",
+      "category": "boundary",
+      "test_ref": "cli:blank-text",
+      "execution": {"command": ["python", "main.py", "   "]},
+      "expected": {"stdout": "words=0 chars=3\n", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-04"
+    },
+    {
+      "acc": "ACC-04",
       "category": "error",
-      "level": "integration",
-      "test_ref": "tests.test_integration.IntegrationTest.test_cli_usage_examples",
-      "expected": {
-        "stderr": "error: missing text",
-        "exit_code": 2
-      },
-      "oracle_ref": "spec.json#ACC-04",
-      "timeout_seconds": 60
+      "test_ref": "cli:missing-text",
+      "execution": {"command": ["python", "main.py"]},
+      "expected": {"stderr": "error: missing text\n", "exit_code": 2},
+      "oracle_ref": "spec.json#ACC-04"
     }
   ]
 }

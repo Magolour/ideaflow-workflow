@@ -351,11 +351,45 @@ def require_unit_test_quality(source: str, module: dict, plan: dict) -> None:
         raise TestgenError("WEAK_TEST", f"{module['module_id']} 单测不合格：" + "；".join(problems))
 
 
+def _required_categories(policy: dict | None) -> tuple[str, ...]:
+    if policy:
+        categories = tuple(policy.get("required_categories") or REQUIRED_CATEGORIES)
+        if categories != REQUIRED_CATEGORIES:
+            raise TestgenError(
+                "POLICY_MISMATCH",
+                f"考纲要求的类别 {list(categories)} 与生成器支持的 {list(REQUIRED_CATEGORIES)} 不一致",
+            )
+    return REQUIRED_CATEGORIES
+
+
+def _core_acceptance_ids(spec: dict, policy: dict | None) -> list[str]:
+    ids = [str(row.get("id")) for row in spec.get("acceptance") or [] if isinstance(row, dict)]
+    if not policy or (policy.get("core_selection") or "all") == "all":
+        return ids
+    core = [str(item) for item in policy.get("core_acceptance_ids") or []]
+    unknown = [item for item in core if item not in ids]
+    if unknown:
+        raise TestgenError("BAD_ACCEPTANCE", "核心 ACC 不在规格里：" + "、".join(unknown))
+    return core
+
+
 def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
-                         external_cases: list[dict] | None = None) -> list[dict]:
-    """把单测与外部功能用例映射成 `tests/t_acc_cases.json` 的 cases。"""
-    spec_ids = {str(row.get("id")) for row in spec.get("acceptance") or [] if isinstance(row, dict)}
+                         external_cases: list[dict] | None = None,
+                         policy: dict | None = None) -> list[dict]:
+    """把单测与外部 CLI 用例映射成 `tests/t_acc_cases.json` 的 cases。
+
+    对齐成员 6 冻结的执行契约（`scripts/tacc/runner.py`）：
+    - unit/integration 用例由 unittest 探针真实执行，`expected` 只允许 `exit_code`；
+    - external 用例必须给出 `execution.command`，`expected` 只允许 stdout/stderr/exit_code；
+    - 生成后做“计划覆盖”自检：每条核心 ACC 的 normal/boundary/error 都必须有
+      独立的 test_ref，避免同一测试换个 category 冒充三个场景。
+    """
+    spec_ids = {str(row.get("id")) for row in spec.get("acceptance") or []
+                if isinstance(row, dict)}
+    categories = _required_categories(policy)
+    core = _core_acceptance_ids(spec, policy)
     counters: dict[tuple[str, str], int] = {}
+    test_owners: dict[tuple[str, str], str] = {}
     entries: list[dict] = []
     for module in scaffold.get("modules") or []:
         module_plan = plan.get(module["module_id"])
@@ -364,55 +398,99 @@ def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
         test_module = Path(module["test_file"]).with_suffix("").as_posix().replace("/", ".")
         for case in module_plan["cases"]:
             category = case["category"]
+            test_ref = f"{test_module}.{test_class_name(module)}.{case['method']}"
             for acc in case["acc"]:
                 if acc not in spec_ids:
                     raise TestgenError("BAD_ACCEPTANCE", f"用例引用了规格外 ACC：{acc}")
+                previous = test_owners.get((acc, test_ref))
+                if previous is not None and previous != category:
+                    raise TestgenError(
+                        "SCENARIO_REUSED",
+                        f"{test_ref} 同时冒充 {acc} 的 {previous}/{category} 场景；"
+                        "同一测试不能复用来凑场景覆盖",
+                    )
+                test_owners[(acc, test_ref)] = category
                 key = (acc, category)
                 counters[key] = counters.get(key, 0) + 1
-                suffix = f"{counters[key]:02d}"
-                if "expect" in case or "expect_almost" in case:
-                    value = case.get("expect", case.get("expect_almost"))
-                    expected = {"state": f"{case['call']} -> {json.dumps(value, ensure_ascii=False)}"}
-                else:
-                    expected = {"exception": case["raises"]}
                 entries.append({
-                    "case_id": f"CASE-{acc}-{category.upper()}-{suffix}",
+                    "case_id": f"CASE-{acc}-{category.upper()}-{counters[key]:02d}",
                     "acceptance_ids": [acc],
                     "category": category,
                     "level": "unit",
                     "framework": "unittest",
-                    "test_ref": f"{test_module}.{test_class_name(module)}.{case['method']}",
-                    "expected": expected,
+                    "test_ref": test_ref,
+                    "expected": {"exit_code": 0},
                     "oracle_ref": f"spec.json#{acc}",
                     "timeout_seconds": float(case.get("timeout_seconds") or 30),
+                    "module_ids": [module["module_id"]],
+                    "export_refs": [case["export"]],
                 })
     for raw in external_cases or []:
         acc = str(raw.get("acc") or "")
         if acc not in spec_ids:
             raise TestgenError("BAD_ACCEPTANCE", f"外部用例引用了规格外 ACC：{acc!r}")
         category = str(raw.get("category") or "normal")
-        if category not in REQUIRED_CATEGORIES:
+        if category not in categories:
             raise TestgenError("BAD_CASE", f"外部用例 category 非法：{category!r}")
-        key = (acc, category)
-        counters[key] = counters.get(key, 0) + 1
         expected = raw.get("expected") or {}
         if not isinstance(expected, dict) or not expected:
             raise TestgenError("BAD_CASE", f"外部用例 {acc} 缺少结构化 expected")
-        entries.append({
+        unsupported = sorted(set(expected) - {"stdout", "stderr", "exit_code"})
+        if unsupported:
+            raise TestgenError(
+                "BAD_CASE",
+                f"外部用例 {acc} 含执行器不支持的断言字段：{', '.join(unsupported)}",
+            )
+        execution = raw.get("execution")
+        if not isinstance(execution, dict) or not isinstance(execution.get("command"), list) \
+                or not execution["command"]:
+            raise TestgenError(
+                "BAD_CASE",
+                f"外部用例 {acc} 缺少 execution.command；成员 6 的 T-ACC 必须能独立执行该命令",
+            )
+        test_ref = str(raw.get("test_ref") or "")
+        if len(test_ref) < 3:
+            raise TestgenError("BAD_CASE", f"外部用例 {acc} 缺少可追溯的 test_ref")
+        previous = test_owners.get((acc, test_ref))
+        if previous is not None and previous != category:
+            raise TestgenError(
+                "SCENARIO_REUSED",
+                f"外部用例 {test_ref} 同时冒充 {acc} 的 {previous}/{category} 场景",
+            )
+        test_owners[(acc, test_ref)] = category
+        key = (acc, category)
+        counters[key] = counters.get(key, 0) + 1
+        entry = {
             "case_id": f"CASE-{acc}-{category.upper()}-{counters[key]:02d}",
             "acceptance_ids": [acc],
             "category": category,
-            "level": str(raw.get("level") or "external"),
+            "level": "external",
             "framework": "unittest",
-            "test_ref": str(raw.get("test_ref") or "cases/functional/functional.case.json"),
+            "test_ref": test_ref,
             "expected": expected,
             "oracle_ref": str(raw.get("oracle_ref") or f"spec.json#{acc}"),
             "timeout_seconds": float(raw.get("timeout_seconds") or 120),
-        })
-    missing = spec_ids - {entry["acceptance_ids"][0] for entry in entries}
-    if missing:
+            "execution": {
+                "command": [str(item) for item in execution["command"]],
+                **({"stdin": str(execution["stdin"])} if "stdin" in execution else {}),
+            },
+        }
+        entries.append(entry)
+
+    missing_acc = [acc for acc in core
+                   if not any(acc in entry["acceptance_ids"] for entry in entries)]
+    if missing_acc:
+        raise TestgenError("ACC_GAP", "以下核心 ACC 没有任何可执行用例：" + "、".join(missing_acc))
+    planned = {(acc, entry["category"]) for entry in entries
+               for acc in entry["acceptance_ids"] if acc in core}
+    missing_scenarios = [f"{acc}:{category}" for acc in core for category in categories
+                         if (acc, category) not in planned]
+    if missing_scenarios:
         raise TestgenError(
-            "ACC_GAP", "以下 ACC 没有任何可执行用例：" + "、".join(sorted(missing)))
+            "COVERAGE_GAP",
+            "以下核心 ACC 场景没有独立用例（成员 6 的覆盖检查会直接判失败）："
+            + "、".join(missing_scenarios),
+        )
     return entries
 
 

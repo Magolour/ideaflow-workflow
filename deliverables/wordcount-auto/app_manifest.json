@@ -63,7 +63,7 @@
       "expected_outcome": "stderr 输出 error: missing text，退出码 2"
     }
   ],
-  "created_at": "2026-12-11T08:03:25Z",
+  "created_at": "2026-12-11T09:25:18Z",
   "health_check": {
     "mode": "cli_smoke",
     "command": [
@@ -85,7 +85,7 @@
     "files_checked": true,
     "anti_shell_passed": true,
     "functional_passed": true,
-    "verified_at": "2026-12-11T08:03:26Z",
+    "verified_at": "2026-12-11T09:25:19Z",
     "notes": "阶段 3 自动装配：入口调用链 AST 检查、单元/集成测试与探活全部通过；对外签收以成员 6 的 T-ACC 报告与成员 1 的最终批准为准。"
   }
 }

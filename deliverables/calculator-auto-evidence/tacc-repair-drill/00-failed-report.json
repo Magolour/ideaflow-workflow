@@ -1,0 +1,118 @@
+{
+  "schema_version": "1.0",
+  "report_id": "TACC-DRILL-INT-001",
+  "attempt_id": "DRILL-INT-A1",
+  "status": "failed",
+  "exit_code": 1,
+  "spec_ref": {
+    "spec_id": "SPEC-CALC-AUTO-001",
+    "version": 1,
+    "hash": "03e887fa93231de9f248bc7a52ab4f3ee00a42017dceeb7334e9653505f26285"
+  },
+  "policy_ref": {
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 1,
+    "hash": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782"
+  },
+  "subject": {
+    "workspace_sha256": "4b12dfb96524c5ac57855d5c7ea06702a0073121e79c5a7df2ff99696d9d41f1",
+    "scaffold_revision": 1,
+    "manifest_sha256": "b76417da1f30d82c49d72ff6dc82116f255a0bf1e613dca4679150025aec6a54"
+  },
+  "baseline_ref": {
+    "baseline_id": "BASELINE-DRILL-REHEARSAL",
+    "version": 1,
+    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "status": "frozen"
+  },
+  "environment": {
+    "platform": "win32",
+    "python_version": "3.13.0",
+    "dependency_lock_sha256": ""
+  },
+  "checks": [
+    {
+      "id": "functional_check",
+      "status": "failed",
+      "code": "CASE_FAILED",
+      "message": "优先级用例失败",
+      "affected_acceptance_ids": [
+        "ACC-02"
+      ],
+      "affected_modules": [
+        "M-02"
+      ]
+    },
+    {
+      "id": "g1_engineering",
+      "status": "passed",
+      "code": "OK",
+      "message": "G1 通过",
+      "affected_modules": []
+    },
+    {
+      "id": "coverage",
+      "status": "passed",
+      "code": "OK",
+      "message": "覆盖完整",
+      "affected_modules": []
+    },
+    {
+      "id": "baseline",
+      "status": "passed",
+      "code": "OK",
+      "message": "基线一致",
+      "affected_modules": []
+    },
+    {
+      "id": "anti_shell",
+      "status": "passed",
+      "code": "OK",
+      "message": "入口调用链通过",
+      "affected_modules": []
+    }
+  ],
+  "coverage": {
+    "required_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "core_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "covered_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "missing_acceptance_ids": [],
+    "required_cases": 33,
+    "executed_cases": 33,
+    "missing_scenarios": []
+  },
+  "failures": [
+    {
+      "code": "TEST_FAILED",
+      "category": "behavior",
+      "target": "tests.test_ops.OpsTest.test_integer_addition",
+      "expected": "7",
+      "actual": "-1.0",
+      "retryable": true
+    }
+  ],
+  "evidence": [],
+  "started_at": "2026-12-11T09:00:00Z",
+  "finished_at": "2026-12-11T09:00:30Z"
+}

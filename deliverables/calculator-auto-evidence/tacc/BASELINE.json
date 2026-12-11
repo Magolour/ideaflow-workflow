@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "baseline_id": "BASELINE-8086c3e7f6723705",
+  "version": 1,
+  "parent_hash": "",
+  "spec_ref": {
+    "spec_id": "SPEC-CALC-AUTO-001",
+    "version": 1,
+    "hash": "03e887fa93231de9f248bc7a52ab4f3ee00a42017dceeb7334e9653505f26285"
+  },
+  "policy_ref": {
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 1,
+    "hash": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782"
+  },
+  "case_manifest_hash": "28f414b434f154727a187ee5f7d0ddd25ededa1d36f87cd184d1536142f59e63",
+  "protected_globs": [
+    "tests/**"
+  ],
+  "protected_files": [
+    {
+      "path": "tests/__init__.py",
+      "size": 25,
+      "sha256": "ad4b459ce6f1bca938c0c6cb3b6d63056328e756399f71f119450b02a997790e"
+    },
+    {
+      "path": "tests/t_acc_cases.json",
+      "size": 16373,
+      "sha256": "28f414b434f154727a187ee5f7d0ddd25ededa1d36f87cd184d1536142f59e63"
+    },
+    {
+      "path": "tests/test_formatting.py",
+      "size": 1437,
+      "sha256": "f6db37e2b4e847625aac7707a5543ac6728dc3db95ac57cfc0cfe0e639042e51"
+    },
+    {
+      "path": "tests/test_integration.py",
+      "size": 3670,
+      "sha256": "b01b38a348daaf4d2aaded02c1bbb20c32a53ce156f95c43ca7eb789289fbfe2"
+    },
+    {
+      "path": "tests/test_ops.py",
+      "size": 2005,
+      "sha256": "e4091ad07db60982b3d59178b5d19f8ec1bf8c4f97fb7610cb823da10e800d9f"
+    },
+    {
+      "path": "tests/test_parser.py",
+      "size": 1034,
+      "sha256": "08985fbe010e6d30a2cb5ed020d899f7b506169f702b8924d3692d4fff51d3a0"
+    }
+  ],
+  "approval": {
+    "approved_by": "human:member3-rehearsal",
+    "approved_at": "2026-12-11T17:25:53+08:00",
+    "reason": "成员 3 离线演练基线；正式验收需成员 6 重新冻结并替换本文件"
+  }
+}

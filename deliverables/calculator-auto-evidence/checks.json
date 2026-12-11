@@ -127,7 +127,7 @@
       "-v"
     ],
     "exit_code": 0,
-    "duration_ms": 176
+    "duration_ms": 200
   },
   "integration": {
     "command": [
@@ -142,7 +142,7 @@
       "-v"
     ],
     "exit_code": 0,
-    "duration_ms": 176
+    "duration_ms": 220
   },
   "health": {
     "command": [

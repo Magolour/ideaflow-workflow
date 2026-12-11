@@ -9,7 +9,7 @@
   "files": [
     {
       "path": "app_manifest.json",
-      "sha256": "0c04cb51772c5d86125532b02be89b192076cd0e6554907ce0b0b532ddf77163",
+      "sha256": "759e1a5b2ab4b5553eae999f3bb304aeff3cd07379d212afe53a8d42367d163c",
       "size": 2251
     },
     {
@@ -34,7 +34,7 @@
     },
     {
       "path": "scaffold_contract.json",
-      "sha256": "232f101ff0337296d1647a9dc90a340d4a78d364449e8c79067fed8e79acfccb",
+      "sha256": "33ddfd9ac42c24a3f00b0044db1f1ad3a4eac8c320ea00e5c74bd257ae1473a1",
       "size": 2484
     },
     {
@@ -64,8 +64,8 @@
     },
     {
       "path": "tests/t_acc_cases.json",
-      "sha256": "f25d93d5df93783ba9314b8329c492b5f64b7dc6d8790e258923215c51d7ddd8",
-      "size": 4337
+      "sha256": "77764e88356736a7b54717d58d596ce84151f910859b303485d9b1924fd03364",
+      "size": 6042
     },
     {
       "path": "tests/test_formatting.py",

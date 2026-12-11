@@ -209,7 +209,8 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
                 "notes": result["notes"],
             })
         case_entries = testgen.case_mapping_entries(
-            spec, scaffold, test_plan, external_cases=profile.get("external_cases"))
+            spec, scaffold, test_plan, external_cases=profile.get("external_cases"),
+            policy=policy)
         case_mapping = testgen.build_case_mapping_document(case_entries)
         stage("stage2_encode", "passed",
               f"modules={len(generated)} cases={len(case_entries)}",

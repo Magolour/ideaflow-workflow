@@ -5,12 +5,12 @@
   "project_id": "calculator-auto",
   "project_path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto",
   "source_kind": "dir",
-  "project_sha256": "8281b6c35b7b2727fbeccf13796d7ff48f15619625c632f33257a972f0b028ad",
+  "project_sha256": "d00f402f9ad20220e1e074f3715f458653c4a1b4757424cdcb3fae30883ac33d",
   "artifact_sha256": null,
   "case_sha256": "ab3adbec995bd45229e12767c0b4cc606ba7e27aed5285b42af4e8656e00cb8d",
   "platform": "win32",
-  "started_at": "2026-12-11T16:03:26.681201+08:00",
-  "finished_at": "2026-12-11T16:03:34.811166+08:00",
+  "started_at": "2026-12-11T17:25:22.775676+08:00",
+  "finished_at": "2026-12-11T17:25:33.111671+08:00",
   "status": "passed",
   "cases": [
     {
@@ -24,7 +24,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 0,
-          "duration_ms": 111,
+          "duration_ms": 102,
           "evidence": "cases\\calculator-auto\\int-add"
         },
         {
@@ -33,7 +33,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 0,
-          "duration_ms": 71,
+          "duration_ms": 79,
           "evidence": "cases\\calculator-auto\\negative-decimal"
         },
         {
@@ -42,7 +42,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 0,
-          "duration_ms": 74,
+          "duration_ms": 86,
           "evidence": "cases\\calculator-auto\\division-half"
         },
         {
@@ -51,7 +51,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 0,
-          "duration_ms": 66,
+          "duration_ms": 83,
           "evidence": "cases\\calculator-auto\\division-third"
         },
         {
@@ -60,7 +60,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 0,
-          "duration_ms": 71,
+          "duration_ms": 72,
           "evidence": "cases\\calculator-auto\\mixed-precedence"
         },
         {
@@ -69,7 +69,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 0,
-          "duration_ms": 68,
+          "duration_ms": 84,
           "evidence": "cases\\calculator-auto\\paren-precedence"
         },
         {
@@ -78,7 +78,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 1,
-          "duration_ms": 74,
+          "duration_ms": 83,
           "evidence": "cases\\calculator-auto\\division-zero"
         },
         {
@@ -87,7 +87,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 1,
-          "duration_ms": 79,
+          "duration_ms": 83,
           "evidence": "cases\\calculator-auto\\invalid-expression"
         },
         {
@@ -96,7 +96,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 0,
-          "duration_ms": 93,
+          "duration_ms": 99,
           "evidence": "cases\\calculator-auto\\batch-400"
         },
         {
@@ -105,7 +105,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 0,
-          "duration_ms": 98,
+          "duration_ms": 103,
           "evidence": "cases\\calculator-auto\\finite-400"
         },
         {
@@ -114,7 +114,7 @@
           "status": "passed",
           "problems": [],
           "exit_code": 0,
-          "duration_ms": 213,
+          "duration_ms": 221,
           "evidence": "cases\\calculator-auto\\project-tests"
         }
       ]
