@@ -1,0 +1,60 @@
+{
+  "spec_id": "SPEC-WORDCOUNT-001",
+  "spec_version": 1,
+  "scaffold_id": "SCF-WORDCOUNT-001",
+  "scaffold_revision": 1,
+  "manifest_id": "MAN-WORDCOUNT-001",
+  "manifest_stage": "verified",
+  "entry": "main.py",
+  "policy_ref": {
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 1,
+    "sha256": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782"
+  },
+  "modules": [
+    {
+      "module_id": "MOD-M-01",
+      "file_path": "src/textstats/tokenizer.py",
+      "content_hash": "4cf0047f29601cd2ee3845202c72c636d9e86702015960c1c0e111349f374186",
+      "lines": 14,
+      "test_file": "tests/test_tokenizer.py",
+      "test_hash": "0e52e2e4ebff1affbcf99a8dfd1d0b1694c30161eaedf7f270379d8d42678fd7",
+      "notes": "按字母数字切词并转小写，非字符串输入抛 TypeError"
+    },
+    {
+      "module_id": "MOD-M-02",
+      "file_path": "src/textstats/stats.py",
+      "content_hash": "764da21f745aecda9667773bc87e510615d3aa6ea6b8b87139ea08b896957a5a",
+      "lines": 13,
+      "test_file": "tests/test_stats.py",
+      "test_hash": "58c19e9a779c7a0a9aedac817b94c0aa29e4351dfcb07dff1ad3d571b43823e5",
+      "notes": "复用 tokenizer.split_words 统计单词数与字符数"
+    },
+    {
+      "module_id": "MOD-M-03",
+      "file_path": "src/textstats/formatting.py",
+      "content_hash": "024d2807bef6c47aba3d29ef08758a4177e15de79dbc91674f245903c094c95b",
+      "lines": 10,
+      "test_file": "tests/test_formatting.py",
+      "test_hash": "b8a31a61dc2c33651592d0b7ed7fe6ddb99715a492a8dcc3dd6f203b3a6b2b5d",
+      "notes": "把统计字典渲染成 words=<n> chars=<n>，缺字段抛 ValueError"
+    }
+  ],
+  "unit_rounds": 0,
+  "integration_rounds": 0,
+  "provider_calls": [
+    {
+      "request_id": "codegen:MOD-M-01",
+      "ok": true
+    },
+    {
+      "request_id": "codegen:MOD-M-02",
+      "ok": true
+    },
+    {
+      "request_id": "codegen:MOD-M-03",
+      "ok": true
+    }
+  ],
+  "created_at": "2026-12-11T08:03:26Z"
+}

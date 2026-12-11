@@ -1,0 +1,24 @@
+$ C:\Users\Lenovo\AppData\Local\Programs\Python\Python313\python.exe -m unittest discover -s tests -p test_*.py -v
+exit_code=0
+
+--- stdout ---
+
+--- stderr ---
+test_missing_fields_rejected (test_formatting.FormattingTest.test_missing_fields_rejected) ... ok
+test_render_word_and_char_counts (test_formatting.FormattingTest.test_render_word_and_char_counts) ... ok
+test_render_zero_counts (test_formatting.FormattingTest.test_render_zero_counts) ... ok
+test_cli_usage_examples (test_integration.IntegrationTest.test_cli_usage_examples) ... ok
+test_entry_imports_and_calls_upstream_modules (test_integration.IntegrationTest.test_entry_imports_and_calls_upstream_modules) ... ok
+test_entry_runs_as_subprocess (test_integration.IntegrationTest.test_entry_runs_as_subprocess) ... ok
+test_upstream_modules_are_importable (test_integration.IntegrationTest.test_upstream_modules_are_importable) ... ok
+test_empty_text_counts_zero (test_stats.StatsTest.test_empty_text_counts_zero) ... ok
+test_hello_world_counts (test_stats.StatsTest.test_hello_world_counts) ... ok
+test_none_rejected (test_stats.StatsTest.test_none_rejected) ... ok
+test_blank_text_has_no_words (test_tokenizer.TokenizerTest.test_blank_text_has_no_words) ... ok
+test_non_string_rejected (test_tokenizer.TokenizerTest.test_non_string_rejected) ... ok
+test_words_are_lowercased (test_tokenizer.TokenizerTest.test_words_are_lowercased) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.061s
+
+OK

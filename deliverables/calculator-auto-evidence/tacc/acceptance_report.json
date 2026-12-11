@@ -1,0 +1,92 @@
+{
+  "attempt_id": "TACC-A1",
+  "baseline_ref": {
+    "baseline_id": "BASELINE-UNFROZEN",
+    "hash": "",
+    "status": "not_frozen",
+    "version": 0
+  },
+  "checks": [
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "affected_modules": [],
+      "code": "NOT_IMPLEMENTED",
+      "id": "t_acc_implementation",
+      "message": "T-ACC 检查器尚未实现；接口、考纲与报告格式已冻结，等待执行层接入。",
+      "status": "error"
+    }
+  ],
+  "coverage": {
+    "core_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "covered_acceptance_ids": [],
+    "executed_cases": 0,
+    "missing_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "required_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "required_cases": 0
+  },
+  "environment": {
+    "dependency_lock_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "platform": "win32",
+    "python_version": "3.13.0"
+  },
+  "evidence": [],
+  "exit_code": 3,
+  "failures": [
+    {
+      "actual": "当前为接口桩",
+      "category": "environment",
+      "code": "NOT_IMPLEMENTED",
+      "expected": "functional_check + G1 + 覆盖率/AST/防放水检查",
+      "retryable": false,
+      "target": "run_t_acc"
+    }
+  ],
+  "finished_at": "2026-12-11T16:03:45+08:00",
+  "policy_ref": {
+    "hash": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782",
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 1
+  },
+  "report_id": "TACC-TACC-A1",
+  "schema_version": "1.0",
+  "spec_ref": {
+    "hash": "03e887fa93231de9f248bc7a52ab4f3ee00a42017dceeb7334e9653505f26285",
+    "spec_id": "SPEC-CALC-AUTO-001",
+    "version": 1
+  },
+  "started_at": "2026-12-11T16:03:45+08:00",
+  "status": "error",
+  "subject": {
+    "manifest_sha256": "c52e51b512ecdf135357c41da1c6e1c2db8815af96e834207ffe5d2092f2e2aa",
+    "scaffold_revision": 1,
+    "workspace_sha256": "8281b6c35b7b2727fbeccf13796d7ff48f15619625c632f33257a972f0b028ad"
+  }
+}

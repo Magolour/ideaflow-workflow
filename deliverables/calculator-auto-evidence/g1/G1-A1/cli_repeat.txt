@@ -1,0 +1,4 @@
+$ ["C:\\Users\\Lenovo\\AppData\\Local\\Temp\\gate-env-vkpik0nu\\Scripts\\python.exe", "main.py", "3 + 4"]
+7
+
+exit=0

@@ -1,0 +1,113 @@
+{
+  "problems": [],
+  "examples": [
+    {
+      "command": [
+        "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "main.py",
+        "Hello world"
+      ],
+      "exit_code": 0,
+      "stdout": "words=2 chars=11",
+      "stderr": "",
+      "expected_exit_code": 0,
+      "expected_stdout": "words=2 chars=11",
+      "expected_stderr": "",
+      "passed": true
+    },
+    {
+      "command": [
+        "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "main.py",
+        "IdeaFlow rocks"
+      ],
+      "exit_code": 0,
+      "stdout": "words=2 chars=14",
+      "stderr": "",
+      "expected_exit_code": 0,
+      "expected_stdout": "words=2 chars=14",
+      "expected_stderr": "",
+      "passed": true
+    },
+    {
+      "command": [
+        "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "main.py",
+        ""
+      ],
+      "exit_code": 0,
+      "stdout": "words=0 chars=0",
+      "stderr": "",
+      "expected_exit_code": 0,
+      "expected_stdout": "words=0 chars=0",
+      "expected_stderr": "",
+      "passed": true
+    },
+    {
+      "command": [
+        "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "main.py",
+        "Hello, world! 2026"
+      ],
+      "exit_code": 0,
+      "stdout": "words=3 chars=18",
+      "stderr": "",
+      "expected_exit_code": 0,
+      "expected_stdout": "words=3 chars=18",
+      "expected_stderr": "",
+      "passed": true
+    },
+    {
+      "command": [
+        "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "main.py"
+      ],
+      "exit_code": 2,
+      "stdout": "",
+      "stderr": "error: missing text",
+      "expected_exit_code": 2,
+      "expected_stdout": "",
+      "expected_stderr": "error: missing text",
+      "passed": true
+    }
+  ],
+  "unit": {
+    "command": [
+      "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-p",
+      "test_*.py",
+      "-v"
+    ],
+    "exit_code": 0,
+    "duration_ms": 184
+  },
+  "integration": {
+    "command": [
+      "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-p",
+      "test_integration.py",
+      "-v"
+    ],
+    "exit_code": 0,
+    "duration_ms": 167
+  },
+  "health": {
+    "command": [
+      "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+      "main.py",
+      "Hello world"
+    ],
+    "exit_code": 0,
+    "passed": true
+  }
+}

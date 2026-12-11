@@ -1,0 +1,440 @@
+"""成员 3 · 阶段 2：按测试考纲 v1 生成模块配对单测与 ACC -> 用例映射。
+
+职责边界：
+- 本模块只负责“造测试”，不负责判定成品是否通过（判定归成员 6 的 `run_t_acc.py`）；
+- 断言预期必须来自规格 ACC / 已批准样例（产品画像里的 `unit_tests`），
+  缺用例时按考纲报“验收定义缺口”，不自己编一个预期结果；
+- 纯 Python 工程默认生成零依赖标准库 `unittest`，禁止退化成 `py_compile`；
+- 生成后做静态质量检查：空断言、恒真断言、只断言退出码、零用例都直接失败。
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+from pathlib import Path
+
+REQUIRED_CATEGORIES = ("normal", "boundary", "error")
+_ACCEPTANCE_ID = re.compile(r"^ACC-[A-Za-z0-9_-]+$")
+_IDENTIFIER = re.compile(r"^[A-Za-z_]\w*$")
+_LITERAL_TRUE = {True, 1, "1", "true", "True"}
+
+
+class TestgenError(Exception):
+    """测试生成失败原因：COVERAGE_GAP / BAD_CASE / WEAK_TEST 等。"""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        self.reason = reason
+        self.detail = detail
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+def _camel(text: str, fallback: str = "Module") -> str:
+    parts = [part for part in re.split(r"[^A-Za-z0-9]+", str(text)) if part]
+    if not parts:
+        return fallback
+    name = "".join(part[:1].upper() + part[1:] for part in parts)
+    if name[0].isdigit():
+        name = f"M{name}"
+    return name
+
+
+def _slug(text: str, fallback: str = "case") -> str:
+    value = re.sub(r"[^a-z0-9]+", "_", str(text).lower()).strip("_")
+    if not value:
+        value = fallback
+    if value[0].isdigit():
+        value = f"c_{value}"
+    return value
+
+
+def test_class_name(module: dict) -> str:
+    return f"{_camel(Path(module['file_path']).stem, 'Module')}Test"
+
+
+def test_method_name(case: dict) -> str:
+    raw = case.get("name") or "_".join(
+        [str(case.get("category") or "case"), str(case.get("export") or "export")])
+    return f"test_{_slug(raw)}"
+
+
+def spec_module_id(module_id: str) -> str:
+    return module_id[4:] if module_id.startswith("MOD-") else module_id
+
+
+def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | None,
+                 acceptance_ids: list[str], *, revision: int = 1) -> dict:
+    profile_modules = (profile or {}).get("modules") or {}
+    entry = profile_modules.get(spec_module_id)
+    if not isinstance(entry, dict):
+        raise TestgenError(
+            "MISSING_TEST_INPUT",
+            f"产品画像缺少模块 {spec_module_id} 的 unit_tests：没有预期输出就无法生成合格单测",
+        )
+    exports = {export["name"]: export for export in scaffold_module["exports"]}
+    raw_cases = entry.get("unit_tests")
+    if not isinstance(raw_cases, list) or not raw_cases:
+        raise TestgenError("ZERO_CASES", f"模块 {spec_module_id} 没有任何单测用例")
+    waivers = []
+    for index, waiver in enumerate(entry.get("waivers") or []):
+        if not isinstance(waiver, dict):
+            raise TestgenError("BAD_WAIVER", f"{spec_module_id} waivers[{index}] 必须是对象")
+        export = str(waiver.get("export") or "")
+        category = str(waiver.get("category") or "")
+        reason = str(waiver.get("reason") or "").strip()
+        if export not in exports:
+            raise TestgenError("BAD_WAIVER", f"{spec_module_id} 豁免了不存在的导出 {export!r}")
+        if category not in REQUIRED_CATEGORIES:
+            raise TestgenError("BAD_WAIVER", f"{spec_module_id} 豁免类别非法：{category!r}")
+        if not reason:
+            raise TestgenError("BAD_WAIVER", f"{spec_module_id} 的 {export}/{category} 豁免缺少理由")
+        waivers.append({"export": export, "category": category, "reason": reason})
+
+    cases: list[dict] = []
+    seen_names: set[str] = set()
+    for index, raw in enumerate(raw_cases):
+        if not isinstance(raw, dict):
+            raise TestgenError("BAD_CASE", f"{spec_module_id} unit_tests[{index}] 必须是对象")
+        export_name = str(raw.get("export") or "")
+        if not export_name and len(exports) == 1:
+            export_name = next(iter(exports))
+        if export_name not in exports:
+            raise TestgenError(
+                "BAD_CASE",
+                f"{spec_module_id} unit_tests[{index}] 的 export 非法：{export_name!r}",
+            )
+        category = str(raw.get("category") or "")
+        if category not in REQUIRED_CATEGORIES:
+            raise TestgenError(
+                "BAD_CASE", f"{spec_module_id} unit_tests[{index}] 的 category 非法：{category!r}")
+        call = str(raw.get("call") or "").strip()
+        if not call or "\n" in call:
+            raise TestgenError("BAD_CASE", f"{spec_module_id} unit_tests[{index}] 缺少单行 call")
+        try:
+            ast.parse(call, mode="eval")
+        except SyntaxError:
+            raise TestgenError(
+                "BAD_CASE", f"{spec_module_id} unit_tests[{index}] 的 call 不是合法表达式：{call!r}"
+            ) from None
+        kinds = [key for key in ("expect", "expect_almost", "raises") if key in raw]
+        if len(kinds) != 1:
+            raise TestgenError(
+                "BAD_CASE",
+                f"{spec_module_id} unit_tests[{index}] 必须且只能给出 expect/expect_almost/raises 之一",
+            )
+        acc = raw.get("acc") or []
+        acc = [str(item) for item in acc] if isinstance(acc, list) else []
+        if not acc:
+            raise TestgenError(
+                "BAD_CASE", f"{spec_module_id} unit_tests[{index}] 缺少 acc，无法做 ACC 覆盖映射")
+        unknown = [item for item in acc if item not in acceptance_ids]
+        if unknown:
+            raise TestgenError(
+                "BAD_CASE",
+                f"{spec_module_id} unit_tests[{index}] 引用了规格外的 ACC：{'、'.join(unknown)}",
+            )
+        case = {
+            "export": export_name,
+            "category": category,
+            "call": call,
+            "acc": acc,
+            "name": str(raw.get("name") or f"{category}_{export_name}_{index + 1}"),
+            "timeout_seconds": raw.get("timeout_seconds", 30),
+        }
+        if "expect" in raw:
+            case["expect"] = raw["expect"]
+        elif "expect_almost" in raw:
+            case["expect_almost"] = raw["expect_almost"]
+            case["places"] = int(raw.get("places", 6))
+        else:
+            case["raises"] = str(raw.get("raises") or "").strip()
+            if not case["raises"]:
+                raise TestgenError("BAD_CASE", f"{spec_module_id} unit_tests[{index}] 的 raises 为空")
+            if "message" in raw:
+                case["message"] = str(raw["message"])
+        method = test_method_name(case)
+        if method in seen_names:
+            suffix = 2
+            while f"{method}_{suffix}" in seen_names:
+                suffix += 1
+            case["name"] = f"{case['name']}_{suffix}"
+            method = test_method_name(case)
+        seen_names.add(method)
+        case["method"] = method
+        cases.append(case)
+
+    coverage = {name: {category: 0 for category in REQUIRED_CATEGORIES} for name in exports}
+    for case in cases:
+        coverage[case["export"]][case["category"]] += 1
+    waived = {(item["export"], item["category"]) for item in waivers}
+    gaps = []
+    for export_name in exports:
+        for category in REQUIRED_CATEGORIES:
+            if coverage[export_name][category] == 0 and (export_name, category) not in waived:
+                gaps.append(f"{export_name}/{category}")
+    if gaps:
+        raise TestgenError(
+            "COVERAGE_GAP",
+            f"模块 {spec_module_id} 缺少 {'、'.join(gaps)} 用例；"
+            "请补验收样例，或在产品画像里写明豁免理由（验收定义缺口，不能自己编预期）",
+        )
+    return {
+        "spec_module_id": spec_module_id,
+        "module_id": scaffold_module["module_id"],
+        "revision": revision,
+        "exports": list(exports),
+        "cases": cases,
+        "waivers": waivers,
+        "coverage": coverage,
+    }
+
+
+def plan_unit_tests(spec: dict, scaffold: dict, profile: dict | None, *,
+                    policy: dict | None = None) -> dict:
+    """按模块规划单测用例；缺 ACC 用例或无理由豁免一律报错。"""
+    acceptance_ids = [str(row.get("id")) for row in spec.get("acceptance") or []
+                      if isinstance(row, dict)]
+    for identifier in acceptance_ids:
+        if not _ACCEPTANCE_ID.match(identifier):
+            raise TestgenError("BAD_ACCEPTANCE", f"规格 ACC 编号非法：{identifier!r}")
+    required = list((policy or {}).get("required_categories") or REQUIRED_CATEGORIES)
+    if tuple(required) != REQUIRED_CATEGORIES:
+        raise TestgenError(
+            "POLICY_MISMATCH",
+            f"考纲要求的类别 {required} 与生成器支持的 {list(REQUIRED_CATEGORIES)} 不一致，需先审批考纲",
+        )
+    spec_modules = {str(module.get("id")): module for module in spec.get("modules") or []}
+    plan: dict[str, dict] = {}
+    for module in scaffold.get("modules") or []:
+        source_id = spec_module_id(module["module_id"])
+        if source_id not in spec_modules:
+            raise TestgenError(
+                "MODULE_MISMATCH", f"骨架模块 {module['module_id']} 找不到对应规格模块 {source_id}")
+        plan[module["module_id"]] = _module_plan(
+            source_id, module, profile, acceptance_ids, revision=int(scaffold.get("revision") or 1))
+    return plan
+
+
+def sys_path_roots(modules: list[dict]) -> list[str]:
+    """由 file_path 与 import_path 反推测试需要加进 sys.path 的目录。
+
+    例：`src/app/service.py` + `app.service` -> `src`；
+        `entry.py` + `entry` -> `.`（工程根已在 sys.path）。
+    """
+    roots: list[str] = []
+    for module in modules:
+        file_parts = Path(str(module["file_path"]).replace("\\", "/")).parts
+        import_parts = str(module["import_path"]).split(".")
+        prefix_len = max(0, len(file_parts) - len(import_parts))
+        prefix = "/".join(file_parts[:prefix_len]) or "."
+        if prefix not in roots:
+            roots.append(prefix)
+    return roots
+
+
+def _repr(value) -> str:
+    return repr(value)
+
+
+def build_unit_test_source(module: dict, plan: dict) -> str:
+    """把一个模块的用例渲染成 `tests/test_<module>.py` 源码。"""
+    exports = [export["name"] for export in module["exports"]]
+    used = sorted({case["export"] for case in plan["cases"]},
+                  key=lambda name: exports.index(name) if name in exports else len(exports))
+    class_name = test_class_name(module)
+    lines = [
+        '"""由 IdeaFlow 依据测试考纲 v1 自动生成的模块单测。',
+        "",
+        f"模块：{module['module_id']}（{module['file_path']}）",
+        f"骨架版本：revision {plan.get('revision', 1)}；用例来源：规格 ACC / 已批准样例。",
+        '"""',
+        "from __future__ import annotations",
+        "",
+        "import sys",
+        "import unittest",
+        "from pathlib import Path",
+        "",
+        "PROJECT_ROOT = Path(__file__).resolve().parents[1]",
+    ]
+    for root in sys_path_roots([module]):
+        target = "PROJECT_ROOT" if root == "." else f'PROJECT_ROOT / "{root}"'
+        lines.append(f"sys.path.insert(0, str({target}))")
+    lines.extend(["", f"from {module['import_path']} import {', '.join(used)}  # noqa: E402", "", ""])
+    lines.append(f"class {class_name}(unittest.TestCase):")
+    lines.append(f'    """{module["module_id"]}：{module["responsibility"]}"""')
+    lines.append("")
+    for case in plan["cases"]:
+        lines.append(f"    def {case['method']}(self):")
+        if "expect" in case:
+            lines.append(f"        self.assertEqual({case['call']}, {_repr(case['expect'])})")
+        elif "expect_almost" in case:
+            lines.append(
+                f"        self.assertAlmostEqual({case['call']}, {_repr(case['expect_almost'])}, "
+                f"places={case['places']})")
+        else:
+            if case.get("message"):
+                lines.append(f"        with self.assertRaises({case['raises']}) as ctx:")
+                lines.append(f"            {case['call']}")
+                lines.append(
+                    f"        self.assertIn({_repr(case['message'])}, str(ctx.exception))")
+            else:
+                lines.append(f"        with self.assertRaises({case['raises']}):")
+                lines.append(f"            {case['call']}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _constant_true(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value in _LITERAL_TRUE
+
+
+def _only_exit_code(assert_call: ast.Call) -> bool:
+    """断言是否只是围绕 exit_code（考纲禁止“只断言退出码”充数）。"""
+    for node in ast.walk(assert_call):
+        if isinstance(node, ast.Attribute) and node.attr == "exit_code":
+            return True
+        if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                and node.slice.value == "exit_code"):
+            return True
+    return False
+
+
+def validate_unit_test_source(source: str, module: dict, plan: dict) -> list[str]:
+    """静态质量检查：空断言、恒真断言、跳过测试、用例数不足都算不合格。"""
+    problems: list[str] = []
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        return [f"单测语法错误：第 {error.lineno} 行 {error.msg}"]
+    methods: list[ast.FunctionDef] = []
+    skipped = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test"):
+            methods.append(node)
+        if isinstance(node, ast.Attribute) and node.attr in {"skip", "skipTest", "skipIf"}:
+            skipped += 1
+    if not methods:
+        problems.append("没有可收集的 test_* 方法")
+    if skipped:
+        problems.append("出现 skip/skipTest：必需测试不允许跳过")
+    for method in methods:
+        asserts = [node for node in ast.walk(method)
+                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr.startswith("assert")]
+        if not asserts:
+            problems.append(f"{method.name} 没有任何断言")
+            continue
+        meaningful = 0
+        for call in asserts:
+            if call.func.attr in {"assertTrue", "assertFalse", "assertIsNotNone"} and call.args:
+                if _constant_true(call.args[0]) or isinstance(call.args[0], ast.Constant):
+                    continue
+            if call.func.attr == "assertEqual" and len(call.args) == 2:
+                if isinstance(call.args[0], ast.Constant) and isinstance(call.args[1], ast.Constant):
+                    if call.args[0].value == call.args[1].value and call.args[0].value in _LITERAL_TRUE:
+                        continue
+            if _only_exit_code(call):
+                continue
+            meaningful += 1
+        if not meaningful:
+            problems.append(f"{method.name} 只有恒真断言或只断言退出码")
+    expected = len(plan["cases"])
+    if len(methods) < expected:
+        problems.append(f"用例数不足：期望至少 {expected} 个 test_* 方法，实际 {len(methods)}")
+    return problems
+
+
+def require_unit_test_quality(source: str, module: dict, plan: dict) -> None:
+    problems = validate_unit_test_source(source, module, plan)
+    if problems:
+        raise TestgenError("WEAK_TEST", f"{module['module_id']} 单测不合格：" + "；".join(problems))
+
+
+def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
+                         external_cases: list[dict] | None = None) -> list[dict]:
+    """把单测与外部功能用例映射成 `tests/t_acc_cases.json` 的 cases。"""
+    spec_ids = {str(row.get("id")) for row in spec.get("acceptance") or [] if isinstance(row, dict)}
+    counters: dict[tuple[str, str], int] = {}
+    entries: list[dict] = []
+    for module in scaffold.get("modules") or []:
+        module_plan = plan.get(module["module_id"])
+        if not module_plan:
+            continue
+        test_module = Path(module["test_file"]).with_suffix("").as_posix().replace("/", ".")
+        for case in module_plan["cases"]:
+            category = case["category"]
+            for acc in case["acc"]:
+                if acc not in spec_ids:
+                    raise TestgenError("BAD_ACCEPTANCE", f"用例引用了规格外 ACC：{acc}")
+                key = (acc, category)
+                counters[key] = counters.get(key, 0) + 1
+                suffix = f"{counters[key]:02d}"
+                if "expect" in case or "expect_almost" in case:
+                    value = case.get("expect", case.get("expect_almost"))
+                    expected = {"state": f"{case['call']} -> {json.dumps(value, ensure_ascii=False)}"}
+                else:
+                    expected = {"exception": case["raises"]}
+                entries.append({
+                    "case_id": f"CASE-{acc}-{category.upper()}-{suffix}",
+                    "acceptance_ids": [acc],
+                    "category": category,
+                    "level": "unit",
+                    "framework": "unittest",
+                    "test_ref": f"{test_module}.{test_class_name(module)}.{case['method']}",
+                    "expected": expected,
+                    "oracle_ref": f"spec.json#{acc}",
+                    "timeout_seconds": float(case.get("timeout_seconds") or 30),
+                })
+    for raw in external_cases or []:
+        acc = str(raw.get("acc") or "")
+        if acc not in spec_ids:
+            raise TestgenError("BAD_ACCEPTANCE", f"外部用例引用了规格外 ACC：{acc!r}")
+        category = str(raw.get("category") or "normal")
+        if category not in REQUIRED_CATEGORIES:
+            raise TestgenError("BAD_CASE", f"外部用例 category 非法：{category!r}")
+        key = (acc, category)
+        counters[key] = counters.get(key, 0) + 1
+        expected = raw.get("expected") or {}
+        if not isinstance(expected, dict) or not expected:
+            raise TestgenError("BAD_CASE", f"外部用例 {acc} 缺少结构化 expected")
+        entries.append({
+            "case_id": f"CASE-{acc}-{category.upper()}-{counters[key]:02d}",
+            "acceptance_ids": [acc],
+            "category": category,
+            "level": str(raw.get("level") or "external"),
+            "framework": "unittest",
+            "test_ref": str(raw.get("test_ref") or "cases/functional/functional.case.json"),
+            "expected": expected,
+            "oracle_ref": str(raw.get("oracle_ref") or f"spec.json#{acc}"),
+            "timeout_seconds": float(raw.get("timeout_seconds") or 120),
+        })
+    missing = spec_ids - {entry["acceptance_ids"][0] for entry in entries}
+    if missing:
+        raise TestgenError(
+            "ACC_GAP", "以下 ACC 没有任何可执行用例：" + "、".join(sorted(missing)))
+    return entries
+
+
+def build_case_mapping_document(entries: list[dict]) -> dict:
+    return {"schema_version": "1.0", "cases": entries}
+
+
+def validate_case_mapping(document: dict) -> list[str]:
+    from scaffold_contract import validate_contract
+
+    return validate_contract(document, "test-case.schema.json")
+
+
+def write_case_mapping(path: str | Path, document: dict) -> Path:
+    problems = validate_case_mapping(document)
+    if problems:
+        raise TestgenError("BAD_MAPPING", f"用例映射不符合 Schema：{problems[0]}")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return target

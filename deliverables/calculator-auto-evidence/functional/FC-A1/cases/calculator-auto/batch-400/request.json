@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\functional-zxt9nb6x\\work\\env\\Scripts\\python.exe",
+    "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\eval\\arith_check.py",
+    "--target",
+    "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\functional-zxt9nb6x\\work\\project/main.py",
+    "--count",
+    "400",
+    "--seed",
+    "20261130"
+  ],
+  "type": "command",
+  "path": null
+}

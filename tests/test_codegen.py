@@ -272,5 +272,232 @@ class CodegenExecutionTest(unittest.TestCase):
         self.assertIn("CODEGEN_FAILED: MULTI_FILE", evidence["stdout_tail"])
 
 
+class CodegenScaffoldTest(unittest.TestCase):
+    """骨架模式：按 scaffold_contract.json 生成兄弟模块与配对单测。"""
+
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "modules" / "orchestrator" / "python"))
+        import scaffold_contract
+
+        cls.specs = root / "cases" / "specs"
+        cls.spec = __import__("json").loads(
+            (cls.specs / "calculator.spec.json").read_text(encoding="utf-8"))
+        cls.contract = scaffold_contract.build_scaffold_contract(cls.spec)
+        cls.modules = {module["module_id"]: module for module in cls.contract["modules"]}
+        cls.replies = cls.specs / "replies" / "calculator"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.out = Path(self._tmp.name)
+        (self.out / "scaffold_contract.json").write_text(
+            __import__("json").dumps(self.contract, ensure_ascii=False), encoding="utf-8")
+
+    def module_source(self, module_id: str) -> str:
+        module = self.modules[module_id]
+        return (self.replies / Path(module["file_path"]).name).read_text(encoding="utf-8")
+
+    def task(self, module_id: str, **overrides) -> dict:
+        module = self.modules[module_id]
+        data = {
+            "task_id": module["task_id"],
+            "name": "生成模块",
+            "kind": "code",
+            "deliverable": module["file_path"],
+            "acceptance_items": ["实现公开接口"],
+            "write_paths": [module["file_path"]],
+            "design_refs": [module_id[4:]],
+            "requirement_refs": ["R-01"],
+        }
+        data.update(overrides)
+        return data
+
+    def test_load_and_match_module(self):
+        from codegen import load_scaffold, match_module
+
+        scaffold = load_scaffold(self.out)
+        self.assertIsNotNone(scaffold)
+        self.assertEqual(match_module(scaffold, self.task("MOD-M-02"))["module_id"], "MOD-M-02")
+        by_ref = self.task("MOD-M-02", task_id="TX")
+        self.assertEqual(match_module(scaffold, by_ref)["module_id"], "MOD-M-02")
+        by_path = self.task("MOD-M-02", task_id="TX", design_refs=[])
+        self.assertEqual(match_module(scaffold, by_path)["module_id"], "MOD-M-02")
+        self.assertIsNone(match_module(scaffold, self.task("MOD-M-02", task_id="TX",
+                                                          design_refs=[],
+                                                          write_paths=["other.py"])))
+        self.assertIsNone(load_scaffold(self.out / "missing"))
+
+    def test_generate_writes_module_and_paired_test(self):
+        from codegen import generate
+
+        test_code = (
+            "import unittest\n"
+            "from calccore.parser import tokenize\n"
+            "\n"
+            "class TokenizeTest(unittest.TestCase):\n"
+            "    def test_tokens(self):\n"
+            "        self.assertEqual(tokenize('1 + 2'), ['1', '+', '2'])\n"
+        )
+        reply = {"code": self.module_source("MOD-M-01"),
+                 "test_code": test_code, "notes": "按图纸生成"}
+        result = generate(self.task("MOD-M-01"), self.out,
+                          chat=lambda system, user: reply, model="stub")
+        self.assertEqual(result["path"], "src/calccore/parser.py")
+        self.assertEqual(result["test_path"], "tests/test_parser.py")
+        self.assertTrue((self.out / "src/calccore/parser.py").is_file())
+        self.assertEqual((self.out / "tests/test_parser.py").read_text(encoding="utf-8"),
+                         test_code)
+        self.assertEqual(result["notes"], "按图纸生成")
+
+    def test_generate_requires_paired_test_when_requested(self):
+        from codegen import CodegenError, generate_scaffolded
+
+        with self.assertRaises(CodegenError) as ctx:
+            generate_scaffolded(
+                self.task("MOD-M-01"), self.out,
+                chat=lambda system, user: {"code": self.module_source("MOD-M-01")},
+                module=self.modules["MOD-M-01"], scaffold=self.contract)
+        self.assertEqual(ctx.exception.reason, "MISSING_TEST")
+
+    def test_generate_rejects_missing_export(self):
+        from codegen import CodegenError, generate
+
+        with self.assertRaises(CodegenError) as ctx:
+            generate(self.task("MOD-M-01"), self.out,
+                     chat=lambda system, user: {"code": "VALUE = 1\n"})
+        self.assertEqual(ctx.exception.reason, "CONTRACT_VIOLATION")
+        self.assertIn("缺少图纸要求的导出", ctx.exception.detail)
+        self.assertFalse((self.out / "src/calccore/parser.py").exists())
+
+    def test_generate_rejects_weak_paired_test(self):
+        from codegen import CodegenError, generate
+
+        weak = ("import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n")
+        with self.assertRaises(CodegenError) as ctx:
+            generate(self.task("MOD-M-01"), self.out,
+                     chat=lambda system, user: {"code": self.module_source("MOD-M-01"),
+                                                "test_code": weak})
+        self.assertEqual(ctx.exception.reason, "WEAK_TEST")
+
+    def test_validate_module_source_allows_stdlib_and_allowed_sibling(self):
+        from codegen import validate_module_source
+
+        module = self.modules["MOD-M-02"]
+        self.assertEqual([], validate_module_source(self.module_source("MOD-M-02"),
+                                                    module, self.contract))
+        illegal = "import requests\n\n\ndef evaluate(expression):\n    return 0\n"
+        problems = validate_module_source(illegal, module, self.contract)
+        self.assertTrue(any("越权 import" in item for item in problems), problems)
+        cross = "from calccore.formatting import format_result\n\n\ndef evaluate(expression):\n    return 0\n"
+        problems = validate_module_source(cross, module, self.contract)
+        self.assertTrue(any("越权 import" in item for item in problems), problems)
+        relative = "from .parser import tokenize\n\n\ndef evaluate(expression):\n    return 0\n"
+        self.assertTrue(validate_module_source(relative, module, self.contract))
+
+    def test_validate_test_source_quality(self):
+        from codegen import validate_test_source_quality
+
+        module = self.modules["MOD-M-01"]
+        self.assertEqual([], validate_test_source_quality(
+            "import unittest\nfrom calccore.parser import tokenize\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        self.assertEqual(tokenize('1'), ['1'])\n", module))
+        problems = validate_test_source_quality(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_x(self):\n        pass\n", module)
+        self.assertIn("没有任何断言", "；".join(problems))
+        problems = validate_test_source_quality(
+            "import unittest, os\nfrom calccore.ops import evaluate\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_x(self):\n        self.assertTrue(evaluate('1'))\n", module)
+        self.assertTrue(any("越权 import" in item for item in problems), problems)
+        problems = validate_test_source_quality(
+            "import unittest\nfrom calccore.parser import tokenize\n"
+            "class T(unittest.TestCase):\n"
+            "    @unittest.skip('x')\n"
+            "    def test_x(self):\n        self.assertEqual(tokenize('1'), ['1'])\n", module)
+        self.assertTrue(any("skip" in item for item in problems), problems)
+
+    def test_pair_prompt_carries_sibling_and_testing_contract(self):
+        from codegen import build_pair_prompt
+
+        system, user = build_pair_prompt(self.task("MOD-M-02"),
+                                         self.modules["MOD-M-02"], self.contract)
+        self.assertIn("配对单测", system)
+        self.assertIn("calccore.parser", user)
+        self.assertIn("allow_test_mutation_in_heal", user)
+        self.assertIn('"test_code"', user)
+
+
+class WorkbenchCodegenIntegrationTest(unittest.TestCase):
+    """工作台既有执行路径：agent._execute_task -> codegen.generate -> 模块+配对单测。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.out = Path(self._tmp.name)
+        root = Path(__file__).resolve().parents[1]
+        import json
+        import scaffold_contract
+
+        specs = root / "cases" / "specs"
+        spec = json.loads((specs / "calculator.spec.json").read_text(encoding="utf-8"))
+        self.contract = scaffold_contract.build_scaffold_contract(spec)
+        (self.out / "scaffold_contract.json").write_text(
+            json.dumps(self.contract, ensure_ascii=False), encoding="utf-8")
+        self.replies = specs / "replies" / "calculator"
+
+    def test_agent_codegen_writes_module_and_test_through_existing_hook(self):
+        import json
+        import os
+
+        import agent as agent_module
+
+        module = next(item for item in self.contract["modules"]
+                      if item["module_id"] == "MOD-M-02")
+        code = (self.replies / "ops.py").read_text(encoding="utf-8")
+        test_code = (
+            "import unittest\n"
+            "from calccore.ops import evaluate\n"
+            "\n"
+            "class OpsTest(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        self.assertEqual(evaluate('3 + 4'), 7)\n"
+        )
+        reply = {"code": code, "test_code": test_code, "notes": "工作台接入验证"}
+
+        agent = agent_module.RealtimeAgent(out_dir=self.out, mock=False)
+        agent.started = True
+        task = {
+            "task_id": module["task_id"], "name": "求值模块", "kind": "code",
+            "deliverable": module["file_path"], "status": "running", "attempts": 0,
+            "evidence": [], "acceptance_items": ["实现 evaluate(expression)"],
+            "write_paths": [module["file_path"]], "design_refs": ["M-02"],
+            "suggested_role": "ai", "priority": "high", "depends_on": [],
+            "requirement_refs": ["R-01"], "review_required": False,
+        }
+        agent.tasks = {task["task_id"]: task}
+        agent.order = [task["task_id"]]
+        with mock.patch.dict(os.environ, {"IDE_FLOW_CODEGEN": "1",
+                                          "AI_API_KEY": "stub"}), \
+                mock.patch.object(agent_module, "chat_json", return_value=reply):
+            evidence = agent._execute_task(task)
+
+        self.assertEqual(evidence["exit_code"], 0)
+        self.assertTrue(evidence["command"].startswith("codegen:"))
+        self.assertTrue((self.out / module["file_path"]).is_file())
+        self.assertTrue((self.out / module["test_file"]).is_file())
+        self.assertEqual((self.out / module["test_file"]).read_text(encoding="utf-8"), test_code)
+        task["status"] = "done"
+        self.assertEqual(agent._acceptance_for_task(task), "unverified")
+        self.assertIn("CODEGEN", evidence["stdout_tail"])
+
+
 if __name__ == "__main__":
     unittest.main()

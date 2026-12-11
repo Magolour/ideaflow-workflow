@@ -1,0 +1,473 @@
+"""成员 3 · 总装流水线：阶段 1 骨架 -> 阶段 2 编码+单测 -> 阶段 3 装配 -> 返修 -> 收口。
+
+一条命令跑完整条产线（离线可用）：
+
+    python build_project.py --spec cases/specs/calculator.spec.json \\
+        --profile cases/specs/calculator.app.json --out build/calc \\
+        --provider transcript --transcript cases/specs/calculator.transcript.json
+
+真实模型路径把 `--provider transcript` 换成 `--provider live`（读 .env / 环境变量）。
+
+产物：
+- `<out>/<project>/`：完整独立工程（入口、兄弟模块、配对单测、集成测试、README、两份契约）；
+- `<out>/<evidence>/`：阶段日志、测试输出、返修记录、自检结果等证据。
+
+边界：本流水线只负责“造 + 自检 + 定向返修”，最终判通过归成员 6 的 `run_t_acc.py`，
+签收归成员 1；失败报告只作为返修输入，不在这里伪造验收结论。
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import shutil
+import sys
+import time
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+
+import assembly
+import codegen
+import repair
+import scaffold_contract
+import testgen
+
+ROOT = Path(__file__).resolve().parents[3]
+POLICY_PATH = ROOT / "docs" / "testing_policy.json"
+
+
+class BuildError(Exception):
+    """总装失败原因：NO_REPLY / STAGE_FAILED / REPAIR_EXHAUSTED 等。"""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        self.reason = reason
+        self.detail = detail
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _load_json(path: str | Path, label: str) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise BuildError("BAD_INPUT", f"{label}不可读：{error}") from None
+    if not isinstance(data, dict):
+        raise BuildError("BAD_INPUT", f"{label}必须是 JSON 对象")
+    return data
+
+
+class TranscriptProvider:
+    """离线回放模型回复（回归/演示用）；真实模型路径见 live_provider。"""
+
+    name = "transcript"
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path).resolve()
+        self.replies = _load_json(self.path, "回放记录")
+        self.calls: list[dict] = []
+
+    def __call__(self, system: str, user: str, request_id: str | None = None) -> dict:
+        key = str(request_id or "")
+        self.calls.append({"request_id": key, "ok": key in self.replies})
+        if key not in self.replies:
+            raise BuildError("NO_REPLY", f"回放记录缺少 {key}；已有：{'、'.join(sorted(self.replies))}")
+        reply = copy.deepcopy(self.replies[key])
+        if isinstance(reply, dict) and reply.get("code_file"):
+            reply["code"] = (self.path.parent / str(reply["code_file"])).read_text(encoding="utf-8")
+        return reply
+
+
+def live_provider(model: str | None = None):
+    """真实模型：复用 plan_adapter 的 OpenAI 兼容调用（读 .env / 环境变量）。"""
+    import plan_adapter
+
+    def chat(system: str, user: str, request_id: str | None = None) -> dict:
+        return plan_adapter.chat_json(system, user)
+
+    chat.name = "live"
+    chat.model = model or ""
+    return chat
+
+
+def _task_for(module: dict, spec_module: dict | None) -> dict:
+    spec_id = module["module_id"][4:]
+    acceptance = list((spec_module or {}).get("acceptance_items") or [])
+    return {
+        "task_id": module.get("task_id") or module["module_id"],
+        "name": (spec_module or {}).get("name") or module["responsibility"],
+        "kind": "code",
+        "deliverable": module["file_path"],
+        "acceptance_items": acceptance or [module["responsibility"]],
+        "write_paths": [module["file_path"]],
+        "design_refs": [spec_id],
+        "requirement_refs": list((spec_module or {}).get("requirement_ids") or []),
+    }
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _write_json(path: Path, payload) -> None:
+    _write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _failing_module_ids(scaffold: dict, failure: dict) -> list[str]:
+    """只从失败用例引用/报错文件定位要返修的模块，避免把“通过”的模块也返修一遍。"""
+    modules = scaffold.get("modules") or []
+    refs: list[str] = []
+    for item in failure.get("failing_tests") or []:
+        if isinstance(item, dict):
+            refs.append(str(item.get("ref") or ""))
+            refs.append(str(item.get("test") or ""))
+    for item in failure.get("locations") or []:
+        if isinstance(item, dict):
+            refs.append(str(item.get("file") or ""))
+    haystack = "\n".join(refs)
+    matched = []
+    if haystack.strip():
+        for module in modules:
+            test_stem = Path(module["test_file"]).stem
+            file_path = module["file_path"]
+            if test_stem in haystack or file_path in haystack or module["module_id"] in haystack:
+                matched.append(module["module_id"])
+    return matched or [module["module_id"] for module in modules]
+
+
+def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Path,
+          provider, project_subdir: str = "project", evidence_subdir: str = "evidence",
+          package: str | None = None, max_unit_rounds: int = 2,
+          max_integration_rounds: int = 2, created_at: str | None = None,
+          acceptance_report_path: str | None = None,
+          transcript_path: str | Path | None = None) -> dict:
+    """跑完整条总装流水线；任何阶段失败都会写证据并抛出 BuildError。"""
+    started = time.perf_counter()
+    spec = _load_json(spec_path, "设计规格")
+    profile = _load_json(profile_path, "产品画像")
+    out = Path(out_dir).resolve()
+    project = out / project_subdir
+    evidence = out / evidence_subdir
+    project.mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+    stage_log: list[dict] = []
+    repair_log: list[dict] = []
+
+    def stage(name: str, status: str, detail: str = "", extra: dict | None = None) -> None:
+        entry = {"stage": name, "status": status, "at": _now(), "detail": detail}
+        if extra:
+            entry.update(extra)
+        stage_log.append(entry)
+
+    try:
+        # ---- 阶段 1：骨架契约 + 成品清单草稿 ----
+        stage_started = time.perf_counter()
+        stage1 = scaffold_contract.write_stage1(
+            project, spec, profile=profile, package=package, created_at=created_at)
+        scaffold = stage1["scaffold"]
+        stage("stage1_scaffold", "passed",
+              f"modules={len(scaffold['modules'])} entry={scaffold['assembly']['entry_file']}",
+              {"scaffold_path": stage1["scaffold_path"],
+               "manifest_path": stage1["manifest_path"],
+               "duration_ms": int((time.perf_counter() - stage_started) * 1000)})
+
+        # ---- 阶段 2：按图纸生成兄弟模块 + 考纲驱动配对单测 ----
+        stage_started = time.perf_counter()
+        policy = _load_json(POLICY_PATH, "测试考纲") if POLICY_PATH.is_file() else None
+        if policy is not None and policy.get("schema_version") != "1.0":
+            raise BuildError("POLICY_MISMATCH", "docs/testing_policy.json 不是 v1 考纲")
+        test_plan = testgen.plan_unit_tests(spec, scaffold, profile, policy=policy)
+        spec_modules = {str(item.get("id")): item for item in spec.get("modules") or []}
+        generated: list[dict] = []
+        for module in scaffold["modules"]:
+            task = _task_for(module, spec_modules.get(module["module_id"][4:]))
+            request_id = f"codegen:{module['module_id']}"
+            result = codegen.generate_scaffolded(
+                task, project,
+                chat=lambda system, user, _rid=request_id: provider(
+                    system, user, request_id=_rid),
+                module=module, scaffold=scaffold,
+                model=getattr(provider, "name", ""), require_test=False, write_test=False)
+            module_plan = test_plan[module["module_id"]]
+            test_source = testgen.build_unit_test_source(module, module_plan)
+            testgen.require_unit_test_quality(test_source, module, module_plan)
+            test_path = project / module["test_file"]
+            _write_text(test_path, test_source)
+            generated.append({
+                "module_id": module["module_id"],
+                "file_path": result["path"],
+                "content_hash": result["content_hash"],
+                "lines": result["lines"],
+                "test_file": module["test_file"],
+                "test_hash": repair.sha256_text(test_source),
+                "notes": result["notes"],
+            })
+        case_entries = testgen.case_mapping_entries(
+            spec, scaffold, test_plan, external_cases=profile.get("external_cases"))
+        case_mapping = testgen.build_case_mapping_document(case_entries)
+        stage("stage2_encode", "passed",
+              f"modules={len(generated)} cases={len(case_entries)}",
+              {"generated": generated,
+               "policy": None if policy is None else {
+                   "policy_id": policy.get("policy_id"),
+                   "version": policy.get("version"),
+                   "sha256": hashlib.sha256(POLICY_PATH.read_bytes()).hexdigest(),
+               },
+               "duration_ms": int((time.perf_counter() - stage_started) * 1000)})
+
+        # ---- 阶段 3：显式自动装配 ----
+        stage_started = time.perf_counter()
+        assembled = assembly.assemble(project, spec, scaffold, profile,
+                                      case_mapping=case_mapping, created_at=created_at)
+        testgen.write_case_mapping(project / "tests" / "t_acc_cases.json", case_mapping)
+        manifest = assembled["manifest"]
+        stage("stage3_assemble", "passed",
+              f"entry={assembled['entry']} files={len(assembled['files'])}",
+              {"files": assembled["files"],
+               "duration_ms": int((time.perf_counter() - stage_started) * 1000)})
+
+        # ---- 自检 + 两层定向返修 ----
+        checks = assembly.run_checks(project, manifest, scaffold, profile)
+        unit_rounds = 0
+        while checks["unit"]["exit_code"] != 0 and unit_rounds < max_unit_rounds:
+            unit_rounds += 1
+            failure = repair.parse_failure(
+                checks["unit"]["stdout"] + "\n" + checks["unit"]["stderr"])
+            module_ids = _failing_module_ids(scaffold, failure)
+            stage(f"unit_repair_round_{unit_rounds}", "started",
+                  "targets=" + "、".join(module_ids))
+            for module in scaffold["modules"]:
+                if module["module_id"] not in module_ids:
+                    continue
+                request_id = f"repair:{module['module_id']}:{unit_rounds}"
+
+                def chat(system, user, _rid=request_id):
+                    return provider(system, user, request_id=_rid)
+
+                outcome = repair.apply_module_repair(
+                    project, module, scaffold, failure, chat, round_no=unit_rounds)
+                repair_log.append({"level": "unit", "round": unit_rounds,
+                                   "module_id": module["module_id"], **outcome})
+                if outcome.get("proposal"):
+                    scaffold = repair.propose_revision(scaffold, outcome["proposal"])
+                    repair.write_scaffold(project, scaffold)
+                    stage("scaffold_revision", "passed",
+                          f"revision={scaffold['revision']} reason={scaffold['revision_reason']}")
+            checks = assembly.run_checks(project, manifest, scaffold, profile)
+            stage(f"unit_repair_round_{unit_rounds}", "passed" if not checks[
+                "unit"]["exit_code"] else "failed", f"exit={checks['unit']['exit_code']}")
+
+        integration_rounds = 0
+        while (checks["integration"]["exit_code"] != 0
+               and integration_rounds < max_integration_rounds):
+            integration_rounds += 1
+            failure = repair.parse_failure(
+                checks["integration"]["stdout"] + "\n" + checks["integration"]["stderr"])
+            request_id = f"repair:integration:{integration_rounds}"
+
+            def chat(system, user, _rid=request_id):
+                return provider(system, user, request_id=_rid)
+
+            outcome = repair.apply_integration_repair(
+                project, scaffold, failure, chat, round_no=integration_rounds)
+            repair_log.append({"level": "integration", "round": integration_rounds, **outcome})
+            if outcome.get("proposal"):
+                scaffold = repair.propose_revision(scaffold, outcome["proposal"])
+                repair.write_scaffold(project, scaffold)
+            checks = assembly.run_checks(project, manifest, scaffold, profile)
+            stage(f"integration_repair_round_{integration_rounds}",
+                  "passed" if not checks["integration"]["exit_code"] else "failed",
+                  f"exit={checks['integration']['exit_code']}")
+        stage("self_check", "passed" if not checks["problems"] else "failed",
+              "；".join(checks["problems"]) or "单元/集成/探活全部通过",
+              {"unit_exit": checks["unit"]["exit_code"],
+               "integration_exit": checks["integration"]["exit_code"],
+               "health_passed": bool((checks.get("health") or {}).get("passed")),
+               "examples": checks.get("examples") or [],
+               "duration_ms": 0})
+
+        final = assembly.finalize_manifest(
+            project, scaffold, manifest, results=checks,
+            acceptance_report_path=acceptance_report_path, verified_at=created_at)
+        if not final["passed"]:
+            raise BuildError(
+                "ASSEMBLY_NOT_VERIFIED",
+                "；".join(checks["problems"] + final["file_problems"]))
+        stage("finalize_manifest", "passed",
+              f"stage={final['stage']} files_checked={final['checks'].get('files_checked', True)}")
+
+        # ---- 证据落盘 ----
+        _write_json(evidence / "stage_log.json", {"stages": stage_log})
+        _write_text(evidence / "unit_tests.txt", _format_run(checks["unit"]))
+        _write_text(evidence / "integration_tests.txt", _format_run(checks["integration"]))
+        health = checks.get("health")
+        _write_text(evidence / "health_check.txt", _format_run(health) if health else "未配置探活")
+        _write_json(evidence / "checks.json", {
+            "problems": checks["problems"],
+            "examples": checks.get("examples") or [],
+            "unit": {key: checks["unit"][key] for key in ("command", "exit_code", "duration_ms")},
+            "integration": {key: checks["integration"][key]
+                            for key in ("command", "exit_code", "duration_ms")},
+            "health": None if not health else {
+                key: health[key] for key in ("command", "exit_code", "passed")},
+        })
+        _write_json(evidence / "repair_log.json", {"repairs": repair_log})
+        _write_json(evidence / "build_summary.json", {
+            "spec_id": spec.get("spec_id"),
+            "spec_version": spec.get("version"),
+            "scaffold_id": scaffold["scaffold_id"],
+            "scaffold_revision": scaffold.get("revision"),
+            "manifest_id": final["manifest"]["manifest_id"],
+            "manifest_stage": final["stage"],
+            "entry": scaffold["assembly"]["entry_file"],
+            "policy_ref": None if policy is None else {
+                "policy_id": policy.get("policy_id"),
+                "version": policy.get("version"),
+                "sha256": hashlib.sha256(POLICY_PATH.read_bytes()).hexdigest(),
+            },
+            "modules": generated,
+            "unit_rounds": unit_rounds,
+            "integration_rounds": integration_rounds,
+            "provider_calls": getattr(provider, "calls", []),
+            "created_at": _now(),
+        })
+        source_dir = evidence / "source"
+        source_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(spec_path, source_dir / "spec.json")
+        shutil.copyfile(profile_path, source_dir / "profile.json")
+        if transcript_path:
+            shutil.copyfile(transcript_path, source_dir / "transcript.json")
+        stage("evidence", "passed", "阶段日志/测试输出/返修记录/自检结果已落盘")
+        _write_evidence_readme(
+            evidence, manifest=final["manifest"], spec=spec, scaffold=scaffold,
+            generated=generated, repair_log=repair_log,
+            provider_name=getattr(provider, "name", type(provider).__name__))
+        _write_json(evidence / "stage_log.json", {"stages": stage_log})
+        return {
+            "status": "passed",
+            "project": str(project),
+            "evidence": str(evidence),
+            "scaffold": scaffold,
+            "manifest": final["manifest"],
+            "checks": checks,
+            "repairs": repair_log,
+            "stages": stage_log,
+            "duration_ms": int((time.perf_counter() - started) * 1000),
+        }
+    except Exception as error:  # noqa: BLE001 - 失败也要留证据再抛出
+        stage("failed", "failed", f"{type(error).__name__}: {error}",
+              {"traceback": traceback.format_exc()[-4000:]})
+        _write_json(evidence / "stage_log.json", {"stages": stage_log})
+        if isinstance(error, BuildError):
+            raise
+        raise BuildError("STAGE_FAILED", f"{type(error).__name__}: {error}") from error
+
+
+def _format_run(result: dict | None) -> str:
+    if not result:
+        return ""
+    lines = [
+        "$ " + " ".join(str(item) for item in result.get("command") or []),
+        f"exit_code={result.get('exit_code')}",
+        "",
+        "--- stdout ---",
+        str(result.get("stdout") or ""),
+        "--- stderr ---",
+        str(result.get("stderr") or ""),
+    ]
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _write_evidence_readme(evidence: Path, *, manifest: dict, spec: dict,
+                           scaffold: dict, generated: list[dict],
+                           repair_log: list[dict], provider_name: str) -> None:
+    """生成证据目录索引，保证重建后证据仍然自解释。"""
+    lines = [
+        "# 自动装配证据索引",
+        "",
+        f"- 规格：`{spec.get('spec_id')}` v{spec.get('version')}",
+        f"- 骨架：`{scaffold.get('scaffold_id')}` revision {scaffold.get('revision')}",
+        f"- 成品清单：`{manifest['manifest_id']}` stage `{manifest['stage']}`",
+        f"- 入口：`{scaffold['assembly']['entry_file']}`",
+        f"- provider：`{provider_name}`（业务源码由模型/回放 provider 生成，装配由流水线完成）",
+        f"- 模块：{len(generated)} 个；定向返修：{len(repair_log)} 次",
+        "",
+        "## 文件",
+        "",
+        "| 路径 | 内容 |",
+        "| --- | --- |",
+        "| `stage_log.json` | 阶段 1→3、自检、收口的时间线 |",
+        "| `unit_tests.txt` / `integration_tests.txt` | 工程单测与集成测试完整输出 |",
+        "| `health_check.txt` | 探活命令与结果 |",
+        "| `checks.json` | 自检结构化结果（单测/集成/探活/使用示例）|",
+        "| `repair_log.json` | 两级定向返修记录（空表示首跑全绿）|",
+        "| `build_summary.json` | 规格/骨架/考纲版本、模块哈希、provider 调用、返修轮次 |",
+        "| `source/` | 本次使用的规格、产品画像与回放记录 |",
+        "",
+        "外部验货证据（成员 6/1 口径，需在构建后单独执行）：",
+        "",
+        "| 路径 | 内容 |",
+        "| --- | --- |",
+        "| `functional/` | `scripts/functional_check.py` 报告与逐步证据 |",
+        "| `g1/` | `release_gate.py g1` 报告与证据 |",
+        "| `tacc/` | `scripts/run_t_acc.py` 验收报告（检查器未实现时为退出码 3）|",
+        "",
+        "结论口径：本目录证明“装配 + 自检”通过；最终签收以成员 6 的 T-ACC 报告与成员 1 的批准为准。",
+        "",
+    ]
+    _write_text(evidence / "README.md", "\n".join(lines))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="build_project.py",
+        description="成员 3 总装流水线：骨架 -> 编码+单测 -> 装配 -> 自检返修 -> 收口",
+    )
+    parser.add_argument("--spec", required=True, help="设计规格 spec.json")
+    parser.add_argument("--profile", required=True, help="产品画像 app.json")
+    parser.add_argument("--out", required=True, help="输出根目录")
+    parser.add_argument("--project-dir", default="project", help="工程子目录名")
+    parser.add_argument("--evidence-dir", default="evidence", help="证据子目录名")
+    parser.add_argument("--package", default=None, help="源码包名")
+    parser.add_argument("--provider", default="transcript", choices=("transcript", "live"))
+    parser.add_argument("--transcript", default=None, help="--provider transcript 时的回放记录")
+    parser.add_argument("--max-unit-rounds", type=int, default=2)
+    parser.add_argument("--max-integration-rounds", type=int, default=2)
+    parser.add_argument("--acceptance-report", default=None,
+                        help="外部 T-ACC 报告相对路径（只登记，不伪造）")
+    args = parser.parse_args(argv)
+
+    if args.provider == "transcript":
+        if not args.transcript:
+            parser.error("--provider transcript 需要 --transcript")
+        provider = TranscriptProvider(args.transcript)
+    else:
+        provider = live_provider()
+    result = build(
+        spec_path=args.spec, profile_path=args.profile, out_dir=args.out,
+        provider=provider, project_subdir=args.project_dir,
+        evidence_subdir=args.evidence_dir, package=args.package,
+        max_unit_rounds=args.max_unit_rounds,
+        max_integration_rounds=args.max_integration_rounds,
+        acceptance_report_path=args.acceptance_report,
+        transcript_path=args.transcript if args.provider == "transcript" else None,
+    )
+    print(f"工程：{result['project']}")
+    print(f"证据：{result['evidence']}")
+    print(f"骨架 revision={result['scaffold']['revision']} "
+          f"清单 stage={result['manifest']['stage']}")
+    print(f"返修：单模块 {len([r for r in result['repairs'] if r['level'] == 'unit'])} 次，"
+          f"集成 {len([r for r in result['repairs'] if r['level'] == 'integration'])} 次")
+    print("自检：", "通过" if not result["checks"]["problems"] else "、".join(
+        result["checks"]["problems"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

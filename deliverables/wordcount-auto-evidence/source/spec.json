@@ -1,0 +1,204 @@
+{
+  "spec_id": "SPEC-WORDCOUNT-001",
+  "version": 1,
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-WORDCOUNT-001",
+    "version": 1,
+    "hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "review_ref": {
+    "file": "review.json",
+    "hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  },
+  "architecture": "纯标准库 Python 命令行工程：分词（tokenizer）→ 统计（stats，import 分词模块）→ 文本格式化（formatting），入口只做参数校验与错误映射。",
+  "base_draft": "DRAFT-A",
+  "decisions": [
+    {
+      "id": "DEC-01",
+      "scope": "技术栈",
+      "choice": "只使用 Python 标准库，零第三方依赖",
+      "reason": "空目录开箱即用"
+    }
+  ],
+  "modules": [
+    {
+      "id": "M-01",
+      "name": "文本分词",
+      "responsibility": "把文本按字母数字切分成小写单词，非字符串输入抛 TypeError",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ],
+      "interfaces": [
+        "split_words(text)"
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/textstats/tokenizer.py",
+      "acceptance_items": [
+        "ACC-01：split_words('Hello, world!') 返回 ['hello', 'world']",
+        "ACC-01：空白文本返回空列表"
+      ],
+      "depends_on": [],
+      "write_paths": [
+        "src/textstats/tokenizer.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-02",
+      "name": "文本统计",
+      "responsibility": "复用分词模块，统计单词数与字符数并返回字典",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ],
+      "interfaces": [
+        "summarize(text)"
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/textstats/stats.py",
+      "acceptance_items": [
+        "ACC-02：summarize('Hello world') 返回 {'words': 2, 'chars': 11}",
+        "ACC-02：summarize('') 返回 {'words': 0, 'chars': 0}"
+      ],
+      "depends_on": [
+        "M-01"
+      ],
+      "write_paths": [
+        "src/textstats/stats.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-03",
+      "name": "统计结果格式化",
+      "responsibility": "把统计字典渲染成 words=<n> chars=<n>，缺字段抛 ValueError",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ],
+      "interfaces": [
+        "format_summary(summary)"
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/textstats/formatting.py",
+      "acceptance_items": [
+        "ACC-03：format_summary({'words': 2, 'chars': 11}) 返回 'words=2 chars=11'"
+      ],
+      "depends_on": [],
+      "write_paths": [
+        "src/textstats/formatting.py"
+      ],
+      "suggested_role": "ai"
+    }
+  ],
+  "mapping": [
+    {
+      "requirement_id": "R-01",
+      "module_ids": [
+        "M-01",
+        "M-02",
+        "M-03"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ]
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "ACC-01",
+      "requirement_id": "R-01",
+      "criterion": "文本被切分为小写单词，标点与多余空白被忽略，空文本返回空列表",
+      "verify": "python -m unittest discover -s tests -p \"test_*.py\" -v"
+    },
+    {
+      "id": "ACC-02",
+      "requirement_id": "R-01",
+      "criterion": "单词数与字符数统计正确，空文本统计为 0",
+      "verify": "python main.py \"Hello world\" 输出 words=2 chars=11"
+    },
+    {
+      "id": "ACC-03",
+      "requirement_id": "R-01",
+      "criterion": "输出固定为 words=<n> chars=<n> 单行文本",
+      "verify": "python main.py \"IdeaFlow rocks\" 输出 words=2 chars=14"
+    },
+    {
+      "id": "ACC-04",
+      "requirement_id": "R-01",
+      "criterion": "缺少参数时输出 error: missing text 并返回退出码 2",
+      "verify": "python main.py；检查 stderr 与退出码"
+    }
+  ],
+  "non_goals": [
+    {
+      "text": "中文分词"
+    },
+    {
+      "text": "Web/GUI 界面"
+    }
+  ],
+  "open_items": [],
+  "not_adopted": [],
+  "effort": {
+    "rows": [],
+    "expected_total": 1.5,
+    "deviation_total": 0.0,
+    "commit_days": 1.5,
+    "buffer_low": 0.0,
+    "buffer_high": 0.5
+  },
+  "hash": "ab156aa373569d7b63c2d8ae67555c137b71ebac907c6e9d34253ce79f774a40",
+  "status": "confirmed",
+  "created_at": "2026-12-11T11:00:00+08:00",
+  "revisions": [],
+  "escalation": null,
+  "review": {
+    "status": "approved",
+    "spec_ref": {
+      "spec_id": "SPEC-WORDCOUNT-001",
+      "version": 1,
+      "hash": "ab156aa373569d7b63c2d8ae67555c137b71ebac907c6e9d34253ce79f774a40"
+    },
+    "snapshot_ref": {
+      "snapshot_id": "REQSET-WORDCOUNT-001",
+      "version": 1,
+      "hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    "audit": {
+      "spec_ref": {
+        "spec_id": "SPEC-WORDCOUNT-001",
+        "version": 1,
+        "hash": "ab156aa373569d7b63c2d8ae67555c137b71ebac907c6e9d34253ce79f774a40"
+      },
+      "snapshot_ref": {
+        "snapshot_id": "REQSET-WORDCOUNT-001",
+        "version": 1,
+        "hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "issues": [],
+      "counts": {
+        "blocking": 0,
+        "major": 0,
+        "minor": 0,
+        "total": 0
+      },
+      "checks": {
+        "coverage": {
+          "requirements": 1,
+          "with_module": 3
+        }
+      },
+      "passed": true,
+      "hash": "b1c178be9fc6bfabce50455a5a819256040b3bed8f3b9d4c606308d70d026098"
+    },
+    "question": null
+  }
+}
