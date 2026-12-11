@@ -23,6 +23,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from tacc import (CaseError, compare as compare_baseline, evaluate as evaluate_coverage,
+                  is_complete, load_baseline, load_cases, run_cases)
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_POLICY = ROOT / "docs" / "testing_policy.json"
 
@@ -330,6 +337,7 @@ def _base_report(*, spec_path: Path, policy_path: Path, workspace: Path,
             "core_acceptance_ids": [],
             "covered_acceptance_ids": [],
             "missing_acceptance_ids": [],
+            "missing_scenarios": [],
             "required_cases": 0,
             "executed_cases": 0,
         },
@@ -371,7 +379,9 @@ def _validate_schema(payload: dict[str, Any], schema_path: Path, label: str) -> 
 
 
 def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
-                 out_path: Path, attempt_id: str) -> dict[str, Any]:
+                 out_path: Path, attempt_id: str,
+                 cases_path: Path | None = None,
+                 baseline_path: Path | None = None) -> dict[str, Any]:
     if not workspace.is_dir():
         raise TaccInputError(f"工程目录不存在：{workspace}")
     spec = read_json(spec_path, "规格文件")
@@ -429,31 +439,164 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
             "scaffold_revision": revision,
             "manifest_sha256": sha256_file(manifest_path),
         },
-        "checks": [{
+        "coverage": {
+            "required_acceptance_ids": required,
+            "core_acceptance_ids": core,
+            "covered_acceptance_ids": [],
+            "missing_acceptance_ids": list(required),
+            "missing_scenarios": [],
+            "required_cases": 0,
+            "executed_cases": 0,
+        },
+    })
+    if cases_path is not None:
+        try:
+            cases = load_cases(cases_path)
+        except CaseError as error:
+            raise TaccInputError(f"case 映射无效：{error.message}") from None
+        baseline_issues: list[dict[str, Any]] = []
+        baseline: dict[str, Any] | None = None
+        baseline_ok = False
+        if baseline_path is not None:
+            resolved_baseline = baseline_path.resolve()
+            if resolved_baseline == workspace or workspace in resolved_baseline.parents:
+                raise TaccInputError("基线必须放在工程目录之外，工程内副本不能作为批准凭据")
+            try:
+                baseline = load_baseline(baseline_path)
+            except (OSError, ValueError) as error:
+                raise TaccInputError(f"基线不可读：{error}") from None
+            baseline_issues = compare_baseline(
+                baseline, workspace, cases_path=cases_path,
+                spec_path=spec_path, policy_path=policy_path)
+            baseline_ok = not baseline_issues
+            report["baseline_ref"] = {
+                "baseline_id": str(baseline.get("baseline_id") or "BASELINE-UNKNOWN"),
+                "version": int(baseline.get("version") or 0),
+                "hash": sha256_file(baseline_path),
+                "status": "frozen",
+            }
+        else:
+            baseline_issues = [{"kind": "baseline_missing", "path": ""}]
+
+        ran = baseline_ok
+        results = run_cases(cases, workspace) if ran else []
+        if ran:
+            after_issues = compare_baseline(
+                baseline, workspace, cases_path=cases_path,
+                spec_path=spec_path, policy_path=policy_path)
+            if after_issues:
+                baseline_issues.extend(after_issues)
+                baseline_ok = False
+        coverage = evaluate_coverage(cases, results, required=required, core=core)
+        failed = [row for row in results if row.get("status") != "passed"]
+        if not ran:
+            case_status, case_code = "error", "BASELINE_BLOCKED"
+            case_message = "基线未通过，未执行 case"
+        elif failed:
+            case_status, case_code = "failed", "CASE_FAILED"
+            case_message = f"{len(results) - len(failed)}/{len(results)} 用例通过"
+        else:
+            case_status, case_code = "passed", "OK"
+            case_message = f"{len(results)}/{len(results)} 用例通过"
+
+        checks = [{
+            "id": "case_execution",
+            "status": case_status,
+            "code": case_code,
+            "message": case_message,
+            "affected_acceptance_ids": required,
+            "affected_modules": [],
+        }, {
+            "id": "coverage",
+            "status": "passed" if is_complete(coverage) else "failed",
+            "code": "OK" if is_complete(coverage) else "COVERAGE_INCOMPLETE",
+            "message": ("覆盖完整" if is_complete(coverage) else
+                        "缺失场景：" + "、".join(coverage.get("missing_scenarios") or [])),
+            "affected_acceptance_ids": coverage.get("missing_acceptance_ids") or [],
+            "affected_modules": [],
+        }, {
+            "id": "baseline",
+            "status": "passed" if baseline_ok else ("error" if baseline is None else "failed"),
+            "code": "OK" if baseline_ok else ("BASELINE_MISSING" if baseline is None else "BASELINE_DRIFT"),
+            "message": ("基线一致" if baseline_ok else
+                        "未提供基线" if baseline is None else
+                        "基线差异：" + "、".join(row["kind"] for row in baseline_issues)),
+            "affected_acceptance_ids": [],
+            "affected_modules": [],
+        }, {
+            "id": "t_acc_complete",
+            "status": "error",
+            "code": "NOT_IMPLEMENTED",
+            "message": "G1、AST 与 functional_check 尚未接入，不能放行。",
+            "affected_acceptance_ids": core,
+            "affected_modules": [],
+        }]
+        failures = [{
+            "code": str(row.get("code") or "CASE_FAILED"),
+            "category": _case_failure_category(str(row.get("code") or "CASE_FAILED")),
+            "target": row["case_id"],
+            "expected": "case 通过",
+            "actual": str(row.get("detail") or row.get("status")),
+            "retryable": True,
+        } for row in failed]
+        if not is_complete(coverage):
+            failures.append({
+                "code": "COVERAGE_INCOMPLETE",
+                "category": "coverage",
+                "target": "coverage",
+                "expected": "每条核心 ACC 覆盖 normal/boundary/error",
+                "actual": "缺失：" + "、".join(coverage.get("missing_scenarios") or []),
+                "retryable": True,
+            })
+        for issue in baseline_issues:
+            failures.append({
+                "code": "BASELINE_MISSING" if issue["kind"] == "baseline_missing" else "BASELINE_DRIFT",
+                "category": "contract",
+                "target": issue.get("path") or "baseline",
+                "expected": "基线一致",
+                "actual": issue["kind"],
+                "retryable": False,
+            })
+        evidence: list[dict[str, str]] = []
+        if ran:
+            case_evidence = out_path.parent / "acceptance_cases.json"
+            atomic_write_json(case_evidence, {"schema_version": "1.0", "cases": results})
+            evidence.append({
+                "kind": "case_results",
+                "path": str(case_evidence),
+                "sha256": sha256_file(case_evidence),
+            })
+        report.update({
+            "checks": checks,
+            "failures": failures,
+            "evidence": evidence,
+            "coverage": {
+                "required_acceptance_ids": coverage["required_acceptance_ids"],
+                "core_acceptance_ids": coverage["core_acceptance_ids"],
+                "covered_acceptance_ids": coverage["covered_acceptance_ids"],
+                "missing_acceptance_ids": coverage["missing_acceptance_ids"],
+                "missing_scenarios": coverage.get("missing_scenarios") or [],
+                "required_cases": coverage["required_cases"],
+                "executed_cases": coverage["executed_cases"],
+            },
+        })
+    else:
+        report["checks"] = [{
             "id": "t_acc_implementation",
             "status": "error",
             "code": "NOT_IMPLEMENTED",
             "message": "T-ACC 检查器尚未实现；接口、考纲与报告格式已冻结，等待执行层接入。",
             "affected_acceptance_ids": core,
             "affected_modules": [],
-        }],
-        "coverage": {
-            "required_acceptance_ids": required,
-            "core_acceptance_ids": core,
-            "covered_acceptance_ids": [],
-            "missing_acceptance_ids": list(required),
-            "required_cases": 0,
-            "executed_cases": 0,
-        },
-        "failures": [{
+        }]
+        report["failures"] = [{
             "code": "NOT_IMPLEMENTED",
             "category": "environment",
             "target": "run_t_acc",
             "expected": "functional_check + G1 + 覆盖率/AST/防放水检查",
             "actual": "当前为接口桩",
             "retryable": False,
-        }],
-    })
+        }]
     return report
 
 
@@ -482,6 +625,16 @@ def input_error_report(*, workspace: Path, spec_path: Path, policy_path: Path,
         }],
     })
     return report
+
+
+def _case_failure_category(code: str) -> str:
+    if code in {"CASE_TIMEOUT", "CASE_EXEC_ERROR"}:
+        return "environment"
+    if code in {"ASSERTION_UNSUPPORTED", "TEST_NOT_EXECUTED"}:
+        return "contract"
+    if code == "TEST_SKIPPED":
+        return "coverage"
+    return "behavior"
 
 
 def validate_report_semantics(report: dict[str, Any]) -> None:
@@ -545,7 +698,8 @@ def validate_report_semantics(report: dict[str, Any]) -> None:
 
 
 def run(*, workspace: str | Path, spec: str | Path, out: str | Path,
-        policy: str | Path | None = None, attempt_id: str | None = None) -> int:
+        policy: str | Path | None = None, attempt_id: str | None = None,
+        cases: str | Path | None = None, baseline: str | Path | None = None) -> int:
     workspace_path = Path(workspace).resolve()
     spec_path = Path(spec).resolve()
     out_path = Path(out).resolve()
@@ -555,7 +709,9 @@ def run(*, workspace: str | Path, spec: str | Path, out: str | Path,
         try:
             report = build_report(workspace=workspace_path, spec_path=spec_path,
                                   policy_path=policy_path, out_path=out_path,
-                                  attempt_id=attempt)
+                                  attempt_id=attempt,
+                                  cases_path=Path(cases).resolve() if cases else None,
+                                  baseline_path=Path(baseline).resolve() if baseline else None)
         except TaccInputError as error:
             report = input_error_report(workspace=workspace_path, spec_path=spec_path,
                                         policy_path=policy_path, out_path=out_path,
@@ -577,10 +733,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", required=True, help="acceptance_report.json 输出路径")
     parser.add_argument("--policy", default=str(DEFAULT_POLICY), help="测试考纲 JSON")
     parser.add_argument("--attempt-id", default=None, help="本次尝试编号，默认取输出目录名")
+    parser.add_argument("--cases", default=None, help="case 映射，默认不使用")
+    parser.add_argument("--baseline", default=None, help="已批准基线文件")
     args = parser.parse_args(argv)
     try:
         code = run(workspace=args.workspace, spec=args.spec, out=args.out,
-                   policy=args.policy, attempt_id=args.attempt_id)
+                   policy=args.policy, attempt_id=args.attempt_id,
+                   cases=args.cases, baseline=args.baseline)
     except TaccInputError as error:
         print(f"T-ACC 输入错误：{error}", file=sys.stderr)
         return EXIT_INPUT

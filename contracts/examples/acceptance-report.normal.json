@@ -37,8 +37,20 @@
       "code": "OK",
       "message": "6 条核心 ACC 的正常/边界/异常用例全部通过",
       "evidence": "functional_report.json",
-      "affected_acceptance_ids": ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"],
-      "affected_modules": ["M-01", "M-02", "M-03", "M-04"]
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "affected_modules": [
+        "M-01",
+        "M-02",
+        "M-03",
+        "M-04"
+      ]
     },
     {
       "id": "g1_engineering",
@@ -47,7 +59,12 @@
       "message": "干净 venv、依赖安装、入口导入与探活通过",
       "evidence": "g1_report.json",
       "affected_acceptance_ids": [],
-      "affected_modules": ["M-01", "M-02", "M-03", "M-04"]
+      "affected_modules": [
+        "M-01",
+        "M-02",
+        "M-03",
+        "M-04"
+      ]
     },
     {
       "id": "coverage",
@@ -55,7 +72,14 @@
       "code": "OK",
       "message": "ACC 覆盖 6/6，场景覆盖 18/18",
       "evidence": "coverage.json",
-      "affected_acceptance_ids": ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"],
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
       "affected_modules": []
     },
     {
@@ -74,16 +98,43 @@
       "message": "入口真实 import 并调用全部上游模块",
       "evidence": "ast_report.json",
       "affected_acceptance_ids": [],
-      "affected_modules": ["M-01", "M-02", "M-03", "M-04"]
+      "affected_modules": [
+        "M-01",
+        "M-02",
+        "M-03",
+        "M-04"
+      ]
     }
   ],
   "coverage": {
-    "required_acceptance_ids": ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"],
-    "core_acceptance_ids": ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"],
-    "covered_acceptance_ids": ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05", "ACC-06"],
+    "required_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "core_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "covered_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
     "missing_acceptance_ids": [],
     "required_cases": 18,
-    "executed_cases": 18
+    "executed_cases": 18,
+    "missing_scenarios": []
   },
   "failures": [],
   "evidence": [

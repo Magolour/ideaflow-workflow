@@ -236,6 +236,72 @@ class RunTaccStubTest(unittest.TestCase):
         with self.assertRaises(module.TaccInternalError):
             module.validate_report_semantics(report)
 
+    def test_cases_are_wired_into_report(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            workspace, spec = self.make_workspace(root)
+            (workspace / "calc.py").write_text(
+                "def add(a, b):" + chr(10) + "    return a + b" + chr(10),
+                encoding="utf-8")
+            tests = workspace / "tests"
+            tests.mkdir()
+            (tests / "__init__.py").write_text("", encoding="utf-8")
+            test_source = chr(10).join([
+                "import unittest",
+                "from calc import add",
+                "",
+                "class TestCalc(unittest.TestCase):",
+                "    def test_normal(self):",
+                "        self.assertEqual(add(2, 3), 5)",
+                "",
+                "    def test_boundary(self):",
+                "        self.assertEqual(add(0, 0), 0)",
+                "",
+                "    def test_error(self):",
+                "        self.assertRaises(TypeError, add, 'a', 1)",
+                "",
+            ])
+            (tests / "test_calc.py").write_text(test_source, encoding="utf-8")
+            manifest = {"schema_version": "1.0", "cases": [{
+                "case_id": f"CASE-ACC-REAL-{cat.upper()}-01",
+                "acceptance_ids": ["ACC-REAL"], "category": cat,
+                "level": "unit", "framework": "unittest",
+                "test_ref": f"tests.test_calc.TestCalc.test_{cat}",
+                "expected": {"exit_code": 0}, "oracle_ref": "spec.json#ACC-REAL",
+                "timeout_seconds": 30,
+            } for cat in ("normal", "boundary", "error")]}
+            cases = tests / "t_acc_cases.json"
+            cases.write_text(json.dumps(manifest), encoding="utf-8")
+            out = root / "attempt-cases" / "acceptance_report.json"
+            result = self.call(workspace, spec, out, "--cases", str(cases))
+            self.assertEqual(3, result.returncode, result.stderr)
+            report = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual([], self.validate(report))
+            checks = {row["id"]: row["status"] for row in report["checks"]}
+            self.assertEqual("error", checks["case_execution"])
+            self.assertEqual("error", checks["baseline"])
+            self.assertEqual(0, report["coverage"]["executed_cases"])
+
+            from scripts.tacc import create_baseline, save_baseline
+            baseline = create_baseline(
+                workspace=workspace, cases_path=cases,
+                policy_path=ROOT / "docs" / "testing_policy.json",
+                spec_path=spec, approved_by="human:test")
+            baseline_path = save_baseline(baseline, root / "baseline.json")
+            out2 = root / "attempt-cases-2" / "acceptance_report.json"
+            result2 = self.call(workspace, spec, out2, "--cases", str(cases),
+                                "--baseline", str(baseline_path))
+            self.assertEqual(3, result2.returncode, result2.stderr)
+            report2 = json.loads(out2.read_text(encoding="utf-8"))
+            self.assertEqual([], self.validate(report2))
+            checks2 = {row["id"]: row["status"] for row in report2["checks"]}
+            self.assertEqual("passed", checks2["case_execution"])
+            self.assertEqual("passed", checks2["coverage"])
+            self.assertEqual("passed", checks2["baseline"])
+            self.assertEqual("error", checks2["t_acc_complete"])
+            self.assertEqual("frozen", report2["baseline_ref"]["status"])
+            self.assertEqual(["ACC-REAL"], report2["coverage"]["covered_acceptance_ids"])
+
 
 if __name__ == "__main__":
     unittest.main()
