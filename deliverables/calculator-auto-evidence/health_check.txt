@@ -1,0 +1,7 @@
+$ C:\Users\Lenovo\AppData\Local\Programs\Python\Python313\python.exe main.py 3 + 4
+exit_code=0
+
+--- stdout ---
+7
+
+--- stderr ---

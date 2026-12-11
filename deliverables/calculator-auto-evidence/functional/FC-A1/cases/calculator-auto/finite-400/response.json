@@ -1,0 +1,12 @@
+{
+  "exit_code": 0,
+  "exec_status": "ok",
+  "status": null,
+  "body": null,
+  "json": null,
+  "stdout": "{\"planned\": 400, \"executed\": 400, \"failures\": []}\n",
+  "stderr": "",
+  "duration_ms": 98,
+  "checked": 400,
+  "failures": []
+}

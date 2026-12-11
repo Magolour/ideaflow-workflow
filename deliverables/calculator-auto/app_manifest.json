@@ -1,0 +1,99 @@
+{
+  "schema_version": "v2",
+  "manifest_id": "MAN-CALC-AUTO-001",
+  "spec_id": "SPEC-CALC-AUTO-001",
+  "stage": "verified",
+  "app_name": "IdeaFlow Calculator",
+  "app_type": "cli",
+  "summary": "纯标准库命令行四则运算计算器：支持优先级与括号，除零与非法表达式有明确错误语义。",
+  "workdir": ".",
+  "entrypoint": {
+    "path": "main.py",
+    "start_command": [
+      "python",
+      "main.py"
+    ],
+    "readme_path": "README.md",
+    "usage_examples": [
+      "python main.py \"3 + 4\"",
+      "python main.py \"-2.5 * 4\"",
+      "python main.py \"7 / 2\"",
+      "python main.py \"1 / 3\"",
+      "python main.py \"1 + 2 * 3\"",
+      "python main.py \"(1 + 2) * 3\"",
+      "python main.py \"1 / 0\"",
+      "python main.py \"2 +\""
+    ]
+  },
+  "functional_check": {
+    "command": [
+      "python",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-p",
+      "test_*.py",
+      "-v"
+    ],
+    "expected_exit_codes": [
+      0
+    ],
+    "covers_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "timeout_seconds": 120
+  },
+  "user_journeys": [
+    {
+      "journey_id": "UJ-01",
+      "title": "正常四则运算与优先级",
+      "steps": [
+        "执行 python main.py \"3 + 4\"",
+        "执行 python main.py \"1 + 2 * 3\"",
+        "执行 python main.py \"(1 + 2) * 3\""
+      ],
+      "expected_outcome": "依次输出 7、7、9，退出码均为 0"
+    },
+    {
+      "journey_id": "UJ-02",
+      "title": "错误输入的可读错误与退出码",
+      "steps": [
+        "执行 python main.py \"1 / 0\"",
+        "执行 python main.py \"2 +\""
+      ],
+      "expected_outcome": "stderr 分别为 error: division by zero 与 error: invalid expression，退出码均为 1"
+    }
+  ],
+  "created_at": "2026-12-11T08:03:24Z",
+  "health_check": {
+    "mode": "cli_smoke",
+    "command": [
+      "python",
+      "main.py",
+      "3 + 4"
+    ],
+    "expected_exit_codes": [
+      0
+    ],
+    "expected_stdout_contains": "7",
+    "timeout_seconds": 15
+  },
+  "dependencies": {
+    "runtime": "python>=3.11",
+    "packages": []
+  },
+  "verification": {
+    "files_checked": true,
+    "anti_shell_passed": true,
+    "functional_passed": true,
+    "verified_at": "2026-12-11T08:03:25Z",
+    "notes": "阶段 3 自动装配：入口调用链 AST 检查、单元/集成测试与探活全部通过；对外签收以成员 6 的 T-ACC 报告与成员 1 的最终批准为准。"
+  }
+}

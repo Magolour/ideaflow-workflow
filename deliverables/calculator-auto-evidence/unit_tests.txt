@@ -1,0 +1,30 @@
+$ C:\Users\Lenovo\AppData\Local\Programs\Python\Python313\python.exe -m unittest discover -s tests -p test_*.py -v
+exit_code=0
+
+--- stdout ---
+
+--- stderr ---
+test_half_keeps_four_decimals (test_formatting.FormattingTest.test_half_keeps_four_decimals) ... ok
+test_integer_drops_decimal_point (test_formatting.FormattingTest.test_integer_drops_decimal_point) ... ok
+test_negative_zero_is_zero (test_formatting.FormattingTest.test_negative_zero_is_zero) ... ok
+test_non_finite_rejected (test_formatting.FormattingTest.test_non_finite_rejected) ... ok
+test_third_keeps_four_decimals (test_formatting.FormattingTest.test_third_keeps_four_decimals) ... ok
+test_cli_usage_examples (test_integration.IntegrationTest.test_cli_usage_examples) ... ok
+test_entry_imports_and_calls_upstream_modules (test_integration.IntegrationTest.test_entry_imports_and_calls_upstream_modules) ... ok
+test_entry_runs_as_subprocess (test_integration.IntegrationTest.test_entry_runs_as_subprocess) ... ok
+test_upstream_modules_are_importable (test_integration.IntegrationTest.test_upstream_modules_are_importable) ... ok
+test_division_by_zero (test_ops.OpsTest.test_division_by_zero) ... ok
+test_division_result (test_ops.OpsTest.test_division_result) ... ok
+test_integer_addition (test_ops.OpsTest.test_integer_addition) ... ok
+test_multiplication_before_addition (test_ops.OpsTest.test_multiplication_before_addition) ... ok
+test_parentheses_first (test_ops.OpsTest.test_parentheses_first) ... ok
+test_tiny_decimal_precision (test_ops.OpsTest.test_tiny_decimal_precision) ... ok
+test_trailing_operator (test_ops.OpsTest.test_trailing_operator) ... ok
+test_illegal_character (test_parser.ParserTest.test_illegal_character) ... ok
+test_negative_decimal_and_spaces (test_parser.ParserTest.test_negative_decimal_and_spaces) ... ok
+test_tokens_with_precedence (test_parser.ParserTest.test_tokens_with_precedence) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 0.058s
+
+OK

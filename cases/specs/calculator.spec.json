@@ -1,0 +1,229 @@
+{
+  "spec_id": "SPEC-CALC-AUTO-001",
+  "version": 1,
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-CALC-AUTO-001",
+    "version": 1,
+    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "review_ref": {
+    "file": "review.json",
+    "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "architecture": "纯标准库 Python 命令行工程：词法分析（parser）→ 表达式求值（ops）→ 结果格式化（formatting）三层，兄弟模块通过 import 协作，入口只做参数解析与错误到退出码的映射。",
+  "base_draft": "DRAFT-A",
+  "decisions": [
+    {
+      "id": "DEC-01",
+      "scope": "技术栈",
+      "choice": "只使用 Python 标准库，零第三方依赖",
+      "reason": "空目录开箱即用，不依赖网络与包管理"
+    },
+    {
+      "id": "DEC-02",
+      "scope": "错误语义",
+      "choice": "除零与非法表达式输出固定 stderr 并返回非 0 退出码",
+      "reason": "对齐功能验收用例与统一退出码约定"
+    }
+  ],
+  "modules": [
+    {
+      "id": "M-01",
+      "name": "表达式词法分析",
+      "responsibility": "把表达式字符串切分为数字与运算符 token，合并一元正负号，拒绝非法字符与悬空运算符",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-02"
+      ],
+      "interfaces": [
+        "tokenize(expression)"
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/calccore/parser.py",
+      "acceptance_items": [
+        "ACC-01：tokenize('1 + 2 * 3') 返回 ['1', '+', '2', '*', '3']",
+        "ACC-05：非法字符抛 ValueError('invalid expression')"
+      ],
+      "depends_on": [],
+      "write_paths": [
+        "src/calccore/parser.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-02",
+      "name": "四则运算求值",
+      "responsibility": "基于词法 token 做递归下降求值，先乘除后加减并支持括号，除法按实数计算，除零抛错",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-02"
+      ],
+      "interfaces": [
+        "evaluate(expression)"
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/calccore/ops.py",
+      "acceptance_items": [
+        "ACC-01：evaluate('3 + 4') 返回 7",
+        "ACC-02：evaluate('1 + 2 * 3') 返回 7，evaluate('(1 + 2) * 3') 返回 9",
+        "ACC-03：evaluate('7 / 2') 返回 3.5",
+        "ACC-04：evaluate('1 / 0') 抛 ZeroDivisionError('division by zero')"
+      ],
+      "depends_on": [
+        "M-01"
+      ],
+      "write_paths": [
+        "src/calccore/ops.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-03",
+      "name": "结果格式化",
+      "responsibility": "把数值渲染成命令行文本：整数不带小数点，非整数保留四位小数，inf/nan 直接拒绝",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-02"
+      ],
+      "interfaces": [
+        "format_result(value)"
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/calccore/formatting.py",
+      "acceptance_items": [
+        "ACC-03：format_result(3.5) 返回 '3.5000'，format_result(7.0) 返回 '7'",
+        "ACC-06：format_result(float('inf')) 抛 ValueError('non-finite result')"
+      ],
+      "depends_on": [],
+      "write_paths": [
+        "src/calccore/formatting.py"
+      ],
+      "suggested_role": "ai"
+    }
+  ],
+  "mapping": [
+    {
+      "requirement_id": "R-01",
+      "module_ids": [
+        "M-01",
+        "M-02",
+        "M-03"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-02"
+      ]
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "ACC-01",
+      "requirement_id": "R-01",
+      "criterion": "整数、小数、负号参与的四则运算返回正确数值，允许 1e-6 误差",
+      "verify": "python -m unittest discover -s tests -p \"test_*.py\" -v"
+    },
+    {
+      "id": "ACC-02",
+      "requirement_id": "R-01",
+      "criterion": "先乘除后加减，括号优先于四则运算",
+      "verify": "python main.py \"1 + 2 * 3\" 输出 7；python main.py \"(1 + 2) * 3\" 输出 9"
+    },
+    {
+      "id": "ACC-03",
+      "requirement_id": "R-01",
+      "criterion": "除法按实数计算；整数结果不带小数点，其余结果保留四位小数",
+      "verify": "python main.py \"7 / 2\" 输出 3.5000；python main.py \"1 / 3\" 输出 0.3333"
+    },
+    {
+      "id": "ACC-04",
+      "requirement_id": "R-01",
+      "criterion": "除零输出 error: division by zero 并返回非 0 退出码",
+      "verify": "python main.py \"1 / 0\"；检查 stderr 与退出码"
+    },
+    {
+      "id": "ACC-05",
+      "requirement_id": "R-01",
+      "criterion": "非法表达式输出 error: invalid expression 并返回非 0 退出码",
+      "verify": "python main.py \"2 +\"；检查 stderr 与退出码"
+    },
+    {
+      "id": "ACC-06",
+      "requirement_id": "R-01",
+      "criterion": "400 题批量求值与参考值误差在 1e-6 以内且结果全部有限",
+      "verify": "python -B eval/arith_check.py --target <工程>/main.py --count 400 --seed 20261130"
+    }
+  ],
+  "non_goals": [
+    {
+      "text": "Web/GUI 界面"
+    },
+    {
+      "text": "变量、函数调用等高级表达式语法"
+    }
+  ],
+  "open_items": [],
+  "not_adopted": [],
+  "effort": {
+    "rows": [],
+    "expected_total": 1.5,
+    "deviation_total": 0.0,
+    "commit_days": 1.5,
+    "buffer_low": 0.0,
+    "buffer_high": 0.5
+  },
+  "hash": "0fcf7db061f1f6817d2bc83c488165d0f01fcd3f1e83efd71432c780b982f8e3",
+  "status": "confirmed",
+  "created_at": "2026-12-11T10:00:00+08:00",
+  "revisions": [],
+  "escalation": null,
+  "review": {
+    "status": "approved",
+    "spec_ref": {
+      "spec_id": "SPEC-CALC-AUTO-001",
+      "version": 1,
+      "hash": "0fcf7db061f1f6817d2bc83c488165d0f01fcd3f1e83efd71432c780b982f8e3"
+    },
+    "snapshot_ref": {
+      "snapshot_id": "REQSET-CALC-AUTO-001",
+      "version": 1,
+      "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "audit": {
+      "spec_ref": {
+        "spec_id": "SPEC-CALC-AUTO-001",
+        "version": 1,
+        "hash": "0fcf7db061f1f6817d2bc83c488165d0f01fcd3f1e83efd71432c780b982f8e3"
+      },
+      "snapshot_ref": {
+        "snapshot_id": "REQSET-CALC-AUTO-001",
+        "version": 1,
+        "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "issues": [],
+      "counts": {
+        "blocking": 0,
+        "major": 0,
+        "minor": 0,
+        "total": 0
+      },
+      "checks": {
+        "coverage": {
+          "requirements": 1,
+          "with_module": 3
+        }
+      },
+      "passed": true,
+      "hash": "5ed597d41dc0b4b81777c34799e4f3dd58d673cf5ce9f361e0ef97c3bd8e111e"
+    },
+    "question": null
+  }
+}

@@ -1,0 +1,123 @@
+{
+  "schema_version": "1.0",
+  "run_id": "RUN-CALC-AUTO-001",
+  "attempt_id": "FC-A1",
+  "project_id": "calculator-auto",
+  "project_path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto",
+  "source_kind": "dir",
+  "project_sha256": "8281b6c35b7b2727fbeccf13796d7ff48f15619625c632f33257a972f0b028ad",
+  "artifact_sha256": null,
+  "case_sha256": "ab3adbec995bd45229e12767c0b4cc606ba7e27aed5285b42af4e8656e00cb8d",
+  "platform": "win32",
+  "started_at": "2026-12-11T16:03:26.681201+08:00",
+  "finished_at": "2026-12-11T16:03:34.811166+08:00",
+  "status": "passed",
+  "cases": [
+    {
+      "case_id": "calculator-auto",
+      "title": "自动装配计算器工程验收（CLI + 400 题 + 有限值 + 工程自带单测）",
+      "status": "passed",
+      "steps": [
+        {
+          "step_id": "int-add",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 111,
+          "evidence": "cases\\calculator-auto\\int-add"
+        },
+        {
+          "step_id": "negative-decimal",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 71,
+          "evidence": "cases\\calculator-auto\\negative-decimal"
+        },
+        {
+          "step_id": "division-half",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 74,
+          "evidence": "cases\\calculator-auto\\division-half"
+        },
+        {
+          "step_id": "division-third",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 66,
+          "evidence": "cases\\calculator-auto\\division-third"
+        },
+        {
+          "step_id": "mixed-precedence",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 71,
+          "evidence": "cases\\calculator-auto\\mixed-precedence"
+        },
+        {
+          "step_id": "paren-precedence",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 68,
+          "evidence": "cases\\calculator-auto\\paren-precedence"
+        },
+        {
+          "step_id": "division-zero",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 1,
+          "duration_ms": 74,
+          "evidence": "cases\\calculator-auto\\division-zero"
+        },
+        {
+          "step_id": "invalid-expression",
+          "type": "cli",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 1,
+          "duration_ms": 79,
+          "evidence": "cases\\calculator-auto\\invalid-expression"
+        },
+        {
+          "step_id": "batch-400",
+          "type": "command",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 93,
+          "evidence": "cases\\calculator-auto\\batch-400"
+        },
+        {
+          "step_id": "finite-400",
+          "type": "finite",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 98,
+          "evidence": "cases\\calculator-auto\\finite-400"
+        },
+        {
+          "step_id": "project-tests",
+          "type": "project_tests",
+          "status": "passed",
+          "problems": [],
+          "exit_code": 0,
+          "duration_ms": 213,
+          "evidence": "cases\\calculator-auto\\project-tests"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,246 @@
+{
+  "schema_version": "1.0",
+  "cases": [
+    {
+      "case_id": "CASE-ACC-01-NORMAL-01",
+      "acceptance_ids": [
+        "ACC-01"
+      ],
+      "category": "normal",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_parser.ParserTest.test_tokens_with_precedence",
+      "expected": {
+        "state": "tokenize('1 + 2 * 3') -> [\"1\", \"+\", \"2\", \"*\", \"3\"]"
+      },
+      "oracle_ref": "spec.json#ACC-01",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-01-BOUNDARY-01",
+      "acceptance_ids": [
+        "ACC-01"
+      ],
+      "category": "boundary",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_parser.ParserTest.test_negative_decimal_and_spaces",
+      "expected": {
+        "state": "tokenize('  -2.5 * 4  ') -> [\"-2.5\", \"*\", \"4\"]"
+      },
+      "oracle_ref": "spec.json#ACC-01",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-05-ERROR-01",
+      "acceptance_ids": [
+        "ACC-05"
+      ],
+      "category": "error",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_parser.ParserTest.test_illegal_character",
+      "expected": {
+        "exception": "ValueError"
+      },
+      "oracle_ref": "spec.json#ACC-05",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-01-NORMAL-02",
+      "acceptance_ids": [
+        "ACC-01"
+      ],
+      "category": "normal",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_ops.OpsTest.test_integer_addition",
+      "expected": {
+        "state": "evaluate('3 + 4') -> 7"
+      },
+      "oracle_ref": "spec.json#ACC-01",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-02-NORMAL-01",
+      "acceptance_ids": [
+        "ACC-02"
+      ],
+      "category": "normal",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_ops.OpsTest.test_multiplication_before_addition",
+      "expected": {
+        "state": "evaluate('1 + 2 * 3') -> 7"
+      },
+      "oracle_ref": "spec.json#ACC-02",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-02-NORMAL-02",
+      "acceptance_ids": [
+        "ACC-02"
+      ],
+      "category": "normal",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_ops.OpsTest.test_parentheses_first",
+      "expected": {
+        "state": "evaluate('(1 + 2) * 3') -> 9"
+      },
+      "oracle_ref": "spec.json#ACC-02",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-03-BOUNDARY-01",
+      "acceptance_ids": [
+        "ACC-03"
+      ],
+      "category": "boundary",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_ops.OpsTest.test_division_result",
+      "expected": {
+        "state": "evaluate('7 / 2') -> 3.5"
+      },
+      "oracle_ref": "spec.json#ACC-03",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-01-BOUNDARY-02",
+      "acceptance_ids": [
+        "ACC-01"
+      ],
+      "category": "boundary",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_ops.OpsTest.test_tiny_decimal_precision",
+      "expected": {
+        "state": "evaluate('0.000001 + 0.000002') -> 3e-06"
+      },
+      "oracle_ref": "spec.json#ACC-01",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-04-ERROR-01",
+      "acceptance_ids": [
+        "ACC-04"
+      ],
+      "category": "error",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_ops.OpsTest.test_division_by_zero",
+      "expected": {
+        "exception": "ZeroDivisionError"
+      },
+      "oracle_ref": "spec.json#ACC-04",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-05-ERROR-02",
+      "acceptance_ids": [
+        "ACC-05"
+      ],
+      "category": "error",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_ops.OpsTest.test_trailing_operator",
+      "expected": {
+        "exception": "ValueError"
+      },
+      "oracle_ref": "spec.json#ACC-05",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-03-NORMAL-01",
+      "acceptance_ids": [
+        "ACC-03"
+      ],
+      "category": "normal",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_formatting.FormattingTest.test_half_keeps_four_decimals",
+      "expected": {
+        "state": "format_result(3.5) -> \"3.5000\""
+      },
+      "oracle_ref": "spec.json#ACC-03",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-03-NORMAL-02",
+      "acceptance_ids": [
+        "ACC-03"
+      ],
+      "category": "normal",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_formatting.FormattingTest.test_third_keeps_four_decimals",
+      "expected": {
+        "state": "format_result(0.3333333333333333) -> \"0.3333\""
+      },
+      "oracle_ref": "spec.json#ACC-03",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-03-BOUNDARY-02",
+      "acceptance_ids": [
+        "ACC-03"
+      ],
+      "category": "boundary",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_formatting.FormattingTest.test_integer_drops_decimal_point",
+      "expected": {
+        "state": "format_result(7.0) -> \"7\""
+      },
+      "oracle_ref": "spec.json#ACC-03",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-03-BOUNDARY-03",
+      "acceptance_ids": [
+        "ACC-03"
+      ],
+      "category": "boundary",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_formatting.FormattingTest.test_negative_zero_is_zero",
+      "expected": {
+        "state": "format_result(-0.0) -> \"0\""
+      },
+      "oracle_ref": "spec.json#ACC-03",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-06-ERROR-01",
+      "acceptance_ids": [
+        "ACC-06"
+      ],
+      "category": "error",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_formatting.FormattingTest.test_non_finite_rejected",
+      "expected": {
+        "exception": "ValueError"
+      },
+      "oracle_ref": "spec.json#ACC-06",
+      "timeout_seconds": 30.0
+    },
+    {
+      "case_id": "CASE-ACC-06-NORMAL-01",
+      "acceptance_ids": [
+        "ACC-06"
+      ],
+      "category": "normal",
+      "level": "external",
+      "framework": "unittest",
+      "test_ref": "cases/functional/calculator-auto.case.json#batch-400",
+      "expected": {
+        "stdout": "400/400 passed",
+        "exit_code": 0
+      },
+      "oracle_ref": "cases/functional/calculator-auto.case.json#batch-400",
+      "timeout_seconds": 120.0
+    }
+  ]
+}

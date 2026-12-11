@@ -1,0 +1,12 @@
+{
+  "exit_code": 1,
+  "exec_status": "ok",
+  "status": null,
+  "body": null,
+  "json": null,
+  "stdout": "",
+  "stderr": "error: invalid expression\n",
+  "duration_ms": 79,
+  "checked": null,
+  "failures": null
+}
