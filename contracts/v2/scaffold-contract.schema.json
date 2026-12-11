@@ -1,0 +1,317 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ideaflow.local/contracts/v2/scaffold-contract.schema.json",
+  "title": "工程骨架与共享接口契约（scaffold_contract）",
+  "description": "阶段 1 根据标准规格书生成的统一工程图纸：定义目录树、兄弟模块公开签名与允许 import 关系、单测与集成测试布局（禁止退化为 py_compile）、共享异常退出码及显式装配防套壳约束；支持成员 4 一级自愈中 AI 提议修订（递增 revision）。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "scaffold_id",
+    "spec_id",
+    "revision",
+    "root_package",
+    "directories",
+    "testing",
+    "modules",
+    "assembly",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "v2"
+    },
+    "scaffold_id": {
+      "type": "string",
+      "pattern": "^SCF-[A-Za-z0-9_-]+$"
+    },
+    "spec_id": {
+      "type": "string",
+      "pattern": "^SPEC-[A-Za-z0-9_-]+$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "骨架契约版本号，初始为 1；一级自愈中 AI 提议并批准修订骨架时递增"
+    },
+    "revision_reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "root_package": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$"
+    },
+    "directories": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$"
+      }
+    },
+    "testing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "工程测试布局与运行命令约定：纯 Python 工程默认优先使用零依赖标准库 unittest",
+      "required": [
+        "test_dir",
+        "framework",
+        "unit_command",
+        "integration_command"
+      ],
+      "properties": {
+        "test_dir": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$",
+          "default": "tests"
+        },
+        "framework": {
+          "type": "string",
+          "enum": [
+            "unittest",
+            "pytest"
+          ],
+          "default": "unittest"
+        },
+        "unit_command": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "integration_command": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "allow_test_mutation_in_heal": {
+          "type": "boolean",
+          "default": false,
+          "description": "防放水开关：默认 false，一级自愈期间禁止 AI 通过删改测试断言凑绿"
+        }
+      }
+    },
+    "modules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "module_id",
+          "file_path",
+          "import_path",
+          "test_file",
+          "responsibility",
+          "exports",
+          "allowed_imports"
+        ],
+        "properties": {
+          "module_id": {
+            "type": "string",
+            "pattern": "^MOD-[A-Za-z0-9_-]+$"
+          },
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "file_path": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$"
+          },
+          "import_path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "test_file": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$",
+            "description": "该模块配对的单元测试文件路径，与 code 任务同归属以对齐 C-01 唯一写路径约束"
+          },
+          "responsibility": {
+            "type": "string",
+            "minLength": 1
+          },
+          "exports": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "kind",
+                "signature"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "function",
+                    "class",
+                    "constant",
+                    "exception"
+                  ]
+                },
+                "signature": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "allowed_imports": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^MOD-[A-Za-z0-9_-]+$"
+            },
+            "description": "允许 import 的兄弟模块 ID 列表，用于打破单任务孤岛并防止循环依赖"
+          }
+        }
+      }
+    },
+    "shared_exceptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "defined_in",
+          "description"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "defined_in": {
+            "type": "string",
+            "pattern": "^MOD-[A-Za-z0-9_-]+$"
+          },
+          "exit_code": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "assembly": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entry_file",
+        "integration_test_file",
+        "must_import_modules",
+        "manifest_path"
+      ],
+      "properties": {
+        "entry_file": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$"
+        },
+        "integration_test_file": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$",
+          "description": "阶段 3 自动装配产出的跨模块端到端集成测试文件"
+        },
+        "must_import_modules": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^MOD-[A-Za-z0-9_-]+$"
+          },
+          "description": "AST 防套壳静态检查必查清单：入口文件必须真实 import 并调用的上游业务模块 ID"
+        },
+        "manifest_path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$",
+          "default": "app_manifest.json"
+        }
+      }
+    },
+    "ui_structure": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "轻量 UI 结构契约（仅带 Web/GUI 界面产品需要填写）",
+      "required": [
+        "framework",
+        "views"
+      ],
+      "properties": {
+        "framework": {
+          "type": "string",
+          "minLength": 1
+        },
+        "views": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "view_id",
+              "title",
+              "primary_actions"
+            ],
+            "properties": {
+              "view_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1
+              },
+              "route": {
+                "type": "string"
+              },
+              "primary_actions": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "created_at": {
+      "$ref": "enums.schema.json#/$defs/timestamp"
+    }
+  }
+}

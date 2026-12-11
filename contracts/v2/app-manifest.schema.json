@@ -1,0 +1,374 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ideaflow.local/contracts/v2/app-manifest.schema.json",
+  "title": "成品运行清单（app_manifest）",
+  "description": "通用自动化产线成品的机器可读使用说明书：阶段 1 产出 draft 初稿，阶段 3 装配完成并通过 T-ACC（functional_check 行为测试 + G1 工程层探活与防套壳）后填实为 verified，供编排验收、前端 Beta 入口与后续拟人总测共同读取。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "manifest_id",
+    "spec_id",
+    "stage",
+    "app_name",
+    "app_type",
+    "summary",
+    "entrypoint",
+    "health_check",
+    "functional_check",
+    "user_journeys",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "v2"
+    },
+    "manifest_id": {
+      "type": "string",
+      "pattern": "^MAN-[A-Za-z0-9_-]+$"
+    },
+    "spec_id": {
+      "type": "string",
+      "pattern": "^SPEC-[A-Za-z0-9_-]+$"
+    },
+    "stage": {
+      "type": "string",
+      "enum": [
+        "draft",
+        "verified"
+      ],
+      "description": "draft 为阶段 1 骨架初稿；verified 为阶段 3 装配完成且通过 T-ACC 核验后的终稿"
+    },
+    "app_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "app_type": {
+      "type": "string",
+      "enum": [
+        "cli",
+        "web",
+        "gui",
+        "service",
+        "library"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workdir": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$",
+      "default": "."
+    },
+    "entrypoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "start_command",
+        "readme_path",
+        "usage_examples"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$"
+        },
+        "start_command": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "readme_path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$"
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https?://\\S+$"
+        },
+        "usage_examples": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runtime": {
+          "type": "string",
+          "minLength": 1
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "setup_command": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "health_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "工程层启动探活（G1）：证明成品在干净环境下能正常启动不崩溃",
+      "required": [
+        "mode",
+        "expected_exit_codes"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "cli_smoke",
+            "http_get",
+            "import_check"
+          ]
+        },
+        "command": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https?://\\S+$"
+        },
+        "expected_exit_codes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          }
+        },
+        "expected_stdout_contains": {
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 15
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "cli_smoke"
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "then": {
+            "required": [
+              "command"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "http_get"
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "then": {
+            "required": [
+              "url"
+            ]
+          }
+        }
+      ]
+    },
+    "functional_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "行为层功能测试（T-ACC 核心）：跑锚定 ACC-xx 的单元与跨模块集成测试，证明业务算得对、跑得通",
+      "required": [
+        "command",
+        "expected_exit_codes",
+        "covers_acceptance_ids"
+      ],
+      "properties": {
+        "command": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "expected_exit_codes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          }
+        },
+        "covers_acceptance_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^ACC-[A-Za-z0-9_-]+$"
+          }
+        },
+        "timeout_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 60
+        }
+      }
+    },
+    "user_journeys": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "journey_id",
+          "title",
+          "steps",
+          "expected_outcome"
+        ],
+        "properties": {
+          "journey_id": {
+            "type": "string",
+            "pattern": "^UJ-[A-Za-z0-9_-]+$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "expected_outcome": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "files_checked",
+        "anti_shell_passed",
+        "functional_passed",
+        "verified_at"
+      ],
+      "properties": {
+        "files_checked": {
+          "type": "boolean"
+        },
+        "anti_shell_passed": {
+          "type": "boolean"
+        },
+        "functional_passed": {
+          "type": "boolean"
+        },
+        "acceptance_report_path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$"
+        },
+        "verified_at": {
+          "$ref": "enums.schema.json#/$defs/timestamp"
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "created_at": {
+      "$ref": "enums.schema.json#/$defs/timestamp"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "stage": {
+            "const": "verified"
+          }
+        },
+        "required": [
+          "stage"
+        ]
+      },
+      "then": {
+        "required": [
+          "verification"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "app_type": {
+            "enum": [
+              "web",
+              "service"
+            ]
+          }
+        },
+        "required": [
+          "app_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entrypoint": {
+            "required": [
+              "url"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

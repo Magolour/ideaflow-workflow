@@ -1,0 +1,96 @@
+{
+  "schema_version": "v2",
+  "scaffold_id": "SCF-TASKPAD-001",
+  "spec_id": "SPEC-TASKPAD-001",
+  "revision": 1,
+  "root_package": "src/taskpad",
+  "directories": [
+    "src/taskpad",
+    "tests"
+  ],
+  "testing": {
+    "test_dir": "tests",
+    "framework": "unittest",
+    "unit_command": [
+      "python",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-p",
+      "test_*.py",
+      "-v"
+    ],
+    "integration_command": [
+      "python",
+      "-m",
+      "unittest",
+      "tests.test_integration",
+      "-v"
+    ],
+    "allow_test_mutation_in_heal": false
+  },
+  "modules": [
+    {
+      "module_id": "MOD-ERRORS",
+      "task_id": "T-01",
+      "file_path": "src/taskpad/errors.py",
+      "import_path": "taskpad.errors",
+      "test_file": "tests/test_errors.py",
+      "responsibility": "定义任务清单领域异常与统一退出码映射",
+      "exports": [
+        {
+          "name": "TaskInputError",
+          "kind": "exception",
+          "signature": "class TaskInputError(ValueError)",
+          "description": "用户输入参数不合法时抛出"
+        }
+      ],
+      "allowed_imports": []
+    },
+    {
+      "module_id": "MOD-STORE",
+      "task_id": "T-02",
+      "file_path": "src/taskpad/store.py",
+      "import_path": "taskpad.store",
+      "test_file": "tests/test_store.py",
+      "responsibility": "提供任务持久化读写、新增、完成与按标签筛选",
+      "exports": [
+        {
+          "name": "add_task",
+          "kind": "function",
+          "signature": "def add_task(path: Path, title: str, tag: str | None = None) -> dict",
+          "description": "新增任务并原子写盘"
+        },
+        {
+          "name": "list_tasks",
+          "kind": "function",
+          "signature": "def list_tasks(path: Path, tag: str | None = None) -> list[dict]",
+          "description": "列出全部或指定标签任务"
+        }
+      ],
+      "allowed_imports": [
+        "MOD-ERRORS"
+      ]
+    }
+  ],
+  "shared_exceptions": [
+    {
+      "name": "TaskInputError",
+      "defined_in": "MOD-ERRORS",
+      "exit_code": 2,
+      "description": "参数错误统一返回退出码 2（对齐 N-02 约定）"
+    }
+  ],
+  "assembly": {
+    "entry_file": "src/taskpad/cli.py",
+    "integration_test_file": "tests/test_integration.py",
+    "must_import_modules": [
+      "MOD-STORE",
+      "MOD-ERRORS"
+    ],
+    "manifest_path": "app_manifest.json"
+  },
+  "created_at": "2026-12-11T03:00:00Z"
+}

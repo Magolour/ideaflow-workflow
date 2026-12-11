@@ -1,0 +1,80 @@
+{
+  "schema_version": "v2",
+  "manifest_id": "MAN-TASKPAD-001",
+  "spec_id": "SPEC-TASKPAD-001",
+  "stage": "verified",
+  "app_name": "TaskPad CLI",
+  "app_type": "cli",
+  "summary": "本地轻量任务清单命令行工具，支持新增、列表、完成与按标签筛选。",
+  "workdir": ".",
+  "entrypoint": {
+    "path": "src/taskpad/cli.py",
+    "start_command": [
+      "python",
+      "-m",
+      "taskpad.cli"
+    ],
+    "readme_path": "README.md",
+    "usage_examples": [
+      "python -m taskpad.cli add \"整理周报\" --tag work",
+      "python -m taskpad.cli list --tag work"
+    ]
+  },
+  "dependencies": {
+    "runtime": "python>=3.11",
+    "packages": []
+  },
+  "health_check": {
+    "mode": "cli_smoke",
+    "command": [
+      "python",
+      "-m",
+      "taskpad.cli",
+      "--help"
+    ],
+    "expected_exit_codes": [
+      0
+    ],
+    "expected_stdout_contains": "usage",
+    "timeout_seconds": 10
+  },
+  "functional_check": {
+    "command": [
+      "python",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-v"
+    ],
+    "expected_exit_codes": [
+      0
+    ],
+    "covers_acceptance_ids": [
+      "ACC-01",
+      "ACC-02"
+    ],
+    "timeout_seconds": 60
+  },
+  "user_journeys": [
+    {
+      "journey_id": "UJ-01",
+      "title": "新增并查询一条待办",
+      "steps": [
+        "执行 python -m taskpad.cli add \"核对契约\"",
+        "执行 python -m taskpad.cli list"
+      ],
+      "expected_outcome": "列表输出包含状态为未完成的「核对契约」条目"
+    }
+  ],
+  "verification": {
+    "files_checked": true,
+    "anti_shell_passed": true,
+    "functional_passed": true,
+    "acceptance_report_path": "acceptance_report.json",
+    "verified_at": "2026-12-11T03:10:00Z",
+    "notes": "已完成 T-ACC（行为层功能测试 + G1 工程层探活与 AST 防套壳）"
+  },
+  "created_at": "2026-12-11T03:05:00Z"
+}
