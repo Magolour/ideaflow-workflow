@@ -1,16 +1,27 @@
 {
   "schema_version": "1.0",
   "policy_id": "POLICY-IDEAFLOW-TACC",
-  "version": 1,
-  "frozen_at": "2026-12-11T12:00:00+08:00",
-  "frameworks": ["unittest", "pytest"],
+  "version": 2,
+  "frozen_at": "2026-12-12T22:00:00+08:00",
+  "frameworks": [
+    "unittest",
+    "pytest"
+  ],
   "default_framework": "unittest",
   "core_selection": "all",
   "core_acceptance_ids": [],
-  "required_categories": ["normal", "boundary", "error"],
+  "required_categories": [
+    "normal",
+    "boundary",
+    "error"
+  ],
   "unit_test_rules": {
     "require_test_file_per_module": true,
-    "required_categories_per_export": ["normal", "boundary", "error"],
+    "required_categories_per_export": [
+      "normal",
+      "boundary",
+      "error"
+    ],
     "allow_waiver_with_reason": true
   },
   "integration_test_rules": {
@@ -33,7 +44,14 @@
   },
   "mutation_rules": {
     "freeze_before_first_heal": true,
-    "protected_paths": ["tests/", "testing_policy.json"],
+    "protected_paths": [
+      "tests/",
+      "src/",
+      "requirements.lock",
+      "scaffold_contract.json",
+      "app_manifest.json",
+      "testing_policy.json"
+    ],
     "test_change_requires_approval": true
   },
   "limits": {
@@ -43,7 +61,7 @@
   "approval_record": {
     "status": "approved",
     "approved_by": "human:member6",
-    "approved_at": "2026-12-11T12:00:00+08:00",
-    "version": 1
+    "approved_at": "2026-12-12T22:00:00+08:00",
+    "version": 2
   }
 }
