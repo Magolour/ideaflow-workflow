@@ -66,8 +66,12 @@ def _stage_python(tools: Path) -> Path:
                     library.write(path, path.relative_to(stdlib))
     if (base / "DLLs").is_dir():
         shutil.copytree(base / "DLLs", tools / "DLLs")
-    for pattern in ("python*.dll", "vcruntime*.dll"):
+    patterns = ("python*.dll", "vcruntime*.dll", "msvcp140*.dll", "concrt140.dll",
+                "ucrtbase.dll", "zlib.dll", "libcrypto*.dll", "libssl*.dll")
+    for pattern in patterns:
         for dll in base.glob(pattern):
+            shutil.copy2(dll, tools)
+        for dll in (base / "Library" / "bin").glob(pattern):
             shutil.copy2(dll, tools)
     target = tools / "python.exe"
     shutil.copy2(executable, target)
@@ -118,10 +122,20 @@ def _environment(allowlist, workspace, tools, python):
                  "ALLUSERSPROFILE", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")
         system = {name: os.environ[name] for name in names if name in os.environ}
     worker.update(system)
+    paths = [str(tools), str(python.parent)]
+    if os.name == "nt":
+        # The staged interpreter and extension modules load runtime DLLs from
+        # the base prefix (conda keeps OpenSSL and friends in Libraryin).
+        for extra in (Path(sys.base_prefix),
+                      Path(sys.base_prefix) / "Library" / "bin",
+                      Path(sys.base_prefix) / "DLLs"):
+            if extra.is_dir():
+                paths.append(str(extra))
+    paths.append(os.defpath)
     worker.update(TMP=str(workspace), TEMP=str(workspace), TMPDIR=str(workspace),
                   PYTHONPATH=str(tools), PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
                   PYTHONUTF8="1", FLOW_WORKSPACE=str(workspace), FLOW_PYTHON=str(python),
-                  PATH=os.pathsep.join((str(tools), str(python.parent), os.defpath)))
+                  PATH=os.pathsep.join(paths))
     # Prefix worker settings so the trusted launcher never loads worker-provided
     # Python modules or shared libraries before isolation is active.
     return {**system, **{"FLOW_ENV_" + name: value for name, value in worker.items()}}
