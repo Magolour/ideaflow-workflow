@@ -1,12 +1,10 @@
-"""T-ACC 唯一验货入口（v2.6 接口桩）。
-
-本周先冻结调用契约、报告格式与输入校验：
+"""T-ACC 唯一验货入口（v2.6）。
 
     python scripts/run_t_acc.py --workspace <工程沙箱> --spec <spec.json> --out <报告路径>
 
-真正的 functional_check / G1 / 覆盖率 / AST / 防放水检查在后续提交实现。
-当前版本只做输入校验、生成结构化报告并返回 3（裁判内部未实现），
-让成员 4 的执行管道可以先接起来，不把“未实现”误判成产物失败。
+一次 attempt 内依次完成：可信基线校验、工程快照与 venv、case 执行、
+functional_check、G1、AST 防套壳、覆盖统计与清理，并输出唯一验收报告。
+退出码：0 通过 / 1 判据失败 / 2 输入错误 / 3 环境或裁判故障。
 """
 
 from __future__ import annotations
@@ -16,7 +14,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -27,8 +27,11 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from tacc import (CaseError, compare as compare_baseline, evaluate as evaluate_coverage,
-                  is_complete, load_baseline, load_cases, run_cases)
+from tacc import (CaseError, anti_shell, compare as compare_baseline,
+                  evaluate as evaluate_coverage, is_complete, load_baseline,
+                  load_cases, run_cases)
+from tacc.g1_adapter import adapt
+from tacc.runtime import RuntimeFailure, cleanup, prepare, run_command
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_POLICY = ROOT / "docs" / "testing_policy.json"
@@ -37,6 +40,7 @@ EXIT_PASSED = 0
 EXIT_FAILED = 1
 EXIT_INPUT = 2
 EXIT_INTERNAL = 3
+TOTAL_TIMEOUT = 600.0
 
 SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules"}
 ATTEMPT_LOCK = ".tacc-attempt.lock"
@@ -449,64 +453,309 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
             "executed_cases": 0,
         },
     })
-    if cases_path is not None:
+    cases_path = _resolve_cases(workspace, cases_path)
+    if cases_path is None:
+        raise TaccInputError(
+            "缺少 case 映射：未传 --cases，工程内也没有 tests/t_acc_cases.json")
+    try:
+        cases = load_cases(cases_path)
+    except CaseError as error:
+        raise TaccInputError(f"case 映射无效：{error.message}") from None
+    unknown_cases = sorted({acc for case in cases
+                            for acc in case["acceptance_ids"]} - set(required))
+    if unknown_cases:
+        raise TaccInputError("case 引用规格外 ACC：" + "、".join(unknown_cases))
+    for case in cases:
+        expected = case["expected"]
+        allowed = {"stdout", "stderr", "exit_code"} if case["level"] == "external"             else {"exit_code"}
+        unsupported = sorted(set(expected) - allowed)
+        if unsupported:
+            raise TaccInputError(
+                f"{case['case_id']} 有不支持的断言字段：" + "、".join(unsupported))
+        if case["level"] == "external" and not ({"stdout", "stderr"} & set(expected)):
+            raise TaccInputError(
+                f"{case['case_id']} 是 external case，必须断言 stdout 或 stderr")
+
+    functional = manifest["functional_check"]
+    functional_ids = functional.get("covers_acceptance_ids") or []
+    unknown_functional = [str(item) for item in functional_ids if item not in required]
+    if unknown_functional:
+        raise TaccInputError("成品清单 functional_check 引用规格外 ACC："
+                             + "、".join(unknown_functional))
+    command = functional.get("command")
+    if (not isinstance(command, list) or not command
+            or not all(isinstance(part, str) and part for part in command)):
+        raise TaccInputError("成品清单 functional_check.command 必须是非空字符串数组")
+    expected_codes = functional.get("expected_exit_codes")
+    if (not isinstance(expected_codes, list) or not expected_codes
+            or not all(type(code) is int for code in expected_codes)):
+        raise TaccInputError("成品清单 functional_check.expected_exit_codes 必须是整数数组")
+
+    if baseline_path is None:
+        raise TaccInputError(
+            "缺少可信基线：请用 --baseline 传入工程目录之外的基线文件")
+    baseline_resolved = baseline_path.resolve()
+    if baseline_resolved == workspace or workspace in baseline_resolved.parents:
+        raise TaccInputError("基线必须放在工程目录之外，工程内副本不能作为批准凭据")
+    try:
+        baseline = load_baseline(baseline_path)
+    except (OSError, ValueError) as error:
+        raise TaccInputError(f"基线不可读：{error}") from None
+    report["baseline_ref"] = {
+        "baseline_id": str(baseline.get("baseline_id") or "BASELINE-UNKNOWN"),
+        "version": int(baseline.get("version") or 0),
+        "hash": sha256_file(baseline_path),
+        "status": "frozen",
+    }
+    baseline_issues = compare_baseline(
+        baseline, workspace, cases_path=cases_path,
+        spec_path=spec_path, policy_path=policy_path)
+    if baseline_issues:
+        return _baseline_blocked(report, baseline_issues, core)
+
+    deadline = time.monotonic() + TOTAL_TIMEOUT
+    work_root = Path(tempfile.mkdtemp(prefix="tacc-attempt-"))
+    context = None
+    cleanup_info: dict[str, Any] | None = None
+    checks: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    evidence: list[dict[str, str]] = []
+    try:
         try:
-            cases = load_cases(cases_path)
-        except CaseError as error:
-            raise TaccInputError(f"case 映射无效：{error.message}") from None
-        baseline_issues: list[dict[str, Any]] = []
-        baseline: dict[str, Any] | None = None
-        baseline_ok = False
-        if baseline_path is not None:
-            resolved_baseline = baseline_path.resolve()
-            if resolved_baseline == workspace or workspace in resolved_baseline.parents:
-                raise TaccInputError("基线必须放在工程目录之外，工程内副本不能作为批准凭据")
-            try:
-                baseline = load_baseline(baseline_path)
-            except (OSError, ValueError) as error:
-                raise TaccInputError(f"基线不可读：{error}") from None
-            baseline_issues = compare_baseline(
-                baseline, workspace, cases_path=cases_path,
-                spec_path=spec_path, policy_path=policy_path)
-            baseline_ok = not baseline_issues
-            report["baseline_ref"] = {
-                "baseline_id": str(baseline.get("baseline_id") or "BASELINE-UNKNOWN"),
-                "version": int(baseline.get("version") or 0),
-                "hash": sha256_file(baseline_path),
-                "status": "frozen",
-            }
-        else:
-            baseline_issues = [{"kind": "baseline_missing", "path": ""}]
+            context = prepare(
+                workspace, attempt_id=attempt_id, work_root=work_root,
+                evidence_dir=out_path.parent / "environment",
+                deadline=deadline,
+                required_python=(manifest.get("dependencies") or {}).get("runtime"))
+        except RuntimeFailure as error:
+            return _environment_error(report, error, core)
 
-        ran = baseline_ok
-        results = run_cases(cases, workspace) if ran else []
-        if ran:
-            after_issues = compare_baseline(
-                baseline, workspace, cases_path=cases_path,
-                spec_path=spec_path, policy_path=policy_path)
-            if after_issues:
-                baseline_issues.extend(after_issues)
-                baseline_ok = False
+        manifest_relative = manifest_path.relative_to(workspace).as_posix()
+        integrity_before = _protected_hashes(context.project_root, manifest_relative)
+        report["subject"] = {
+            "workspace_sha256": context.project_sha256,
+            "scaffold_revision": revision,
+            "manifest_sha256": sha256_file(context.project_root / manifest_relative),
+        }
+        report["environment"] = {
+            "platform": sys.platform,
+            "python_version": context.python_version,
+            "dependency_lock_sha256": context.lock_sha256,
+        }
+        for name in ("runtime.json", "install.log", "pip-check.log"):
+            item = context.evidence_dir / name
+            if item.is_file():
+                evidence.append(_evidence_entry(item))
+
+        results = run_cases(cases, context.project_root,
+                            python=str(context.python_executable),
+                            env=context.environment, deadline=context.deadline)
+        case_evidence = out_path.parent / "acceptance_cases.json"
+        atomic_write_json(case_evidence, {"schema_version": "1.0", "cases": results})
+        evidence.append(_evidence_entry(case_evidence))
+
+        after_issues = compare_baseline(
+            baseline, context.project_root, cases_path=cases_path,
+            spec_path=spec_path, policy_path=policy_path)
+        baseline_issues.extend(after_issues)
         coverage = evaluate_coverage(cases, results, required=required, core=core)
-        failed = [row for row in results if row.get("status") != "passed"]
-        if not ran:
-            case_status, case_code = "error", "BASELINE_BLOCKED"
-            case_message = "基线未通过，未执行 case"
-        elif failed:
-            case_status, case_code = "failed", "CASE_FAILED"
-            case_message = f"{len(results) - len(failed)}/{len(results)} 用例通过"
-        else:
-            case_status, case_code = "passed", "OK"
-            case_message = f"{len(results)}/{len(results)} 用例通过"
+        failed_cases = [row for row in results if row.get("status") != "passed"]
+        entry_ok, entry_detail = _entry_behavior_covered(
+            cases, results, manifest, scaffold, context.project_root)
 
-        checks = [{
+        functional_dir = out_path.parent / "functional"
+        functional_dir.mkdir(parents=True, exist_ok=True)
+        functional_argv = [
+            str(context.python_executable) if part in {"python", "python3", "{python}"}
+            else part for part in command
+        ]
+        functional_timeout = context.command_timeout(
+            float(functional.get("timeout_seconds") or 60))
+        functional_result = run_command(
+            functional_argv, context.project_root, context.environment,
+            functional_timeout, output_limit=context.limits.output_bytes)
+        functional_ok = (functional_result["exec_status"] == "ok"
+                         and functional_result["exit_code"] in expected_codes)
+        functional_report = {
+            "schema_version": "1.0",
+            "attempt_id": attempt_id,
+            "argv": functional_argv,
+            "expected_exit_codes": expected_codes,
+            "exit_code": functional_result["exit_code"],
+            "exec_status": functional_result["exec_status"],
+            "stdout_tail": functional_result["stdout"][-4000:],
+            "stderr_tail": functional_result["stderr"][-4000:],
+            "duration_ms": functional_result["duration_ms"],
+            "covers_acceptance_ids": functional_ids,
+            "status": "passed" if functional_ok else "failed",
+        }
+        functional_report_path = functional_dir / "functional_report.json"
+        atomic_write_json(functional_report_path, functional_report)
+        evidence.append(_evidence_entry(functional_report_path))
+        functional_status = ("passed" if functional_ok else
+                             ("error" if functional_result["exec_status"] != "ok" else "failed"))
+        checks.append({
+            "id": "functional_check",
+            "status": functional_status,
+            "code": "OK" if functional_ok else "FUNCTIONAL_FAILED",
+            "message": (f"functional_check 通过（{len(functional_ids)} 条 ACC）"
+                        if functional_ok else
+                        f"functional_check 失败：exit={functional_result['exit_code']}"
+                        f" status={functional_result['exec_status']}"),
+            "affected_acceptance_ids": list(functional_ids),
+            "affected_modules": [],
+            "evidence": str(functional_report_path),
+        })
+        if not functional_ok:
+            failures.append({
+                "code": "FUNCTIONAL_FAILED",
+                "category": ("environment" if functional_result["exec_status"] != "ok"
+                             else "behavior"),
+                "target": "functional_check",
+                "expected": f"退出码属于 {expected_codes}",
+                "actual": f"exit={functional_result['exit_code']} "
+                          f"status={functional_result['exec_status']}",
+                "retryable": functional_result["exec_status"] != "ok",
+            })
+
+        g1_status, g1_message = "error", "G1 未执行"
+        try:
+            gate_module = _gate_module()
+            adapter_manifest = adapt(manifest, context.project_root,
+                                     actual_python=context.python_version)
+            g1_report = gate_module.run_g1(
+                context.project_root, run_id=attempt_id, attempt_id=attempt_id,
+                evidence_root=out_path.parent / "g1",
+                timeout=min(60.0, max(context.remaining(), 1.0)),
+                manifest=adapter_manifest,
+                runtime={"python": str(context.python_executable),
+                         "env": context.environment,
+                         "python_version": context.python_version})
+            g1_status = "passed" if g1_report.get("status") == "passed" else "failed"
+            failed_checks = [row for row in g1_report.get("checks") or []
+                             if row.get("status") == "failed"]
+            g1_message = ("G1 工程层通过" if g1_status == "passed" else
+                          "G1 失败：" + "、".join(
+                              f"{row.get('id')}({str(row.get('detail') or '')[:60]})"
+                              for row in failed_checks[:4]))
+            gate_path = out_path.parent / "g1" / attempt_id / "gate_report.json"
+            if gate_path.is_file():
+                evidence.append(_evidence_entry(gate_path))
+            if g1_status != "passed":
+                for row in failed_checks:
+                    failures.append({
+                        "code": "G1_FAILED",
+                        "category": "integration",
+                        "target": str(row.get("id")),
+                        "expected": "G1 检查通过",
+                        "actual": str(row.get("detail") or "")[:300],
+                        "retryable": False,
+                    })
+        except Exception as error:  # noqa: BLE001 - G1 故障不能被当作业务失败
+            g1_status = "error"
+            g1_message = f"G1 执行故障：{type(error).__name__}: {error}"
+            failures.append({
+                "code": "G1_EXEC_ERROR",
+                "category": "environment",
+                "target": "g1_engineering",
+                "expected": "G1 完整执行",
+                "actual": str(error)[:300],
+                "retryable": True,
+            })
+        checks.append({
+            "id": "g1_engineering",
+            "status": g1_status,
+            "code": "OK" if g1_status == "passed" else "G1_FAILED",
+            "message": g1_message,
+            "affected_acceptance_ids": [],
+            "affected_modules": [],
+        })
+
+        anti = anti_shell.check(context.project_root, scaffold,
+                                str(scaffold["assembly"]["entry_file"]))
+        anti_path = out_path.parent / "anti_shell.json"
+        atomic_write_json(anti_path, anti)
+        evidence.append(_evidence_entry(anti_path))
+        checks.append({
+            "id": "anti_shell",
+            "status": anti["status"],
+            "code": anti["code"],
+            "message": anti["message"],
+            "affected_acceptance_ids": [],
+            "affected_modules": [],
+            "evidence": str(anti_path),
+        })
+        if anti["status"] != "passed":
+            for issue in anti.get("issues") or []:
+                failures.append({
+                    "code": str(issue.get("code") or "ANTI_SHELL_FAILED"),
+                    "category": "integration",
+                    "target": str(issue.get("module_id") or issue.get("module") or "entry"),
+                    "expected": "入口导入并调用上游模块",
+                    "actual": str(issue.get("detail") or issue.get("module") or ""),
+                    "retryable": False,
+                })
+
+        execution_faults = [row for row in results
+                            if row.get("code") in {"CASE_TIMEOUT", "CASE_EXEC_ERROR",
+                                                   "DEADLINE_EXCEEDED"}]
+        case_status = ("error" if execution_faults else
+                       ("failed" if failed_cases else "passed"))
+        final_baseline = compare_baseline(
+            baseline, context.project_root, cases_path=cases_path,
+            spec_path=spec_path, policy_path=policy_path)
+        for issue in final_baseline:
+            if issue not in baseline_issues:
+                baseline_issues.append(issue)
+        integrity_issues = _integrity_issues(
+            integrity_before,
+            _protected_hashes(context.project_root, manifest_relative))
+        checks.append({
+            "id": "entry_behavior",
+            "status": "passed" if entry_ok else "failed",
+            "code": "OK" if entry_ok else "ENTRY_BEHAVIOR_MISSING",
+            "message": ("入口行为有集成或外部用例覆盖" if entry_ok else entry_detail),
+            "affected_acceptance_ids": core,
+            "affected_modules": [],
+        })
+        checks.append({
+            "id": "integrity",
+            "status": "passed" if not integrity_issues else "failed",
+            "code": "OK" if not integrity_issues else "INTEGRITY_VIOLATION",
+            "message": ("受保护文件未被修改" if not integrity_issues else
+                        "受保护文件被修改：" + "、".join(
+                            f"{row['path']}({row['kind']})" for row in integrity_issues)),
+            "affected_acceptance_ids": [],
+            "affected_modules": [],
+        })
+        if not entry_ok:
+            failures.append({
+                "code": "ENTRY_BEHAVIOR_MISSING",
+                "category": "coverage",
+                "target": "entry_behavior",
+                "expected": "至少一条经过真实入口的集成或外部行为用例通过",
+                "actual": entry_detail,
+                "retryable": False,
+            })
+        for issue in integrity_issues:
+            failures.append({
+                "code": "INTEGRITY_VIOLATION",
+                "category": "contract",
+                "target": issue["path"],
+                "expected": "受保护文件保持不变",
+                "actual": issue["kind"],
+                "retryable": False,
+            })
+        checks.append({
             "id": "case_execution",
             "status": case_status,
-            "code": case_code,
-            "message": case_message,
+            "code": "OK" if not failed_cases else "CASE_FAILED",
+            "message": (f"{len(results)}/{len(results)} 用例通过" if not failed_cases
+                        else f"{len(results) - len(failed_cases)}/{len(results)} 用例通过"),
             "affected_acceptance_ids": required,
             "affected_modules": [],
-        }, {
+        })
+        checks.append({
             "id": "coverage",
             "status": "passed" if is_complete(coverage) else "failed",
             "code": "OK" if is_complete(coverage) else "COVERAGE_INCOMPLETE",
@@ -514,31 +763,26 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                         "缺失场景：" + "、".join(coverage.get("missing_scenarios") or [])),
             "affected_acceptance_ids": coverage.get("missing_acceptance_ids") or [],
             "affected_modules": [],
-        }, {
+        })
+        checks.append({
             "id": "baseline",
-            "status": "passed" if baseline_ok else ("error" if baseline is None else "failed"),
-            "code": "OK" if baseline_ok else ("BASELINE_MISSING" if baseline is None else "BASELINE_DRIFT"),
-            "message": ("基线一致" if baseline_ok else
-                        "未提供基线" if baseline is None else
+            "status": "passed" if not baseline_issues else "failed",
+            "code": "OK" if not baseline_issues else "BASELINE_DRIFT",
+            "message": ("基线一致" if not baseline_issues else
                         "基线差异：" + "、".join(row["kind"] for row in baseline_issues)),
             "affected_acceptance_ids": [],
             "affected_modules": [],
-        }, {
-            "id": "t_acc_complete",
-            "status": "error",
-            "code": "NOT_IMPLEMENTED",
-            "message": "G1、AST 与 functional_check 尚未接入，不能放行。",
-            "affected_acceptance_ids": core,
-            "affected_modules": [],
-        }]
-        failures = [{
-            "code": str(row.get("code") or "CASE_FAILED"),
-            "category": _case_failure_category(str(row.get("code") or "CASE_FAILED")),
-            "target": row["case_id"],
-            "expected": "case 通过",
-            "actual": str(row.get("detail") or row.get("status")),
-            "retryable": True,
-        } for row in failed]
+        })
+
+        for row in failed_cases:
+            failures.append({
+                "code": str(row.get("code") or "CASE_FAILED"),
+                "category": _case_failure_category(str(row.get("code") or "CASE_FAILED")),
+                "target": row["case_id"],
+                "expected": "case 通过",
+                "actual": str(row.get("detail") or row.get("status")),
+                "retryable": True,
+            })
         if not is_complete(coverage):
             failures.append({
                 "code": "COVERAGE_INCOMPLETE",
@@ -550,55 +794,238 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
             })
         for issue in baseline_issues:
             failures.append({
-                "code": "BASELINE_MISSING" if issue["kind"] == "baseline_missing" else "BASELINE_DRIFT",
+                "code": "BASELINE_DRIFT",
                 "category": "contract",
                 "target": issue.get("path") or "baseline",
                 "expected": "基线一致",
                 "actual": issue["kind"],
                 "retryable": False,
             })
-        evidence: list[dict[str, str]] = []
-        if ran:
-            case_evidence = out_path.parent / "acceptance_cases.json"
-            atomic_write_json(case_evidence, {"schema_version": "1.0", "cases": results})
-            evidence.append({
-                "kind": "case_results",
-                "path": str(case_evidence),
-                "sha256": sha256_file(case_evidence),
-            })
-        report.update({
-            "checks": checks,
-            "failures": failures,
-            "evidence": evidence,
-            "coverage": {
-                "required_acceptance_ids": coverage["required_acceptance_ids"],
-                "core_acceptance_ids": coverage["core_acceptance_ids"],
-                "covered_acceptance_ids": coverage["covered_acceptance_ids"],
-                "missing_acceptance_ids": coverage["missing_acceptance_ids"],
-                "missing_scenarios": coverage.get("missing_scenarios") or [],
-                "required_cases": coverage["required_cases"],
-                "executed_cases": coverage["executed_cases"],
-            },
-        })
-    else:
-        report["checks"] = [{
-            "id": "t_acc_implementation",
+    finally:
+        if context is not None:
+            cleanup_info = cleanup(context)
+            cleanup_evidence = context.evidence_dir / "cleanup.json"
+            if cleanup_evidence.is_file():
+                evidence.append(_evidence_entry(cleanup_evidence))
+        shutil.rmtree(work_root, ignore_errors=True)
+
+    cleanup_bad = cleanup_info is not None and cleanup_info.get("status") != "ok"
+    if cleanup_bad:
+        checks.append({
+            "id": "cleanup",
             "status": "error",
-            "code": "NOT_IMPLEMENTED",
-            "message": "T-ACC 检查器尚未实现；接口、考纲与报告格式已冻结，等待执行层接入。",
-            "affected_acceptance_ids": core,
+            "code": "CLEANUP_RESIDUAL",
+            "message": "清理未完全成功：" + "；".join(cleanup_info.get("failed") or []),
+            "affected_acceptance_ids": [],
             "affected_modules": [],
-        }]
-        report["failures"] = [{
-            "code": "NOT_IMPLEMENTED",
+        })
+        failures.append({
+            "code": "CLEANUP_RESIDUAL",
             "category": "environment",
-            "target": "run_t_acc",
-            "expected": "functional_check + G1 + 覆盖率/AST/防放水检查",
-            "actual": "当前为接口桩",
-            "retryable": False,
-        }]
+            "target": "cleanup",
+            "expected": "本次资源清理干净",
+            "actual": "；".join(cleanup_info.get("failed") or [])[:300],
+            "retryable": True,
+        })
+
+    error_checks = [row for row in checks if row["status"] == "error"]
+    failed_required = [row for row in checks
+                       if row["id"] in REQUIRED_CHECK_IDS and row["status"] == "failed"]
+    if error_checks or cleanup_bad:
+        status, exit_code = "error", EXIT_INTERNAL
+    elif (failed_required or not is_complete(coverage)
+          or not entry_ok or integrity_issues):
+        status, exit_code = "failed", EXIT_FAILED
+    else:
+        status, exit_code = "passed", EXIT_PASSED
+
+    report.update({
+        "status": status,
+        "exit_code": exit_code,
+        "checks": checks,
+        "failures": failures,
+        "evidence": evidence,
+        "coverage": {
+            "required_acceptance_ids": coverage["required_acceptance_ids"],
+            "core_acceptance_ids": coverage["core_acceptance_ids"],
+            "covered_acceptance_ids": coverage["covered_acceptance_ids"],
+            "missing_acceptance_ids": coverage["missing_acceptance_ids"],
+            "missing_scenarios": coverage.get("missing_scenarios") or [],
+            "required_cases": coverage["required_cases"],
+            "executed_cases": coverage["executed_cases"],
+        },
+        "finished_at": _now(),
+    })
     return report
 
+
+def _entry_behavior_covered(cases: list[dict[str, Any]],
+                            results: list[dict[str, Any]],
+                            manifest: dict[str, Any],
+                            scaffold: dict[str, Any],
+                            project_root: Path | None = None) -> tuple[bool, str]:
+    if str(manifest.get("app_type") or "") != "cli":
+        return True, ""
+    entry = str((manifest.get("entrypoint") or {}).get("path") or "")
+    entry_rel = entry.replace("\\", "/").lstrip("./")
+    module = entry_rel[4:] if entry_rel.startswith("src/") else entry_rel
+    if module.startswith("lib/"):
+        module = module[4:]
+    module = module[:-3] if module.endswith(".py") else module
+    module = module.replace("/", ".")
+    if module.endswith(".__init__"):
+        module = module[: -len(".__init__")]
+    if module.endswith(".__main__"):
+        module = module[: -len(".__main__")]
+    by_case = {row.get("case_id"): row for row in results}
+    for case in cases:
+        row = by_case.get(case["case_id"]) or {}
+        if row.get("status") != "passed":
+            continue
+        if case["level"] != "external":
+            continue
+        parts = [str(part) for part in
+                 (case.get("execution") or {}).get("command") or []]
+        if {"--help", "-h"} & set(parts):
+            continue
+        if _command_launches_entry(parts, entry_rel, module, project_root):
+            return True, ""
+    return False, ("缺少执行真实入口并断言输出的外部用例"
+                   "（integration 标签、普通参数或 -c 命令不能替代）")
+
+
+def _command_launches_entry(parts: list[str], entry_rel: str, module: str,
+                            project_root: Path | None) -> bool:
+    if not parts:
+        return False
+    launcher = Path(parts[0]).name.lower()
+    if launcher not in {"python", "python3", "python.exe", "py", "{python}"}:
+        return False
+    rest = parts[1:]
+    if not rest:
+        return False
+    first = rest[0]
+    if first == "-m":
+        return len(rest) >= 2 and rest[1] == module
+    if first.startswith("-"):
+        return False
+    if not first.lower().endswith(".py"):
+        return False
+    target = first.replace("\\", "/").lstrip("./")
+    if target == entry_rel:
+        return True
+    if project_root is None:
+        return False
+    try:
+        return ((project_root / first).resolve()
+                == (project_root / entry_rel).resolve())
+    except OSError:
+        return False
+
+
+def _protected_hashes(root: Path, manifest_relative: str) -> dict[str, str]:
+    rows: dict[str, str] = {}
+    for base_name in ("src", "tests"):
+        base = root / base_name
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(root)
+            if any(part in SKIP_DIRS for part in relative.parts):
+                continue
+            rows[relative.as_posix()] = sha256_file(path)
+    for relative in ("requirements.lock", "scaffold_contract.json", manifest_relative):
+        path = root / relative
+        if path.is_file():
+            rows[relative] = sha256_file(path)
+    for path in sorted(root.glob("*.py")):
+        rows[path.name] = sha256_file(path)
+    return rows
+
+
+def _integrity_issues(before: dict[str, str],
+                      after: dict[str, str]) -> list[dict[str, str]]:
+    issues: list[dict[str, str]] = []
+    for path in sorted(set(before) | set(after)):
+        if path not in after:
+            issues.append({"kind": "deleted", "path": path})
+        elif path not in before:
+            issues.append({"kind": "added", "path": path})
+        elif before[path] != after[path]:
+            issues.append({"kind": "modified", "path": path})
+    return issues
+
+
+def _resolve_cases(workspace: Path, cases: str | Path | None) -> Path | None:
+    if cases:
+        return Path(cases).resolve()
+    default = workspace / "tests" / "t_acc_cases.json"
+    return default if default.is_file() else None
+
+
+def _evidence_entry(path: Path) -> dict[str, str]:
+    return {"kind": path.stem, "path": str(path), "sha256": sha256_file(path)}
+
+
+def _gate_module():
+    import importlib.util
+    path = ROOT / "modules" / "orchestrator" / "python" / "release_gate.py"
+    spec = importlib.util.spec_from_file_location("tacc_release_gate", path)
+    if spec is None or spec.loader is None:
+        raise TaccInternalError(f"无法加载 G1：{path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _check_row(check_id: str, status: str, code: str, message: str) -> dict[str, Any]:
+    return {"id": check_id, "status": status, "code": code, "message": message,
+            "affected_acceptance_ids": [], "affected_modules": []}
+
+
+def _baseline_blocked(report: dict[str, Any], issues: list[dict[str, Any]],
+                      core: list[str]) -> dict[str, Any]:
+    checks = [_check_row(check_id, "failed" if check_id == "baseline" else "error",
+                         "BASELINE_DRIFT" if check_id == "baseline" else "NOT_EXECUTED",
+                         "基线漂移" if check_id == "baseline" else "基线未通过，未执行")
+              for check_id in REQUIRED_CHECK_IDS]
+    failures = [{
+        "code": "BASELINE_DRIFT",
+        "category": "contract",
+        "target": str(issue.get("path") or "baseline"),
+        "expected": "基线一致",
+        "actual": str(issue.get("kind")),
+        "retryable": False,
+    } for issue in issues]
+    report.update({"status": "failed", "exit_code": EXIT_FAILED, "checks": checks,
+                   "failures": failures, "evidence": []})
+    return report
+
+
+def _environment_error(report: dict[str, Any], error: RuntimeFailure,
+                       core: list[str]) -> dict[str, Any]:
+    category = "contract" if error.exit_code == EXIT_INPUT else "environment"
+    checks = [_check_row("environment", "failed", error.code, str(error))]
+    checks.extend(_check_row(check_id, "error", "NOT_EXECUTED", "环境未就绪，未执行")
+                  for check_id in REQUIRED_CHECK_IDS if check_id != "environment")
+    report.update({
+        "status": "error",
+        "exit_code": error.exit_code,
+        "checks": checks,
+        "failures": [{
+            "code": error.code,
+            "category": category,
+            "target": "environment",
+            "expected": "环境准备成功",
+            "actual": str(error)[:300],
+            "retryable": True,
+        }],
+        "evidence": [],
+        "finished_at": _now(),
+    })
+    return report
 
 def input_error_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                        out_path: Path, attempt_id: str, error: Exception) -> dict[str, Any]:
@@ -723,18 +1150,20 @@ def run(*, workspace: str | Path, spec: str | Path, out: str | Path,
         validate_report_semantics(report)
         _validate_schema(report, REPORT_SCHEMA, "验收报告")
         atomic_write_json(out_path, report)
-        return EXIT_INTERNAL
+        return int(report["exit_code"])
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="IdeaFlow T-ACC 唯一验货入口（接口桩）")
+    parser = argparse.ArgumentParser(description="IdeaFlow T-ACC 唯一验货入口")
     parser.add_argument("--workspace", required=True, help="成员 4 建好的工程沙箱目录")
     parser.add_argument("--spec", required=True, help="本次对应的 spec.json")
     parser.add_argument("--out", required=True, help="acceptance_report.json 输出路径")
     parser.add_argument("--policy", default=str(DEFAULT_POLICY), help="测试考纲 JSON")
     parser.add_argument("--attempt-id", default=None, help="本次尝试编号，默认取输出目录名")
-    parser.add_argument("--cases", default=None, help="case 映射，默认不使用")
-    parser.add_argument("--baseline", default=None, help="已批准基线文件")
+    parser.add_argument("--cases", default=None,
+                        help="case 映射，默认读 workspace/tests/t_acc_cases.json")
+    parser.add_argument("--baseline", default=None,
+                        help="工程目录外的已批准基线（缺失判输入错误 2）")
     args = parser.parse_args(argv)
     try:
         code = run(workspace=args.workspace, spec=args.spec, out=args.out,
@@ -750,7 +1179,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"T-ACC 内部错误：{type(error).__name__}: {error}", file=sys.stderr)
         return EXIT_INTERNAL
     print(f"acceptance_report: {Path(args.out).resolve()}")
-    print(f"status=error exit={code} code=NOT_IMPLEMENTED")
+    print(f"T-ACC 退出码：{code}")
     return code
 
 

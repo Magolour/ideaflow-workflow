@@ -21,12 +21,12 @@ def _tail(text: str, limit: int = 4000) -> str:
     return text[-limit:] if len(text) > limit else text
 
 
-def _env(workspace: Path) -> dict[str, str]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(workspace)
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    return env
+def _env(workspace: Path, env: dict[str, str] | None = None) -> dict[str, str]:
+    result = dict(env) if env else dict(os.environ)
+    result.setdefault("PYTHONPATH", str(workspace))
+    result["PYTHONIOENCODING"] = "utf-8"
+    result["PYTHONDONTWRITEBYTECODE"] = "1"
+    return result
 
 
 def _assertion_problem(case: dict[str, Any]) -> str:
@@ -35,6 +35,8 @@ def _assertion_problem(case: dict[str, Any]) -> str:
     unsupported = sorted(set(expected) - allowed)
     if unsupported:
         return f"不支持的断言字段：{', '.join(unsupported)}"
+    if case["level"] == "external" and not ({"stdout", "stderr"} & set(expected)):
+        return "external case 必须断言 stdout 或 stderr，不能只断言退出码"
     return ""
 
 
@@ -62,16 +64,18 @@ def _compare_expected(expected: dict[str, Any], *, stdout: str, stderr: str,
     return problems
 
 
-def _run_unittest(case: dict[str, Any], workspace: Path, python: str) -> dict[str, Any]:
+def _run_unittest(case: dict[str, Any], workspace: Path, python: str,
+                  env: dict[str, str] | None = None,
+                  timeout: float | None = None) -> dict[str, Any]:
     handle, result_name = tempfile.mkstemp(prefix="tacc-unit-", suffix=".json")
     os.close(handle)
     result_path = Path(result_name)
     command = [python, str(UNIT_PROBE), str(result_path), str(case["test_ref"])]
     try:
         completed = subprocess.run(
-            command, cwd=workspace, env=_env(workspace), capture_output=True,
+            command, cwd=workspace, env=_env(workspace, env), capture_output=True,
             text=True, encoding="utf-8", errors="replace",
-            timeout=float(case["timeout_seconds"]),
+            timeout=float(timeout or case["timeout_seconds"]),
         )
         payload = json.loads(result_path.read_text(encoding="utf-8"))
         return {
@@ -85,27 +89,68 @@ def _run_unittest(case: dict[str, Any], workspace: Path, python: str) -> dict[st
         result_path.unlink(missing_ok=True)
 
 
-def _run_pytest(case: dict[str, Any], workspace: Path, python: str) -> dict[str, Any]:
-    command = [python, "-m", "pytest", "-q", str(case["test_ref"])]
-    completed = subprocess.run(
-        command, cwd=workspace, env=_env(workspace), capture_output=True,
-        text=True, encoding="utf-8", errors="replace",
-        timeout=float(case["timeout_seconds"]),
-    )
-    return {
-        "command": " ".join(command), "exit_code": completed.returncode,
-        "stdout_tail": _tail(completed.stdout or ""),
-        "stderr_tail": _tail(completed.stderr or ""),
-        "machine_result": {},
-        "resolved_test_ids": [str(case["test_ref"])],
-    }
+def _run_pytest(case: dict[str, Any], workspace: Path, python: str,
+                env: dict[str, str] | None = None,
+                timeout: float | None = None) -> dict[str, Any]:
+    import xml.etree.ElementTree as ET
+    handle, report_name = tempfile.mkstemp(prefix="tacc-pytest-", suffix=".xml")
+    os.close(handle)
+    report_path = Path(report_name)
+    command = [python, "-m", "pytest", "-q", "--junitxml", str(report_path),
+               str(case["test_ref"])]
+    try:
+        completed = subprocess.run(
+            command, cwd=workspace, env=_env(workspace, env), capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+            timeout=float(timeout or case["timeout_seconds"]),
+        )
+        machine: dict[str, Any] = {}
+        if report_path.is_file() and report_path.stat().st_size:
+            try:
+                root = ET.parse(report_path).getroot()
+                suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+                tests = sum(int(s.get("tests", 0)) for s in suites)
+                failures = sum(int(s.get("failures", 0)) for s in suites)
+                errors = sum(int(s.get("errors", 0)) for s in suites)
+                skipped = sum(int(s.get("skipped", 0)) for s in suites)
+                executed = []
+                for suite in suites:
+                    for row in suite.iter("testcase"):
+                        classname = row.get("classname") or ""
+                        name = row.get("name") or ""
+                        if classname and name:
+                            executed.append(f"{classname}.{name}")
+                machine = {"tests": tests, "failures": failures, "errors": errors,
+                           "skipped": skipped, "executed": executed}
+            except ET.ParseError:
+                machine = {}
+        return {
+            "command": " ".join(command), "exit_code": completed.returncode,
+            "stdout_tail": _tail(completed.stdout or ""),
+            "stderr_tail": _tail(completed.stderr or ""),
+            "machine_result": machine,
+            "resolved_test_ids": list(machine.get("executed") or [str(case["test_ref"])]),
+        }
+    finally:
+        report_path.unlink(missing_ok=True)
 
 
 def run_case(case: dict[str, Any], workspace: str | Path, *,
-             python: str | None = None) -> dict[str, Any]:
+             python: str | None = None, env: dict[str, str] | None = None,
+             deadline: float | None = None) -> dict[str, Any]:
     root = Path(workspace).resolve()
     interpreter = python or sys.executable
     started = time.perf_counter()
+    timeout = float(case["timeout_seconds"])
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"case_id": case["case_id"], "status": "error",
+                    "code": "DEADLINE_EXCEEDED", "command": "", "exit_code": None,
+                    "duration_ms": 0, "stdout_tail": "", "stderr_tail": "",
+                    "detail": "总预算已耗尽", "resolved_test_ids": [],
+                    "exec_complete": False}
+        timeout = min(timeout, remaining)
     unsupported = _assertion_problem(case)
     if unsupported:
         return {
@@ -118,9 +163,9 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
         if case["level"] == "external":
             argv, stdin = _external_command(case, interpreter)
             completed = subprocess.run(
-                argv, cwd=root, env=_env(root), input=stdin, capture_output=True,
+                argv, cwd=root, env=_env(root, env), input=stdin, capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
-                timeout=float(case["timeout_seconds"]),
+                timeout=timeout,
             )
             stdout, stderr = completed.stdout or "", completed.stderr or ""
             problems = _compare_expected(case["expected"], stdout=stdout,
@@ -136,9 +181,9 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
                 "resolved_test_ids": [str(case["test_ref"])],
                 "exec_complete": True,
             }
-        outcome = (_run_unittest(case, root, interpreter)
+        outcome = (_run_unittest(case, root, interpreter, env, timeout)
                    if case["framework"] == "unittest"
-                   else _run_pytest(case, root, interpreter))
+                   else _run_pytest(case, root, interpreter, env, timeout))
     except subprocess.TimeoutExpired as error:
         return {
             "case_id": case["case_id"], "status": "error", "code": "CASE_TIMEOUT",
@@ -160,12 +205,16 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
 
     machine = outcome.get("machine_result") or {}
     executed = list(outcome.get("resolved_test_ids") or [])
-    skipped = list(machine.get("skipped") or [])
-    failures = list(machine.get("failures") or [])
-    errors = list(machine.get("errors") or [])
-    subtest_failures = list(machine.get("subtest_failures") or [])
-    expected_failures = list(machine.get("expected_failures") or [])
-    unexpected_successes = list(machine.get("unexpected_successes") or [])
+    def _rows(value: Any) -> list[Any]:
+        if isinstance(value, list):
+            return value
+        return [value] if value else []
+    skipped = _rows(machine.get("skipped"))
+    failures = _rows(machine.get("failures"))
+    errors = _rows(machine.get("errors"))
+    subtest_failures = _rows(machine.get("subtest_failures"))
+    expected_failures = _rows(machine.get("expected_failures"))
+    unexpected_successes = _rows(machine.get("unexpected_successes"))
     if case["framework"] == "unittest":
         if not executed or str(case["test_ref"]) not in executed:
             status, code, detail = "error", "TEST_NOT_EXECUTED", "测试未被实际执行"
@@ -182,12 +231,18 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
         else:
             status, code, detail = "passed", "OK", ""
     else:
-        text = (outcome.get("stdout_tail") or "") + (outcome.get("stderr_tail") or "")
         exit_code = outcome.get("exit_code")
-        if exit_code == 5:
+        tests = int(machine.get("tests") or 0)
+        failed_count = int(machine.get("failures") or 0) + int(machine.get("errors") or 0)
+        skip_count = int(machine.get("skipped") or 0)
+        if exit_code == 5 or (machine and tests == 0):
             status, code, detail = "error", "TEST_NOT_EXECUTED", "pytest 未收集到测试"
-        elif exit_code == 0 and "skipped" in text and "passed" not in text:
+        elif machine and failed_count:
+            status, code, detail = "failed", "TEST_FAILED", f"pytest 失败 {failed_count} 项"
+        elif machine and skip_count and skip_count >= tests:
             status, code, detail = "skipped", "TEST_SKIPPED", "必需测试被跳过"
+        elif machine and skip_count:
+            status, code, detail = "failed", "TEST_SKIPPED", "选择器内部分测试被跳过，不能计为通过"
         elif exit_code == 0:
             status, code, detail = "passed", "OK", ""
         else:
@@ -206,5 +261,7 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
 
 
 def run_cases(cases: list[dict[str, Any]], workspace: str | Path, *,
-              python: str | None = None) -> list[dict[str, Any]]:
-    return [run_case(case, workspace, python=python) for case in cases]
+              python: str | None = None, env: dict[str, str] | None = None,
+              deadline: float | None = None) -> list[dict[str, Any]]:
+    return [run_case(case, workspace, python=python, env=env, deadline=deadline)
+            for case in cases]
