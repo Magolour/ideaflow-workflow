@@ -168,9 +168,9 @@ anti_shell / entry_behavior / integrity / baseline 全部 passed，cleanup 为 o
 functional 阶段修改 `tests/` 文件，退出 1（`BASELINE_DRIFT` + `INTEGRITY_VIOLATION`，列出被改文件）。
 有锁定依赖与安装失败分支由单测覆盖，尚未接入成员 3 的真实工程。
 
-**回归范围（2026-12-12）**：T-ACC 相关 57 项测试通过；`ci_guard` 的 requirements（349）、
-visualization（42）、orchestrator（86）三组全绿。root 组受既有 CLI adapter DLL 问题阻塞，
-本轮未纳入通过结论，需单独定位。
+**回归范围（2026-12-13）**：T-ACC 相关 57 项测试通过；`ci_guard` 四组全绿——
+root（394）、requirements（349）、visualization（42）、orchestrator（86）。
+Windows 沙箱此前缺 MSVC/OpenSSL 运行库的问题已修复。
 
 ## 10. 待确认与待约定
 
