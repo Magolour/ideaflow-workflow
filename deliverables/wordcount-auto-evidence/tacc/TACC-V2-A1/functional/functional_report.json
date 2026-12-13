@@ -1,0 +1,30 @@
+{
+  "argv": [
+    "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-abnvqvrw\\venv\\Scripts\\python.exe",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "tests",
+    "-p",
+    "test_*.py",
+    "-v"
+  ],
+  "attempt_id": "TACC-V2-A1",
+  "covers_acceptance_ids": [
+    "ACC-01",
+    "ACC-02",
+    "ACC-03",
+    "ACC-04"
+  ],
+  "duration_ms": 210,
+  "exec_status": "ok",
+  "exit_code": 0,
+  "expected_exit_codes": [
+    0
+  ],
+  "schema_version": "1.0",
+  "status": "passed",
+  "stderr_tail": "test_missing_fields_rejected (test_formatting.FormattingTest.test_missing_fields_rejected) ... ok\r\ntest_render_word_and_char_counts (test_formatting.FormattingTest.test_render_word_and_char_counts) ... ok\r\ntest_render_zero_counts (test_formatting.FormattingTest.test_render_zero_counts) ... ok\r\ntest_cli_usage_examples (test_integration.IntegrationTest.test_cli_usage_examples) ... ok\r\ntest_entry_imports_and_calls_upstream_modules (test_integration.IntegrationTest.test_entry_imports_and_calls_upstream_modules) ... ok\r\ntest_entry_runs_as_subprocess (test_integration.IntegrationTest.test_entry_runs_as_subprocess) ... ok\r\ntest_upstream_modules_are_importable (test_integration.IntegrationTest.test_upstream_modules_are_importable) ... ok\r\ntest_empty_text_counts_zero (test_stats.StatsTest.test_empty_text_counts_zero) ... ok\r\ntest_hello_world_counts (test_stats.StatsTest.test_hello_world_counts) ... ok\r\ntest_none_rejected (test_stats.StatsTest.test_none_rejected) ... ok\r\ntest_blank_text_has_no_words (test_tokenizer.TokenizerTest.test_blank_text_has_no_words) ... ok\r\ntest_non_string_rejected (test_tokenizer.TokenizerTest.test_non_string_rejected) ... ok\r\ntest_words_are_lowercased (test_tokenizer.TokenizerTest.test_words_are_lowercased) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 13 tests in 0.072s\r\n\r\nOK\r\n",
+  "stdout_tail": ""
+}

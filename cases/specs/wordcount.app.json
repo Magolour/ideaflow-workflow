@@ -1,0 +1,226 @@
+{
+  "package": "textstats",
+  "app_name": "IdeaFlow WordCount",
+  "app_type": "cli",
+  "summary": "纯标准库命令行文本统计工具：输出小写单词数与字符数，零计算器专用逻辑。",
+  "dependencies": {
+    "runtime": "python>=3.11",
+    "packages": []
+  },
+  "cli": {
+    "arguments": [
+      {
+        "name": "text",
+        "count": 1
+      }
+    ],
+    "missing_args": {
+      "stderr": "error: missing text",
+      "exit_code": 2
+    },
+    "steps": [
+      {
+        "module": "M-01",
+        "function": "split_words",
+        "args": [
+          "text"
+        ]
+      },
+      {
+        "var": "summary",
+        "module": "M-02",
+        "function": "summarize",
+        "args": [
+          "text"
+        ]
+      }
+    ],
+    "render": {
+      "module": "M-03",
+      "function": "format_summary",
+      "arg": "summary",
+      "to": "stdout"
+    },
+    "exceptions": [
+      {
+        "exception": "TypeError",
+        "stderr": "error: invalid input",
+        "exit_code": 1
+      }
+    ]
+  },
+  "health_check": {
+    "mode": "cli_smoke",
+    "command": [
+      "python",
+      "main.py",
+      "Hello world"
+    ],
+    "expected_exit_codes": [
+      0
+    ],
+    "expected_stdout_contains": "words=2",
+    "timeout_seconds": 15
+  },
+  "usage_examples": [
+    {
+      "argv": ["Hello world"],
+      "stdout": "words=2 chars=11",
+      "exit_code": 0
+    },
+    {
+      "argv": ["IdeaFlow rocks"],
+      "stdout": "words=2 chars=14",
+      "exit_code": 0
+    },
+    {
+      "argv": [""],
+      "stdout": "words=0 chars=0",
+      "exit_code": 0
+    },
+    {
+      "argv": ["Hello, world! 2026"],
+      "stdout": "words=3 chars=18",
+      "exit_code": 0
+    },
+    {
+      "argv": [],
+      "stderr": "error: missing text",
+      "exit_code": 2
+    }
+  ],
+  "user_journeys": [
+    {
+      "journey_id": "UJ-01",
+      "title": "统计一段英文文本",
+      "steps": [
+        "执行 python main.py \"Hello world\"",
+        "执行 python main.py \"IdeaFlow rocks\""
+      ],
+      "expected_outcome": "依次输出 words=2 chars=11 与 words=2 chars=14"
+    },
+    {
+      "journey_id": "UJ-02",
+      "title": "缺少参数时给出可读错误",
+      "steps": [
+        "执行 python main.py"
+      ],
+      "expected_outcome": "stderr 输出 error: missing text，退出码 2"
+    }
+  ],
+  "modules": {
+    "M-01": {
+      "unit_tests": [
+        {
+          "category": "normal",
+          "name": "words_are_lowercased",
+          "export": "split_words",
+          "call": "split_words('Hello, world!')",
+          "expect": ["hello", "world"],
+          "acc": ["ACC-01"]
+        },
+        {
+          "category": "boundary",
+          "name": "blank_text_has_no_words",
+          "export": "split_words",
+          "call": "split_words('   ')",
+          "expect": [],
+          "acc": ["ACC-01"]
+        },
+        {
+          "category": "error",
+          "name": "non_string_rejected",
+          "export": "split_words",
+          "call": "split_words(123)",
+          "raises": "TypeError",
+          "message": "text must be str",
+          "acc": ["ACC-01"]
+        }
+      ]
+    },
+    "M-02": {
+      "unit_tests": [
+        {
+          "category": "normal",
+          "name": "hello_world_counts",
+          "export": "summarize",
+          "call": "summarize('Hello world')",
+          "expect": {"words": 2, "chars": 11},
+          "acc": ["ACC-02"]
+        },
+        {
+          "category": "boundary",
+          "name": "empty_text_counts_zero",
+          "export": "summarize",
+          "call": "summarize('')",
+          "expect": {"words": 0, "chars": 0},
+          "acc": ["ACC-02"]
+        },
+        {
+          "category": "error",
+          "name": "none_rejected",
+          "export": "summarize",
+          "call": "summarize(None)",
+          "raises": "TypeError",
+          "message": "text must be str",
+          "acc": ["ACC-02"]
+        }
+      ]
+    },
+    "M-03": {
+      "unit_tests": [
+        {
+          "category": "normal",
+          "name": "render_word_and_char_counts",
+          "export": "format_summary",
+          "call": "format_summary({'words': 2, 'chars': 11})",
+          "expect": "words=2 chars=11",
+          "acc": ["ACC-03"]
+        },
+        {
+          "category": "boundary",
+          "name": "render_zero_counts",
+          "export": "format_summary",
+          "call": "format_summary({'words': 0, 'chars': 0})",
+          "expect": "words=0 chars=0",
+          "acc": ["ACC-03"]
+        },
+        {
+          "category": "error",
+          "name": "missing_fields_rejected",
+          "export": "format_summary",
+          "call": "format_summary({})",
+          "raises": "ValueError",
+          "message": "invalid summary",
+          "acc": ["ACC-03"]
+        }
+      ]
+    }
+  },
+  "external_cases": [
+    {
+      "acc": "ACC-04",
+      "category": "normal",
+      "test_ref": "cli:hello-world",
+      "execution": {"command": ["python", "main.py", "Hello world"]},
+      "expected": {"stdout": "words=2 chars=11\n", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-04"
+    },
+    {
+      "acc": "ACC-04",
+      "category": "boundary",
+      "test_ref": "cli:blank-text",
+      "execution": {"command": ["python", "main.py", "   "]},
+      "expected": {"stdout": "words=0 chars=3\n", "exit_code": 0},
+      "oracle_ref": "spec.json#ACC-04"
+    },
+    {
+      "acc": "ACC-04",
+      "category": "error",
+      "test_ref": "cli:missing-text",
+      "execution": {"command": ["python", "main.py"]},
+      "expected": {"stderr": "error: missing text\n", "exit_code": 2},
+      "oracle_ref": "spec.json#ACC-04"
+    }
+  ]
+}

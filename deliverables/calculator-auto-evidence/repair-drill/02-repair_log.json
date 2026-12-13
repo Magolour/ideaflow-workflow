@@ -1,0 +1,15 @@
+{
+  "repairs": [
+    {
+      "level": "unit",
+      "round": 1,
+      "module_id": "MOD-M-02",
+      "proposal": null,
+      "changed": true,
+      "path": "src/calccore/ops.py",
+      "lines": 71,
+      "content_hash": "a048d11db19be6af2ae10d837ff24912d50df2705587d6a4f53c07e3c3bca7e9",
+      "notes": "自愈演练：按失败堆栈重放修复后的求值模块"
+    }
+  ]
+}

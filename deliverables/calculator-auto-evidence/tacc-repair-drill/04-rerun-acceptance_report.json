@@ -1,0 +1,192 @@
+{
+  "attempt_id": "TACC-REPAIR-1797169466",
+  "baseline_ref": {
+    "baseline_id": "BASELINE-bd83c304eddd109b",
+    "hash": "87ffc5c8fde232f446ed2bfaa0edb0f1189adc84e6225b1f37dee2da936f929e",
+    "status": "frozen",
+    "version": 1
+  },
+  "checks": [
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "evidence": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\functional\\functional_report.json",
+      "id": "functional_check",
+      "message": "functional_check 通过（6 条 ACC）",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "g1_engineering",
+      "message": "G1 工程层通过",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "evidence": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\anti_shell.json",
+      "id": "anti_shell",
+      "message": "入口真实导入并调用上游模块",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "entry_behavior",
+      "message": "入口行为有集成或外部用例覆盖",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "integrity",
+      "message": "受保护文件未被修改",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "case_execution",
+      "message": "33/33 用例通过",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "coverage",
+      "message": "覆盖完整",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "baseline",
+      "message": "基线一致",
+      "status": "passed"
+    }
+  ],
+  "coverage": {
+    "core_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "covered_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "executed_cases": 33,
+    "missing_acceptance_ids": [],
+    "missing_scenarios": [],
+    "required_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "required_cases": 33
+  },
+  "environment": {
+    "dependency_lock_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "platform": "win32",
+    "python_version": "3.13.0"
+  },
+  "evidence": [
+    {
+      "kind": "runtime",
+      "path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\environment\\runtime.json",
+      "sha256": "fc495f5a66848d885477998302259f7561d675fb1cb8210c9bd3bad0a078eb8c"
+    },
+    {
+      "kind": "pip-check",
+      "path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\environment\\pip-check.log",
+      "sha256": "1323ecd889285b010e231cd440f6dc21963fc5920864d30cb4f504b67a50afad"
+    },
+    {
+      "kind": "acceptance_cases",
+      "path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\acceptance_cases.json",
+      "sha256": "9d6ac7ad9283dc7e5cdd5777286bef353851d48236d4ada30ff555ba4ba03c76"
+    },
+    {
+      "kind": "functional_report",
+      "path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\functional\\functional_report.json",
+      "sha256": "47e88b8084a9f66099831b268afac09b2d671399be405817d49eca762fc89cbf"
+    },
+    {
+      "kind": "gate_report",
+      "path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\g1\\TACC-REPAIR-1797169466\\gate_report.json",
+      "sha256": "843cc60a56549eace604309d38d6fdd3649b0f40324b3f9dddd9f5dac38fd2ab"
+    },
+    {
+      "kind": "anti_shell",
+      "path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\anti_shell.json",
+      "sha256": "c8dde0f2e54bd59ace5504bf005148d47bc405ec8b47c7f37454061c8466099a"
+    },
+    {
+      "kind": "cleanup",
+      "path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\environment\\cleanup.json",
+      "sha256": "138439aae07ac5b9532cf609af2585ed6e419b4ff373d165cf8761c96752a543"
+    }
+  ],
+  "exit_code": 0,
+  "failures": [],
+  "finished_at": "2026-12-13T21:44:39+08:00",
+  "policy_ref": {
+    "hash": "c8496f377706ed322f075211736b0d8554580102041a2a20b798e10820155c83",
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 2
+  },
+  "report_id": "TACC-TACC-REPAIR-1797169466",
+  "schema_version": "1.0",
+  "spec_ref": {
+    "hash": "0a7c8308d420e89513b768ef113895196fc3f23fd2ee16f36af4b0a368c78413",
+    "spec_id": "SPEC-CALC-AUTO-001",
+    "version": 1
+  },
+  "started_at": "2026-12-13T21:44:27+08:00",
+  "status": "passed",
+  "subject": {
+    "manifest_sha256": "8d4f6be2b1c7e8d511784857f8b05089744c716bad72882ee652d622588aeadd",
+    "scaffold_revision": 1,
+    "workspace_sha256": "d657d6b705ccd381ec4af7242edc27ce4f9968d764269c2f73ba241139fdeaa9"
+  }
+}

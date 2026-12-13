@@ -1,0 +1,262 @@
+{
+  "schema_version": "1.0",
+  "cases": [
+    {
+      "case_id": "CASE-ACC-01-NORMAL-01",
+      "acceptance_ids": [
+        "ACC-01"
+      ],
+      "category": "normal",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_tokenizer.TokenizerTest.test_words_are_lowercased",
+      "expected": {
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-01",
+      "timeout_seconds": 30.0,
+      "module_ids": [
+        "MOD-M-01"
+      ],
+      "export_refs": [
+        "split_words"
+      ]
+    },
+    {
+      "case_id": "CASE-ACC-01-BOUNDARY-01",
+      "acceptance_ids": [
+        "ACC-01"
+      ],
+      "category": "boundary",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_tokenizer.TokenizerTest.test_blank_text_has_no_words",
+      "expected": {
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-01",
+      "timeout_seconds": 30.0,
+      "module_ids": [
+        "MOD-M-01"
+      ],
+      "export_refs": [
+        "split_words"
+      ]
+    },
+    {
+      "case_id": "CASE-ACC-01-ERROR-01",
+      "acceptance_ids": [
+        "ACC-01"
+      ],
+      "category": "error",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_tokenizer.TokenizerTest.test_non_string_rejected",
+      "expected": {
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-01",
+      "timeout_seconds": 30.0,
+      "module_ids": [
+        "MOD-M-01"
+      ],
+      "export_refs": [
+        "split_words"
+      ]
+    },
+    {
+      "case_id": "CASE-ACC-02-NORMAL-01",
+      "acceptance_ids": [
+        "ACC-02"
+      ],
+      "category": "normal",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_stats.StatsTest.test_hello_world_counts",
+      "expected": {
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-02",
+      "timeout_seconds": 30.0,
+      "module_ids": [
+        "MOD-M-02"
+      ],
+      "export_refs": [
+        "summarize"
+      ]
+    },
+    {
+      "case_id": "CASE-ACC-02-BOUNDARY-01",
+      "acceptance_ids": [
+        "ACC-02"
+      ],
+      "category": "boundary",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_stats.StatsTest.test_empty_text_counts_zero",
+      "expected": {
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-02",
+      "timeout_seconds": 30.0,
+      "module_ids": [
+        "MOD-M-02"
+      ],
+      "export_refs": [
+        "summarize"
+      ]
+    },
+    {
+      "case_id": "CASE-ACC-02-ERROR-01",
+      "acceptance_ids": [
+        "ACC-02"
+      ],
+      "category": "error",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_stats.StatsTest.test_none_rejected",
+      "expected": {
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-02",
+      "timeout_seconds": 30.0,
+      "module_ids": [
+        "MOD-M-02"
+      ],
+      "export_refs": [
+        "summarize"
+      ]
+    },
+    {
+      "case_id": "CASE-ACC-03-NORMAL-01",
+      "acceptance_ids": [
+        "ACC-03"
+      ],
+      "category": "normal",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_formatting.FormattingTest.test_render_word_and_char_counts",
+      "expected": {
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-03",
+      "timeout_seconds": 30.0,
+      "module_ids": [
+        "MOD-M-03"
+      ],
+      "export_refs": [
+        "format_summary"
+      ]
+    },
+    {
+      "case_id": "CASE-ACC-03-BOUNDARY-01",
+      "acceptance_ids": [
+        "ACC-03"
+      ],
+      "category": "boundary",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_formatting.FormattingTest.test_render_zero_counts",
+      "expected": {
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-03",
+      "timeout_seconds": 30.0,
+      "module_ids": [
+        "MOD-M-03"
+      ],
+      "export_refs": [
+        "format_summary"
+      ]
+    },
+    {
+      "case_id": "CASE-ACC-03-ERROR-01",
+      "acceptance_ids": [
+        "ACC-03"
+      ],
+      "category": "error",
+      "level": "unit",
+      "framework": "unittest",
+      "test_ref": "tests.test_formatting.FormattingTest.test_missing_fields_rejected",
+      "expected": {
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-03",
+      "timeout_seconds": 30.0,
+      "module_ids": [
+        "MOD-M-03"
+      ],
+      "export_refs": [
+        "format_summary"
+      ]
+    },
+    {
+      "case_id": "CASE-ACC-04-NORMAL-01",
+      "acceptance_ids": [
+        "ACC-04"
+      ],
+      "category": "normal",
+      "level": "external",
+      "framework": "unittest",
+      "test_ref": "cli:hello-world",
+      "expected": {
+        "stdout": "words=2 chars=11\n",
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-04",
+      "timeout_seconds": 120.0,
+      "execution": {
+        "command": [
+          "python",
+          "main.py",
+          "Hello world"
+        ]
+      }
+    },
+    {
+      "case_id": "CASE-ACC-04-BOUNDARY-01",
+      "acceptance_ids": [
+        "ACC-04"
+      ],
+      "category": "boundary",
+      "level": "external",
+      "framework": "unittest",
+      "test_ref": "cli:blank-text",
+      "expected": {
+        "stdout": "words=0 chars=3\n",
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-04",
+      "timeout_seconds": 120.0,
+      "execution": {
+        "command": [
+          "python",
+          "main.py",
+          "   "
+        ]
+      }
+    },
+    {
+      "case_id": "CASE-ACC-04-ERROR-01",
+      "acceptance_ids": [
+        "ACC-04"
+      ],
+      "category": "error",
+      "level": "external",
+      "framework": "unittest",
+      "test_ref": "cli:missing-text",
+      "expected": {
+        "stderr": "error: missing text\n",
+        "exit_code": 2
+      },
+      "oracle_ref": "spec.json#ACC-04",
+      "timeout_seconds": 120.0,
+      "execution": {
+        "command": [
+          "python",
+          "main.py"
+        ]
+      }
+    }
+  ]
+}

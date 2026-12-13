@@ -1,0 +1,180 @@
+{
+  "attempt_id": "TACC-V2-A1",
+  "baseline_ref": {
+    "baseline_id": "BASELINE-925d77481025aa1b",
+    "hash": "e4934f691f38b335623e4058f44f3a92f5d37d8bbc2152b82ba7c28b72ec22bf",
+    "status": "frozen",
+    "version": 1
+  },
+  "checks": [
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "evidence": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\wordcount-auto-evidence\\tacc\\TACC-V2-A1\\functional\\functional_report.json",
+      "id": "functional_check",
+      "message": "functional_check 通过（4 条 ACC）",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "g1_engineering",
+      "message": "G1 工程层通过",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "evidence": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\wordcount-auto-evidence\\tacc\\TACC-V2-A1\\anti_shell.json",
+      "id": "anti_shell",
+      "message": "入口真实导入并调用上游模块",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "entry_behavior",
+      "message": "入口行为有集成或外部用例覆盖",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "integrity",
+      "message": "受保护文件未被修改",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "case_execution",
+      "message": "12/12 用例通过",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "coverage",
+      "message": "覆盖完整",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "baseline",
+      "message": "基线一致",
+      "status": "passed"
+    }
+  ],
+  "coverage": {
+    "core_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04"
+    ],
+    "covered_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04"
+    ],
+    "executed_cases": 12,
+    "missing_acceptance_ids": [],
+    "missing_scenarios": [],
+    "required_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04"
+    ],
+    "required_cases": 12
+  },
+  "environment": {
+    "dependency_lock_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "platform": "win32",
+    "python_version": "3.13.0"
+  },
+  "evidence": [
+    {
+      "kind": "runtime",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\wordcount-auto-evidence\\tacc\\TACC-V2-A1\\environment\\runtime.json",
+      "sha256": "be6bf8c07a829f936acee0c09eab28c7d0096555655c5214698ac02fc874da1f"
+    },
+    {
+      "kind": "pip-check",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\wordcount-auto-evidence\\tacc\\TACC-V2-A1\\environment\\pip-check.log",
+      "sha256": "de80b0a9046685107f1346236fdafef2572e376e66f7648fa52dc9c0319686ce"
+    },
+    {
+      "kind": "acceptance_cases",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\wordcount-auto-evidence\\tacc\\TACC-V2-A1\\acceptance_cases.json",
+      "sha256": "1e146c3e5295b7c000ff53f78195aec2128e516b35f7bf3bbc69a7d124a41d10"
+    },
+    {
+      "kind": "functional_report",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\wordcount-auto-evidence\\tacc\\TACC-V2-A1\\functional\\functional_report.json",
+      "sha256": "999653f398a852761d2a0af9960b1a81b6d4a72461be53386280af3d1dac6368"
+    },
+    {
+      "kind": "gate_report",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\wordcount-auto-evidence\\tacc\\TACC-V2-A1\\g1\\TACC-V2-A1\\gate_report.json",
+      "sha256": "85571b4e54cab86d30812519779e2700cf248b6525a36fc8a5409245b5d85888"
+    },
+    {
+      "kind": "anti_shell",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\wordcount-auto-evidence\\tacc\\TACC-V2-A1\\anti_shell.json",
+      "sha256": "0f68aeffb567c7f60a7260932b0fddcb0e4f9e8ae85b14d8a4e821015ea4a758"
+    },
+    {
+      "kind": "cleanup",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\wordcount-auto-evidence\\tacc\\TACC-V2-A1\\environment\\cleanup.json",
+      "sha256": "66a52a4b5f98405d60b2ebc730a5e88282f32ed562761f87bf1e10c2fb620211"
+    }
+  ],
+  "exit_code": 0,
+  "failures": [],
+  "finished_at": "2026-12-13T21:44:15+08:00",
+  "policy_ref": {
+    "hash": "c8496f377706ed322f075211736b0d8554580102041a2a20b798e10820155c83",
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 2
+  },
+  "report_id": "TACC-TACC-V2-A1",
+  "schema_version": "1.0",
+  "spec_ref": {
+    "hash": "31c93bc024a54401247db85351bfa6273425c24931afa9ea1f99b34505805269",
+    "spec_id": "SPEC-WORDCOUNT-001",
+    "version": 1
+  },
+  "started_at": "2026-12-13T21:44:05+08:00",
+  "status": "passed",
+  "subject": {
+    "manifest_sha256": "78aec37a08d31aa8ec5acd0c6ba55f4250ca6b33d31b13089a640748ffa02c46",
+    "scaffold_revision": 1,
+    "workspace_sha256": "f4c696bdcb6bd80ed53b2f76d86e50a6a14b20289902e31e1b1c18a3ee8f6352"
+  }
+}
