@@ -1,0 +1,180 @@
+{
+  "attempt_id": "attempt",
+  "baseline_ref": {
+    "baseline_id": "BASELINE-925d77481025aa1b",
+    "hash": "3607eb0b57601e367f43180f0f3eaee6cc1903623ca6c7ae260cbc6f616d1e1d",
+    "status": "frozen",
+    "version": 1
+  },
+  "checks": [
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "evidence": "D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\docs\\evidence\\tacc-wordcount\\attempt\\functional\\functional_report.json",
+      "id": "functional_check",
+      "message": "functional_check 通过（4 条 ACC）",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "g1_engineering",
+      "message": "G1 工程层通过",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "evidence": "D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\docs\\evidence\\tacc-wordcount\\attempt\\anti_shell.json",
+      "id": "anti_shell",
+      "message": "入口真实导入并调用上游模块",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "entry_behavior",
+      "message": "入口行为有集成或外部用例覆盖",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "integrity",
+      "message": "受保护文件未被修改",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "case_execution",
+      "message": "12/12 用例通过",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "coverage",
+      "message": "覆盖完整",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "baseline",
+      "message": "基线一致",
+      "status": "passed"
+    }
+  ],
+  "coverage": {
+    "core_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04"
+    ],
+    "covered_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04"
+    ],
+    "executed_cases": 12,
+    "missing_acceptance_ids": [],
+    "missing_scenarios": [],
+    "required_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04"
+    ],
+    "required_cases": 12
+  },
+  "environment": {
+    "dependency_lock_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "platform": "win32",
+    "python_version": "3.13.9"
+  },
+  "evidence": [
+    {
+      "kind": "runtime",
+      "path": "D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\docs\\evidence\\tacc-wordcount\\attempt\\environment\\runtime.json",
+      "sha256": "0e616b0a2cd38ebe6328fa2a73099d2849a0c835c91a2400ea2b17d5678dfb47"
+    },
+    {
+      "kind": "pip-check",
+      "path": "D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\docs\\evidence\\tacc-wordcount\\attempt\\environment\\pip-check.log",
+      "sha256": "eb29409eb2945819b1acbee5ce9ad8627755b613c7583ec89cdbf0041ddbb096"
+    },
+    {
+      "kind": "acceptance_cases",
+      "path": "D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\docs\\evidence\\tacc-wordcount\\attempt\\acceptance_cases.json",
+      "sha256": "26aafa438487503254d06045fb2a16cbe094da6971f38c19875d52a6dee37370"
+    },
+    {
+      "kind": "functional_report",
+      "path": "D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\docs\\evidence\\tacc-wordcount\\attempt\\functional\\functional_report.json",
+      "sha256": "04d538f614ca8ce06bd389f2e578946ab9664279788d3def5c38f09fee6bc740"
+    },
+    {
+      "kind": "gate_report",
+      "path": "D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\docs\\evidence\\tacc-wordcount\\attempt\\g1\\attempt\\gate_report.json",
+      "sha256": "5096b89fe027bcf6da1c850ee848a01a0a3d530d70d58ce9907a43d48f8ef9dc"
+    },
+    {
+      "kind": "anti_shell",
+      "path": "D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\docs\\evidence\\tacc-wordcount\\attempt\\anti_shell.json",
+      "sha256": "0f68aeffb567c7f60a7260932b0fddcb0e4f9e8ae85b14d8a4e821015ea4a758"
+    },
+    {
+      "kind": "cleanup",
+      "path": "D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\docs\\evidence\\tacc-wordcount\\attempt\\environment\\cleanup.json",
+      "sha256": "a0403698a9a3d0c768050485f2d0a10280ed0adfa7060c392e69d3d0d48245b4"
+    }
+  ],
+  "exit_code": 0,
+  "failures": [],
+  "finished_at": "2026-12-13T15:41:02+08:00",
+  "policy_ref": {
+    "hash": "c8496f377706ed322f075211736b0d8554580102041a2a20b798e10820155c83",
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 2
+  },
+  "report_id": "TACC-attempt",
+  "schema_version": "1.0",
+  "spec_ref": {
+    "hash": "e1fc18855933417600209f4001c84ecc19ad15e23a4effdf9bf771a120b18813",
+    "spec_id": "SPEC-WORDCOUNT-001",
+    "version": 1
+  },
+  "started_at": "2026-12-13T15:40:48+08:00",
+  "status": "passed",
+  "subject": {
+    "manifest_sha256": "759e1a5b2ab4b5553eae999f3bb304aeff3cd07379d212afe53a8d42367d163c",
+    "scaffold_revision": 1,
+    "workspace_sha256": "5c074677049ddacd65ed40679756e2e6d78a20fef6eb1e2e2721c84dd6c7992f"
+  }
+}

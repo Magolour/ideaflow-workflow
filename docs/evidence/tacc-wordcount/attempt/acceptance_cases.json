@@ -1,0 +1,329 @@
+{
+  "cases": [
+    {
+      "case_id": "CASE-ACC-01-NORMAL-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\scripts\\tacc\\unittest_probe.py C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-unit-ee3cd22v.json tests.test_tokenizer.TokenizerTest.test_words_are_lowercased",
+      "detail": "",
+      "duration_ms": 260,
+      "exec_complete": true,
+      "exit_code": 0,
+      "machine_result": {
+        "discovered": [
+          "tests.test_tokenizer.TokenizerTest.test_words_are_lowercased"
+        ],
+        "errors": [],
+        "executed": [
+          "tests.test_tokenizer.TokenizerTest.test_words_are_lowercased"
+        ],
+        "expected_failures": [],
+        "failures": [],
+        "loader_errors": [],
+        "skipped": [],
+        "subtest_failures": [],
+        "success": true,
+        "unexpected_successes": []
+      },
+      "resolved_test_ids": [
+        "tests.test_tokenizer.TokenizerTest.test_words_are_lowercased"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "case_id": "CASE-ACC-01-BOUNDARY-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\scripts\\tacc\\unittest_probe.py C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-unit-l2anzcw5.json tests.test_tokenizer.TokenizerTest.test_blank_text_has_no_words",
+      "detail": "",
+      "duration_ms": 271,
+      "exec_complete": true,
+      "exit_code": 0,
+      "machine_result": {
+        "discovered": [
+          "tests.test_tokenizer.TokenizerTest.test_blank_text_has_no_words"
+        ],
+        "errors": [],
+        "executed": [
+          "tests.test_tokenizer.TokenizerTest.test_blank_text_has_no_words"
+        ],
+        "expected_failures": [],
+        "failures": [],
+        "loader_errors": [],
+        "skipped": [],
+        "subtest_failures": [],
+        "success": true,
+        "unexpected_successes": []
+      },
+      "resolved_test_ids": [
+        "tests.test_tokenizer.TokenizerTest.test_blank_text_has_no_words"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "case_id": "CASE-ACC-01-ERROR-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\scripts\\tacc\\unittest_probe.py C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-unit-uv1r7qoc.json tests.test_tokenizer.TokenizerTest.test_non_string_rejected",
+      "detail": "",
+      "duration_ms": 244,
+      "exec_complete": true,
+      "exit_code": 0,
+      "machine_result": {
+        "discovered": [
+          "tests.test_tokenizer.TokenizerTest.test_non_string_rejected"
+        ],
+        "errors": [],
+        "executed": [
+          "tests.test_tokenizer.TokenizerTest.test_non_string_rejected"
+        ],
+        "expected_failures": [],
+        "failures": [],
+        "loader_errors": [],
+        "skipped": [],
+        "subtest_failures": [],
+        "success": true,
+        "unexpected_successes": []
+      },
+      "resolved_test_ids": [
+        "tests.test_tokenizer.TokenizerTest.test_non_string_rejected"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "case_id": "CASE-ACC-02-NORMAL-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\scripts\\tacc\\unittest_probe.py C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-unit-s141m0wj.json tests.test_stats.StatsTest.test_hello_world_counts",
+      "detail": "",
+      "duration_ms": 276,
+      "exec_complete": true,
+      "exit_code": 0,
+      "machine_result": {
+        "discovered": [
+          "tests.test_stats.StatsTest.test_hello_world_counts"
+        ],
+        "errors": [],
+        "executed": [
+          "tests.test_stats.StatsTest.test_hello_world_counts"
+        ],
+        "expected_failures": [],
+        "failures": [],
+        "loader_errors": [],
+        "skipped": [],
+        "subtest_failures": [],
+        "success": true,
+        "unexpected_successes": []
+      },
+      "resolved_test_ids": [
+        "tests.test_stats.StatsTest.test_hello_world_counts"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "case_id": "CASE-ACC-02-BOUNDARY-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\scripts\\tacc\\unittest_probe.py C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-unit-cgl4p9ab.json tests.test_stats.StatsTest.test_empty_text_counts_zero",
+      "detail": "",
+      "duration_ms": 309,
+      "exec_complete": true,
+      "exit_code": 0,
+      "machine_result": {
+        "discovered": [
+          "tests.test_stats.StatsTest.test_empty_text_counts_zero"
+        ],
+        "errors": [],
+        "executed": [
+          "tests.test_stats.StatsTest.test_empty_text_counts_zero"
+        ],
+        "expected_failures": [],
+        "failures": [],
+        "loader_errors": [],
+        "skipped": [],
+        "subtest_failures": [],
+        "success": true,
+        "unexpected_successes": []
+      },
+      "resolved_test_ids": [
+        "tests.test_stats.StatsTest.test_empty_text_counts_zero"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "case_id": "CASE-ACC-02-ERROR-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\scripts\\tacc\\unittest_probe.py C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-unit-0ebox0ij.json tests.test_stats.StatsTest.test_none_rejected",
+      "detail": "",
+      "duration_ms": 247,
+      "exec_complete": true,
+      "exit_code": 0,
+      "machine_result": {
+        "discovered": [
+          "tests.test_stats.StatsTest.test_none_rejected"
+        ],
+        "errors": [],
+        "executed": [
+          "tests.test_stats.StatsTest.test_none_rejected"
+        ],
+        "expected_failures": [],
+        "failures": [],
+        "loader_errors": [],
+        "skipped": [],
+        "subtest_failures": [],
+        "success": true,
+        "unexpected_successes": []
+      },
+      "resolved_test_ids": [
+        "tests.test_stats.StatsTest.test_none_rejected"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "case_id": "CASE-ACC-03-NORMAL-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\scripts\\tacc\\unittest_probe.py C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-unit-ci5vgiqz.json tests.test_formatting.FormattingTest.test_render_word_and_char_counts",
+      "detail": "",
+      "duration_ms": 280,
+      "exec_complete": true,
+      "exit_code": 0,
+      "machine_result": {
+        "discovered": [
+          "tests.test_formatting.FormattingTest.test_render_word_and_char_counts"
+        ],
+        "errors": [],
+        "executed": [
+          "tests.test_formatting.FormattingTest.test_render_word_and_char_counts"
+        ],
+        "expected_failures": [],
+        "failures": [],
+        "loader_errors": [],
+        "skipped": [],
+        "subtest_failures": [],
+        "success": true,
+        "unexpected_successes": []
+      },
+      "resolved_test_ids": [
+        "tests.test_formatting.FormattingTest.test_render_word_and_char_counts"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "case_id": "CASE-ACC-03-BOUNDARY-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\scripts\\tacc\\unittest_probe.py C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-unit-xlth3d92.json tests.test_formatting.FormattingTest.test_render_zero_counts",
+      "detail": "",
+      "duration_ms": 267,
+      "exec_complete": true,
+      "exit_code": 0,
+      "machine_result": {
+        "discovered": [
+          "tests.test_formatting.FormattingTest.test_render_zero_counts"
+        ],
+        "errors": [],
+        "executed": [
+          "tests.test_formatting.FormattingTest.test_render_zero_counts"
+        ],
+        "expected_failures": [],
+        "failures": [],
+        "loader_errors": [],
+        "skipped": [],
+        "subtest_failures": [],
+        "success": true,
+        "unexpected_successes": []
+      },
+      "resolved_test_ids": [
+        "tests.test_formatting.FormattingTest.test_render_zero_counts"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "case_id": "CASE-ACC-03-ERROR-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\scripts\\tacc\\unittest_probe.py C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-unit-8n9omy9t.json tests.test_formatting.FormattingTest.test_missing_fields_rejected",
+      "detail": "",
+      "duration_ms": 282,
+      "exec_complete": true,
+      "exit_code": 0,
+      "machine_result": {
+        "discovered": [
+          "tests.test_formatting.FormattingTest.test_missing_fields_rejected"
+        ],
+        "errors": [],
+        "executed": [
+          "tests.test_formatting.FormattingTest.test_missing_fields_rejected"
+        ],
+        "expected_failures": [],
+        "failures": [],
+        "loader_errors": [],
+        "skipped": [],
+        "subtest_failures": [],
+        "success": true,
+        "unexpected_successes": []
+      },
+      "resolved_test_ids": [
+        "tests.test_formatting.FormattingTest.test_missing_fields_rejected"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "case_id": "CASE-ACC-04-NORMAL-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe main.py Hello world",
+      "detail": "",
+      "duration_ms": 203,
+      "exec_complete": true,
+      "exit_code": 0,
+      "resolved_test_ids": [
+        "cli:hello-world"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": "words=2 chars=11\n"
+    },
+    {
+      "case_id": "CASE-ACC-04-BOUNDARY-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe main.py    ",
+      "detail": "",
+      "duration_ms": 191,
+      "exec_complete": true,
+      "exit_code": 0,
+      "resolved_test_ids": [
+        "cli:blank-text"
+      ],
+      "status": "passed",
+      "stderr_tail": "",
+      "stdout_tail": "words=0 chars=3\n"
+    },
+    {
+      "case_id": "CASE-ACC-04-ERROR-01",
+      "code": "OK",
+      "command": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe main.py",
+      "detail": "",
+      "duration_ms": 205,
+      "exec_complete": true,
+      "exit_code": 2,
+      "resolved_test_ids": [
+        "cli:missing-text"
+      ],
+      "status": "passed",
+      "stderr_tail": "error: missing text\n",
+      "stdout_tail": ""
+    }
+  ],
+  "schema_version": "1.0"
+}
