@@ -68,6 +68,11 @@
       "type": "string",
       "pattern": "^DEC-[A-Za-z0-9_-]+$"
     },
+    "checks": {
+      "type": "object",
+      "description": "交付前检查报告：scaffold 关系级核验与 manifest 探活，可选",
+      "additionalProperties": true
+    },
     "created_at": {
       "$ref": "enums.schema.json#/$defs/timestamp"
     }
