@@ -1241,3 +1241,13 @@ body[data-mode="replay"] .main { background: repeating-linear-gradient(45deg, tr
 .pending-optional { margin-top: 8px; border: 1px dashed var(--line); border-radius: 8px; padding: 6px 10px; }
 .pending-optional > summary { cursor: pointer; color: var(--text-2); font-size: 13px; }
 .pending-optional .pending-list { margin-top: 8px; }
+
+/* ---- v2.4：需求三件套 / 签核 / 单需求追溯 / Beta 体检单 ---- */
+.doc-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.doc-list li { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.doc-list li > div { flex: 1; min-width: 0; }
+.sign-line { margin: 8px 0 0; padding: 6px 10px; border-left: 3px solid var(--green); background: var(--green-bg); border-radius: 4px; }
+.copy-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.copy-row code { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: #F7F8FA; overflow-wrap: anywhere; }
+.beta-card > .body { border-top: 1px solid var(--line); }
+.beta-card .sect { margin-top: 10px; }

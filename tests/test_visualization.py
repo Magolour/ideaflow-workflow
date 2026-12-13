@@ -334,6 +334,38 @@ console.log("ok");
                                 capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    def test_w02_three_documents_and_signature(self):
+        """W-02：讨论纪要 / 正式需求 / 快照分开呈现，签核要真实姓名并留痕。"""
+        for token in ("需求三件套", "讨论纪要", "正式需求", "需求快照 JSON",
+                      "artifact=prd", "artifact=spec-md", "artifact=spec-input"):
+            self.assertIn(token, self.js, f"W-02 三件套缺少 {token}")
+        for token in ("确认人姓名", "rememberSignature", "signatureOf", "已签核"):
+            self.assertIn(token, self.js, f"W-02 签核缺少 {token}")
+
+    def test_w02_requirement_trace_view(self):
+        """W-02：单需求反向追溯要一屏给出验收标准、设计决定、任务与证据。"""
+        for token in ("requirementTrace", "单需求反向追溯", "data-trace-req", "traceSelect",
+                      "验收标准", "设计决定", "任务与证据"):
+            self.assertIn(token, self.js, f"追溯缺少 {token}")
+
+    def test_beta_manifest_and_acceptance_report(self):
+        """Beta 入口：按 app_manifest.json 展示启动方式，并展示 T-ACC 体检单。"""
+        for token in ("app_manifest.json", "acceptance_report.json", "loadBetaArtifacts",
+                      "启动命令", "Beta 上手", "T-ACC 体检单", "app_type", "user_journeys"):
+            self.assertIn(token, self.js, f"Beta 卡缺少 {token}")
+
+    def test_beta_degrades_on_old_archives(self):
+        """老存档缺 app_manifest / acceptance_report 时不报错。"""
+        self.assertIn("优雅降级", self.js)
+        self.assertIn("老存档或尚未跑 T-ACC", self.js)
+        self.assertIn("定向返修单", self.js)
+        self.assertIn("submitRepairRequest", self.js)
+
+    def test_old_interactions_preserved(self):
+        """v2.4 要求保留：交付二次确认、交接跳秒、回放只读。"""
+        for token in ("确认交付", "handoffElapsed", "dataset.mode", "SEQ_OUT_OF_RANGE"):
+            self.assertIn(token, self.js, f"老交互被破坏：{token}")
+
     def test_spec_handoff_is_stepwise(self):
         """第 15 条：确认规格后必须分步可见，不能等 start-from-run 一次性返回才跳页。"""
         for token in ("handoffTrack", "handoffStrip", "规格已确认", "计划生成", "依赖分析", "等待审批"):

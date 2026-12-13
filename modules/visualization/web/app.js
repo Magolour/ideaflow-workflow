@@ -262,6 +262,10 @@ const S = {
   busy: false,
   retryingTask: "",
   retryError: "",
+  traceReq: "",
+  beta: null,
+  betaLoaded: false,
+  betaLoading: false,
   cursorForReplay: 0,
 };
 
@@ -374,6 +378,143 @@ function discussionStatsText() {
   if (active && !landed) return "统计中 / 待汇总";
   return "未提供";
 }
+/* W-02：签核记录（本地留痕，键 = run_id），用于在规格页展示签字人/时间/版本。 */
+const SIGNATURE_KEY = "ideaflow.specSignature.v1";
+
+function signaturesAll() {
+  try { return JSON.parse(localStorage.getItem(SIGNATURE_KEY) || "{}") || {}; } catch { return {}; }
+}
+function signatureOf(runId) {
+  if (!runId) return null;
+  return signaturesAll()[runId] || null;
+}
+function rememberSignature(record) {
+  if (!record || !record.run_id) return;
+  const all = signaturesAll();
+  all[record.run_id] = record;
+  try { localStorage.setItem(SIGNATURE_KEY, JSON.stringify(all)); } catch {}
+}
+
+/* W-02：单需求反向追溯 —— 验收标准 / 设计决定 / 任务与证据，全部来自服务端数据。 */
+function requirementTrace(reqId) {
+  const detail = getResult() || {};
+  const spec = currentSpecOf() || detail.spec || {};
+  const refsOf = (row) => row.requirement_ids || row.requirement_refs || row.requirements || [];
+  return {
+    requirement: ((detail.snapshot || {}).items || []).find((row) => row.id === reqId) || null,
+    acceptance: (spec.acceptance || []).filter((row) => refsOf(row).includes(reqId)),
+    decisions: (spec.decisions || []).filter((row) => refsOf(row).includes(reqId)),
+    tasks: tasks().filter((row) => (row.requirement_refs || []).includes(reqId)),
+    evidence: tasks().filter((row) => (row.requirement_refs || []).includes(reqId))
+      .flatMap((row) => (row.evidence || []).map((entry) => ({ ...entry, task_id: row.task_id }))),
+  };
+}
+
+/* Beta 入口 + T-ACC 体检单：读工作区里的 app_manifest.json / acceptance_report.json，缺了就优雅降级。 */
+async function loadBetaArtifacts(force = false) {
+  if (S.betaLoading || (S.betaLoaded && !force)) return;
+  S.betaLoading = true;
+  try {
+    const workspace = await getJson("/api/workspace");
+    const files = (workspace && workspace.files) || [];
+    const has = (name) => files.some((row) => (row.path || "") === name || (row.path || "").split("/").pop() === name);
+    let manifest = null;
+    if (has("app_manifest.json")) {
+      const body = await getJson("/api/file?path=" + encodeURIComponent("app_manifest.json"));
+      try { manifest = JSON.parse(body.content); } catch { manifest = null; }
+    }
+    const reportPath = (manifest && manifest.verification && manifest.verification.acceptance_report_path)
+      || "acceptance_report.json";
+    let report = null;
+    if (has(reportPath)) {
+      const body = await getJson("/api/file?path=" + encodeURIComponent(reportPath));
+      try { report = JSON.parse(body.content); } catch { report = null; }
+    }
+    S.beta = { manifest, report, reportPath, files, error: "" };
+  } catch (error) {
+    S.beta = { manifest: null, report: null, reportPath: "", files: [], error: errorMessage(error) };
+  } finally {
+    S.betaLoaded = true;
+    S.betaLoading = false;
+    render(true);
+  }
+}
+
+function betaCard() {
+  if (!S.betaLoaded && !S.betaLoading) { loadBetaArtifacts(); }
+  const beta = S.beta || {};
+  const manifest = beta.manifest;
+  const report = beta.report;
+  const statusBadge = (status) => {
+    const map = { passed: ["passed", "通过"], failed: ["failed", "未通过"], skipped: ["unverified", "跳过"] };
+    const [cls, label] = map[status] || ["unverified", status || "未提供"];
+    return `<span class="badge ${cls}">${esc(label)}</span>`;
+  };
+  const cmd = manifest?.entrypoint?.start_command;
+  const cmdText = Array.isArray(cmd) ? cmd.join(" ") : (typeof cmd === "string" ? cmd : "");
+  const examples = manifest?.entrypoint?.usage_examples || [];
+  const journeys = Array.isArray(manifest?.user_journeys) ? manifest.user_journeys : [];
+  const checks = Array.isArray(report?.checks) ? report.checks : [];
+  const head = `<header><h3>${icon("rocket")}Beta 上手 + T-ACC 体检单</h3><span class="grow"></span>
+      ${report?.status ? statusBadge(report.status) : '<span class="badge unverified">体检单未提供</span>'}
+      <button class="btn ghost small" data-beta-reload title="重新读取 app_manifest.json 与体检单">刷新</button>
+      <button class="btn ghost small" data-repair-request>定向返修单</button></header>`;
+  if (!manifest && !report) {
+    return `<section class="card beta-card">${head}<div class="body">
+      <p class="muted">未提供：工作区里还没有 app_manifest.json / acceptance_report.json（老存档或尚未跑 T-ACC）。该区域优雅降级，不影响交付操作。</p>
+      ${beta.error ? `<p class="muted">读取失败：${esc(beta.error)}</p>` : ""}</div></section>`;
+  }
+  const manifestBlock = manifest ? `<div class="body">
+      <p><b>${esc(manifest.app_name || "未提供名称")}</b>
+        <span class="badge kind">${esc(manifest.app_type || "未提供形态")}</span>
+        <span class="muted">${esc(manifest.stage || "")}${manifest.manifest_id ? " · " + esc(manifest.manifest_id) : ""}</span></p>
+      <p class="muted">${esc(manifest.summary || "")}</p>
+      ${cmdText ? `<div class="sect"><div class="st">启动命令</div>
+        <div class="copy-row"><code class="mono" data-copy-source>${esc(cmdText)}</code>
+        <button class="btn ghost small" data-copy="${esc(cmdText)}">复制</button></div>
+        ${manifest.entrypoint?.path ? `<p class="muted">主入口：<span class="mono">${esc(manifest.entrypoint.path)}</span>${manifest.entrypoint.readme_path ? " · README：" + esc(manifest.entrypoint.readme_path) : ""}</p>` : ""}</div>`
+        : `<p class="muted">启动命令未提供</p>`}
+      ${examples.length ? `<div class="sect"><div class="st">使用示例</div>
+        <ul class="claim-list">${examples.map((row) => `<li><span class="mono">${esc(row)}</span>
+          <button class="btn ghost small" data-copy="${esc(row)}">复制</button></li>`).join("")}</ul></div>` : ""}
+      ${journeys.length ? `<div class="sect"><div class="st">试玩剧本</div>
+        <ul class="claim-list">${journeys.map((row) => `<li><b>${esc(row.title || row.journey_id || "")}</b>
+          <span class="muted">${(row.steps || []).map(esc).join(" → ")}</span>
+          ${row.expected_outcome ? `<div class="muted">预期：${esc(row.expected_outcome)}</div>` : ""}</li>`).join("")}</ul></div>` : ""}
+    </div>` : `<div class="body"><p class="muted">app_manifest.json 未提供，只展示体检单。</p></div>`;
+  const reportBlock = report ? `<div class="body flush">
+      <table class="grid"><thead><tr><th>检查项</th><th>结论</th><th>说明</th><th>证据</th></tr></thead><tbody>
+        ${checks.map((row) => `<tr><td class="mono">${esc(row.id || "—")}</td>
+          <td>${statusBadge(row.status)}</td><td>${esc(row.message || "")}</td>
+          <td class="mono">${esc(row.evidence || "—")}</td></tr>`).join("")}
+      </tbody></table>
+      ${(report.failures || []).length ? `<div class="body"><p class="muted">失败项：${report.failures.map((row) => esc(row.message || row.code || "")).join("；")}</p></div>` : ""}
+    </div>` : `<div class="body"><p class="muted">acceptance_report.json 未提供（${esc(beta.reportPath || "acceptance_report.json")}）。</p></div>`;
+  return `<section class="card beta-card">${head}${manifestBlock}${reportBlock}</section>`;
+}
+
+async function submitRepairRequest() {
+  openModal({
+    title: "定向返修单",
+    hint: "把问题写给产线：会作为 change 事件记录，并在有失败任务时重新打开对应任务。",
+    needReason: true, requireText: true, reasonLabel: "返修原因（必填）",
+    onOk: async (reason) => {
+      const failed = tasks().filter((row) => row.status === "failed").map((row) => row.task_id);
+      try {
+        await postJson("/api/events", {
+          type: "change", change_id: `CR-REPAIR-${Date.now()}`, reason,
+          reopen: failed, actor: "human:web",
+        });
+        toast(failed.length ? `返修单已提交，已重开 ${failed.length} 个失败任务` : "返修单已提交（当前没有失败任务）", "ok");
+        await pollProgress();
+      } catch (error) {
+        toast(`定向返修接口不可用：${errorMessage(error)}`, "error");
+        throw error;
+      }
+    },
+  });
+}
+
 /* NEW-01：一键跳过非阻断待答（逐条提交 skip，blocking 项不允许跳过）。 */
 async function skipOptionalPending() {
   if (!S.job || !Array.isArray(S.job.pending_questions)) return;
@@ -569,11 +710,17 @@ function confirmSpecAndSubmit() {
   const runId = runIdOf();
   const spec = currentSpecOf();
   const generation = workspaceGeneration;
+  const previousSignature = signatureOf(runId);
   openModal({
-    title: "确认规格并提交编排器",
-    hint: "请核对当前规格、验收项与未决事项。提交后仍需单独批准任务计划。",
+    title: "确认规格并提交编排器（签核）",
+    hint: "请核对当前规格、验收项与未决事项。确认需要填写真实确认人姓名，签核时间与版本会记录在规格页。",
+    requireText: true,
+    textLabel: "确认人姓名（真实签字，必填）",
+    textValue: previousSignature ? previousSignature.signer : "",
     reasonLabel: "备注（可选）",
-    onOk: async reason => {
+    onOk: async (reason, signerRaw) => {
+      const signer = String(signerRaw || "").trim();
+      if (!signer) throw new Error("请填写真实确认人姓名");
       if (specHandoffBusy || generation !== workspaceGeneration || runId !== runIdOf() ||
           S.mode !== "live" || !specHumanGate().ready || spec.hash !== currentSpecOf()?.hash)
         throw new Error("当前规格已变化，请重新核对");
@@ -597,7 +744,12 @@ function confirmSpecAndSubmit() {
       }, 1000);
       try {
         const confirmed = await postJson("/api/spec/confirm", {
-          run_id: runId, actor: "human:web", reason: reason || "人工核对确认"
+          run_id: runId, actor: `human:${signer}`, reason: reason || `人工核对确认（${signer}）`
+        });
+        rememberSignature({
+          run_id: runId, signer,
+          spec_id: confirmed.spec_id || (currentSpecOf() || {}).spec_id || "",
+          version: confirmed.version, at: new Date().toISOString(),
         });
         if (generation !== workspaceGeneration || runId !== runIdOf())
           throw new Error("当前运行已切换，请重新核对");
@@ -2330,7 +2482,8 @@ function pageSnapshot() {
       <ul class="claim-list">${rows.map((item) => `
         <li ${inspectItem("snap_item", item.id)}><span class="mono">${esc(item.id)}</span><span>${esc(detailText(item.text))}<small class="stage-source">溯源 · ${esc(detailText(item.source?.section))}${item.source?.excerpt ? " · " + esc(item.source.excerpt) : ""}</small></span>
         ${item.priority ? `<span class="tag">${esc(priorityText(item.priority))}</span>` : ""}
-        ${item.type === "requirement" ? `<button class="btn ghost small" data-edit-item="${esc(item.id)}">编辑</button>` : ""}</li>`).join("")}</ul></div>`;
+        ${item.type === "requirement" ? `<button class="btn ghost small" data-edit-item="${esc(item.id)}">编辑</button>
+          <button class="btn ghost small" data-trace-req="${esc(item.id)}">追溯</button>` : ""}</li>`).join("")}</ul></div>`;
   }).join("");
   const versions = ((getResult() || {}).history || {}).snapshot || [];
   const chip = versions.length > 1 ? ` · 版本 ${versions.map((v) => `v${v}`).join(" → ")}` : "";
@@ -2442,13 +2595,57 @@ function pageSpec() {
       <td class="mono">${esc((m.write_paths || []).join(" ")) || "—"}</td>
       <td>${esc((m.acceptance_items || [])[0] || "")}</td></tr>`).join("");
   const runId = (viewJobResult() && viewJobResult().run_id) || (viewRunDetail() && viewRunDetail().id);
-  const prdCard = runId && !fullReplay() ? `<div class="card prd-card">
-      <h4>${icon("prd")}需求文档 PRD</h4>
-      <p>与规格同源：讨论结束后由同一个 board 渲染。</p>
-      <div class="row-actions">
-        <button class="btn primary" data-file-url="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=prd">预览 PRD</button>
-        <a class="btn ghost" href="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=prd" download>下载 Markdown</a>
-      </div></div>` : "";
+  const signature = signatureOf(runId);
+  const signatureLine = signature
+    ? `<p class="sign-line">已签核：<b>${esc(signature.signer || "")}</b> · v${esc(signature.version ?? "—")} · ${esc(signature.at || "")}</p>`
+    : `<p class="muted">尚未签核：确认规格时需填写真实确认人姓名，签核记录会显示在这里。</p>`;
+  const docItems = runId && !fullReplay() ? [
+    { key: "proposal", label: "讨论纪要 proposal.md", hint: "讨论阶段的纪要，不是正式合同",
+      url: `/api/download?run_id=${encodeURIComponent(runId)}&artifact=prd` },
+    { key: "spec", label: "正式需求（PRD / 规格正文）", hint: "本次交付的正式需求，签署以这份为准",
+      url: `/api/download?run_id=${encodeURIComponent(runId)}&artifact=spec-md` },
+    { key: "snapshot", label: "需求快照 JSON", hint: "条目级快照，用于对照修改",
+      url: `/api/download?run_id=${encodeURIComponent(runId)}&artifact=spec-input` },
+  ] : [];
+  const demandPack = runId && !fullReplay() ? `<div class="card prd-card">
+      <h4>${icon("prd")}需求三件套</h4>
+      <p class="muted">讨论纪要、正式需求与快照分开呈现；独立 prd.md 端点由成员 2 提供后会自动显示为单独一项。</p>
+      <ul class="doc-list">${docItems.map((item) => `<li data-doc="${item.key}">
+        <div><b>${esc(item.label)}</b><div class="muted">${esc(item.hint)}</div></div>
+        <button class="btn ghost small" data-file-url="${item.url}">预览</button>
+        <a class="btn ghost small" href="${item.url}" download>下载</a></li>`).join("")}</ul>
+    </div>` : "";
+  const trace = S.traceReq ? requirementTrace(S.traceReq) : null;
+  const traceCard = (() => {
+    const reqs = (((viewRunDetail() || {}).snapshot || (viewJobResult() || {}).snapshot || {}).items || [])
+      .filter((row) => row.type === "requirement").slice(0, 80);
+    if (!reqs.length) return "";
+    const picker = `<select class="tool" id="traceSelect" aria-label="选择需求">
+        <option value="">选择一条需求查看追溯…</option>
+        ${reqs.map((row) => `<option value="${esc(row.id)}" ${S.traceReq === row.id ? "selected" : ""}>${esc(row.id)} · ${esc(panClip(detailText(row.text), 40))}</option>`).join("")}
+      </select>`;
+    if (!trace) return `<div class="card"><h4>${icon("link")}单需求反向追溯</h4>
+      <div class="body">${picker}<p class="muted">选择一条需求，展开它的验收标准、设计决定、相关任务与证据。</p></div></div>`;
+    return `<div class="card"><h4>${icon("link")}单需求反向追溯 · ${esc(S.traceReq)}</h4>
+      <div class="body">${picker}
+        ${trace.requirement ? `<p><b>${esc(trace.requirement.id)}</b> ${esc(detailText(trace.requirement.text))}
+          <span class="badge kind">${esc(trace.requirement.type || "requirement")}</span></p>` : ""}
+        <div class="sect"><div class="st">验收标准（${trace.acceptance.length}）</div>
+          ${trace.acceptance.length ? `<ul class="claim-list">${trace.acceptance.map((row) => `<li><span class="mono">${esc(row.id || "—")}</span>
+            <span>${esc(detailText(row.criteria || row.text || row.check || ""))}</span>
+            ${row.verification ? `<span class="muted">验证：${esc(detailText(row.verification))}</span>` : ""}</li>`).join("")}</ul>`
+            : '<p class="muted">未提供：规格里没有绑定这条需求的验收项。</p>'}</div>
+        <div class="sect"><div class="st">设计决定（${trace.decisions.length}）</div>
+          ${trace.decisions.length ? `<ul class="claim-list">${trace.decisions.map((row) => `<li><span class="mono">${esc(row.id || "—")}</span>
+            <span>${esc(detailText(row.choice || row.scope || ""))}</span></li>`).join("")}</ul>`
+            : '<p class="muted">未提供：没有绑定这条需求的决策记录。</p>'}</div>
+        <div class="sect"><div class="st">任务与证据（${trace.tasks.length}）</div>
+          ${trace.tasks.length ? `<ul class="claim-list">${trace.tasks.map((row) => `<li><span class="mono">${esc(row.task_id)}</span>
+            <span>${esc(row.name || "")}</span>${badge(row.status)}
+            ${(row.evidence || []).length ? `<span class="muted">最新证据：${esc((row.evidence.at(-1).command || ""))} exit ${esc(row.evidence.at(-1).exit_code)}</span>` : '<span class="muted">无证据</span>'}</li>`).join("")}</ul>`
+            : '<p class="muted">未提供：还没有任务引用这条需求。</p>'}</div>
+      </div></div>`;
+  })();
   const specVersions = ((getResult() || {}).history || {}).spec || [];
   const versionsText = specVersions.length > 1 ? ` · 版本 ${specVersions.map((v) => `v${v}`).join(" → ")}` : "";
   const exports = runId && !fullReplay() ? `<div class="row-actions">
@@ -2499,7 +2696,9 @@ function pageSpec() {
     ${specGateBanner(true)}
     ${stageDataCard("整体架构", `<p class="stage-prose">${esc(detailText(spec.architecture))}</p>`)}
     ${stageDataCard("自审查明细", auditDetails({ collapsible: true }))}
-    ${prdCard}
+    ${demandPack}
+    ${signatureLine}
+    ${traceCard}
     ${escalation ? `<div class="card prd-card"><h4>${icon("alert")}待人工决策 · ${esc(escalation.id)}（${esc(escalation.type || "")}）</h4>
       <p>${esc(escalation.question || "")}</p>
       ${Array.isArray(escalation.background) && escalation.background.length ? `<ul class="claim-list">${escalation.background.map((b) => `<li><span>${esc(b)}</span></li>`).join("")}</ul>` : ""}
@@ -2611,7 +2810,7 @@ function pageExecution() {
 function pageDelivery() {
   const dlv = delivery();
   if (!dlv) return stageEmpty("还没有交付记录", "计划批准、全部任务终态后才会生成交付清单。", "")
-    + (S.summary && !fullReplay() ? summaryBlock() : "");
+    + betaCard() + (S.summary && !fullReplay() ? summaryBlock() : "");
   const rows = (dlv.items || []).map((item) => {
     const task = taskById(item.task_id);
     const ev = task?.evidence;
@@ -2629,6 +2828,7 @@ function pageDelivery() {
     ${statsChips()}
     ${riskText ? `<div class="gate-banner risk-banner">${icon("alert")}<span>交付风险：${esc(riskText)}。确认交付需二次确认。</span></div>` : ""}
     <div class="card"><div class="stage-table-scroll"><table class="grid"><thead><tr><th>任务</th><th>名称</th><th>结论</th><th>产物</th><th>证据</th></tr></thead><tbody>${rows}</tbody></table></div></div>
+    ${betaCard()}
     ${summaryBlock()}</div>`;
 }
 
@@ -4671,6 +4871,12 @@ async function refreshAfterStart() {
 }
 
 function bindStaticEvents() {
+  document.addEventListener("change", (ev) => {
+    const select = ev.target.closest("#traceSelect");
+    if (!select) return;
+    S.traceReq = select.value || "";
+    render(true);
+  });
   document.addEventListener("keydown", ev => {
     const taskRow = ev.target.closest("#view-process [data-task-row]");
     if (taskRow && ev.target === taskRow && ["Enter", " "].includes(ev.key)) {
@@ -4760,6 +4966,17 @@ function bindStaticEvents() {
     if (pendingBtn) { answerPendingItem(pendingBtn.dataset.answerPending); return; }
     const skipOptionalBtn = ev.target.closest("[data-skip-optional]");
     if (skipOptionalBtn) { skipOptionalPending(); return; }
+    const copyBtn = ev.target.closest("[data-copy]");
+    if (copyBtn) {
+      const text = copyBtn.dataset.copy || "";
+      if (navigator.clipboard && text) navigator.clipboard.writeText(text).then(() => toast("已复制", "ok")).catch(() => toast("复制失败，请手动选择", "error"));
+      else toast("浏览器不允许自动复制，请手动选择", "warn");
+      return;
+    }
+    if (ev.target.closest("[data-beta-reload]")) { loadBetaArtifacts(true); toast("正在重新读取体检单", "ok"); return; }
+    if (ev.target.closest("[data-repair-request]")) { submitRepairRequest(); return; }
+    const traceBtn = ev.target.closest("[data-trace-req]");
+    if (traceBtn) { S.traceReq = traceBtn.dataset.traceReq; selectStage("spec"); return; }
     const continueBtn = ev.target.closest("[data-continue-discussion]");
     if (continueBtn) { continueDiscussion(); return; }
     const reopenBtn = ev.target.closest("[data-reopen]");
