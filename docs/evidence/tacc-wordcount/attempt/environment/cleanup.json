@@ -1,0 +1,11 @@
+{
+  "schema_version": "1.0",
+  "attempt_id": "attempt",
+  "status": "ok",
+  "removed": [
+    "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv",
+    "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\project"
+  ],
+  "failed": [],
+  "evidence_kept": "D:\\软件工程\\第二次课堂作业\\ideaflow-workflow\\docs\\evidence\\tacc-wordcount\\attempt\\environment"
+}

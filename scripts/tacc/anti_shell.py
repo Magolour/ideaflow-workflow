@@ -1,0 +1,268 @@
+"""T-ACC anti-shell check: the entry must import and call upstream modules."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from typing import Any
+
+
+def _module_paths(scaffold: dict[str, Any]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for module in scaffold.get("modules") or []:
+        if isinstance(module, dict) and isinstance(module.get("module_id"), str):
+            path = module.get("import_path")
+            if isinstance(path, str) and path:
+                mapping[module["module_id"]] = path
+    return mapping
+
+
+def _package_of(entry_rel: str, root_package: str | None) -> str:
+    if root_package:
+        if "/" in root_package or "\\" in root_package:
+            parts = [part for part in root_package.replace("\\", "/").split("/") if part]
+            return parts[-1] if parts else ""
+        return root_package.strip(".")
+    parts = Path(entry_rel).with_suffix("").parts
+    if parts and parts[0] in {"src", "lib"}:
+        parts = parts[1:]
+    return ".".join(parts[:-1])
+
+
+def _aliases(tree: ast.AST, package: str, dynamic: list[str]) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                if item.asname:
+                    aliases[item.asname] = item.name
+                else:
+                    top = item.name.split(".")[0]
+                    aliases[top] = item.name
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = package.split(".") if package else []
+                keep = len(base) - node.level + 1
+                prefix = ".".join(base[:keep]) if keep > 0 else ""
+                source = node.module or ""
+                module = ".".join(part for part in (prefix, source) if part)
+            else:
+                module = node.module or ""
+            for item in node.names:
+                if item.name == "*":
+                    continue
+                target = ".".join(part for part in (module, item.name) if part)
+                aliases[item.asname or item.name] = target
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            path = _call_path(node.value.func, aliases)
+            if path:
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id not in aliases:
+                        aliases[target.id] = path
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = None
+            if isinstance(func, ast.Name) and func.id in {"__import__", "import_module"}:
+                name = func.id
+            elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                if func.value.id == "importlib" and func.attr == "import_module":
+                    name = "importlib.import_module"
+            if name and node.args and isinstance(node.args[0], ast.Constant) \
+                    and isinstance(node.args[0].value, str):
+                dynamic.append(node.args[0].value)
+    return aliases
+
+
+def _call_path(node: ast.AST, aliases: dict[str, str]) -> str | None:
+    parts: list[str] = []
+    current = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Call):
+        base = _call_path(current.func, aliases)
+        if base is None:
+            return None
+    elif isinstance(current, ast.Name):
+        base = aliases.get(current.id, current.id)
+    else:
+        return None
+    return ".".join([base, *reversed(parts)])
+
+
+class _CallCollector(ast.NodeVisitor):
+    def __init__(self, aliases: dict[str, str], *, skip_defs: bool) -> None:
+        self.aliases = aliases
+        self.skip_defs = skip_defs
+        self.paths: list[str] = []
+        self.disabled = 0
+
+    def _visit_def(self, node: ast.AST) -> None:
+        if self.skip_defs:
+            return
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_def(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_def(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._visit_def(node)
+
+    def visit_If(self, node: ast.If) -> None:
+        constant = isinstance(node.test, ast.Constant) and node.test.value is False
+        if constant:
+            self.disabled += 1
+            for child in node.body:
+                self.visit(child)
+            self.disabled -= 1
+            for child in node.orelse:
+                self.visit(child)
+        else:
+            self.generic_visit(node)
+
+    def visit_While(self, node: ast.While) -> None:
+        constant = isinstance(node.test, ast.Constant) and node.test.value is False
+        if constant:
+            self.disabled += 1
+            for child in node.body:
+                self.visit(child)
+            self.disabled -= 1
+            for child in node.orelse:
+                self.visit(child)
+        else:
+            self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if not self.disabled:
+            path = _call_path(node.func, self.aliases)
+            if path:
+                self.paths.append(path)
+        self.generic_visit(node)
+
+
+def _module_defs(tree: ast.Module) -> dict[str, ast.AST]:
+    defs: dict[str, ast.AST] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defs[f"{node.name}.{child.name}"] = child
+    return defs
+
+
+def _reachable_calls(tree: ast.Module, aliases: dict[str, str]) -> list[str]:
+    """Only calls reachable from module level or entry functions count."""
+    defs = _module_defs(tree)
+    paths: list[str] = []
+    pending: list[str] = []
+    for statement in tree.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        collector = _CallCollector(aliases, skip_defs=True)
+        collector.visit(statement)
+        paths.extend(collector.paths)
+        for path in collector.paths:
+            if path in defs:
+                pending.append(path)
+            head = path.split(".", 1)[0]
+            if head in defs:
+                pending.append(head)
+    seen: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if name in seen or name not in defs:
+            continue
+        seen.add(name)
+        local_aliases = dict(aliases)
+        if "." in name:
+            owner = name.rsplit(".", 1)[0]
+            local_aliases["self"] = owner
+            local_aliases["cls"] = owner
+        collector = _CallCollector(local_aliases, skip_defs=True)
+        for statement in getattr(defs[name], "body", []):
+            collector.visit(statement)
+        paths.extend(collector.paths)
+        for path in collector.paths:
+            if path in defs and path not in seen:
+                pending.append(path)
+            head = path.split(".", 1)[0]
+            if head in defs and head not in seen:
+                pending.append(head)
+    return paths
+
+
+def check(project_root: str | Path, scaffold: dict[str, Any],
+          entry_rel: str) -> dict[str, Any]:
+    root = Path(project_root)
+    assembly = scaffold.get("assembly") or {}
+    required_ids = [str(item) for item in assembly.get("must_import_modules") or []]
+    paths = _module_paths(scaffold)
+    entry = root / entry_rel
+    issues: list[dict[str, str]] = []
+
+    if not entry.is_file():
+        return {"status": "failed", "code": "ENTRY_MISSING",
+                "message": f"入口文件不存在：{entry_rel}", "issues": [],
+                "modules": []}
+    try:
+        source = entry.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(entry))
+    except (OSError, UnicodeDecodeError, SyntaxError) as error:
+        return {"status": "failed", "code": "ENTRY_UNREADABLE",
+                "message": f"入口不可解析：{error}", "issues": [], "modules": []}
+
+    package = _package_of(entry_rel, scaffold.get("root_package"))
+    dynamic: list[str] = []
+    aliases = _aliases(tree, package, dynamic)
+    call_paths = _reachable_calls(tree, aliases)
+
+    module_rows = []
+    for module_id in required_ids:
+        imported_path = paths.get(module_id)
+        if not imported_path:
+            issues.append({"code": "MODULE_UNKNOWN", "module_id": module_id,
+                           "detail": "骨架契约未给出 import_path"})
+            module_rows.append({"module_id": module_id, "status": "failed"})
+            continue
+        imported = any(
+            value == imported_path
+            or value.startswith(imported_path + ".")
+            or imported_path.startswith(value + ".")
+            for value in aliases.values()
+        )
+        called = any(
+            path == imported_path or path.startswith(imported_path + ".")
+            for path in call_paths
+        )
+        if not imported:
+            issues.append({"code": "MODULE_NOT_IMPORTED", "module_id": module_id,
+                           "module": imported_path})
+        if not called:
+            issues.append({"code": "MODULE_NOT_CALLED", "module_id": module_id,
+                           "module": imported_path})
+        module_rows.append({
+            "module_id": module_id, "module": imported_path,
+            "imported": imported, "called": called,
+            "status": "passed" if imported and called else "failed",
+        })
+
+    if dynamic:
+        issues.append({"code": "DYNAMIC_IMPORT_UNSUPPORTED",
+                       "detail": "入口使用动态导入，防套壳无法静态确认：" + "、".join(dynamic[:3])})
+
+    status = "passed" if not issues and module_rows else "failed"
+    return {
+        "status": status,
+        "code": "OK" if status == "passed" else "ANTI_SHELL_FAILED",
+        "message": ("入口真实导入并调用上游模块" if status == "passed"
+                    else "入口未真实调用上游模块：" + "、".join(
+                        sorted({issue["code"] for issue in issues}))),
+        "issues": issues,
+        "modules": module_rows,
+        "entry": entry_rel,
+    }

@@ -1,0 +1,16 @@
+{
+  "context_version": "1.0",
+  "attempt_id": "attempt",
+  "project_root": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\project",
+  "project_sha256": "5c074677049ddacd65ed40679756e2e6d78a20fef6eb1e2e2721c84dd6c7992f",
+  "venv_root": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv",
+  "python_executable": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe",
+  "python_version": "3.13.9",
+  "lock_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "import_roots": [
+    "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\project\\src",
+    "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\project"
+  ],
+  "runtime_data_dir": "C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\data",
+  "deadline_in_seconds": 591.5
+}

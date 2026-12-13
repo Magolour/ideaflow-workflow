@@ -1,6 +1,6 @@
-# T-ACC 执行环境归属（草案 v0.3）
+# T-ACC 执行环境归属（v0.4）
 
-> 状态：**草案**：环境归属已由 v2.6 个人任务书锁定，锁文件规则待成员 3 确认。
+> 状态：**已实现**：`runtime.py`、上下文入口、G1 适配与 AST 已接入 `run_t_acc`；锁文件规则仍待成员 3 确认。
 > 依据：`成员6_统一测试裁判与独立抽查_v2.6.docx`——T-ACC 四权分立：产物归成员 3，工作区沙箱与执行管道归成员 4，`run_t_acc`（含 G1 / venv / 质量底线 / AST / 防放水）归成员 6，最终签收归成员 1。
 > 适用范围：`scripts/run_t_acc.py` 及其调用的 case 执行器、`functional_check`、G1。
 > 相关判据：`docs/testing_policy.md`。
@@ -161,19 +161,39 @@ venv 和临时工程放在独立临时目录，**报告引用的证据在清理�
 | 超时或中断 | 子进程停止，证据保留，清理状态写入报告 |
 | `functional_check` / G1 各自独立 CLI 调用 | 原有调用方式回归通过 |
 
+**本地验证（2026-12-12，标准库样例）**：完整工程退出 0，functional_check / G1 / coverage /
+anti_shell / entry_behavior / integrity / baseline 全部 passed，cleanup 为 ok；业务算错退出 1；
+入口固定输出 999、只把上游调用放在未调用函数里，退出 1（`MODULE_NOT_CALLED`）；
+缺锁退出 2（`LOCK_MISSING`，case 未执行）；缺基线退出 2；基线漂移退出 1（`BASELINE_DRIFT`，case 未执行）；
+functional 阶段修改 `tests/` 文件，退出 1（`BASELINE_DRIFT` + `INTEGRITY_VIOLATION`，列出被改文件）。
+有锁定依赖与安装失败分支由单测覆盖，尚未接入成员 3 的真实工程。
+
+**回归范围（2026-12-13）**：T-ACC 相关 57 项测试通过；`ci_guard` 的 requirements（349）、
+visualization（42）、orchestrator（86）全绿。root 组在主线基线上存在既有的 CLI adapter
+沙箱问题（Windows 下 `0xC0000135` / 清理竞态），按本周范围约定本分支不包含 CLI Bot 修复，
+因此 root 记为已知基线红，不计入本 PR 的通过结论。
+
 ## 10. 待确认与待约定
 
 1. **成员 3**：接受“空 `requirements.lock` 表示无依赖、缺锁判 2”，以及锁文件需包含测试依赖？
-2. **成员 4**：基线从哪里读。v2.6 的命令只有 `--workspace --spec --out`，但缺少可信基线不能判通过；
-   建议固定为沙箱外的约定路径，或增加 `--baseline` 参数，需要与管道对齐。
+2. **成员 4**：管道调用需要加 `--baseline`，基线文件放在沙箱外；冻结用 `scripts/freeze_baseline.py`。
+   缺少可信基线时 `run_t_acc` 直接返回 2，不会退化成“无基线也放行”。对接细节见 `docs/TACC_MEMBER4_HANDOFF.md`。
 3. **成员 1**：v2.6 的“ACC → functional case 生成”是指读取并校验 `tests/t_acc_cases.json` 映射，
    还是要求 `run_t_acc` 自动生成 case？两种实现工作量差别很大，需要定口径。
 
 成员 4 的沙箱/venv 归属已由 v2.6 确认，不再列为待确认；
 `functional_check` 与 G1 改为接收现成环境属于工具内部调整，知会成员 1 / 4 即可。
 
-## 11. 本阶段不做
+## 11. 已实现与后续
 
-- 暂不重写 `functional_check` / G1；
-- 暂不实现 venv 复用代码；
-- 确认后按 `docs/testing_policy.md` 的变更规则升版并入，并接 G1 和 functional_check。
+- 已实现：`scripts/freeze_baseline.py`（工程外冻结、拒绝覆盖）、
+  `scripts/tacc/runtime.py`（快照、一次 venv、锁安装、统一预算、清理）、
+  `functional_check` 命令执行、G1 上下文入口与 `app_manifest` 适配、AST 防套壳、真实退出码 0/1/2/3。
+- `functional_check.py` 的 `prepare_project()` 仍保留给独立 CLI，T-ACC 不再调用它。
+- 入口行为要求（首版对 CLI 强制）：至少一条 **external** 用例真实执行入口命令并断言输出；
+  入参按结构核验——`python -m <入口模块>` 的模块名必须精确一致，脚本启动必须解析后与声明入口路径一致；
+  `integration` 标签、`--help`、`-c` 命令、普通参数或无法证明的包装脚本都不算。
+  AST 只统计入口可达调用链，支持普通函数、辅助函数和类实例方法。
+- 全部检查结束后复核受保护文件（src、tests、契约、锁文件），运行期间被修改即判失败。
+- CLI Bot 的 Windows 沙箱运行库/PATH 改动已拆到 `feat/member6-cli-bot-sandbox`，本周不并入。
+- 后续：pytest 参数化选择器的完整机器 ID、成员 3 真实工程联调、400 题独立抽查与验收 B。

@@ -1,0 +1,4 @@
+$ ["C:\\Users\\wangxy\\AppData\\Local\\Temp\\tacc-attempt-8jvf4m_4\\venv\\Scripts\\python.exe", "main.py", "Hello world"]
+words=2 chars=11
+
+exit=0

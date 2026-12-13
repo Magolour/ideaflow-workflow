@@ -309,12 +309,33 @@ def _wait_health(url, proc, path, timeout):
     return False, payload["error"]
 
 
-def _static_checks(project, manifest):
+def _python_satisfies(declared, actual):
+    match = re.match(r"\s*(>=|<=|==|>|<)?\s*(\d+(?:\.\d+)*)", str(declared))
+    if not match:
+        return False
+    operator = match.group(1) or "=="
+    wanted = tuple(int(part) for part in match.group(2).split("."))
+    current = tuple(int(part) for part in re.findall(r"\d+", str(actual)))
+    width = max(len(wanted), len(current))
+    wanted += (0,) * (width - len(wanted))
+    current += (0,) * (width - len(current))
+    if operator == ">=":
+        return current >= wanted
+    if operator == "<=":
+        return current <= wanted
+    if operator == ">":
+        return current > wanted
+    if operator == "<":
+        return current < wanted
+    return current == wanted
+
+
+def _static_checks(project, manifest, python_version=None):
     checks = []
     version = str(manifest.get("python_version", ""))
-    actual = f"{sys.version_info.major}.{sys.version_info.minor}"
-    full = actual + f".{sys.version_info.micro}"
-    version_ok = version in {actual, full}
+    actual = python_version or f"{sys.version_info.major}.{sys.version_info.minor}"
+    full = actual if actual.count(".") >= 2 else actual + f".{sys.version_info.micro}"
+    version_ok = version in {actual, full} or _python_satisfies(version, full)
     checks.append(_check("python_version", "Python 版本与声明一致", "passed" if version_ok else "failed",
                          f"声明 {version}，实际 {full}" + ("" if version_ok else "，不一致")))
     entry = manifest.get("entry")
@@ -326,15 +347,23 @@ def _static_checks(project, manifest):
 
 
 def _runtime(project, manifest, evidence, timeout, port=None, probe_path=None,
-             release=False, static=False):
-    checks = _static_checks(project, manifest) if static else []
+             release=False, static=False, python=None, env=None,
+             python_version=None):
+    checks = _static_checks(project, manifest, python_version) if static else []
     if static and any(item["status"] != "passed" for item in checks):
         return checks
-    full = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    full = python_version or (
+        f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+    if python is not None and env is not None:
+        checks.append(_check("environment", "独立环境与锁文件", "passed",
+                             f"复用 T-ACC 环境；platform={sys.platform}；Python={full}"))
+        checks.extend(_runtime_body(project, manifest, evidence, timeout, port,
+                                    probe_path, release, python, env))
+        return checks
     with tempfile.TemporaryDirectory(prefix="gate-env-") as tmp:
-        python = Path(tmp) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        local_python = Path(tmp) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         venv.EnvBuilder(with_pip=True, system_site_packages=False).create(tmp)
-        env = _clean_env(python)
+        local_env = _clean_env(local_python)
         lock = project / "requirements.lock"
         if not lock.is_file() or sha256_file(lock) != manifest.get("lock_sha256"):
             checks.append(_check("environment", "独立环境与锁文件", "failed", "requirements.lock 缺失或哈希不一致"))
@@ -344,99 +373,106 @@ def _runtime(project, manifest, evidence, timeout, port=None, probe_path=None,
             if any(not re.fullmatch(r"[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?==[A-Za-z0-9_.+!-]+", line) for line in lines):
                 checks.append(_check("environment", "独立环境与锁文件", "failed", "锁文件必须逐行使用 name==version，拒绝路径、URL、安装选项和未锁定版本"))
                 return checks
-            code = _command([str(python), "-m", "pip", "install", "--no-input", "--only-binary=:all:", "--no-deps", "-r", str(lock)], project, env, evidence / "g1-install.txt", 180)
+            code = _command([str(local_python), "-m", "pip", "install", "--no-input", "--only-binary=:all:", "--no-deps", "-r", str(lock)], project, local_env, evidence / "g1-install.txt", 180)
             if code:
                 checks.append(_check("environment", "独立环境与锁文件", "failed", f"锁定依赖安装失败 exit={code}", "g1-install.txt"))
                 return checks
-        code = _command([str(python), "-m", "pip", "check"], project, env, evidence / "g1-env.txt")
+        code = _command([str(local_python), "-m", "pip", "check"], project, local_env, evidence / "g1-env.txt")
         checks.append(_check("environment", "独立环境与锁文件", "passed" if code == 0 else "failed",
                              f"全新 venv；platform={sys.platform}；Python={full}；pip check exit={code}", "g1-env.txt"))
         if code:
             return checks
-        base = project / "src" if (project / "src").is_dir() else project
-        targets = []
-        for file in sorted(base.rglob("*.py")):
-            parts = list(file.relative_to(base).with_suffix("").parts)
-            if any(p.startswith(".") or p in {"tests", "test", "__pycache__"} for p in parts):
-                continue
-            if parts[-1] == "__init__":
-                parts.pop()
-            if parts:
-                targets.append(".".join(parts))
-        code_text = "import importlib,sys; sys.path.insert(0,sys.argv[1]); [importlib.import_module(n) for n in sys.argv[2:]]; print('import-ok')"
-        code = _command([str(python), "-c", code_text, str(base), *targets], project, env, evidence / "g1-import.txt")
-        tail = (evidence / "g1-import.txt").read_text(encoding="utf-8", errors="replace")[-1500:]
-        checks.append(_check("cross_import", "项目模块导入", "passed" if code == 0 and targets else "failed",
-                             f"导入 {len(targets)} 个模块，exit={code}；{tail}", "g1-import.txt"))
-        smoke = manifest.get("smoke_cmd")
-        cli_mode = str(manifest.get("artifact_type") or "").lower() == "cli" or bool(smoke)
-        if cli_mode:
-            if not smoke:
-                checks.append(_check("cli_smoke", "CLI 冒烟", "failed",
-                                     "CLI 项目必须在 manifest 声明 smoke_cmd"))
-                return checks
-            argv, reason = _launch_argv(project, {"run_cmd": smoke}, python)
-            if argv is None:
-                checks.append(_check("cli_smoke", "CLI 冒烟", "failed", reason))
-                return checks
-            expected = manifest.get("smoke_expect_stdout")
-            for name, title in (("cli_smoke", "CLI 冒烟"), ("cli_repeat", "CLI 重复执行")):
-                code = _command(argv, project, env, evidence / f"{name}.txt", timeout)
-                log_text = (evidence / f"{name}.txt").read_text(encoding="utf-8", errors="replace")
-                ok = code == 0 and (not expected or str(expected) in log_text)
-                checks.append(_check(name, title, "passed" if ok else "failed",
-                                     f"exit={code}" + ("" if ok else f"；期望输出 {expected!r}"),
-                                     f"{name}.txt"))
+        checks.extend(_runtime_body(project, manifest, evidence, timeout, port,
+                                    probe_path, release, local_python, local_env))
+        return checks
+
+
+def _runtime_body(project, manifest, evidence, timeout, port, probe_path, release, python, env):
+    checks = []
+    base = project / "src" if (project / "src").is_dir() else project
+    targets = []
+    for file in sorted(base.rglob("*.py")):
+        parts = list(file.relative_to(base).with_suffix("").parts)
+        if any(p.startswith(".") or p in {"tests", "test", "__pycache__"} for p in parts):
+            continue
+        if parts[-1] == "__init__":
+            parts.pop()
+        if parts:
+            targets.append(".".join(parts))
+    code_text = "import importlib,sys; sys.path.insert(0,sys.argv[1]); [importlib.import_module(n) for n in sys.argv[2:]]; print('import-ok')"
+    code = _command([str(python), "-c", code_text, str(base), *targets], project, env, evidence / "g1-import.txt")
+    tail = (evidence / "g1-import.txt").read_text(encoding="utf-8", errors="replace")[-1500:]
+    checks.append(_check("cross_import", "项目模块导入", "passed" if code == 0 and targets else "failed",
+                         f"导入 {len(targets)} 个模块，exit={code}；{tail}", "g1-import.txt"))
+    smoke = manifest.get("smoke_cmd")
+    cli_mode = str(manifest.get("artifact_type") or "").lower() == "cli" or bool(smoke)
+    if cli_mode:
+        if not smoke:
+            checks.append(_check("cli_smoke", "CLI 冒烟", "failed",
+                                 "CLI 项目必须在 manifest 声明 smoke_cmd"))
             return checks
-        port = _pick_port(port)
-        checks.append(_check("port", "判定端口空闲", "passed", f"端口 {port}"))
-        path = probe_path or manifest.get("health_path", "/health")
-        if not isinstance(path, str) or not re.fullmatch(r"/(?!/)[^\s#]*", path):
-            raise ValueError("health_path 必须是本机绝对路径，不允许 URL、空白或片段")
-        url = f"http://127.0.0.1:{port}{path}"
-        env.update(PORT=str(port), IDEAFLOW_PORT=str(port), HOST="127.0.0.1")
-        argv, _ = _launch_argv(project, manifest, python)
-        launches = [("start", argv), ("restart", argv)]
-        if release:
-            readme = (project / "README.md").read_text(encoding="utf-8")
-            readme_argv = None
-            for line in readme.splitlines():
-                candidate, _ = _launch_argv(project, {"run_cmd": line.strip().removeprefix("$ ")}, python)
-                if candidate and candidate[0] == str(python) and candidate[1:] == argv[1:]:
-                    readme_argv = candidate
-                    break
-            script = "run.bat" if os.name == "nt" else "run.sh"
-            script_argv = ([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", script]
-                           if os.name == "nt" else ["/bin/sh", script])
-            if readme_argv is None and script in readme:
-                readme_argv = script_argv
-            if readme_argv is None:
-                checks.append(_check("readme_execute", "README 命令实测", "failed", "未找到独立命令行；请提供 manifest 对应 Python 命令或本平台启动脚本"))
-                return checks
-            launches.extend([("readme_execute", readme_argv), ("launcher", script_argv)])
-        for index, (name, command) in enumerate(launches):
-            proc = None
-            success = False
-            detail = "启动未执行"
-            try:
-                with (evidence / f"g1-{name}.txt").open("w", encoding="utf-8") as log:
-                    log.write("$ " + json.dumps(command) + "\n")
-                    log.flush()
-                    proc = _spawn(command, project, env, log)
-                    probe_file = "g1-probe.json" if index == 0 else f"g1-probe-{name}.json"
-                    success, detail = _wait_health(url, proc, evidence / probe_file, timeout)
-            except OSError as exc:
-                detail = f"启动失败：{exc}"
-            finally:
-                _terminate(proc)
-                if not _wait_port_release(port):
-                    success, detail = False, "进程清理失败，端口仍被占用"
-            checks.append(_check(name, "隔离启动" if index == 0 else "重启复测", "passed" if success else "failed", detail, f"g1-{name}.txt"))
-            if index == 0:
-                checks.append(_check("probe", "探活 200", "passed" if success else "failed", detail, "g1-probe.json"))
-                if not success:
-                    checks.append(_check("restart", "重启复测", "failed", "首次启动未通过"))
-                    break
+        argv, reason = _launch_argv(project, {"run_cmd": smoke}, python)
+        if argv is None:
+            checks.append(_check("cli_smoke", "CLI 冒烟", "failed", reason))
+            return checks
+        expected = manifest.get("smoke_expect_stdout")
+        for name, title in (("cli_smoke", "CLI 冒烟"), ("cli_repeat", "CLI 重复执行")):
+            code = _command(argv, project, env, evidence / f"{name}.txt", timeout)
+            log_text = (evidence / f"{name}.txt").read_text(encoding="utf-8", errors="replace")
+            ok = code == 0 and (not expected or str(expected) in log_text)
+            checks.append(_check(name, title, "passed" if ok else "failed",
+                                 f"exit={code}" + ("" if ok else f"；期望输出 {expected!r}"),
+                                 f"{name}.txt"))
+        return checks
+    port = _pick_port(port)
+    checks.append(_check("port", "判定端口空闲", "passed", f"端口 {port}"))
+    path = probe_path or manifest.get("health_path", "/health")
+    if not isinstance(path, str) or not re.fullmatch(r"/(?!/)[^\s#]*", path):
+        raise ValueError("health_path 必须是本机绝对路径，不允许 URL、空白或片段")
+    url = f"http://127.0.0.1:{port}{path}"
+    env.update(PORT=str(port), IDEAFLOW_PORT=str(port), HOST="127.0.0.1")
+    argv, _ = _launch_argv(project, manifest, python)
+    launches = [("start", argv), ("restart", argv)]
+    if release:
+        readme = (project / "README.md").read_text(encoding="utf-8")
+        readme_argv = None
+        for line in readme.splitlines():
+            candidate, _ = _launch_argv(project, {"run_cmd": line.strip().removeprefix("$ ")}, python)
+            if candidate and candidate[0] == str(python) and candidate[1:] == argv[1:]:
+                readme_argv = candidate
+                break
+        script = "run.bat" if os.name == "nt" else "run.sh"
+        script_argv = ([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", script]
+                       if os.name == "nt" else ["/bin/sh", script])
+        if readme_argv is None and script in readme:
+            readme_argv = script_argv
+        if readme_argv is None:
+            checks.append(_check("readme_execute", "README 命令实测", "failed", "未找到独立命令行；请提供 manifest 对应 Python 命令或本平台启动脚本"))
+            return checks
+        launches.extend([("readme_execute", readme_argv), ("launcher", script_argv)])
+    for index, (name, command) in enumerate(launches):
+        proc = None
+        success = False
+        detail = "启动未执行"
+        try:
+            with (evidence / f"g1-{name}.txt").open("w", encoding="utf-8") as log:
+                log.write("$ " + json.dumps(command) + "\n")
+                log.flush()
+                proc = _spawn(command, project, env, log)
+                probe_file = "g1-probe.json" if index == 0 else f"g1-probe-{name}.json"
+                success, detail = _wait_health(url, proc, evidence / probe_file, timeout)
+        except OSError as exc:
+            detail = f"启动失败：{exc}"
+        finally:
+            _terminate(proc)
+            if not _wait_port_release(port):
+                success, detail = False, "进程清理失败，端口仍被占用"
+        checks.append(_check(name, "隔离启动" if index == 0 else "重启复测", "passed" if success else "failed", detail, f"g1-{name}.txt"))
+        if index == 0:
+            checks.append(_check("probe", "探活 200", "passed" if success else "failed", detail, "g1-probe.json"))
+            if not success:
+                checks.append(_check("restart", "重启复测", "failed", "首次启动未通过"))
+                break
     return checks
 
 
@@ -474,7 +510,8 @@ def _verify_project_files(project, manifest, evidence):
 
 
 def run_g1(project_dir, *, run_id, attempt_id, operator=None, port=None,
-           evidence_root=None, timeout=30.0, probe_path=None, parent_run_id=None):
+           evidence_root=None, timeout=30.0, probe_path=None, parent_run_id=None,
+           manifest=None, manifest_path=None, runtime=None):
     started = _now()
     evidence = _evidence_dir(evidence_root, attempt_id)
     project = Path(project_dir).resolve()
@@ -483,20 +520,30 @@ def run_g1(project_dir, *, run_id, attempt_id, operator=None, port=None,
     try:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout 必须为有限正数")
-        manifest = _json((project / "manifest.json").read_bytes())
-        target["sha256"] = sha256_file(project / "manifest.json")
+        source = Path(manifest_path) if manifest_path else project / "manifest.json"
+        if manifest is None:
+            manifest = _json(source.read_bytes())
+        if manifest_path:
+            target["sha256"] = sha256_file(source)
         _write_json(evidence / "manifest.json", manifest)
         checks.append(_check("manifest", "清单可读", "passed", evidence="manifest.json"))
         hashes_ok, hashes_detail = _verify_project_files(project, manifest, evidence / "g1-manifest-hashes.txt")
         checks.append(_check("manifest_hashes", "项目文件与清单哈希一致",
                              "passed" if hashes_ok else "failed", hashes_detail,
                              "g1-manifest-hashes.txt"))
-        static = _static_checks(project, manifest)
+        context_python = runtime.get("python") if runtime else None
+        context_env = runtime.get("env") if runtime else None
+        context_version = runtime.get("python_version") if runtime else None
+        static = _static_checks(project, manifest, context_version)
         checks.extend(static)
         static_ok = all(item["status"] == "passed" for item in static)
         if not hashes_ok or not static_ok:
             checks.append(_check("execution", "判定完整执行", "failed",
                                  "项目文件或启动前置检查未通过，未执行生成代码"))
+        elif runtime:
+            checks.extend(_runtime(project, manifest, evidence, timeout, port, probe_path,
+                                   python=context_python, env=context_env,
+                                   python_version=context_version))
         else:
             with tempfile.TemporaryDirectory(prefix="gate-project-") as tmp:
                 isolated = Path(tmp) / "project"

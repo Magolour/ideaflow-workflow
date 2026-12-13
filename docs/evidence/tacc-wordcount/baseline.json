@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "baseline_id": "BASELINE-925d77481025aa1b",
+  "version": 1,
+  "parent_hash": "",
+  "spec_ref": {
+    "spec_id": "SPEC-WORDCOUNT-001",
+    "version": 1,
+    "hash": "e1fc18855933417600209f4001c84ecc19ad15e23a4effdf9bf771a120b18813"
+  },
+  "policy_ref": {
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 2,
+    "hash": "c8496f377706ed322f075211736b0d8554580102041a2a20b798e10820155c83"
+  },
+  "case_manifest_hash": "77764e88356736a7b54717d58d596ce84151f910859b303485d9b1924fd03364",
+  "protected_globs": [
+    "tests/**"
+  ],
+  "protected_files": [
+    {
+      "path": "tests/__init__.py",
+      "size": 25,
+      "sha256": "ad4b459ce6f1bca938c0c6cb3b6d63056328e756399f71f119450b02a997790e"
+    },
+    {
+      "path": "tests/t_acc_cases.json",
+      "size": 6042,
+      "sha256": "77764e88356736a7b54717d58d596ce84151f910859b303485d9b1924fd03364"
+    },
+    {
+      "path": "tests/test_formatting.py",
+      "size": 1035,
+      "sha256": "b8a31a61dc2c33651592d0b7ed7fe6ddb99715a492a8dcc3dd6f203b3a6b2b5d"
+    },
+    {
+      "path": "tests/test_integration.py",
+      "size": 3527,
+      "sha256": "1a312b448bb55d6cf9670ffbf688369f389483df700677dd57e494833735a380"
+    },
+    {
+      "path": "tests/test_stats.py",
+      "size": 960,
+      "sha256": "58c19e9a779c7a0a9aedac817b94c0aa29e4351dfcb07dff1ad3d571b43823e5"
+    },
+    {
+      "path": "tests/test_tokenizer.py",
+      "size": 980,
+      "sha256": "0e52e2e4ebff1affbcf99a8dfd1d0b1694c30161eaedf7f270379d8d42678fd7"
+    }
+  ],
+  "approval": {
+    "approved_by": "human:member6",
+    "approved_at": "2026-12-13T15:40:48+08:00",
+    "reason": "第一份端到端证据（成员3 wordcount-auto）"
+  }
+}
