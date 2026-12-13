@@ -95,10 +95,14 @@ class FailureBranchTest(AgentCase):
         self.assertIn("manifest_probe_missing", self.actions())
         self.assertIn("scaffold_check_missing", self.actions())
 
-    def test_command_uses_current_interpreter_on_windows(self):
+    def test_command_falls_back_to_current_interpreter(self):
+        from unittest.mock import patch
+
         from agent import _normalise_command
 
-        command = _normalise_command("python -B -m py_compile parser.py")
+        # PATH 上没有 python 时（Windows 裸机/Linux 只装 python3），必须退回当前解释器
+        with patch("agent.shutil.which", return_value=None):
+            command = _normalise_command("python -B -m py_compile parser.py")
         self.assertIn(sys.executable, command)
         self.assertTrue(command.endswith("-B -m py_compile parser.py"))
 
