@@ -5,8 +5,7 @@
   "status": "passed",
   "target": {
     "kind": "project",
-    "path": "deliverables/calculator-auto",
-    "sha256": "2270769ef12f7171ddeb3d85592495056bc4897ea963467c14cbdbde5906a819"
+    "path": "deliverables/calculator-auto"
   },
   "checks": [
     {
@@ -45,7 +44,7 @@
       "id": "cross_import",
       "name": "项目模块导入",
       "status": "passed",
-      "detail": "导入 4 个模块，exit=0；$ [\"C:\\\\Users\\\\Lenovo\\\\AppData\\\\Local\\\\Temp\\\\gate-env-_n4jbrdn\\\\Scripts\\\\python.exe\", \"-c\", \"import importlib,sys; sys.path.insert(0,sys.argv[1]); [importlib.import_module(n) for n in sys.argv[2:]]; print('import-ok')\", \"C:\\\\Users\\\\Lenovo\\\\AppData\\\\Local\\\\Temp\\\\gate-project-jgn0sj5x\\\\project\\\\src\", \"calccore\", \"calccore.formatting\", \"calccore.ops\", \"calccore.parser\"]\nimport-ok\n\nexit=0\n",
+      "detail": "导入 4 个模块，exit=0；$ [\"C:\\\\Users\\\\Lenovo\\\\AppData\\\\Local\\\\Temp\\\\gate-env-z8i062nf\\\\Scripts\\\\python.exe\", \"-c\", \"import importlib,sys; sys.path.insert(0,sys.argv[1]); [importlib.import_module(n) for n in sys.argv[2:]]; print('import-ok')\", \"C:\\\\Users\\\\Lenovo\\\\AppData\\\\Local\\\\Temp\\\\gate-project-s3q7j5nz\\\\project\\\\src\", \"calccore\", \"calccore.formatting\", \"calccore.ops\", \"calccore.parser\"]\nimport-ok\n\nexit=0\n",
       "evidence": "g1-import.txt"
     },
     {
@@ -70,7 +69,7 @@
     }
   ],
   "evidence_dir": "deliverables/calculator-auto-evidence/g1/G1-A1",
-  "started_at": "2026-12-11T17:25:34.082337+08:00",
-  "finished_at": "2026-12-11T17:25:43.447283+08:00",
+  "started_at": "2026-12-13T21:43:33.602503+08:00",
+  "finished_at": "2026-12-13T21:43:42.042477+08:00",
   "operator": "human:Lenovo"
 }

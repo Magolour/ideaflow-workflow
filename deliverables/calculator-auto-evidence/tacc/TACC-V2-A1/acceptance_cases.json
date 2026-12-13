@@ -3,9 +3,9 @@
     {
       "case_id": "CASE-ACC-01-NORMAL-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-zecjp1dc.json tests.test_parser.ParserTest.test_tokens_with_precedence",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-yo915f7x.json tests.test_parser.ParserTest.test_tokens_with_precedence",
       "detail": "",
-      "duration_ms": 120,
+      "duration_ms": 163,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -34,9 +34,9 @@
     {
       "case_id": "CASE-ACC-01-BOUNDARY-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-ztexiuh1.json tests.test_parser.ParserTest.test_negative_decimal_and_spaces",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-bcjswdo8.json tests.test_parser.ParserTest.test_negative_decimal_and_spaces",
       "detail": "",
-      "duration_ms": 124,
+      "duration_ms": 133,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -65,9 +65,9 @@
     {
       "case_id": "CASE-ACC-05-ERROR-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-whbf90cf.json tests.test_parser.ParserTest.test_illegal_character",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-2ltfjwh0.json tests.test_parser.ParserTest.test_illegal_character",
       "detail": "",
-      "duration_ms": 121,
+      "duration_ms": 136,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -96,9 +96,9 @@
     {
       "case_id": "CASE-ACC-01-NORMAL-02",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-78euxm_l.json tests.test_ops.OpsTest.test_integer_addition",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-386ziy6z.json tests.test_ops.OpsTest.test_integer_addition",
       "detail": "",
-      "duration_ms": 116,
+      "duration_ms": 129,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -127,9 +127,9 @@
     {
       "case_id": "CASE-ACC-05-NORMAL-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-wkodfllh.json tests.test_ops.OpsTest.test_integer_addition",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-3kc4g0eg.json tests.test_ops.OpsTest.test_integer_addition",
       "detail": "",
-      "duration_ms": 114,
+      "duration_ms": 136,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -158,9 +158,9 @@
     {
       "case_id": "CASE-ACC-02-NORMAL-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-n2hs5xi6.json tests.test_ops.OpsTest.test_multiplication_before_addition",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-jk7qbswb.json tests.test_ops.OpsTest.test_multiplication_before_addition",
       "detail": "",
-      "duration_ms": 118,
+      "duration_ms": 136,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -189,9 +189,9 @@
     {
       "case_id": "CASE-ACC-02-NORMAL-02",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-lix9_abt.json tests.test_ops.OpsTest.test_parentheses_first",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-12qc5764.json tests.test_ops.OpsTest.test_parentheses_first",
       "detail": "",
-      "duration_ms": 112,
+      "duration_ms": 137,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -220,9 +220,9 @@
     {
       "case_id": "CASE-ACC-02-BOUNDARY-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-emhac14m.json tests.test_ops.OpsTest.test_nested_parentheses",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-3xz2rbsd.json tests.test_ops.OpsTest.test_nested_parentheses",
       "detail": "",
-      "duration_ms": 115,
+      "duration_ms": 142,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -251,9 +251,9 @@
     {
       "case_id": "CASE-ACC-03-NORMAL-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-5t0rmj8f.json tests.test_ops.OpsTest.test_division_result",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-7b41xhr7.json tests.test_ops.OpsTest.test_division_result",
       "detail": "",
-      "duration_ms": 113,
+      "duration_ms": 132,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -282,9 +282,9 @@
     {
       "case_id": "CASE-ACC-04-NORMAL-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-7fuj8moj.json tests.test_ops.OpsTest.test_division_result",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-r8hvvetm.json tests.test_ops.OpsTest.test_division_result",
       "detail": "",
-      "duration_ms": 111,
+      "duration_ms": 126,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -313,9 +313,9 @@
     {
       "case_id": "CASE-ACC-01-BOUNDARY-02",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-6c67nafd.json tests.test_ops.OpsTest.test_tiny_decimal_precision",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-_j7djim9.json tests.test_ops.OpsTest.test_tiny_decimal_precision",
       "detail": "",
-      "duration_ms": 117,
+      "duration_ms": 136,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -344,9 +344,9 @@
     {
       "case_id": "CASE-ACC-04-BOUNDARY-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-fxvs94sw.json tests.test_ops.OpsTest.test_zero_numerator",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-g1kbib_f.json tests.test_ops.OpsTest.test_zero_numerator",
       "detail": "",
-      "duration_ms": 112,
+      "duration_ms": 135,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -375,9 +375,9 @@
     {
       "case_id": "CASE-ACC-05-BOUNDARY-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-6pva5ump.json tests.test_ops.OpsTest.test_empty_expression",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-c7f_gmtt.json tests.test_ops.OpsTest.test_empty_expression",
       "detail": "",
-      "duration_ms": 113,
+      "duration_ms": 136,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -406,9 +406,9 @@
     {
       "case_id": "CASE-ACC-04-ERROR-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-86q5va7j.json tests.test_ops.OpsTest.test_division_by_zero",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-1ant69k0.json tests.test_ops.OpsTest.test_division_by_zero",
       "detail": "",
-      "duration_ms": 119,
+      "duration_ms": 133,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -437,9 +437,9 @@
     {
       "case_id": "CASE-ACC-05-ERROR-02",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-34l5weaf.json tests.test_ops.OpsTest.test_trailing_operator",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-me5zo72i.json tests.test_ops.OpsTest.test_trailing_operator",
       "detail": "",
-      "duration_ms": 123,
+      "duration_ms": 141,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -468,9 +468,9 @@
     {
       "case_id": "CASE-ACC-01-ERROR-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-gdlhtfu7.json tests.test_ops.OpsTest.test_trailing_operator",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-eu3m425k.json tests.test_ops.OpsTest.test_trailing_operator",
       "detail": "",
-      "duration_ms": 115,
+      "duration_ms": 119,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -499,9 +499,9 @@
     {
       "case_id": "CASE-ACC-02-ERROR-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-41j99chn.json tests.test_ops.OpsTest.test_unclosed_parenthesis",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-xijye6qp.json tests.test_ops.OpsTest.test_unclosed_parenthesis",
       "detail": "",
-      "duration_ms": 121,
+      "duration_ms": 127,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -530,9 +530,9 @@
     {
       "case_id": "CASE-ACC-03-NORMAL-02",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-0jnorotu.json tests.test_formatting.FormattingTest.test_half_keeps_four_decimals",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-wp_kh29n.json tests.test_formatting.FormattingTest.test_half_keeps_four_decimals",
       "detail": "",
-      "duration_ms": 125,
+      "duration_ms": 130,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -561,9 +561,9 @@
     {
       "case_id": "CASE-ACC-03-NORMAL-03",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-zdx5i2u3.json tests.test_formatting.FormattingTest.test_third_keeps_four_decimals",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-y18v87gn.json tests.test_formatting.FormattingTest.test_third_keeps_four_decimals",
       "detail": "",
-      "duration_ms": 111,
+      "duration_ms": 129,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -592,9 +592,9 @@
     {
       "case_id": "CASE-ACC-06-NORMAL-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-dcrry0vf.json tests.test_formatting.FormattingTest.test_float_noise_formats_cleanly",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-up93eq2d.json tests.test_formatting.FormattingTest.test_float_noise_formats_cleanly",
       "detail": "",
-      "duration_ms": 112,
+      "duration_ms": 134,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -623,9 +623,9 @@
     {
       "case_id": "CASE-ACC-03-BOUNDARY-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-s1xyjk8t.json tests.test_formatting.FormattingTest.test_integer_drops_decimal_point",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-y_r1rxs0.json tests.test_formatting.FormattingTest.test_integer_drops_decimal_point",
       "detail": "",
-      "duration_ms": 111,
+      "duration_ms": 126,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -654,9 +654,9 @@
     {
       "case_id": "CASE-ACC-03-BOUNDARY-02",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-mtmygpc7.json tests.test_formatting.FormattingTest.test_negative_zero_is_zero",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-rhs6s85y.json tests.test_formatting.FormattingTest.test_negative_zero_is_zero",
       "detail": "",
-      "duration_ms": 119,
+      "duration_ms": 146,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -685,9 +685,9 @@
     {
       "case_id": "CASE-ACC-06-BOUNDARY-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-g1sg9k1x.json tests.test_formatting.FormattingTest.test_tiny_value_rounds_to_zero",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-____fpz5.json tests.test_formatting.FormattingTest.test_tiny_value_rounds_to_zero",
       "detail": "",
-      "duration_ms": 111,
+      "duration_ms": 125,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -716,9 +716,9 @@
     {
       "case_id": "CASE-ACC-03-ERROR-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-9scoqw9b.json tests.test_formatting.FormattingTest.test_non_finite_rejected",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-nh_1siax.json tests.test_formatting.FormattingTest.test_non_finite_rejected",
       "detail": "",
-      "duration_ms": 114,
+      "duration_ms": 127,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -747,9 +747,9 @@
     {
       "case_id": "CASE-ACC-06-ERROR-01",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-xdsbq3qf.json tests.test_formatting.FormattingTest.test_non_finite_rejected",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe G:\\DeepSeek工程\\.tmp-ideaflow-repo\\scripts\\tacc\\unittest_probe.py C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-unit-_tuethb5.json tests.test_formatting.FormattingTest.test_non_finite_rejected",
       "detail": "",
-      "duration_ms": 114,
+      "duration_ms": 120,
       "exec_complete": true,
       "exit_code": 0,
       "machine_result": {
@@ -778,9 +778,9 @@
     {
       "case_id": "CASE-ACC-01-NORMAL-03",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 3 + 4",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe main.py 3 + 4",
       "detail": "",
-      "duration_ms": 70,
+      "duration_ms": 74,
       "exec_complete": true,
       "exit_code": 0,
       "resolved_test_ids": [
@@ -793,9 +793,9 @@
     {
       "case_id": "CASE-ACC-01-BOUNDARY-03",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py -2.5 * 4",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe main.py -2.5 * 4",
       "detail": "",
-      "duration_ms": 65,
+      "duration_ms": 74,
       "exec_complete": true,
       "exit_code": 0,
       "resolved_test_ids": [
@@ -808,9 +808,9 @@
     {
       "case_id": "CASE-ACC-02-NORMAL-03",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 1 + 2 * 3",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe main.py 1 + 2 * 3",
       "detail": "",
-      "duration_ms": 63,
+      "duration_ms": 70,
       "exec_complete": true,
       "exit_code": 0,
       "resolved_test_ids": [
@@ -823,9 +823,9 @@
     {
       "case_id": "CASE-ACC-02-BOUNDARY-02",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py (1 + 2) * 3",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe main.py (1 + 2) * 3",
       "detail": "",
-      "duration_ms": 61,
+      "duration_ms": 74,
       "exec_complete": true,
       "exit_code": 0,
       "resolved_test_ids": [
@@ -838,9 +838,9 @@
     {
       "case_id": "CASE-ACC-03-NORMAL-04",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 7 / 2",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe main.py 7 / 2",
       "detail": "",
-      "duration_ms": 73,
+      "duration_ms": 79,
       "exec_complete": true,
       "exit_code": 0,
       "resolved_test_ids": [
@@ -853,9 +853,9 @@
     {
       "case_id": "CASE-ACC-03-BOUNDARY-03",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 1 / 3",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe main.py 1 / 3",
       "detail": "",
-      "duration_ms": 64,
+      "duration_ms": 81,
       "exec_complete": true,
       "exit_code": 0,
       "resolved_test_ids": [
@@ -868,9 +868,9 @@
     {
       "case_id": "CASE-ACC-04-ERROR-02",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 1 / 0",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe main.py 1 / 0",
       "detail": "",
-      "duration_ms": 65,
+      "duration_ms": 75,
       "exec_complete": true,
       "exit_code": 1,
       "resolved_test_ids": [
@@ -883,9 +883,9 @@
     {
       "case_id": "CASE-ACC-05-ERROR-03",
       "code": "OK",
-      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 2 +",
+      "command": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe main.py 2 +",
       "detail": "",
-      "duration_ms": 63,
+      "duration_ms": 85,
       "exec_complete": true,
       "exit_code": 1,
       "resolved_test_ids": [

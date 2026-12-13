@@ -50,8 +50,13 @@ python -m unittest discover -s tests -p "test_*.py" -v
 `tests.test_build_project` 还断言产物正文不含 `calccore` / `calculator` / `format_result`
 等计算器字样。
 
+T-ACC（policy v2，完整门禁）：`deliverables/wordcount-auto-evidence/tacc/TACC-V2-A1/acceptance_report.json`
+`status=passed / exit=0`，8 项检查全 passed（functional_check、g1_engineering、anti_shell、
+entry_behavior、integrity、case_execution、coverage、baseline），零计算器专用逻辑。
+
 ## 三、边界
 
 - 只使用英文分词（规格 `non_goals` 已声明不做中文分词）；
 - 与计算器产物一样，本机无模型凭据时业务源码来自离线回放录制；
+- T-ACC 基线为成员 3 演练身份冻结，正式验收由成员 6 重新冻结；
 - 该产物用于证明通用性，不作为验收 B 的签收对象（验收 B 使用计算器工程）。

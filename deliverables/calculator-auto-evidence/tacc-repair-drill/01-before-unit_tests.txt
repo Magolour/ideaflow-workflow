@@ -94,6 +94,6 @@ Traceback (most recent call last):
 AssertionError: -1e-06 != 3e-06 within 9 places (4e-06 difference)
 
 ----------------------------------------------------------------------
-Ran 25 tests in 0.069s
+Ran 25 tests in 0.064s
 
 FAILED (failures=7)

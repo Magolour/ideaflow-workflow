@@ -1,9 +1,9 @@
 # 成员 3：工程骨架、代码生成与完整集成装配
 
 > 对应任务书：`成员3_工程骨架编码与完整集成装配_v2.6`（2026-12-11）
-> 主线基线：`origin/main` @ `68b65ed`（两份共享契约与 testing_policy v1 已合入）
+> 主线基线：`origin/main` @ `6c159dd`（policy v2 与完整 T-ACC 门禁已合入）
 > 代码位置：`modules/orchestrator/python/`
-> 四权分立：产物与返修归成员 3；工作区沙箱与执行管道归成员 4；`testing_policy v1` 与
+> 四权分立：产物与返修归成员 3；工作区沙箱与执行管道归成员 4；`testing_policy v2` 与
 > `scripts/run_t_acc.py` 归成员 6；最终签收归成员 1。本模块只负责“造 + 自检 + 定向返修”，
 > 不给自己当裁判。
 
@@ -41,12 +41,12 @@ spec.vN.json
 | 文件 | 职责 |
 | --- | --- |
 | `scaffold_contract.py` | 阶段 1：`spec.json` → `scaffold_contract.json`（含 `testing`、`test_file`、`assembly`、`must_import_modules`）+ `app_manifest.json(draft)`；提供 `revision + 1` 的修订 API |
-| `testgen.py` | 阶段 2：按 `testing_policy v1` 生成三类（normal/boundary/error）配对单测、静态质量门、`tests/t_acc_cases.json` ACC→用例映射 |
+| `testgen.py` | 阶段 2：按 `testing_policy v2` 生成三类（normal/boundary/error）配对单测、静态质量门、`tests/t_acc_cases.json` ACC→用例映射 |
 | `codegen.py`（改造） | 扫描工程目录里的 `scaffold_contract.json`，按图纸定位模块；新增 `{code,test_code}` 双产物协议、公开签名/允许 import 关系校验；旧单文件模式保持兼容 |
 | `assembly.py` | 阶段 3：由产品画像生成主入口（真实 import + 调用 `must_import_modules`）、集成测试、README、填实 `app_manifest.json`、G1 口径 `manifest.json`；提供 AST 防套壳与自检 |
 | `repair.py` | 两级定向返修：报错 → 结构化失败 → 只改业务源码/入口；测试基线冻结，禁止改断言；支持骨架修订提议 |
 | `tacc_repair.py` | 阶段 C：读取成员 6 的 `acceptance_report.json`，校验哈希/状态后把可修复失败映射到白名单目标，≤2 轮返修并重跑自检与完整 T-ACC（fail-closed）|
-| `tacc_baseline.py` | T-ACC 测试基线冻结工具：审批人必填、基线必须在工程目录之外 |
+| `scripts/freeze_baseline.py`（成员 6 工具）| T-ACC 测试基线冻结工具：审批人必填、基线必须在工程目录之外 |
 | `build_project.py` | 总装驱动器：串起三阶段 + 自检 + 返修循环 + 证据落盘；支持 `--provider transcript`（离线回放）与 `--provider live`（真实模型）|
 
 ### 2.1 任务 → 模块的定位规则（`codegen.match_module`）
@@ -198,8 +198,9 @@ py -3 modules/orchestrator/python/tacc_repair.py `
    T-ACC，非 0 一律保持 `pending_tacc/failed`，不会伪报 `passed`。
 
 演练证据：`deliverables/calculator-auto-evidence/tacc-repair-drill/`
-（真实集成失败 7 条 → 1 轮定向修复 → 自检全绿 → 重跑 T-ACC 得 `pending_tacc`，
-因为成员 6 的 `t_acc_complete` 仍未接入）。
+（真实集成失败 7 条 → 1 轮定向修复 → 自检全绿 → 重跑 policy v2 完整 T-ACC 得到
+`status=passed / exit=0`；失败或裁判未完成时桥只会保持 `pending_tacc/failed`，
+不会伪报 `passed`）。
 
 ---
 
@@ -212,18 +213,21 @@ py -3 modules/orchestrator/python/tacc_repair.py `
 | `deliverables/wordcount-auto/` | 非计算器规格（文本统计工具）试跑产物，用于证明零计算器硬编码 |
 | `deliverables/wordcount-auto-evidence/` | 同上证据 |
 
-结果摘要（2026-12-11）：
+结果摘要（2026-12-13，主线 `6c159dd` / policy v2）：
 
 - 自动装配：`stage1 → stage2 → stage3 → self_check → finalize` 全绿，`app_manifest.stage=verified`；
 - 功能验收：`scripts/functional_check.py` 11/11 步通过（含 `batch-400`、`finite-400`、`project-tests`）；
 - G1：`environment / cross_import / cli_smoke / cli_repeat / manifest_hashes` 全 passed
   （`docker` 按既有口径 `not_verified`）；
-- T-ACC（成员 6 当前实现）：`case_execution` 33/33 passed、`coverage` 6/6 ACC & 18/18 场景
-  passed、`baseline` passed；`t_acc_complete` 仍为 `NOT_IMPLEMENTED`（G1/AST/functional_check
-  未接入），所以整体 `status=error / exit=3`，本模块不伪造通过；
+- T-ACC（policy v2，成员 6 完整门禁）：calculator 与 wordcount **均 `status=passed / exit=0`**，
+  8 项检查全 passed（functional_check、g1_engineering、anti_shell、entry_behavior、
+  integrity、case_execution 33/33、coverage 6/6 + 18/18、baseline）；
 - 返修：单模块与集成级各有可复跑演练（`repair-drill/`、`tacc-repair-drill/`），
-  返修后 T-ACC 非 0 时桥保持 `pending_tacc`；
-- 换非计算器规格 `wordcount` 重跑，零改核心代码、零计算器关键词。
+  集成级演练在返修后重跑完整 T-ACC 得到 `passed`；
+- 换非计算器规格 `wordcount` 重跑，零改核心代码、零计算器关键词，并通过同一 T-ACC 门禁。
+
+> 本次 T-ACC 基线由成员 3 以演练身份冻结；正式签收仍需成员 6 重新冻结基线、
+> 成员 4 空目录重建复跑、成员 1 签收（见 `docs/ACCEPTANCE_TRACE.md`）。
 
 ---
 
@@ -257,19 +261,19 @@ py -3 modules/orchestrator/python/release_gate.py g1 --run-id RUN-CALC-AUTO-001 
   --json deliverables/calculator-auto-evidence/g1/report.json
 
 # 3) T-ACC（成员 6 的裁判）：先冻结基线，再用 cases+baseline 跑完整门禁
-py -3 modules/orchestrator/python/tacc_baseline.py `
+py -3 scripts/freeze_baseline.py `
   --workspace deliverables/calculator-auto `
   --cases deliverables/calculator-auto/tests/t_acc_cases.json `
   --spec cases/specs/calculator.spec.json `
   --out deliverables/calculator-auto-evidence/tacc/BASELINE.json `
-  --approved-by human:member6 --reason "v1 冻结"
+  --approved-by human:member6 --reason "policy v2 冻结"
 
 py -3 scripts/run_t_acc.py --workspace deliverables/calculator-auto `
   --spec cases/specs/calculator.spec.json --policy docs/testing_policy.json `
   --cases deliverables/calculator-auto/tests/t_acc_cases.json `
   --baseline deliverables/calculator-auto-evidence/tacc/BASELINE.json `
-  --out deliverables/calculator-auto-evidence/tacc/TACC-CASES-A1/acceptance_report.json `
-  --attempt-id TACC-CASES-A1
+  --out deliverables/calculator-auto-evidence/tacc/TACC-V2-A1/acceptance_report.json `
+  --attempt-id TACC-V2-A1
 
 # 4) 测试
 py -3 -m unittest tests.test_scaffold_contract tests.test_testgen tests.test_assembly `
@@ -284,9 +288,9 @@ py -3 -m unittest tests.test_scaffold_contract tests.test_testgen tests.test_ass
 
 ## 8. 已知限制（交接给成员 1/4/6）
 
-1. **T-ACC 仍未收口**：成员 6 已实现 case 执行、覆盖与基线（本工程 33/33、6/6、18/18 全过），
-   但 `t_acc_complete`（G1/AST/functional_check）仍固定 `NOT_IMPLEMENTED`，整体退出码 3；
-   `app_manifest.verification` 的最终判据以成员 6 的实现与成员 1 签收为准；
+1. **T-ACC 已通过（演练基线）**：policy v2 完整门禁在本分支对 calculator / wordcount 均返回
+   `passed / exit 0`（8 项检查全过）；但基线审批人是演练身份，正式签收仍需成员 6 重新冻结
+   基线、成员 4 空目录重建复跑、成员 1 签收；
 2. **本机无模型凭据**：验收 B 候选产物由离线回放 provider 生成（回复内容已入库、
    可审查），换成 `--provider live` + `.env` 即是真实模型路径，流水线代码不需要改；
 3. **单模块单文件**：一个模块对应一个 `.py`，多文件模块需要在规格里拆开（`MULTI_PYTHON_PATH`）；

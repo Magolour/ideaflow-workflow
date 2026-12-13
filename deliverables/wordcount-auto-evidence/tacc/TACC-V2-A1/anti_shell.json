@@ -1,0 +1,30 @@
+{
+  "code": "OK",
+  "entry": "main.py",
+  "issues": [],
+  "message": "入口真实导入并调用上游模块",
+  "modules": [
+    {
+      "called": true,
+      "imported": true,
+      "module": "textstats.tokenizer",
+      "module_id": "MOD-M-01",
+      "status": "passed"
+    },
+    {
+      "called": true,
+      "imported": true,
+      "module": "textstats.stats",
+      "module_id": "MOD-M-02",
+      "status": "passed"
+    },
+    {
+      "called": true,
+      "imported": true,
+      "module": "textstats.formatting",
+      "module_id": "MOD-M-03",
+      "status": "passed"
+    }
+  ],
+  "status": "passed"
+}

@@ -8,8 +8,8 @@
   "entry": "main.py",
   "policy_ref": {
     "policy_id": "POLICY-IDEAFLOW-TACC",
-    "version": 1,
-    "sha256": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782"
+    "version": 2,
+    "sha256": "c8496f377706ed322f075211736b0d8554580102041a2a20b798e10820155c83"
   },
   "modules": [
     {
@@ -60,5 +60,5 @@
       "ok": true
     }
   ],
-  "created_at": "2026-12-11T09:37:57Z"
+  "created_at": "2026-12-13T13:56:38Z"
 }

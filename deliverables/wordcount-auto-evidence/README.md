@@ -23,8 +23,7 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| `functional/` | `scripts/functional_check.py` 报告与逐步证据 |
-| `g1/` | `release_gate.py g1` 报告与证据 |
-| `tacc/` | `scripts/run_t_acc.py` 验收报告（检查器未实现时为退出码 3）|
+| `tacc/TACC-V2-A1/` | policy v2 完整 T-ACC：`status=passed / exit=0`，8 项检查全 passed（零计算器逻辑）|
+| `tacc/BASELINE.json` | T-ACC 测试基线（演练审批人 `human:member3-rehearsal`）|
 
 结论口径：本目录证明“装配 + 自检”通过；最终签收以成员 6 的 T-ACC 报告与成员 1 的批准为准。

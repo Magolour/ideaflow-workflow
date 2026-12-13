@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT / "modules" / "orchestrator" / "python"))
 import build_project  # noqa: E402
 
 SPECS = ROOT / "cases" / "specs"
+POLICY_DOC = json.loads((ROOT / "docs" / "testing_policy.json").read_text(encoding="utf-8"))
 
 BUGGY_OPS = '''"""求值模块（故意写错，用于返修演练）。"""
 
@@ -105,7 +106,7 @@ class CalculatorPipelineTest(unittest.TestCase):
                     encoding="utf-8"))["modules"]),
                 3)
             summary = json.loads((evidence / "build_summary.json").read_text(encoding="utf-8"))
-            self.assertEqual(summary["policy_ref"]["version"], 1)
+            self.assertEqual(summary["policy_ref"]["version"], POLICY_DOC["version"])
             self.assertEqual(summary["policy_ref"]["policy_id"], "POLICY-IDEAFLOW-TACC")
             self.assertEqual(len(summary["policy_ref"]["sha256"]), 64)
 

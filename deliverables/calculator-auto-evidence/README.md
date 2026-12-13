@@ -19,15 +19,15 @@
 | `build_summary.json` | 规格/骨架/考纲版本、模块哈希、provider 调用、返修轮次 |
 | `source/` | 本次使用的规格、产品画像与回放记录 |
 | `repair-drill/` | 单模块返修闭环演练：注入错误模块 → 失败取证 → 返修 → 复跑通过 |
-| `tacc-repair-drill/` | T-ACC 失败报告驱动的集成返修演练：失败报告 → 白名单返修 → 重跑 T-ACC |
+| `tacc-repair-drill/` | T-ACC 失败报告驱动的集成返修演练：失败报告 → 白名单返修 → 重跑 T-ACC 通过 |
 
 外部验货证据（成员 6/1 口径，需在构建后单独执行）：
 
 | 路径 | 内容 |
 | --- | --- |
-| `functional/` | `scripts/functional_check.py` 报告与逐步证据 |
-| `g1/` | `release_gate.py g1` 报告与证据 |
-| `tacc/TACC-CASES-A1/` | 真实 T-ACC 用例执行报告：33/33 用例、ACC 6/6、基线一致；`t_acc_complete` 待成员 6 接入 |
+| `functional/` | `scripts/functional_check.py` 报告与逐步证据（11/11 passed）|
+| `g1/` | `release_gate.py g1` 报告与证据（passed）|
+| `tacc/TACC-V2-A1/` | policy v2 完整 T-ACC：`status=passed / exit=0`，8 项检查全 passed |
 | `tacc/BASELINE.json` | T-ACC 测试基线（演练审批人 `human:member3-rehearsal`，正式验收需成员 6 重新冻结）|
 
 结论口径：本目录证明“装配 + 自检”通过；最终签收以成员 6 的 T-ACC 报告与成员 1 的批准为准。

@@ -25,6 +25,6 @@ test_negative_decimal_and_spaces (test_parser.ParserTest.test_negative_decimal_a
 test_tokens_with_precedence (test_parser.ParserTest.test_tokens_with_precedence) ... ok
 
 ----------------------------------------------------------------------
-Ran 25 tests in 0.065s
+Ran 25 tests in 0.066s
 
 OK

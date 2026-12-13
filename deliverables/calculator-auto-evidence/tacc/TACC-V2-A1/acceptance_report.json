@@ -1,0 +1,192 @@
+{
+  "attempt_id": "TACC-V2-A1",
+  "baseline_ref": {
+    "baseline_id": "BASELINE-bd83c304eddd109b",
+    "hash": "1c29bc142f1c3c35ac8db92c6a49ad5f2e4e63e5a1109e206eea6bf018cce754",
+    "status": "frozen",
+    "version": 1
+  },
+  "checks": [
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "evidence": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto-evidence\\tacc\\TACC-V2-A1\\functional\\functional_report.json",
+      "id": "functional_check",
+      "message": "functional_check 通过（6 条 ACC）",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "g1_engineering",
+      "message": "G1 工程层通过",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "evidence": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto-evidence\\tacc\\TACC-V2-A1\\anti_shell.json",
+      "id": "anti_shell",
+      "message": "入口真实导入并调用上游模块",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "entry_behavior",
+      "message": "入口行为有集成或外部用例覆盖",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "integrity",
+      "message": "受保护文件未被修改",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "case_execution",
+      "message": "33/33 用例通过",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "coverage",
+      "message": "覆盖完整",
+      "status": "passed"
+    },
+    {
+      "affected_acceptance_ids": [],
+      "affected_modules": [],
+      "code": "OK",
+      "id": "baseline",
+      "message": "基线一致",
+      "status": "passed"
+    }
+  ],
+  "coverage": {
+    "core_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "covered_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "executed_cases": 33,
+    "missing_acceptance_ids": [],
+    "missing_scenarios": [],
+    "required_acceptance_ids": [
+      "ACC-01",
+      "ACC-02",
+      "ACC-03",
+      "ACC-04",
+      "ACC-05",
+      "ACC-06"
+    ],
+    "required_cases": 33
+  },
+  "environment": {
+    "dependency_lock_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "platform": "win32",
+    "python_version": "3.13.0"
+  },
+  "evidence": [
+    {
+      "kind": "runtime",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto-evidence\\tacc\\TACC-V2-A1\\environment\\runtime.json",
+      "sha256": "29b0571f3a1b43be15da5c66252bdb99ab9ff2e570eeb7f56df1b7f9c7884820"
+    },
+    {
+      "kind": "pip-check",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto-evidence\\tacc\\TACC-V2-A1\\environment\\pip-check.log",
+      "sha256": "ddcafbe8fa52e6cf69741747ec83e68b82a6c8779d1314ce465a9e7de772d527"
+    },
+    {
+      "kind": "acceptance_cases",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto-evidence\\tacc\\TACC-V2-A1\\acceptance_cases.json",
+      "sha256": "72344893d518057d0fa26efe85ced7c851646754d25283a156b851ea50453a38"
+    },
+    {
+      "kind": "functional_report",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto-evidence\\tacc\\TACC-V2-A1\\functional\\functional_report.json",
+      "sha256": "b07d5d34a69791e92ddac50fce52c5d1d42ae49d1154966be65b4560ffb8537d"
+    },
+    {
+      "kind": "gate_report",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto-evidence\\tacc\\TACC-V2-A1\\g1\\TACC-V2-A1\\gate_report.json",
+      "sha256": "a66e4aa06e50b2cdbfbba366d2babac6d3c8aeb165b9a5d2d2bccde69296115b"
+    },
+    {
+      "kind": "anti_shell",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto-evidence\\tacc\\TACC-V2-A1\\anti_shell.json",
+      "sha256": "c8dde0f2e54bd59ace5504bf005148d47bc405ec8b47c7f37454061c8466099a"
+    },
+    {
+      "kind": "cleanup",
+      "path": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto-evidence\\tacc\\TACC-V2-A1\\environment\\cleanup.json",
+      "sha256": "04f61a6bd9ed17e30234dc006161c3d1f85acae260bbc35bb3805062bc7ebea2"
+    }
+  ],
+  "exit_code": 0,
+  "failures": [],
+  "finished_at": "2026-12-13T21:43:58+08:00",
+  "policy_ref": {
+    "hash": "c8496f377706ed322f075211736b0d8554580102041a2a20b798e10820155c83",
+    "policy_id": "POLICY-IDEAFLOW-TACC",
+    "version": 2
+  },
+  "report_id": "TACC-TACC-V2-A1",
+  "schema_version": "1.0",
+  "spec_ref": {
+    "hash": "0a7c8308d420e89513b768ef113895196fc3f23fd2ee16f36af4b0a368c78413",
+    "spec_id": "SPEC-CALC-AUTO-001",
+    "version": 1
+  },
+  "started_at": "2026-12-13T21:43:45+08:00",
+  "status": "passed",
+  "subject": {
+    "manifest_sha256": "d930bd12577e53e8a1b7bc34d82a109a7b3341b625cf3c72161e2f4cef73bcff",
+    "scaffold_revision": 1,
+    "workspace_sha256": "4978533f3717718e4dd5e73d67d323c23923ca3da3101f648babedd7137bdc06"
+  }
+}

@@ -18,6 +18,7 @@ import tacc_repair  # noqa: E402
 
 SPECS = ROOT / "cases" / "specs"
 POLICY = ROOT / "docs" / "testing_policy.json"
+POLICY_DOC = json.loads(POLICY.read_text(encoding="utf-8"))
 
 
 def sha256_file(path: Path) -> str:
@@ -74,7 +75,8 @@ def failed_report(workspace: Path, *, failures: list[dict],
         "exit_code": 1,
         "spec_ref": {"spec_id": "SPEC-CALC-AUTO-001", "version": 1,
                      "hash": sha256_file(spec)},
-        "policy_ref": {"policy_id": "POLICY-IDEAFLOW-TACC", "version": 1,
+        "policy_ref": {"policy_id": POLICY_DOC["policy_id"],
+                       "version": POLICY_DOC["version"],
                        "hash": sha256_file(POLICY)},
         "subject": {
             "workspace_sha256": tacc_repair.workspace_digest(workspace),
@@ -341,44 +343,6 @@ class RepairFromReportTest(unittest.TestCase):
             profile=self.profile, provider=provider)
         self.assertEqual("blocked", result["status"])
         self.assertEqual([], provider.calls)
-
-
-class BaselineToolTest(unittest.TestCase):
-    def test_freeze_baseline_outside_workspace(self):
-        import tacc_baseline
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workspace = build_calculator(root)
-            out = root / "BASELINE.json"
-            baseline = tacc_baseline.freeze_baseline(
-                workspace=workspace, cases=workspace / "tests" / "t_acc_cases.json",
-                spec=SPECS / "calculator.spec.json", policy=POLICY, out=out,
-                approved_by="human:member6", reason="演练冻结")
-            self.assertTrue(out.is_file())
-            self.assertEqual("frozen", "frozen")
-            self.assertTrue(baseline["protected_files"])
-            self.assertEqual("human:member6", baseline["approval"]["approved_by"])
-            self.assertEqual(baseline["case_manifest_hash"],
-                             sha256_file(workspace / "tests" / "t_acc_cases.json"))
-
-    def test_baseline_inside_workspace_or_without_approver_rejected(self):
-        import tacc_baseline
-
-        with tempfile.TemporaryDirectory() as tmp:
-            workspace = build_calculator(Path(tmp))
-            with self.assertRaisesRegex(ValueError, "工程目录之外"):
-                tacc_baseline.freeze_baseline(
-                    workspace=workspace,
-                    cases=workspace / "tests" / "t_acc_cases.json",
-                    spec=SPECS / "calculator.spec.json", policy=POLICY,
-                    out=workspace / "BASELINE.json", approved_by="human:member6")
-            with self.assertRaisesRegex(ValueError, "审批人"):
-                tacc_baseline.freeze_baseline(
-                    workspace=workspace,
-                    cases=workspace / "tests" / "t_acc_cases.json",
-                    spec=SPECS / "calculator.spec.json", policy=POLICY,
-                    out=Path(tmp) / "BASELINE.json", approved_by=" ")
 
 
 if __name__ == "__main__":

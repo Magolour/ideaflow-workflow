@@ -3,16 +3,16 @@
     {
       "stage": "stage1_scaffold",
       "status": "passed",
-      "at": "2026-12-11T09:25:18Z",
+      "at": "2026-12-13T13:43:19Z",
       "detail": "modules=3 entry=main.py",
       "scaffold_path": "scaffold_contract.json",
       "manifest_path": "app_manifest.json",
-      "duration_ms": 129
+      "duration_ms": 121
     },
     {
       "stage": "stage2_encode",
       "status": "passed",
-      "at": "2026-12-11T09:25:18Z",
+      "at": "2026-12-13T13:43:19Z",
       "detail": "modules=3 cases=12",
       "generated": [
         {
@@ -45,15 +45,15 @@
       ],
       "policy": {
         "policy_id": "POLICY-IDEAFLOW-TACC",
-        "version": 1,
-        "sha256": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782"
+        "version": 2,
+        "sha256": "c8496f377706ed322f075211736b0d8554580102041a2a20b798e10820155c83"
       },
       "duration_ms": 7
     },
     {
       "stage": "stage3_assemble",
       "status": "passed",
-      "at": "2026-12-11T09:25:18Z",
+      "at": "2026-12-13T13:43:19Z",
       "detail": "entry=main.py files=17",
       "files": [
         "app_manifest.json",
@@ -74,12 +74,12 @@
         "README.md",
         "manifest.json"
       ],
-      "duration_ms": 79
+      "duration_ms": 59
     },
     {
       "stage": "self_check",
       "status": "passed",
-      "at": "2026-12-11T09:25:19Z",
+      "at": "2026-12-13T13:43:20Z",
       "detail": "单元/集成/探活全部通过",
       "unit_exit": 0,
       "integration_exit": 0,
@@ -160,13 +160,13 @@
     {
       "stage": "finalize_manifest",
       "status": "passed",
-      "at": "2026-12-11T09:25:19Z",
+      "at": "2026-12-13T13:43:20Z",
       "detail": "stage=verified files_checked=True"
     },
     {
       "stage": "evidence",
       "status": "passed",
-      "at": "2026-12-11T09:25:19Z",
+      "at": "2026-12-13T13:43:20Z",
       "detail": "阶段日志/测试输出/返修记录/自检结果已落盘"
     }
   ]

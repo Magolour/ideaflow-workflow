@@ -1,0 +1,11 @@
+{
+  "schema_version": "1.0",
+  "attempt_id": "TACC-V2-A1",
+  "status": "ok",
+  "removed": [
+    "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv",
+    "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\project"
+  ],
+  "failed": [],
+  "evidence_kept": "G:\\DeepSeek工程\\.tmp-ideaflow-repo\\deliverables\\calculator-auto-evidence\\tacc\\TACC-V2-A1\\environment"
+}

@@ -1,0 +1,16 @@
+{
+  "context_version": "1.0",
+  "attempt_id": "TACC-V2-A1",
+  "project_root": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\project",
+  "project_sha256": "4978533f3717718e4dd5e73d67d323c23923ca3da3101f648babedd7137bdc06",
+  "venv_root": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv",
+  "python_executable": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\venv\\Scripts\\python.exe",
+  "python_version": "3.13.0",
+  "lock_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "import_roots": [
+    "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\project\\src",
+    "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\project"
+  ],
+  "runtime_data_dir": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\tacc-attempt-399fg9wu\\data",
+  "deadline_in_seconds": 591.8
+}

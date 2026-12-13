@@ -3,16 +3,16 @@
     {
       "stage": "stage1_scaffold",
       "status": "passed",
-      "at": "2026-12-11T09:37:54Z",
+      "at": "2026-12-13T13:56:35Z",
       "detail": "modules=3 entry=main.py",
       "scaffold_path": "scaffold_contract.json",
       "manifest_path": "app_manifest.json",
-      "duration_ms": 126
+      "duration_ms": 119
     },
     {
       "stage": "stage2_encode",
       "status": "passed",
-      "at": "2026-12-11T09:37:54Z",
+      "at": "2026-12-13T13:56:35Z",
       "detail": "modules=3 cases=33",
       "generated": [
         {
@@ -45,15 +45,15 @@
       ],
       "policy": {
         "policy_id": "POLICY-IDEAFLOW-TACC",
-        "version": 1,
-        "sha256": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782"
+        "version": 2,
+        "sha256": "c8496f377706ed322f075211736b0d8554580102041a2a20b798e10820155c83"
       },
-      "duration_ms": 10
+      "duration_ms": 9
     },
     {
       "stage": "stage3_assemble",
       "status": "passed",
-      "at": "2026-12-11T09:37:54Z",
+      "at": "2026-12-13T13:56:35Z",
       "detail": "entry=main.py files=17",
       "files": [
         "app_manifest.json",
@@ -74,12 +74,12 @@
         "README.md",
         "manifest.json"
       ],
-      "duration_ms": 121
+      "duration_ms": 163
     },
     {
       "stage": "self_check",
       "status": "failed",
-      "at": "2026-12-11T09:37:55Z",
+      "at": "2026-12-13T13:56:36Z",
       "detail": "单元测试未通过 exit=1；集成测试未通过 exit=1；探活未通过；使用示例未通过：C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 3 + 4；使用示例未通过：C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 1 + 2 * 3；使用示例未通过：C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py (1 + 2) * 3",
       "unit_exit": 1,
       "integration_exit": 1,
@@ -203,7 +203,7 @@
     {
       "stage": "failed",
       "status": "failed",
-      "at": "2026-12-11T09:37:55Z",
+      "at": "2026-12-13T13:56:36Z",
       "detail": "BuildError: ASSEMBLY_NOT_VERIFIED: 单元测试未通过 exit=1；集成测试未通过 exit=1；探活未通过；使用示例未通过：C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 3 + 4；使用示例未通过：C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 1 + 2 * 3；使用示例未通过：C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py (1 + 2) * 3",
       "traceback": "Traceback (most recent call last):\n  File \"<repo>\\modules\\orchestrator\\python\\build_project.py\", line 300, in build\n    raise BuildError(\n        \"ASSEMBLY_NOT_VERIFIED\",\n        \"；\".join(checks[\"problems\"] + final[\"file_problems\"]))\nbuild_project.BuildError: ASSEMBLY_NOT_VERIFIED: 单元测试未通过 exit=1；集成测试未通过 exit=1；探活未通过；使用示例未通过：C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 3 + 4；使用示例未通过：C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py 1 + 2 * 3；使用示例未通过：C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe main.py (1 + 2) * 3\n"
     }

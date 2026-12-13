@@ -1,23 +1,23 @@
 {
   "schema_version": "1.0",
-  "report_id": "TACC-DRILL-INT-001",
-  "attempt_id": "DRILL-INT-A1",
+  "report_id": "TACC-DRILL-INT-V2",
+  "attempt_id": "DRILL-INT-V2",
   "status": "failed",
   "exit_code": 1,
   "spec_ref": {
     "spec_id": "SPEC-CALC-AUTO-001",
     "version": 1,
-    "hash": "03e887fa93231de9f248bc7a52ab4f3ee00a42017dceeb7334e9653505f26285"
+    "hash": "0a7c8308d420e89513b768ef113895196fc3f23fd2ee16f36af4b0a368c78413"
   },
   "policy_ref": {
     "policy_id": "POLICY-IDEAFLOW-TACC",
-    "version": 1,
-    "hash": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782"
+    "version": 2,
+    "hash": "c8496f377706ed322f075211736b0d8554580102041a2a20b798e10820155c83"
   },
   "subject": {
-    "workspace_sha256": "4b12dfb96524c5ac57855d5c7ea06702a0073121e79c5a7df2ff99696d9d41f1",
+    "workspace_sha256": "463fbf9ae3ccdfbcf9069e86df868e1a2dfd063eb12e82ae7271b27b5f73ebf0",
     "scaffold_revision": 1,
-    "manifest_sha256": "b76417da1f30d82c49d72ff6dc82116f255a0bf1e613dca4679150025aec6a54"
+    "manifest_sha256": "8d4f6be2b1c7e8d511784857f8b05089744c716bad72882ee652d622588aeadd"
   },
   "baseline_ref": {
     "baseline_id": "BASELINE-DRILL-REHEARSAL",
@@ -35,7 +35,7 @@
       "id": "functional_check",
       "status": "failed",
       "code": "CASE_FAILED",
-      "message": "优先级用例失败",
+      "message": "行为用例失败",
       "affected_acceptance_ids": [
         "ACC-02"
       ],
@@ -113,6 +113,6 @@
     }
   ],
   "evidence": [],
-  "started_at": "2026-12-11T09:00:00Z",
-  "finished_at": "2026-12-11T09:00:30Z"
+  "started_at": "2026-12-13T10:00:00Z",
+  "finished_at": "2026-12-13T10:00:30Z"
 }

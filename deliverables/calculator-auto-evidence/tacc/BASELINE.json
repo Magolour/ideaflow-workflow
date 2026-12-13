@@ -1,17 +1,17 @@
 {
   "schema_version": "1.0",
-  "baseline_id": "BASELINE-8086c3e7f6723705",
+  "baseline_id": "BASELINE-bd83c304eddd109b",
   "version": 1,
   "parent_hash": "",
   "spec_ref": {
     "spec_id": "SPEC-CALC-AUTO-001",
     "version": 1,
-    "hash": "03e887fa93231de9f248bc7a52ab4f3ee00a42017dceeb7334e9653505f26285"
+    "hash": "0a7c8308d420e89513b768ef113895196fc3f23fd2ee16f36af4b0a368c78413"
   },
   "policy_ref": {
     "policy_id": "POLICY-IDEAFLOW-TACC",
-    "version": 1,
-    "hash": "ead290ad42e160d8d69b68dc94dc3cd8ba260ac99a88be5e060b2c222b19e782"
+    "version": 2,
+    "hash": "c8496f377706ed322f075211736b0d8554580102041a2a20b798e10820155c83"
   },
   "case_manifest_hash": "28f414b434f154727a187ee5f7d0ddd25ededa1d36f87cd184d1536142f59e63",
   "protected_globs": [
@@ -51,7 +51,7 @@
   ],
   "approval": {
     "approved_by": "human:member3-rehearsal",
-    "approved_at": "2026-12-11T17:25:53+08:00",
-    "reason": "成员 3 离线演练基线；正式验收需成员 6 重新冻结并替换本文件"
+    "approved_at": "2026-12-13T21:43:45+08:00",
+    "reason": "成员 3 离线演练基线（policy v2）；正式验收需成员 6 重新冻结"
   }
 }

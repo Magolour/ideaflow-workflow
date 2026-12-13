@@ -9,7 +9,7 @@
   "files": [
     {
       "path": "app_manifest.json",
-      "sha256": "283752b2edfd0a13c036081b1082c6bb819bd88f0b3c13e4a2a14bb0cf1f894b",
+      "sha256": "d930bd12577e53e8a1b7bc34d82a109a7b3341b625cf3c72161e2f4cef73bcff",
       "size": 2547
     },
     {
@@ -34,7 +34,7 @@
     },
     {
       "path": "scaffold_contract.json",
-      "sha256": "d1dcece52296e252a52da2e65086308ae2dbde48ca8c102c958c3f9423068eaf",
+      "sha256": "1034ee97365b391f7845453d52807ee9554fae4d8d598bebd8480c75b8de2034",
       "size": 2591
     },
     {

@@ -3,9 +3,9 @@
   "workspace": "workspace",
   "report": {
     "path": "acceptance_report.json",
-    "sha256": "900999990b4d2e70acb142bb5279ec787af5fff16194ac33c054067bd84875c8",
-    "report_id": "TACC-DRILL-INT-001",
-    "attempt_id": "DRILL-INT-A1",
+    "sha256": "6d0b9f3782eb5d77931f5aa7279fd9012364615f06fe60251597c5f142a066c6",
+    "report_id": "TACC-DRILL-INT-V2",
+    "attempt_id": "DRILL-INT-V2",
     "status": "failed",
     "exit_code": 1
   },
@@ -41,7 +41,7 @@
       "result": "patched",
       "path": "src/calccore/ops.py",
       "content_hash": "a048d11db19be6af2ae10d837ff24912d50df2705587d6a4f53c07e3c3bca7e9",
-      "notes": "修复运算符优先级解析",
+      "notes": "修复加减写反",
       "tests_sha256_after": "db31a2fc7b9557924dc974ad061a9445c0d0aba6f59dd6aea51794269377b871",
       "files_after": {
         "main.py": "db04caf06af95518ba6cd98a64e276bb189d8b460466300169a3ed866ebed32a",
@@ -54,8 +54,8 @@
     }
   ],
   "final": {
-    "status": "pending_tacc",
-    "detail": "返修后自检通过，但 T-ACC 仍为输入/环境/裁判未完成状态",
+    "status": "passed",
+    "detail": "返修后 T-ACC 通过",
     "tacc": {
       "command": [
         "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
@@ -65,9 +65,9 @@
         "--spec",
         "<repo>\\cases\\specs\\calculator.spec.json",
         "--out",
-        "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json",
+        "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\acceptance_report.json",
         "--attempt-id",
-        "TACC-REPAIR-1796981291",
+        "TACC-REPAIR-1797169466",
         "--policy",
         "<repo>\\docs\\testing_policy.json",
         "--cases",
@@ -75,12 +75,37 @@
         "--baseline",
         "<drill-workspace>\\drill\\BASELINE.json"
       ],
-      "exit_code": 3,
-      "report_path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json",
-      "stdout_tail": "acceptance_report: <drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json\nstatus=error exit=3 code=NOT_IMPLEMENTED\n",
+      "exit_code": 0,
+      "report_path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\acceptance_report.json",
+      "stdout_tail": "acceptance_report: <drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\acceptance_report.json\nT-ACC 退出码：0\n",
       "stderr_tail": "",
-      "status": "error",
+      "status": "passed",
       "checks": [
+        {
+          "id": "functional_check",
+          "status": "passed",
+          "code": "OK"
+        },
+        {
+          "id": "g1_engineering",
+          "status": "passed",
+          "code": "OK"
+        },
+        {
+          "id": "anti_shell",
+          "status": "passed",
+          "code": "OK"
+        },
+        {
+          "id": "entry_behavior",
+          "status": "passed",
+          "code": "OK"
+        },
+        {
+          "id": "integrity",
+          "status": "passed",
+          "code": "OK"
+        },
         {
           "id": "case_execution",
           "status": "passed",
@@ -95,17 +120,12 @@
           "id": "baseline",
           "status": "passed",
           "code": "OK"
-        },
-        {
-          "id": "t_acc_complete",
-          "status": "error",
-          "code": "NOT_IMPLEMENTED"
         }
       ]
     }
   },
-  "started_at": "2026-12-11T09:28:10Z",
-  "finished_at": "2026-12-11T09:28:15Z",
+  "started_at": "2026-12-13T13:44:25Z",
+  "finished_at": "2026-12-13T13:44:39Z",
   "tacc": {
     "command": [
       "C:\\Users\\Lenovo\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
@@ -115,9 +135,9 @@
       "--spec",
       "<repo>\\cases\\specs\\calculator.spec.json",
       "--out",
-      "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json",
+      "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\acceptance_report.json",
       "--attempt-id",
-      "TACC-REPAIR-1796981291",
+      "TACC-REPAIR-1797169466",
       "--policy",
       "<repo>\\docs\\testing_policy.json",
       "--cases",
@@ -125,12 +145,37 @@
       "--baseline",
       "<drill-workspace>\\drill\\BASELINE.json"
     ],
-    "exit_code": 3,
-    "report_path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json",
-    "stdout_tail": "acceptance_report: <drill-workspace>\\drill\\evidence\\TACC-REPAIR-1796981291\\acceptance_report.json\nstatus=error exit=3 code=NOT_IMPLEMENTED\n",
+    "exit_code": 0,
+    "report_path": "<drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\acceptance_report.json",
+    "stdout_tail": "acceptance_report: <drill-workspace>\\drill\\evidence\\TACC-REPAIR-1797169466\\acceptance_report.json\nT-ACC 退出码：0\n",
     "stderr_tail": "",
-    "status": "error",
+    "status": "passed",
     "checks": [
+      {
+        "id": "functional_check",
+        "status": "passed",
+        "code": "OK"
+      },
+      {
+        "id": "g1_engineering",
+        "status": "passed",
+        "code": "OK"
+      },
+      {
+        "id": "anti_shell",
+        "status": "passed",
+        "code": "OK"
+      },
+      {
+        "id": "entry_behavior",
+        "status": "passed",
+        "code": "OK"
+      },
+      {
+        "id": "integrity",
+        "status": "passed",
+        "code": "OK"
+      },
       {
         "id": "case_execution",
         "status": "passed",
@@ -145,13 +190,8 @@
         "id": "baseline",
         "status": "passed",
         "code": "OK"
-      },
-      {
-        "id": "t_acc_complete",
-        "status": "error",
-        "code": "NOT_IMPLEMENTED"
       }
     ]
   },
-  "duration_ms": 5109
+  "duration_ms": 14200
 }
