@@ -168,9 +168,10 @@ anti_shell / entry_behavior / integrity / baseline 全部 passed，cleanup 为 o
 functional 阶段修改 `tests/` 文件，退出 1（`BASELINE_DRIFT` + `INTEGRITY_VIOLATION`，列出被改文件）。
 有锁定依赖与安装失败分支由单测覆盖，尚未接入成员 3 的真实工程。
 
-**回归范围（2026-12-13）**：T-ACC 相关 57 项测试通过；`ci_guard` 四组全绿——
-root（394）、requirements（349）、visualization（42）、orchestrator（86）。
-Windows 沙箱此前缺 MSVC/OpenSSL 运行库的问题已修复。
+**回归范围（2026-12-13）**：T-ACC 相关 57 项测试通过；`ci_guard` 的 requirements（349）、
+visualization（42）、orchestrator（86）全绿。root 组在主线基线上存在既有的 CLI adapter
+沙箱问题（Windows 下 `0xC0000135` / 清理竞态），按本周范围约定本分支不包含 CLI Bot 修复，
+因此 root 记为已知基线红，不计入本 PR 的通过结论。
 
 ## 10. 待确认与待约定
 
@@ -194,4 +195,5 @@ Windows 沙箱此前缺 MSVC/OpenSSL 运行库的问题已修复。
   `integration` 标签、`--help`、`-c` 命令、普通参数或无法证明的包装脚本都不算。
   AST 只统计入口可达调用链，支持普通函数、辅助函数和类实例方法。
 - 全部检查结束后复核受保护文件（src、tests、契约、锁文件），运行期间被修改即判失败。
+- CLI Bot 的 Windows 沙箱运行库/PATH 改动已拆到 `feat/member6-cli-bot-sandbox`，本周不并入。
 - 后续：pytest 参数化选择器的完整机器 ID、成员 3 真实工程联调、400 题独立抽查与验收 B。
