@@ -76,11 +76,50 @@ class FailureBranchTest(AgentCase):
                              "重试额度内失败应保持 running")
         self.assertEqual(self.agent.tasks["T1"]["attempts"], MAX_RETRY)
         self.assertEqual(self.actions().count("task_retried"), MAX_RETRY)
+        self.assertEqual(self.actions().count("task_self_heal"), MAX_RETRY)
+        self.assertEqual(self.agent.tasks["T1"]["repair_round"], MAX_RETRY)
+        self.assertEqual(self.agent.tasks["T1"]["last_error"], "编译失败")
 
         self.agent._ai_report({"task_id": "T1", "result": "failed", "detail": "仍然失败"})
         self.assertEqual(self.agent.tasks["T1"]["status"], "failed")
         self.assertEqual(self.agent.waiting_on["gate_type"], "task_failed")
         self.assertIn("task_failed", self.actions())
+
+    def test_delivery_records_probe_when_manifest_missing(self):
+        self.start({"tasks": [{"task_id": "T1", "name": "写接口", "suggested_role": "ai"}]})
+        self.agent._ai_report({"task_id": "T1", "result": "done", "detail": "完成"})
+        self.assertEqual(self.agent.status, "delivery_pending")
+        checks = (self.agent.delivery or {}).get("checks") or {}
+        self.assertEqual(checks["manifest"]["status"], "missing")
+        self.assertEqual(checks["scaffold"]["status"], "missing")
+        self.assertIn("manifest_probe_missing", self.actions())
+        self.assertIn("scaffold_check_missing", self.actions())
+
+    def test_command_falls_back_to_current_interpreter(self):
+        from unittest.mock import patch
+
+        from agent import _normalise_command
+
+        # PATH 上没有 python 时（Windows 裸机/Linux 只装 python3），必须退回当前解释器
+        with patch("agent.shutil.which", return_value=None):
+            command = _normalise_command("python -B -m py_compile parser.py")
+        self.assertIn(sys.executable, command)
+        self.assertTrue(command.endswith("-B -m py_compile parser.py"))
+
+    def test_auto_exec_command_failure_self_heals_before_gate(self):
+        self.start({"tasks": [{"task_id": "T1", "name": "写接口", "suggested_role": "ai"}]})
+        self.agent.auto_execute = True
+        task = self.agent.tasks["T1"]
+        task["kind"] = "code"
+        task["status"] = "running"
+        task["acceptance_items"] = ["cmd: python -c \"import sys; sys.exit(1)\""]
+        self.agent._finish_task(task, {"exit_code": 1, "stdout_tail": "boom"})
+        self.assertEqual(task["status"], "pending")
+        self.assertEqual(task["attempts"], 1)
+        self.assertEqual(task["repair_round"], 1)
+        self.assertEqual(task["last_error"], "退出码 1：boom")
+        self.assertIn("task_self_heal", self.actions())
+        self.assertNotIn("task_failed", self.actions())
 
     def test_human_retry_redispatches_current_failure_and_preserves_next_gate(self):
         self.start()

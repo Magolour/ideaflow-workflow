@@ -34,10 +34,14 @@ from codegen import CodegenError, generate as generate_code, generatable as code
 from codegen import target_path as codegen_target_path
 from entry import (RequirementsUnavailable, normalize_tasks, parse_start,
                    reviewed_replacement, validate_imported_spec)
+from manifest_probe import probe_manifest
 from plan_adapter import (configure_models, default_test_command, plan_from_spec,
                           resolve_connection, role_config)
 from plan_review import review_plan
+from scaffold_check import (check_scaffold, load_contract, test_fingerprint,
+                            test_mutations)
 from spec_gate import SpecGateError
+from t_acc_pipeline import MAX_T_ACC_REPAIR_ROUNDS, ensure_baseline, run_t_acc
 
 PYTHON_DIR = Path(__file__).resolve().parent
 ROOT = PYTHON_DIR.parent
@@ -132,11 +136,13 @@ def _codegen_applicable(task: dict, *, mock: bool = False,
 
 
 def _normalise_command(command: str) -> str:
-    """Linux runner 通常只有 python3；把裸 python 解析到当前解释器。"""
-    match = re.match(r"^\s*(python|python3)(?=\s|$)", command)
-    if match and shutil.which(match.group(1)) is None:
-        return sys.executable + command[match.end():]
-    return command
+    """把裸 python 解析到当前解释器，避免 PATH 上的旧解释器（如 Windows 的 Python 2.7）。"""
+    match = re.match(r"^\s*(python|python3|py)(?=\s|$)", command)
+    if not match:
+        return command
+    if os.name != "nt" and shutil.which(match.group(1)) is not None:
+        return command
+    return f'"{sys.executable}"' + command[match.end():]
 
 
 def _snapshot_files(root: Path) -> dict[str, str]:
@@ -527,6 +533,7 @@ def draw_graph(tasks, edges, layers, out_path: Path, summary: str) -> None:
 PRIORITIES = {"high": 0, "medium": 1, "low": 2}
 TERMINAL = {"done", "skipped"}
 MAX_RETRY = 2
+LEVEL1_HEAL_ROUNDS = 3
 
 IMPACT_PROMPT = (
     "你是变更影响分析器。根据变更描述、现有任务与依赖边，找出受影响任务，必要时补新增任务和依赖，只输出 JSON。"
@@ -611,6 +618,7 @@ class RealtimeAgent:
         self.log: list[dict] = []
         self.decisions: list[dict] = []
         self.delivery: dict | None = None
+        self.delivery_checks: dict | None = None
         self.paused: set[str] = set()
         self.global_paused = False
         self._auto_wakeup = threading.Event()
@@ -621,6 +629,9 @@ class RealtimeAgent:
         self.gate_log: list[dict] = []
         # 阻塞型人工门队列：并发失败/人工节点按进入顺序排队，逐个处理，互不覆盖
         self.pending_gates: list[dict] = []
+        self._test_baselines: dict[str, dict] = {}
+        self._t_acc_round = 0
+        self._tacc_baseline: dict | None = None
         self._auto_thread: threading.Thread | None = None
         self.queue: queuelib.PriorityQueue = queuelib.PriorityQueue()
         self._tick = itertools.count()
@@ -783,6 +794,7 @@ class RealtimeAgent:
             self.edges, self.layers, self.order = edges, layers, order
             self.analysis_summary = f"{pm_summary}｜{summary}".strip("｜") if pm_summary else summary
             self.started = True
+            self._emit_test_policy(tasks)
             self.upload_path.parent.mkdir(parents=True, exist_ok=True)
             self.upload_path.write_bytes(raw)
             self._checkpoint_replay(0, now_iso())
@@ -886,12 +898,17 @@ class RealtimeAgent:
         detail = str(packet.get("detail") or "")
         if str(packet.get("result")) == "done":
             evidence = self._execute_task(task)
+            task["last_error"] = ""
             self._finish_task(task, evidence, failure_detail=detail)
         else:
             task["attempts"] += 1
+            task["last_error"] = (detail or "执行失败")[:400]
             if task["attempts"] <= MAX_RETRY and (self.global_paused or task_id in self.paused):
                 task["status"] = "pending"
             elif task["attempts"] <= MAX_RETRY:
+                task["repair_round"] = int(task.get("repair_round", 0)) + 1
+                self.emit("ai", "task", task_id, "task_self_heal",
+                          f"第 {task['repair_round']}/{MAX_RETRY} 轮定向自修：{task['last_error']}")
                 self.emit("ai", "task", task_id, "task_retried",
                           f"{detail or '执行失败'}，第 {task['attempts']} 次自动重试")
                 self.emit("system", "task", task_id, "task_dispatched",
@@ -1278,6 +1295,29 @@ class RealtimeAgent:
                    for edge in self.edges
                    if edge["to"] == task_id and edge.get("type") in BLOCKING_EDGE_TYPES)
 
+    def _effective_command(self, task: dict) -> str | None:
+        """test 任务优先用骨架契约的真实单测命令，避免退化成 py_compile。"""
+        base = _task_command(task)
+        if str(task.get("kind") or "") != "test":
+            return base
+        contract = load_contract(self.out_dir) or {}
+        unit = (contract.get("testing") or {}).get("unit_command") if isinstance(contract, dict) else None
+        if isinstance(unit, str) and unit.strip():
+            return _normalise_command(unit.strip())
+        return base
+
+    def _emit_test_policy(self, tasks: list[dict]) -> None:
+        """启动时说明测试命令来源；无骨架契约时显式标记降级，不静默。"""
+        if not any(str(task.get("kind") or "") == "test" for task in tasks):
+            return
+        contract = load_contract(self.out_dir) or {}
+        unit = (contract.get("testing") or {}).get("unit_command") if isinstance(contract, dict) else None
+        if isinstance(unit, str) and unit.strip():
+            action, detail = "test_command_bound", f"测试任务使用契约单测命令：{unit}"
+        else:
+            action, detail = "test_command_degraded", "未找到 scaffold_contract.testing.unit_command，测试任务暂用规格命令"
+        self.emit("system", "task_list", f"TL-{self.list_version}", action, detail)
+
     def _dispatch_ready(self) -> None:
         if not self.started or self._waiting_for_plan():
             return
@@ -1307,7 +1347,10 @@ class RealtimeAgent:
                 started = self.emit("system", "task", task_id, "task_started",
                                     f"任务 {task_id} 开始执行")
                 task["started_at"] = started["ts"]
-                if _task_command(task):
+                if self._effective_command(task):
+                    if str(task.get("kind") or "") == "code":
+                        self._test_baselines.setdefault(
+                            task_id, test_fingerprint(self.out_dir, load_contract(self.out_dir) or {}))
                     self._run_task_with_command(task)
                 progressed = True
         self._maybe_complete()
@@ -1389,12 +1432,18 @@ class RealtimeAgent:
         if all(state in TERMINAL or state in {"blocked", "failed"} for state in states):
             if all_terminal:
                 if self.delivery is None:
+                    self._run_delivery_checks()
+                    if any(row["status"] not in TERMINAL for row in self.tasks.values()):
+                        self.status = "waiting_human" if self.pending_gates else "running"
+                        return
                     self._create_delivery()
                 self.status = {
                     "draft": "delivery_pending",
                     "confirmed": "completed",
                     "rejected": "blocked",
                 }[self.delivery["status"]]
+                if self.pending_gates:
+                    self.status = "waiting_human"
             elif self.pending_gates:
                 self.status = "waiting_human"
             else:
@@ -1518,10 +1567,11 @@ class RealtimeAgent:
         released = self._release_lock_if_owned(self.lock)
         try:
             try:
-                shell_command = command
+                shell_command = _normalise_command(command)
                 if os.name == "nt":
                     cmd = os.environ.get("ComSpec") or str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
-                    shell_command = f'"{cmd}" /d /s /c "{command}"'
+                    # 必须用归一化后的命令，否则 Windows 上的解释器替换不会生效
+                    shell_command = f'"{cmd}" /d /s /c "{shell_command}"'
                 completed = subprocess.run(
                     shell_command,
                     shell=os.name != "nt",
@@ -1633,6 +1683,7 @@ class RealtimeAgent:
         if not source or source.get("kind") != "code":
             return False
         expected, note = default_test_command(source)
+        expected = _normalise_command(expected)
         if command != expected or note not in task.get("acceptance_items", []):
             return False
         evidence = self._latest_evidence(source) or {}
@@ -1645,7 +1696,7 @@ class RealtimeAgent:
         with self.lock if not self.lock._is_owned() else nullcontext():
             self._active_tasks += 1
             try:
-                command = _task_command(task)
+                command = self._effective_command(task)
                 if command and not manual_failure:
                     if self._mock_skips_syntax_check(task, command):
                         evidence = self._manual_evidence(
@@ -1685,6 +1736,30 @@ class RealtimeAgent:
             if output:
                 summary += f"：{output.splitlines()[0]}"
         summary = summary.splitlines()[0][:400]
+        # 自动执行模式下，命令类失败先做定向自修（重新派发），超限再转人工门。
+        if (not manual_failure and self.auto_execute and self._effective_command(task)
+                and task.get("kind") in {"code", "test"}
+                and task["attempts"] < LEVEL1_HEAL_ROUNDS):
+            baseline = self._test_baselines.get(task_id)
+            if task.get("kind") == "code" and baseline:
+                changed = test_mutations(self.out_dir, baseline)
+                if changed:
+                    task["status"] = "failed"
+                    detail = f"一级自修期间测试文件被改动，已阻止放水：{', '.join(changed)}"
+                    self.emit("ai", "task", task_id, "test_mutation_blocked", detail)
+                    self._open_gate("task_failed", task_id, detail, reason=detail)
+                    return
+            task["attempts"] += 1
+            task["repair_round"] = int(task.get("repair_round", 0)) + 1
+            task["last_error"] = summary
+            task["status"] = "pending"
+            # 进入自修前先把基线冻结在工程外，后面 T-ACC 才能拿到 --baseline
+            self._ensure_tacc_baseline()
+            self.emit("ai", "task", task_id, "task_self_heal",
+                      f"第 {task['repair_round']}/{LEVEL1_HEAL_ROUNDS} 轮定向自修：{summary}")
+            self.emit("system", "task", task_id, "task_retried",
+                      f"{task_id} 失败后重新排队（第 {task['attempts']} 次）")
+            return
         failed = self.emit("ai", "task", task_id, "task_failed", summary)
         task["finished_at"] = failed["ts"]
         self.emit("system", "task", task_id, "task_finished",
@@ -1778,6 +1853,97 @@ class RealtimeAgent:
             return own
         return "passed" if self._acceptance_verifier(task) else "unverified"
 
+    def _ensure_tacc_baseline(self) -> dict:
+        """第一次自修前把可信基线冻结到工程外的控制区，整个 run 只冻一次。"""
+        if self._tacc_baseline is None:
+            spec = self.out_dir / "spec.json"
+            state = ensure_baseline(self.out_dir, spec if spec.is_file() else None)
+            self._tacc_baseline = state
+            if state.get("status") == "frozen":
+                self.emit("system", "t_acc", "T-ACC", "t_acc_baseline_frozen",
+                          f"自修前基线已冻结：{state.get('path')}")
+            else:
+                self.emit("system", "t_acc", "T-ACC", "t_acc_baseline_missing",
+                          f"基线未冻结：{state.get('detail')}")
+        return self._tacc_baseline
+
+    def _run_delivery_checks(self) -> None:
+        """交付前做关系级核验与成品探活；缺契约/清单时降级为 missing，不阻断交付。"""
+        scaffold = check_scaffold(self.out_dir)
+        manifest = probe_manifest(self.out_dir)
+        self.delivery_checks = {"scaffold": scaffold, "manifest": manifest}
+        for kind, report, prefix in (
+                ("scaffold", scaffold, "scaffold_check"),
+                ("manifest", manifest, "manifest_probe")):
+            status = str(report.get("status") or "missing")
+            issues = report.get("issues") or []
+            if status == "passed":
+                detail = f"{prefix} 通过"
+            elif status in {"missing", "skipped"}:
+                detail = f"{prefix} 跳过：{issues[0] if issues else '未提供契约或清单'}"
+            else:
+                detail = f"{prefix} 未通过：{'；'.join(str(item) for item in issues[:3])}"
+                if kind == "manifest" and report.get("stderr_tail"):
+                    detail += f"｜stderr: {report['stderr_tail'].splitlines()[-1][:160]}"
+            self.emit("system", kind, kind, f"{prefix}_{status}", detail)
+
+        baseline = self._ensure_tacc_baseline()
+        t_acc = run_t_acc(self.out_dir, attempt=self._t_acc_round + 1, baseline=baseline)
+        self.delivery_checks["t_acc"] = t_acc
+        status = str(t_acc.get("status") or "skipped")
+        failures = t_acc.get("failures") or []
+        brief = "；".join(
+            str(row.get("code") or row.get("target") or "未知失败") for row in failures[:3]
+        ) or str(t_acc.get("detail") or "见 acceptance_report.json")
+        if status == "passed":
+            detail = "T-ACC 通过：run_t_acc.py 退出码 0，门禁报告已落盘"
+        elif status == "failed":
+            detail = f"T-ACC 未通过（退出码 1）：{brief}"
+            if self._t_acc_round < MAX_T_ACC_REPAIR_ROUNDS:
+                self._t_acc_round += 1
+                self._schedule_t_acc_repair(detail)
+            else:
+                detail += "（已超二级自修额度）"
+                self._open_gate("t_acc_failed", "T-ACC", detail, reason=detail)
+        elif status == "input_error":
+            # 退出码 2：输入缺失/缺锁/缺基线，派返修没有意义，交人工补齐后换新 attempt
+            detail = f"T-ACC 输入错误（退出码 2），补齐输入后换新 attempt：{brief}"
+            self._open_gate("t_acc_input_error", "T-ACC", detail, reason=detail)
+        elif status == "internal_error":
+            # 退出码 3：环境/裁判故障，保留证据，恢复后重跑，不改产物
+            detail = f"T-ACC 环境或裁判故障（退出码 3），恢复后重跑：{brief}"
+            self._open_gate("t_acc_internal_error", "T-ACC", detail, reason=detail)
+        else:
+            detail = "T-ACC 跳过：未找到 scripts/run_t_acc.py，已降级为内置轻量核验"
+        self.emit("system", "t_acc", "T-ACC", f"t_acc_{status}", detail)
+
+    def _schedule_t_acc_repair(self, detail: str) -> None:
+        """二级自愈：把 T-ACC 失败明细生成返修任务，最多两轮，超限转人工门。"""
+        task_id = f"T-ACC-R{self._t_acc_round}"
+        if task_id in self.tasks:
+            return
+        task = {
+            "task_id": task_id,
+            "name": f"T-ACC 集成返修（第 {self._t_acc_round}/{MAX_T_ACC_REPAIR_ROUNDS} 轮）",
+            "kind": "assembly",
+            "suggested_role": "human",
+            "status": "pending",
+            "attempts": 0,
+            "repair_round": self._t_acc_round,
+            "last_error": detail,
+            "deliverable": "acceptance_report.json",
+            "acceptance_items": [f"manual: 按 acceptance_report.json 修复：{detail}"],
+            "artifact_ids": [],
+            "evidence": [],
+        }
+        self.tasks[task_id] = task
+        self.order.append(task_id)
+        self.delivery = None
+        self.delivery_checks = {}
+        self.emit("system", "task", task_id, "t_acc_repair_dispatched",
+                  f"T-ACC 失败，派发二级返修任务 {task_id}：{detail}")
+        self._dispatch_ready()
+
     def _create_delivery(self) -> None:
         items = []
         for task_id in self.order or list(self.tasks):
@@ -1804,6 +1970,8 @@ class RealtimeAgent:
         }
         if self.plan_id:
             delivery["plan_id"] = self.plan_id
+        if self.delivery_checks is not None:
+            delivery["checks"] = self.delivery_checks
         self.delivery = delivery
         self._write_delivery()
         self._gate_start("delivery_confirm", delivery["delivery_id"], blocking=False)
@@ -2151,6 +2319,8 @@ class RealtimeAgent:
                  "started_at": t.get("started_at"),
                  "finished_at": t.get("finished_at"),
                  "attempts": t["attempts"], "suggested_role": t["suggested_role"],
+                 "repair_round": int(t.get("repair_round", 0)),
+                 "last_error": str(t.get("last_error") or ""),
                  "priority": t["priority"], "deliverable": t["deliverable"],
                  "acceptance_items": t["acceptance_items"],
                  "requirement_refs": t.get("requirement_refs", []),
