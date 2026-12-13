@@ -113,19 +113,19 @@ def check_scaffold(out_dir) -> dict:
 
     allowed = contract.get("allowed_imports")
     if isinstance(allowed, dict):
+        siblings = set(module_names)
         for name, relative in files:
             target = out_dir / relative
             stem = Path(relative).stem
-            permitted = allowed.get(name) or allowed.get(stem)
-            if not permitted or not target.is_file():
+            permitted = allowed.get(name, allowed.get(stem))
+            if not isinstance(permitted, list) or not target.is_file():
                 continue
-            known = set(module_names) | {Path(item).stem for item in permitted
-                                         if isinstance(item, str)}
+            known = {Path(item).stem for item in permitted if isinstance(item, str)}
             try:
                 imported = _imported_names(target)
             except SyntaxError:
                 continue
-            for imported_name in sorted(imported & set(module_names) - known):
+            for imported_name in sorted((imported & siblings) - known - {stem}):
                 issues.append(f"模块 {name} 引用了未授权的兄弟模块：{imported_name}")
 
     assembly = contract.get("assembly") if isinstance(contract.get("assembly"), dict) else {}

@@ -1,31 +1,21 @@
-"""T-ACC 自动验收：functional_check 行为层 + G1 工程层 + 轻量体检单。"""
+"""T-ACC 降级核验：没有 scripts/run_t_acc.py 时只做行为层与工程层轻量检查。
+
+字段口径与 contracts/v2/app-manifest.schema.json 一致：
+functional_check / health_check 是含 command 与 expected_exit_codes 的对象。
+"""
 
 import json
 import os
-import shlex
 import shutil
 import subprocess
-import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
-from manifest_probe import _copy_sandbox, load_manifest
+from manifest_probe import _block_argv, _copy_sandbox, _expected_codes, load_manifest
 from scaffold_check import check_scaffold
 
 REPORT_NAME = "acceptance_report.json"
-
-
-def _argv(raw) -> list[str] | None:
-    if isinstance(raw, list):
-        argv = [str(item) for item in raw]
-    else:
-        argv = shlex.split(str(raw or ""), posix=True)
-    if not argv:
-        return None
-    if argv[0] in {"python", "python3", "py"}:
-        argv[0] = sys.executable
-    return argv
 
 
 def _run(argv: list[str], cwd: Path, timeout: int, expected: list[int]) -> dict:
@@ -53,18 +43,20 @@ def _run(argv: list[str], cwd: Path, timeout: int, expected: list[int]) -> dict:
 
 
 def _layer(out_dir: Path, key: str, timeout: int) -> dict:
-    """从 app_manifest 取命令，在干净沙箱里跑一层检查。"""
+    """从 app_manifest 取对应层命令，在干净沙箱里跑一次。"""
     try:
         manifest = load_manifest(out_dir)
     except ValueError as exc:
         return {"status": "invalid", "issues": [str(exc)]}
     if manifest is None:
         return {"status": "missing", "issues": ["未找到 app_manifest.json"]}
-    argv = _argv(manifest.get(key))
+    block = manifest.get(key)
+    if not isinstance(block, dict):
+        return {"status": "missing", "issues": [f"manifest 缺少 {key} 对象"]}
+    argv = _block_argv(block)
     if argv is None:
-        return {"status": "skipped", "issues": [f"manifest 未声明 {key}"]}
-    expected = manifest.get("expected_exit_codes") or [0]
-    expected = [int(code) for code in expected] if isinstance(expected, list) else [int(expected)]
+        return {"status": "skipped", "issues": [f"manifest 未声明 {key}.command"]}
+    expected = _expected_codes(block)
     sandbox = _copy_sandbox(out_dir)
     try:
         return _run(argv, sandbox, timeout, expected)
@@ -72,8 +64,8 @@ def _layer(out_dir: Path, key: str, timeout: int) -> dict:
         shutil.rmtree(sandbox.parent, ignore_errors=True)
 
 
-def run_acceptance(out_dir, timeout: int = 60) -> dict:
-    """跑 T-ACC：行为层 + 工程层 + AST 核验，写 acceptance_report.json。"""
+def run_acceptance(out_dir, timeout: int = 60, report_path=None) -> dict:
+    """跑轻量核验并落盘；报告位置由调用方决定，默认写回工程目录。"""
     out_dir = Path(out_dir)
     functional = _layer(out_dir, "functional_check", timeout)
     health = _layer(out_dir, "health_check", timeout)
@@ -92,6 +84,7 @@ def run_acceptance(out_dir, timeout: int = 60) -> dict:
         "status": status,
         "layers": layers,
     }
-    (out_dir / REPORT_NAME).write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    target = Path(report_path) if report_path else out_dir / REPORT_NAME
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report

@@ -1,9 +1,12 @@
-"""T-ACC 执行管道：建工作区沙箱，调成员 6 的 scripts/run_t_acc.py，看退出码落盘报告。
+"""T-ACC 执行管道：控制区基线、独立 attempt 目录与退出码分流。
 
-.venv、依赖安装、G1、覆盖率与防放水都由 run_t_acc.py 内部处理；
-本模块只负责沙箱生命周期、子进程调用、报告落盘和返修轮次计数。
+成员 6 的 scripts/run_t_acc.py 是唯一验货入口，本模块只做三件事：
+1. 第一次自修前把可信基线冻结到工程目录之外的控制区；
+2. 每次 attempt 用全新输出目录，门禁报告一律不覆写、不再回写字段；
+3. 按退出码分流：只有 1 派二级返修，2/3 交给人工补输入或恢复环境。
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -16,6 +19,23 @@ from acceptance_check import REPORT_NAME, run_acceptance
 from manifest_probe import _copy_sandbox
 
 MAX_T_ACC_REPAIR_ROUNDS = 2
+EXIT_PASSED = 0
+EXIT_FAILED = 1
+EXIT_INPUT = 2
+EXIT_INTERNAL = 3
+
+STATUS_BY_EXIT = {
+    EXIT_PASSED: "passed",
+    EXIT_FAILED: "failed",
+    EXIT_INPUT: "input_error",
+    EXIT_INTERNAL: "internal_error",
+}
+CATEGORY_BY_EXIT = {
+    EXIT_PASSED: "passed",
+    EXIT_FAILED: "behavior",
+    EXIT_INPUT: "input",
+    EXIT_INTERNAL: "environment",
+}
 
 
 def _repo_root() -> Path:
@@ -32,64 +52,231 @@ def resolve_runner() -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def _load_report(path: Path) -> dict | None:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+def resolve_freezer() -> Path | None:
+    """基线冻结脚本，与门禁脚本同源。"""
+    configured = os.environ.get("T_ACC_FREEZER", "").strip()
+    if configured:
+        path = Path(configured)
+        return path if path.is_file() else None
+    candidate = _repo_root() / "scripts" / "freeze_baseline.py"
+    return candidate if candidate.is_file() else None
 
 
-def run_t_acc(out_dir, spec_path=None, timeout: int = 600) -> dict:
-    """跑 T-ACC 管道。runner 缺失时降级为内置轻量检查，不伪造通过。"""
-    out_dir = Path(out_dir)
-    runner = resolve_runner()
-    if runner is None:
-        report = run_acceptance(out_dir)
-        report["runner"] = "missing"
-        report["repair_rounds_max"] = MAX_T_ACC_REPAIR_ROUNDS
-        (out_dir / REPORT_NAME).write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        return report
+def control_root(out_dir) -> Path:
+    """编排控制区：放基线与 attempt 证据，必须在被测工程目录之外。"""
+    workspace = Path(out_dir).resolve()
+    return workspace.parent / f"{workspace.name}-tacc-control"
 
-    sandbox = _copy_sandbox(out_dir)
-    report_path = out_dir / REPORT_NAME
-    spec = Path(spec_path) if spec_path else out_dir / "spec.json"
-    command = [sys.executable, str(runner), "--workspace", str(sandbox),
-               "--out", str(report_path)]
-    if spec.is_file():
-        command.extend(["--spec", str(spec)])
-    started = time.perf_counter()
+
+def _has_gate_inputs(workspace: Path) -> bool:
+    """有没有可验货的输入；两样都没有就说明还没到 T-ACC 阶段。"""
+    return any((workspace / name).is_file()
+               for name in ("scaffold_contract.json", "app_manifest.json"))
+
+
+def _run_command(command: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     try:
         completed = subprocess.run(
-            command, cwd=str(runner.parent.parent), capture_output=True,
-            stdin=subprocess.DEVNULL, timeout=timeout, env=env)
-        exit_code = int(completed.returncode)
-        stdout_tail = completed.stdout.decode("utf-8", "replace")[-2000:]
-        stderr_tail = completed.stderr.decode("utf-8", "replace")[-2000:]
+            command, cwd=str(cwd), capture_output=True, stdin=subprocess.DEVNULL,
+            timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
-        exit_code, stdout_tail = -1, ""
-        stderr_tail = f"TIMEOUT after {timeout}s"
+        return EXIT_INTERNAL, "", f"TIMEOUT after {timeout}s"
     except OSError as exc:
-        exit_code, stdout_tail = -1, ""
-        stderr_tail = f"START_FAILED: {exc}"
-    finally:
-        shutil.rmtree(sandbox.parent, ignore_errors=True)
+        return EXIT_INTERNAL, "", f"START_FAILED: {exc}"
+    return (int(completed.returncode),
+            completed.stdout.decode("utf-8", "replace")[-2000:],
+            completed.stderr.decode("utf-8", "replace")[-2000:])
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _load_report(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _attempt_dir(workspace: Path, attempt: int) -> Path:
+    """每次 attempt 独占一个新目录，历史证据永不被覆盖。"""
+    root = control_root(workspace) / "attempts"
+    base = f"attempt-{max(1, int(attempt)):02d}"
+    candidate = root / base
+    index = 2
+    while candidate.exists():
+        candidate = root / f"{base}-{index}"
+        index += 1
+    candidate.mkdir(parents=True, exist_ok=False)
+    return candidate
+
+
+def _write_pipeline_meta(attempt_dir: Path, result: dict) -> None:
+    """管道自身元信息落在 attempt 目录，不污染门禁报告。"""
+    path = attempt_dir / "pipeline.json"
+    try:
+        path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _baseline_meta(path: Path) -> dict:
+    data = _load_report(path) or {}
+    version = data.get("version")
+    return {"version": version if isinstance(version, int) else None,
+            "baseline_id": data.get("baseline_id")}
+
+
+def ensure_baseline(out_dir, spec_path=None) -> dict:
+    """自修前冻结可信基线；已冻结就复用，绝不写进被测工程。"""
+    workspace = Path(out_dir).resolve()
+    directory = control_root(workspace) / "baseline"
+    existing = sorted(directory.glob("baseline-v*.json")) if directory.is_dir() else []
+    if existing:
+        return {"status": "frozen", "path": str(existing[-1]), "reused": True,
+                "detail": "沿用已冻结基线", **_baseline_meta(existing[-1])}
+
+    freezer = resolve_freezer()
+    if freezer is None:
+        return {"status": "missing", "path": None, "reused": False,
+                "detail": "未找到 scripts/freeze_baseline.py"}
+    spec = Path(spec_path) if spec_path else workspace / "spec.json"
+    if not spec.is_file():
+        return {"status": "missing_spec", "path": None, "reused": False,
+                "detail": f"缺少规格文件：{spec}"}
+
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "baseline-v1.json"
+    command = [sys.executable, str(freezer),
+               "--workspace", str(workspace),
+               "--spec", str(spec),
+               "--out", str(target),
+               "--approved-by", "human:成员4",
+               "--reason", "进入一级自修前冻结基线"]
+    code, _, stderr = _run_command(command, workspace.parent, 300)
+    if code == EXIT_PASSED and target.is_file():
+        return {"status": "frozen", "path": str(target), "reused": False,
+                "detail": "基线已冻结", **_baseline_meta(target)}
+    tail = (stderr.strip().splitlines() or [f"退出码 {code}"])[-1][:300]
+    return {"status": "failed", "path": None, "reused": False,
+            "exit_code": code, "detail": tail}
+
+
+def _base_result(attempt: int, attempt_dir: Path) -> dict:
+    return {
+        "attempt": attempt,
+        "attempt_dir": str(attempt_dir),
+        "repair_rounds_max": MAX_T_ACC_REPAIR_ROUNDS,
+    }
+
+
+def run_t_acc(out_dir, spec_path=None, attempt: int = 1,
+              baseline=None, timeout: int = 600) -> dict:
+    """跑一次 T-ACC attempt；返回状态、退出码类别与证据位置。"""
+    started = time.perf_counter()
+    workspace = Path(out_dir).resolve()
+    attempt_dir = _attempt_dir(workspace, attempt)
+
+    runner = resolve_runner()
+    if runner is None:
+        report_path = attempt_dir / REPORT_NAME
+        lightweight = run_acceptance(workspace, report_path=report_path)
+        result = _base_result(attempt, attempt_dir)
+        result.update({
+            "status": "skipped",
+            "exit_code": None,
+            "category": "missing_runner",
+            "repair_eligible": False,
+            "runner": "missing",
+            "baseline": None,
+            "report_path": str(report_path),
+            "report_status": lightweight.get("status"),
+            "failures": [],
+            "lightweight": lightweight,
+            "detail": "未找到 scripts/run_t_acc.py，降级为内置轻量核验（不伪造通过）",
+            "duration_ms": max(0, int((time.perf_counter() - started) * 1000)),
+        })
+        _write_pipeline_meta(attempt_dir, result)
+        return result
+
+    spec = Path(spec_path) if spec_path else workspace / "spec.json"
+    result = _base_result(attempt, attempt_dir)
+    if not _has_gate_inputs(workspace):
+        result.update({
+            "status": "skipped",
+            "exit_code": None,
+            "category": "missing_inputs",
+            "repair_eligible": False,
+            "runner": str(runner),
+            "baseline": None,
+            "report_path": None,
+            "failures": [],
+            "detail": "工程未提供 scaffold_contract.json / app_manifest.json，T-ACC 无从验货",
+            "duration_ms": max(0, int((time.perf_counter() - started) * 1000)),
+        })
+        _write_pipeline_meta(attempt_dir, result)
+        return result
+
+    state = baseline if isinstance(baseline, dict) else ensure_baseline(workspace, spec)
+    baseline_path = Path(state["path"]) if state.get("path") else None
+    if baseline_path is None:
+        result.update({
+            "status": "input_error",
+            "exit_code": EXIT_INPUT,
+            "category": "input",
+            "repair_eligible": False,
+            "runner": str(runner),
+            "baseline": state,
+            "report_path": None,
+            "failures": [],
+            "detail": f"基线未冻结，无法调门禁：{state.get('detail')}",
+            "duration_ms": max(0, int((time.perf_counter() - started) * 1000)),
+        })
+        _write_pipeline_meta(attempt_dir, result)
+        return result
+
+    sandbox = _copy_sandbox(workspace, attempt_dir)
+    report_path = attempt_dir / REPORT_NAME
+    command = [sys.executable, str(runner),
+               "--workspace", str(sandbox),
+               "--spec", str(spec),
+               "--out", str(report_path),
+               "--baseline", str(baseline_path),
+               "--attempt-id", attempt_dir.name]
+    code, stdout_tail, stderr_tail = _run_command(command, runner.parent.parent, timeout)
 
     report = _load_report(report_path)
-    if report is None:
-        # 成员 6 脚本异常退出且没写报告时，落一份最小报告，保留现场。
-        report = {"schema": "ideaflow-t-acc-pipeline/v1", "layers": {}}
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2),
-                               encoding="utf-8")
-    report["status"] = "passed" if exit_code == 0 else "failed"
-    report["runner"] = str(runner)
-    report["command"] = " ".join(command)
-    report["exit_code"] = exit_code
-    report["stdout_tail"] = stdout_tail
-    report["stderr_tail"] = stderr_tail
-    report["duration_ms"] = max(0, int((time.perf_counter() - started) * 1000))
-    report["repair_rounds_max"] = MAX_T_ACC_REPAIR_ROUNDS
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2),
-                           encoding="utf-8")
-    return report
+    failures = []
+    if report:
+        for row in (report.get("failures") or [])[:5]:
+            if isinstance(row, dict):
+                failures.append({key: row.get(key) for key in
+                                 ("code", "category", "target", "expected", "actual")
+                                 if row.get(key) is not None})
+    result.update({
+        "status": STATUS_BY_EXIT.get(code, "internal_error"),
+        "exit_code": code,
+        "category": CATEGORY_BY_EXIT.get(code, "environment"),
+        "repair_eligible": code == EXIT_FAILED,
+        "runner": str(runner),
+        "baseline": {"path": str(baseline_path),
+                     "version": state.get("version"),
+                     "baseline_id": state.get("baseline_id"),
+                     "reused": bool(state.get("reused"))},
+        "report_path": str(report_path) if report_path.is_file() else None,
+        "report_sha256": _sha256_file(report_path) if report_path.is_file() else None,
+        "report_status": (report or {}).get("status"),
+        "failures": failures,
+        "command": " ".join(command),
+        "stdout_tail": stdout_tail,
+        "stderr_tail": stderr_tail,
+        "detail": (stderr_tail.strip().splitlines() or [""])[-1][:300],
+        "duration_ms": max(0, int((time.perf_counter() - started) * 1000)),
+    })
+    _write_pipeline_meta(attempt_dir, result)
+    return result

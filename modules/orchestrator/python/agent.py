@@ -30,7 +30,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit, parse_qs
 
-from acceptance_check import run_acceptance
 from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
 from codegen import target_path as codegen_target_path
 from entry import (RequirementsUnavailable, normalize_tasks, parse_start,
@@ -42,7 +41,7 @@ from plan_review import review_plan
 from scaffold_check import (check_scaffold, load_contract, test_fingerprint,
                             test_mutations)
 from spec_gate import SpecGateError
-from t_acc_pipeline import MAX_T_ACC_REPAIR_ROUNDS, run_t_acc
+from t_acc_pipeline import MAX_T_ACC_REPAIR_ROUNDS, ensure_baseline, run_t_acc
 
 PYTHON_DIR = Path(__file__).resolve().parent
 ROOT = PYTHON_DIR.parent
@@ -632,6 +631,7 @@ class RealtimeAgent:
         self.pending_gates: list[dict] = []
         self._test_baselines: dict[str, dict] = {}
         self._t_acc_round = 0
+        self._tacc_baseline: dict | None = None
         self._auto_thread: threading.Thread | None = None
         self.queue: queuelib.PriorityQueue = queuelib.PriorityQueue()
         self._tick = itertools.count()
@@ -1570,7 +1570,8 @@ class RealtimeAgent:
                 shell_command = _normalise_command(command)
                 if os.name == "nt":
                     cmd = os.environ.get("ComSpec") or str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
-                    shell_command = f'"{cmd}" /d /s /c "{command}"'
+                    # 必须用归一化后的命令，否则 Windows 上的解释器替换不会生效
+                    shell_command = f'"{cmd}" /d /s /c "{shell_command}"'
                 completed = subprocess.run(
                     shell_command,
                     shell=os.name != "nt",
@@ -1752,6 +1753,8 @@ class RealtimeAgent:
             task["repair_round"] = int(task.get("repair_round", 0)) + 1
             task["last_error"] = summary
             task["status"] = "pending"
+            # 进入自修前先把基线冻结在工程外，后面 T-ACC 才能拿到 --baseline
+            self._ensure_tacc_baseline()
             self.emit("ai", "task", task_id, "task_self_heal",
                       f"第 {task['repair_round']}/{LEVEL1_HEAL_ROUNDS} 轮定向自修：{summary}")
             self.emit("system", "task", task_id, "task_retried",
@@ -1850,6 +1853,20 @@ class RealtimeAgent:
             return own
         return "passed" if self._acceptance_verifier(task) else "unverified"
 
+    def _ensure_tacc_baseline(self) -> dict:
+        """第一次自修前把可信基线冻结到工程外的控制区，整个 run 只冻一次。"""
+        if self._tacc_baseline is None:
+            spec = self.out_dir / "spec.json"
+            state = ensure_baseline(self.out_dir, spec if spec.is_file() else None)
+            self._tacc_baseline = state
+            if state.get("status") == "frozen":
+                self.emit("system", "t_acc", "T-ACC", "t_acc_baseline_frozen",
+                          f"自修前基线已冻结：{state.get('path')}")
+            else:
+                self.emit("system", "t_acc", "T-ACC", "t_acc_baseline_missing",
+                          f"基线未冻结：{state.get('detail')}")
+        return self._tacc_baseline
+
     def _run_delivery_checks(self) -> None:
         """交付前做关系级核验与成品探活；缺契约/清单时降级为 missing，不阻断交付。"""
         scaffold = check_scaffold(self.out_dir)
@@ -1869,25 +1886,35 @@ class RealtimeAgent:
                 if kind == "manifest" and report.get("stderr_tail"):
                     detail += f"｜stderr: {report['stderr_tail'].splitlines()[-1][:160]}"
             self.emit("system", kind, kind, f"{prefix}_{status}", detail)
-        t_acc = run_t_acc(self.out_dir)
+
+        baseline = self._ensure_tacc_baseline()
+        t_acc = run_t_acc(self.out_dir, attempt=self._t_acc_round + 1, baseline=baseline)
         self.delivery_checks["t_acc"] = t_acc
         status = str(t_acc.get("status") or "skipped")
+        failures = t_acc.get("failures") or []
+        brief = "；".join(
+            str(row.get("code") or row.get("target") or "未知失败") for row in failures[:3]
+        ) or str(t_acc.get("detail") or "见 acceptance_report.json")
         if status == "passed":
-            detail = "T-ACC 通过：run_t_acc.py 退出码 0，报告已落盘"
+            detail = "T-ACC 通过：run_t_acc.py 退出码 0，门禁报告已落盘"
         elif status == "failed":
-            failed = [name for name, row in (t_acc.get("layers") or {}).items()
-                      if isinstance(row, dict) and row.get("status") == "failed"]
-            if not failed and t_acc.get("stderr_tail"):
-                failed = [str(t_acc["stderr_tail"]).splitlines()[-1][:160]]
-            detail = f"T-ACC 未通过（退出码 {t_acc.get('exit_code')}）：{'；'.join(failed) or '见 acceptance_report.json'}"
+            detail = f"T-ACC 未通过（退出码 1）：{brief}"
             if self._t_acc_round < MAX_T_ACC_REPAIR_ROUNDS:
                 self._t_acc_round += 1
                 self._schedule_t_acc_repair(detail)
             else:
                 detail += "（已超二级自修额度）"
                 self._open_gate("t_acc_failed", "T-ACC", detail, reason=detail)
+        elif status == "input_error":
+            # 退出码 2：输入缺失/缺锁/缺基线，派返修没有意义，交人工补齐后换新 attempt
+            detail = f"T-ACC 输入错误（退出码 2），补齐输入后换新 attempt：{brief}"
+            self._open_gate("t_acc_input_error", "T-ACC", detail, reason=detail)
+        elif status == "internal_error":
+            # 退出码 3：环境/裁判故障，保留证据，恢复后重跑，不改产物
+            detail = f"T-ACC 环境或裁判故障（退出码 3），恢复后重跑：{brief}"
+            self._open_gate("t_acc_internal_error", "T-ACC", detail, reason=detail)
         else:
-            detail = "T-ACC 跳过：未找到 scripts/run_t_acc.py 或功能层命令"
+            detail = "T-ACC 跳过：未找到 scripts/run_t_acc.py，已降级为内置轻量核验"
         self.emit("system", "t_acc", "T-ACC", f"t_acc_{status}", detail)
 
     def _schedule_t_acc_repair(self, detail: str) -> None:
