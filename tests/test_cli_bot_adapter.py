@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import stat
 from pathlib import Path
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from unittest.mock import patch
 
 from jsonschema import Draft202012Validator
 
-from modules import cli_bridge, llm_profiles
+from modules import cli_bot_adapter as adapter, cli_bridge, llm_profiles
 from modules.cli_bot_adapter import CLIBotError, CLIBotTimeoutError, DualModeDispatcher, run_cli_role
 
 
@@ -30,6 +31,54 @@ def validate(payload):
 
 
 class CLIBotAdapterTest(unittest.TestCase):
+    def test_stage_runtime_without_host_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp) / "runtime"
+            bins = base / "Library" / "bin"
+            bins.mkdir(parents=True)
+            tools = Path(temp) / "tools"
+            tools.mkdir()
+            names = ("python311.dll", "vcruntime140.dll", "msvcp140_1.dll", "concrt140.dll",
+                     "ucrtbase.dll", "zlib.dll", "libcrypto-3.dll", "libssl-3.dll")
+            for i, name in enumerate(names):
+                ((base if i % 2 == 0 else bins) / name).write_bytes(b"runtime")
+            (bins / names[0]).write_bytes(b"duplicate")
+            (bins / "other.dll").touch()
+            adapter._stage_windows_dlls(base, tools)
+            with patch.object(sys, "base_prefix", str(base)):
+                env = adapter._environment(["PATH"], Path(temp), tools, tools / "python.exe")
+                self.assertNotIn(sys.base_prefix.casefold(), env["FLOW_ENV_PATH"].casefold())
+            for name in names:
+                self.assertEqual((tools / name).read_bytes(), b"runtime")
+            self.assertFalse((tools / "other.dll").exists())
+
+    def test_cleanup_readonly(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "tools"
+            root.mkdir()
+            (root / "readonly").touch()
+            (root / "readonly").chmod(stat.S_IREAD)
+            adapter._cleanup_tree(root)
+            self.assertFalse(root.exists())
+
+    def test_cleanup_retries_permission_errors(self):
+        with (patch.object(shutil, "rmtree", side_effect=[PermissionError(), None]) as remove,
+              patch.object(adapter.time, "sleep") as sleep):
+            adapter._cleanup_tree(Path("tools"))
+            self.assertEqual(remove.call_count, 2)
+            sleep.assert_called_once()
+
+    def test_cleanup_preserves_primary_error(self):
+        with (patch.object(shutil, "rmtree", side_effect=PermissionError()) as remove,
+              patch.object(adapter.time, "sleep"),
+              self.assertRaisesRegex(RuntimeError, "primary")):
+            try:
+                raise RuntimeError("primary")
+            finally:
+                adapter._cleanup_tree(Path("tools"))
+        self.assertEqual(remove.call_count, 4)
+        remove.assert_called_with(Path("tools"), ignore_errors=True)
+
     def dispatch(self, scenario, **kwargs):
         return run_cli_role(role(scenario), prompt="Return a short title",
                             context={"title": "归档记录"}, schema=SCHEMA,
@@ -84,7 +133,7 @@ class CLIBotAdapterTest(unittest.TestCase):
         diagnostics = []
         def capture(attempt):
             diagnostics.append(attempt)
-            self.addCleanup(shutil.rmtree, Path(attempt["workspace"]).parent)
+            self.addCleanup(adapter._cleanup_tree, Path(attempt["workspace"]).parent)
 
         with self.assertRaises(CLIBotTimeoutError):
             run_cli_role(role("sleep", timeout_seconds=2, max_retries=2),

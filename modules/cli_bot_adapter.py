@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,17 @@ def _stage_bridge(tools: Path) -> None:
             shutil.copy2(source, tools)
 
 
+def _stage_windows_dlls(base: Path, tools: Path) -> None:
+    patterns = ("python*.dll", "vcruntime*.dll", "msvcp140*.dll", "concrt140.dll",
+                "ucrtbase.dll", "zlib.dll", "libcrypto*.dll", "libssl*.dll")
+    for source in (base, base / "Library" / "bin"):
+        if source.is_dir():
+            for pattern in patterns:
+                for dll in source.glob(pattern):
+                    if dll.is_file() and not (tools / dll.name).exists():
+                        shutil.copy2(dll, tools)
+
+
 def _stage_python(tools: Path) -> Path:
     base = Path(sys.base_prefix)
     executable = Path(sys._base_executable).resolve()
@@ -66,9 +78,7 @@ def _stage_python(tools: Path) -> Path:
                     library.write(path, path.relative_to(stdlib))
     if (base / "DLLs").is_dir():
         shutil.copytree(base / "DLLs", tools / "DLLs")
-    for pattern in ("python*.dll", "vcruntime*.dll"):
-        for dll in base.glob(pattern):
-            shutil.copy2(dll, tools)
+    _stage_windows_dlls(base, tools)
     target = tools / "python.exe"
     shutil.copy2(executable, target)
     (tools / f"{version}._pth").write_text(f"{version}.zip\nDLLs\n.\n", encoding="utf-8")
@@ -167,6 +177,29 @@ def _validated(payload, schema, validator):
     return result
 
 
+def _cleanup_tree(root: Path) -> None:
+    """Best-effort cleanup after worker exit, including Windows read-only files."""
+    def retry_readonly(operation, path, exc_info):
+        if (not isinstance(exc_info[1], PermissionError)
+                or operation not in (os.unlink, os.remove, os.rmdir)
+                or os.path.islink(path)):
+            raise exc_info[1]
+        os.chmod(path, stat.S_IWRITE)
+        operation(path)
+
+    for attempt in range(3):
+        try:
+            shutil.rmtree(root, onerror=retry_readonly)
+            return
+        except OSError:
+            if attempt < 2:
+                time.sleep(0.05)
+    try:
+        shutil.rmtree(root, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def run_cli_role(runtime, *, prompt: str, context: dict, schema: dict, validator,
                  keep_workspace=False, on_attempt=None) -> dict:
     """Run a role independently, then validate its final submission in the host."""
@@ -246,7 +279,7 @@ def run_cli_role(runtime, *, prompt: str, context: dict, schema: dict, validator
         raise CLIBotError(f"Could not run CLI worker: {error}", attempts) from error
     finally:
         if not keep_workspace:
-            shutil.rmtree(root)
+            _cleanup_tree(root)
 
 
 class DualModeDispatcher:
