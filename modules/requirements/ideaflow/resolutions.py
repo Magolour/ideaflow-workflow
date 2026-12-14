@@ -50,8 +50,14 @@ def _extend_schedule(spec, snapshot, question, reason, actor):
     updated = snapshot.revise([
         {"op": "update", "id": item["id"], "text": replace_deadline(item["text"], days)}
     ], reason=reason, actor=actor).confirm(actor)
+    srs = spec.srs
+    if srs is not None:
+        from .ai_srs import requirement_catalog
+        srs = requirement_catalog(updated)
+    from .prd import prd_ref
     return replace(spec, version=spec.version + 1, created_at=now_iso(),
-                   snapshot_version=updated.version, snapshot_hash=updated.hash), updated
+                   prd_ref=prd_ref(updated) if spec.prd_ref else None,
+                   snapshot_version=updated.version, snapshot_hash=updated.hash, srs=srs), updated
 
 
 def answer_question(run_dir: str | Path, spec_ref: dict, question_id: str,
@@ -95,6 +101,20 @@ def answer_question(run_dir: str | Path, spec_ref: dict, question_id: str,
         old_snapshot_version = snapshot.version
         if option == "A":
             revised, snapshot = _extend_schedule(spec, snapshot, question, answer, actor)
+            if revised.prd_ref:
+                from .prd import acceptance_rows, save_prd
+                from .snapshot import load as load_snapshot
+                previous = load_snapshot(root / f"snapshot.v{old_snapshot_version}.json")
+                if acceptance_rows(previous) != acceptance_rows(snapshot):
+                    raise ContractError("STALE_PRD", "工期调整不得变更验收条件", "snapshot")
+                review = read_json(root / spec.review_ref["file"])
+                review.update(prd_ref=revised.prd_ref, snapshot_ref=revised.to_json()["snapshot_ref"],
+                              schedule_change={"actor": actor, "reason": answer,
+                                               "previous_review": spec.review_ref})
+                review_name = f"review.v{snapshot.version}.json"
+                revised.review_ref = {"file": review_name, "hash": content_hash(review)}
+                save_prd(snapshot, root)
+                write_json(root / review_name, review)
         else:
             audit = audit_spec(spec, snapshot)
             revised, revision, _ = scope_revision(spec, snapshot, audit)
@@ -113,12 +133,14 @@ def answer_question(run_dir: str | Path, spec_ref: dict, question_id: str,
                   "result_ref": reviewed.review["spec_ref"]}
         write_json(record_path, record)
 
-        flow.update(status=reviewed.status,
+        flow.update(status=reviewed.status, prd_ref=reviewed.prd_ref,
                     spec={"id": reviewed.spec_id, "version": reviewed.version, "hash": reviewed.hash},
                     question=reviewed.escalation["id"] if reviewed.escalation else None)
         write_json(root / "flow.json", flow)
         new_files = [record_name, prepared["json"], prepared["markdown"],
                      f"audit.v{reviewed.version}.json", f"snapshot.v{snapshot.version}.json"]
+        if option == "A" and revised.prd_ref:
+            new_files.extend(["prd.md", revised.prd_ref["file"], review_name])
         if reviewed.escalation:
             new_files.append(f"human_question.v{reviewed.version}.json")
         if option == "B":

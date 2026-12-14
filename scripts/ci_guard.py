@@ -51,7 +51,7 @@ GROUPS: tuple[Group, ...] = (
         args=("discover", "-s", "tests", "-t", "."),
         min_tests=247,
         expect_suites=("test_specflow", "test_spec_quality", "test_discussion_panel",
-                       "test_audit", "test_human_gate"),
+                       "test_audit", "test_human_gate", "test_ai_srs"),
     ),
     Group(
         name="visualization",

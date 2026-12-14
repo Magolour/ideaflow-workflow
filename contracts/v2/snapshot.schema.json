@@ -130,6 +130,8 @@
               "type": "string"
             }
           },
+          "status": {"enum": ["active", "superseded"]},
+          "superseded_by": {"type": "string"},
           "source": {
             "type": "object",
             "additionalProperties": false,
@@ -152,6 +154,10 @@
               "excerpt": {
                 "type": "string"
               },
+              "kind": {"type": "string"},
+              "source_id": {"type": ["string", "null"]},
+              "effective_version": {"type": "integer", "minimum": 1},
+              "decider": {"type": "string"},
               "actor": {
                 "type": "string",
                 "description": "提出者（讨论角色）；原文条目可省略"

@@ -42,7 +42,7 @@ class GeneratedArtifactContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.result = run(load_case("campus-books"), out_dir=cls.tmp.name)
+        cls.result = run(load_case("campus-books"), confirm="test-reviewer", out_dir=cls.tmp.name)
 
     @classmethod
     def tearDownClass(cls):
@@ -73,7 +73,7 @@ class DiscussionEnrichedContractTest(unittest.TestCase):
         from ideaflow.agents import MockAgent
 
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.result = run(load_case("campus-books"), out_dir=cls.tmp.name,
+        cls.result = run(load_case("campus-books"), confirm="test-reviewer", out_dir=cls.tmp.name,
                          agent=MockAgent(), discuss=True)
 
     @classmethod

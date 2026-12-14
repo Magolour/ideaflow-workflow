@@ -141,7 +141,7 @@ class ApiGapTest(unittest.TestCase):
 
     def test_requirement_goes_through_spec(self):
         with running_server(self.out) as (base, _):
-            body = post_json(f"{base}/api/start", {"requirement": (
+            body = post_json(f"{base}/api/start", {"confirmed_by": "test-reviewer", "requirement": (
                 "做一个校园二手书交易小程序。"
                 "学生可以发布二手教材。"
                 "学生可以按书名搜索教材。"
@@ -463,7 +463,7 @@ class ApiGapTest(unittest.TestCase):
 
     def test_full_chain_from_idea_to_delivery(self):
         with running_server(self.out, auto_exec=True) as (base, _):
-            body = post_json(f"{base}/api/start", {"requirement": (
+            body = post_json(f"{base}/api/start", {"confirmed_by": "test-reviewer", "requirement": (
                 "做一个校园二手书交易小程序。"
                 "学生可以发布二手教材。"
                 "学生可以按书名搜索教材。"

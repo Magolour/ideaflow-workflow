@@ -15,7 +15,7 @@ class SpecTraceabilityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.result = run("我要做微信", out_dir=cls.tmp.name,
+        cls.result = run("我要做微信", confirm="test-reviewer", out_dir=cls.tmp.name,
                          agent=MockAgent(), discuss=True)
         cls.spec = json.loads((cls.result.out_dir / "spec.json").read_text(encoding="utf-8"))
 

@@ -570,6 +570,14 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
         role = module.get("suggested_role") or "ai"
         module_id = module.get("id")
         parts = _split_parts(module)
+        # 按工期、接口或验收拆分时，不能把模块的同一个文件分给每一段。
+        # 只为追加的分段使用既有任务路径分配器，跨模块的显式冲突仍由校验器拒绝。
+        if spec.get("prd_ref") and len(parts) > 1:
+            assigned = set()
+            for part in parts:
+                paths = [p for p in part["write_paths"] if p not in assigned]
+                assigned.update(paths)
+                part["write_paths"] = paths
         part_days = [p["days"] for p in parts]
 
         # 模块外依赖：每个新段依赖被依赖模块的最后一段
@@ -608,7 +616,7 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
                     acceptance = list(module.get("acceptance_items") or ["验收通过"])
 
             # 写路径：每段带上自己拆分的路径，没有就兜底模块路径
-            write_paths = list(part.get("write_paths") or module.get("write_paths") or [])
+            write_paths = list(part.get("write_paths", module.get("write_paths")) or [])
 
             task = {
                 "task_id": task_id,

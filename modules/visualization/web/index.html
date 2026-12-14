@@ -88,6 +88,18 @@
     <div class="replay-banner" id="replayBanner" hidden></div>
     <div class="stage-head" id="stageHead"></div>
 
+    <section id="cliActivity" hidden aria-label="模型用量与运行进度">
+      <div class="usage-box">
+        <div id="budgetNotice" role="status" hidden></div>
+        <details id="usageDetails">
+          <summary id="usageTotals"></summary>
+          <div id="usageByRole"></div>
+        </details>
+        <div id="cliActivityRows"></div>
+      </div>
+      <button type="button" class="btn small" id="btnExtendBudget" hidden>追加预算</button>
+      <button type="button" class="btn ghost small" id="btnStopCli">停止讨论</button>
+    </section>
     <div class="viewport">
       <div class="view" id="view-process" hidden></div>
       <div class="view" id="view-graph" hidden></div>
@@ -182,13 +194,39 @@
           <span>需求文本</span>
           <textarea id="nrIdea" rows="6" placeholder="一句话想法，或整段需求文档"></textarea>
         </label>
-        <label class="field field-inline">
-          <input type="checkbox" id="nrLive" checked />
-          <span class="field-inline-text">
-            <strong>走真实模型</strong>
-            <small>讨论 → 规格约 6–14 分钟；取消勾选则使用离线模板，执行阶段不调模型</small>
-          </span>
+        <label class="field">
+          <span>需求讨论方式</span>
+          <select id="nrBackend">
+            <option value="api">模型 API</option>
+            <option value="cli">本机角色 CLI</option>
+            <option value="mock">离线模板</option>
+          </select>
+          <small id="nrBackendHint">从讨论到设计规格使用已绑定的模型 API。</small>
         </label>
+        <label class="field" id="nrDiscussionField">
+          <span>讨论规模</span>
+          <select id="nrDiscussionMode">
+            <option value="auto">自动选择 · 简单单机工具精简讨论</option>
+            <option value="full">完整讨论 · 六个角色独立发言</option>
+          </select>
+          <small>精简时由需求分析、技术专家分别提案，质疑者检查，整合后由原角色签署并复核。复杂需求保留六角色流程。</small>
+        </label>
+        <fieldset id="nrBudget">
+          <legend>本次需求分析预算（可选）</legend>
+          <div class="nr-limits">
+            <label class="field">最多调用次数<input type="number" id="nrCallLimit" min="1" max="1000000000000" placeholder="不限"></label>
+            <label class="field">Token 上限<input type="number" id="nrTokenLimit" min="1" max="1000000000000" placeholder="不限"></label>
+          </div>
+          <small>重试计入次数。设置 Token 上限后依次调用，单次答复可能超出上限。达到上限或用量缺失时，下次请求前暂停。</small>
+        </fieldset>
+        <section id="nrCli" hidden aria-label="角色 CLI 配置">
+          <div class="nr-cli-heading">
+            <strong>角色与模型</strong>
+            <button type="button" class="btn small" id="nrCliReset">恢复服务端配置</button>
+          </div>
+          <p id="nrCliNote" class="muted"></p>
+          <div id="nrCliRows"></div>
+        </section>
         <div id="nrBindings" class="nr-bindings"><span id="bindingSummary"></span> <button class="btn small" id="editBindings" type="button">去修改模型配置</button></div>
 
       </div>

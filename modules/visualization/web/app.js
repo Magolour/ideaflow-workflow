@@ -1,4 +1,4 @@
-﻿/* =====================================================================
+/* =====================================================================
    IdeaFlow 工作台前端
    数据来源（全部同源，经 modules/visualization/server.py 代理）：
      /api/progress   编排器：快照 + edges + 事件增量（成员 3 装配）
@@ -368,7 +368,7 @@ function failureReasonOf(gate, task) {
 
 /* 讨论还在跑、blackboard/claim 尚未落盘时，节点副标题用「统计中 / 待汇总」，避免误读成「未提供」。 */
 function discussionStatsText() {
-  const active = S.job && ["running", "queued", "awaiting_human", "starting"].includes(S.job.state);
+  const active = S.job && ["running", "queued", "awaiting_human", "starting", "stopping"].includes(S.job.state);
   const landed = !!(S.jobResult?.discussion || S.jobResult?.board
     || S.runDetail?.board || S.runDetail?.discussion);
   if (active && !landed) return "统计中 / 待汇总";
@@ -515,8 +515,8 @@ async function loadJob(force = true) {
   if (!jobId) { S.job = null; S.jobResult = null; render(); return; }
   /* Job 终态且运行详情已就绪后停止重复读取。 */
   const alreadyTerminal = S.job && S.job.id === jobId
-    && ["done", "error"].includes(S.job.state)
-    && (S.job.state === "error" || (S.jobResult && S.jobResult.run_id && S.runDetail && S.runDetail.id === S.jobResult.run_id));
+    && ["done", "error", "stopped"].includes(S.job.state)
+    && (S.job.state !== "done" || (S.jobResult && S.jobResult.run_id && S.runDetail && S.runDetail.id === S.jobResult.run_id));
   if (!force && (S.job?.detached || alreadyTerminal)) return;
   const wasDone = S.job?.id === jobId && S.job.state === "done";
   const wasPaused = S.job?.id === jobId && S.job.state === "awaiting_human";
@@ -573,7 +573,9 @@ function confirmSpecAndSubmit() {
     title: "确认规格并提交编排器",
     hint: "请核对当前规格、验收项与未决事项。提交后仍需单独批准任务计划。",
     reasonLabel: "备注（可选）",
-    onOk: async reason => {
+    textLabel: "规格确认人姓名",
+    textValue: "",
+    onOk: async (reason, actor) => {
       if (specHandoffBusy || generation !== workspaceGeneration || runId !== runIdOf() ||
           S.mode !== "live" || !specHumanGate().ready || spec.hash !== currentSpecOf()?.hash)
         throw new Error("当前规格已变化，请重新核对");
@@ -597,7 +599,7 @@ function confirmSpecAndSubmit() {
       }, 1000);
       try {
         const confirmed = await postJson("/api/spec/confirm", {
-          run_id: runId, actor: "human:web", reason: reason || "人工核对确认"
+          run_id: runId, actor, reason: reason || "人工核对确认"
         });
         if (generation !== workspaceGeneration || runId !== runIdOf())
           throw new Error("当前运行已切换，请重新核对");
@@ -987,39 +989,47 @@ function computeStages() {
     const lpStep = (lp && lp.spec_step) || "";
     const lpActiveRoles = (lp && Array.isArray(lp.active_roles)) ? lp.active_roles : [];
     const lpRunning = jobState === "running";
+    const errStage = jobState === "error"
+      ? (["snapshot", "features"].includes(lpStep) ? "snapshot"
+        : (lpStep === "drafts" ? "draft"
+          : (lpStep === "review" ? "review"
+            : (["spec", "audit"].includes(lpStep) ? "spec" : "discussion"))))
+      : "";
     const snapshotDone = !!snapshotResult;
     const snapConfirmed = seeAction("snapshot_confirmed") || (spec && spec.snapshot_confirmed);
     const discDone = snapshotDone || lpDoneSteps.has("discussion");
     const discRunning = !discDone && lpRunning && (lpStep === "discussion" || !lpStep || (lp && lp.phase === "discussion"));
     const discMeta = discDone
       ? "已生成快照"
-      : (discRunning
-        ? ([lp && lp.substage, lpActiveRoles.length ? lpActiveRoles.join(",") : ""].filter(Boolean).join(" · ") || "进行中")
-        : "未开始");
+      : (errStage === "discussion" ? "失败"
+        : (discRunning
+          ? ([lp && lp.substage, lpActiveRoles.length ? lpActiveRoles.join(",") : ""].filter(Boolean).join(" · ") || "进行中")
+          : "未开始"));
     Object.assign(by("discussion"), {
-      state: jobState === "error" && !discDone ? "failed" : (discDone ? "done" : (discRunning ? "running" : "pending")),
+      state: jobState === "error" && !discDone && errStage === "discussion" ? "failed"
+        : (discDone ? "done" : (discRunning ? "running" : "pending")),
       meta: discMeta,
       at: firstAt("snapshot_created"),
     });
     const snapStepDone = snapshotDone || lpDoneSteps.has("snapshot");
     const snapStepRunning = !snapStepDone && lpRunning && (lpStep === "snapshot" || lpStep === "features" || (!lp && jobState === "running"));
     Object.assign(by("snapshot"), {
-      state: snapStepDone ? "done" : (snapStepRunning ? "running" : "pending"),
-      meta: snapshotDone ? `${items.length} 条目` : (snapStepRunning ? "解析中" : "未开始"),
+      state: snapStepDone ? "done" : (errStage === "snapshot" ? "failed" : (snapStepRunning ? "running" : "pending")),
+      meta: snapshotDone ? `${items.length} 条目` : (errStage === "snapshot" ? "失败" : (snapStepRunning ? "解析中" : "未开始")),
       count: items.length, at: firstAt("snapshot_created"),
     });
     const draftDone = drafts.length >= 2 || lpDoneSteps.has("drafts");
     const draftRunning = !draftDone && (lpStep === "drafts" || (snapshotDone && lpRunning));
     Object.assign(by("draft"), {
-      state: draftDone ? "done" : (draftRunning ? "running" : "pending"),
-      meta: drafts.length ? `${drafts.length} 组 · ${drafts.reduce((n, d) => n + (d.attempts || 0), 0)} 次重试` : (draftRunning ? "出案中" : "未开始"),
+      state: draftDone ? "done" : (errStage === "draft" ? "failed" : (draftRunning ? "running" : "pending")),
+      meta: drafts.length ? `${drafts.length} 组 · ${drafts.reduce((n, d) => n + (d.attempts || 0), 0)} 次重试` : (errStage === "draft" ? "失败" : (draftRunning ? "出案中" : "未开始")),
       at: null,
     });
     const reviewDone = !!result.reviews || lpDoneSteps.has("review");
     const reviewRunning = !reviewDone && (lpStep === "review" || (drafts.length >= 2 && lpRunning));
     Object.assign(by("review"), {
-      state: reviewDone ? "done" : (reviewRunning ? "running" : "pending"),
-      meta: result.reviews ? "已评审" : (reviewRunning ? "评审中" : "未开始"),
+      state: reviewDone ? "done" : (errStage === "review" ? "failed" : (reviewRunning ? "running" : "pending")),
+      meta: result.reviews ? "已评审" : (errStage === "review" ? "失败" : (reviewRunning ? "评审中" : "未开始")),
     });
     /* 规格状态以 Progress.spec 为准（编排器按当前 spec.json 装配），缺失时才回落到需求模块 */
     const liveSpec = progress.spec || null;
@@ -1033,8 +1043,8 @@ function computeStages() {
     Object.assign(by("spec"), {
       state: specStatus ? (specStatus === "awaiting_human" ? "waiting"
         : (specStatus === "confirmed" ? "done" : (specStatus === "blocked" ? "failed" : "running")))
-        : (specStepRunning ? "running" : "pending"),
-      meta: specVersion != null ? `v${specVersion} · ${specLabel || specStatus}` : (specStepRunning ? (lpStep === "audit" ? "自审查中" : "生成中") : "未开始"),
+        : (errStage === "spec" ? "failed" : (specStepRunning ? "running" : "pending")),
+      meta: specVersion != null ? `v${specVersion} · ${specLabel || specStatus}` : (errStage === "spec" ? "失败" : (specStepRunning ? (lpStep === "audit" ? "自审查中" : "生成中") : "未开始")),
       at: firstAt("spec_generated"),
     });
   }
@@ -1257,6 +1267,77 @@ function acceptanceBadge(state) {
 }
 
 /* ---------------------------------------------------------------- 5. 渲染：顶栏与左栏 */
+function renderCliActivity() {
+  const job = viewJob();
+  const panel = $("#cliActivity");
+  const usage = job?.usage;
+  const active = ["running", "queued", "awaiting_human", "stopping"].includes(job?.state);
+  panel.hidden = S.mode !== "live" || job?.detached || !["api", "cli"].includes(job?.backend)
+    || (!active && !usage?.calls);
+  if (panel.hidden) return;
+  const stopping = job.state === "stopping";
+  const stop = $("#btnStopCli");
+  const reason = usage?.pause_reason;
+  stop.hidden = !active || (job.backend !== "cli" && !reason);
+  stop.disabled = stopping;
+  const notice = $("#budgetNotice");
+  notice.hidden = !reason;
+  notice.textContent = ({ calls: "调用次数已用完，已暂停下一次请求。",
+    tokens: "累计 Token 达到上限，已暂停下一次请求。",
+    unknown: "部分调用未返回完整用量，已暂停下一次请求。继续可能超出预算。" })[reason] || "";
+  $("#btnExtendBudget").hidden = !reason;
+  $("#btnExtendBudget").textContent = reason === "unknown" ? "接受缺失用量并继续" : "追加预算并继续";
+  stop.textContent = stopping ? "停止中…" : "停止讨论";
+  const names = S.health?.requirements?.payload?.cli_catalog?.roles || [];
+  $("#usageDetails").hidden = !usage;
+  if (usage) {
+    const limits = usage.limits;
+    const amount = (n, cap) => cap ? n + "/" + cap : String(n);
+    $("#usageTotals").textContent = "调用 " + amount(usage.calls, limits.calls) + " 次 · Token "
+      + amount(usage.prompt_tokens + usage.completion_tokens, limits.tokens)
+      + "（输入 " + usage.prompt_tokens + "，输出 " + usage.completion_tokens
+      + "，缓存 " + usage.cached_prompt_tokens + "）" + (usage.unknown ? " · 用量不完整 " + usage.unknown + " 次" : "");
+    if (usage.priced_calls) {
+      $("#usageTotals").textContent += " · 估算 $" + usage.estimated_usd + "（已定价 " + usage.priced_calls + " 次）";
+    }
+    const lines = group => Object.entries(group).map(([id, r]) =>
+      (names.find(item => item.id === id)?.name || id) + " · " + r.calls + " 次 · 输入 " +
+      r.prompt_tokens + " · 输出 " + r.completion_tokens + " · 缓存 " + r.cached_prompt_tokens
+      + (r.unknown ? " · 缺失 " + r.unknown + " 次" : ""));
+    $("#usageByRole").textContent = ["按角色", ...lines(usage.roles), "按阶段", ...lines(usage.stages)].join("\n");
+  }
+  const rows = (job.cli_active || []).map(r => {
+    const name = names.find(item => item.id === r.role)?.name || r.role;
+    const stage = ({clarify:"澄清", diverge:"独立提案", critique:"质疑", respond:"回应",
+      synthesize:"方案整合", sign:"签署", review:"复核", human_review:"内部整理",
+      counterexample:"反例检查", features:"功能归纳", draft:"起草方案"})[r.stage];
+    return [stage || r.stage, name, r.profile, r.model || "默认模型", r.event,
+      Math.floor(r.elapsed_ms / 1000) + " 秒", "已接收 " + r.stdout_bytes + " B"].join(" · ");
+  });
+  if (!active || job.backend !== "cli" || reason) {
+    $("#cliActivityRows").textContent = "";
+    return;
+  }
+  if (stopping) rows.unshift("正在等待本轮 CLI 及其子进程退出…");
+  else if (job.paused) rows.unshift("已暂停后续步骤，已启动的调用会继续运行。");
+  $("#cliActivityRows").textContent = rows.join("\n") ||
+    (job.state === "awaiting_human" ? "等待人工答复" : "正在处理需求，等待下一次 CLI 调用…");
+}
+
+async function stopCliDiscussion() {
+  const job = viewJob();
+  if (S.mode !== "live" || !job || job.detached || (job.backend !== "cli" && !job.usage?.pause_reason)) return;
+  if (!window.confirm("停止本次需求分析？停止后无法继续本轮，已经发生的用量仍会计入账号。")) return;
+  $("#btnStopCli").disabled = true;
+  try {
+    await postJson("/api/job/cancel", { job_id: job.id });
+    await loadJob(true);
+  } catch (error) {
+    toast("停止讨论失败，" + error.message, "error");
+    renderCliActivity();
+  }
+}
+
 function renderTopbar() {
   const targets = pauseTargets();
   const button = $("#btnGlobalPause");
@@ -1428,6 +1509,8 @@ function renderSignature() {
 }
 
 function render(force) {
+  // 输出量和耗时不参与整页签名，单独刷新，避免打断表单编辑。
+  renderCliActivity();
   const active = document.activeElement;
   if (!force && active && active.tagName === "SELECT") return;  /* 下拉框打开时不重绘 */
   const signature = renderSignature();
@@ -1675,7 +1758,7 @@ function stageRunning(title) {
   const rows = logs.slice(-40).reverse().map((row) => `
     <li><span class="mono">${row.at != null ? `${Math.round(row.at)}s` : ""}</span><span>${esc(row.text || "")}</span></li>`).join("");
   return `<div class="page">
-    ${pageHero(title, "需求分析进行中 · 模型单轮约 10–60 秒，页面每 2 秒刷新", "")}
+    ${pageHero(title, "需求分析进行中 · 下方按时间显示最新进度", "")}
     <div class="card"><h4>${icon("clock")}实时进度<span class="count">${logs.length} 条</span></h4>
       ${rows ? `<ul class="claim-list">${rows}</ul>` : '<p class="muted">正在提交任务，等待第一条进度…</p>'}
       <p class="muted">每个阶段结束会写进运行目录；全部完成后这里自动换成结果。</p>
@@ -1896,7 +1979,7 @@ function auditDetails({ collapsible = true } = {}) {
 function pageDiscussion() {
   const pendingCard = pendingHumanCard();
   const answeredCard = answeredHumanCard();
-  if (reqMissing()) return stageEmpty("本次没有走需求分析", "从规格入口进入时，讨论、快照、草案、评审这四步不参与；用需求文本运行入口 1 才能看到六角色讨论。", runNewIdeaBtn() + runNewSpecBtn());
+  if (reqMissing()) return stageEmpty("本次没有走需求分析", "从规格入口进入时，讨论、快照、草案、评审这四步不参与；用需求文本运行入口 1 才能看到角色讨论。", runNewIdeaBtn() + runNewSpecBtn());
   const res = getResult() || {};
   const disc = res.discussion;
   if (fullReplay() && !disc && res.idea) {
@@ -1910,12 +1993,12 @@ function pageDiscussion() {
     /* 讨论停在人工这一步时还没有 discussion 结果，此时该给答复入口而不是「数据没保存」。 */
     if (pendingCard) {
       return `<div class="page">
-        ${pageHero("六角色讨论", "已暂停，等待人工处理", "")}
+        ${pageHero("角色讨论", "已暂停，等待人工处理", "")}
         ${pendingCard}
         ${answeredCard}
       </div>`;
     }
-    if (jobRunning()) return stageRunning("六角色讨论");
+    if (jobRunning()) return stageRunning("角色讨论");
     return stageEmpty("讨论数据没有被保存", "这次运行可能是在旧版本需求模块上跑的；重新跑一次入口 1 即可看到角色发言。", runNewIdeaBtn());
   }
   const data = discussionData();
@@ -2001,7 +2084,7 @@ function pageDiscussion() {
     ])
   ) : "";
   return `<div class="page">
-    ${pageHero("六角色讨论", `第 ${detailText(disc.round)} 轮`, `<div class="steps">${steps}</div>`)}
+    ${pageHero("角色讨论", `第 ${detailText(disc.round)} 轮`, `<div class="steps">${steps}</div>`)}
     ${pendingCard}
     ${answeredCard}
     <div class="role-grid">${roles}${synthCard}</div>
@@ -2124,14 +2207,15 @@ async function answerEscalation(option) {
   openModal({
     title: `处理 ${question.id}`,
     hint: question.question || "",
-    needReason: false,
+    reasonLabel: "处理人姓名",
+    needReason: true,
     textLabel: "补充说明 / 自定义决策内容（写入决策记录）",
     textValue: option,
     requireText: true,
     onOk: async (reason, text) => {
       await postJson("/api/spec/answer", {
         run_id: runIdOf(), spec_ref: specRefOf(), question_id: question.id,
-        option, answer: text, actor: "human:web",
+        option, answer: text, actor: reason,
       });
       toast("已回答人工问题", "ok");
       await loadJob(true);
@@ -2168,8 +2252,8 @@ function pendingHumanCard() {
       ? '<span class="badge blocking">阻断 · 必须答复</span>'
       : '<span class="badge optional">待澄清 · 可跳过</span>';
     const hint = row.kind === "objection"
-      ? (row.consequence || "该异议不解除，讨论无法收敛")
-      : "";
+      ? (row.consequence || row.if_undecided || "该异议不解除，讨论无法收敛")
+      : (row.kind === "question" && row.blocking ? row.if_undecided : "");
     const options = Array.isArray(row.options) ? row.options : [];
     const optionButtons = (S.mode === "replay" ? [] : options).map((option) => `<button class="btn ghost small"
       data-pending-option="${esc(option.key)}" data-pending-id="${esc(row.id)}"
@@ -2177,10 +2261,11 @@ function pendingHumanCard() {
     return `<li class="pending-item${row.blocking ? " is-blocking" : ""}">
       <div class="pending-head"><span class="mono">${esc(row.id)}</span>${tag}<span class="pending-src">${esc(row.source || "")}</span></div>
       <p class="pending-text">${esc(row.text || "")}</p>
+      ${row.preview ? `<pre style="white-space:pre-wrap;max-height:40vh;overflow:auto">${esc(row.preview)}</pre>` : ""}
       ${hint ? `<p class="pending-hint">${esc(hint)}</p>` : ""}
       ${optionButtons ? `<div class="row-actions pending-options">${optionButtons}</div>` : ""}
       ${row.original ? `<details class="pending-original"><summary>查看原始异议</summary><p>${esc(row.original)}</p></details>` : ""}
-      ${S.mode === "live" ? `<button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "自定义裁决" : "自定义答复"}</button>` : ""}
+      ${S.mode === "live" ? `<button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "snapshot_confirmation" ? "签署需求快照" : row.kind === "objection" ? "自定义裁决" : "自定义答复"}</button>` : ""}
     </li>`;
   };
   const blockingRows = blockingItems.map(rowOf).join("") || '<p class="muted">当前没有阻断项。</p>';
@@ -2259,18 +2344,19 @@ async function answerPendingItem(itemId) {
   const item = pendingHumanItems().find((row) => row.id === itemId);
   if (!item) { toast("该问题已不在待处理列表", "error"); await loadJob(true); return; }
   openModal({
-    title: `${item.kind === "objection" ? "裁决" : "答复"} ${item.id}`,
+    title: item.kind === "snapshot_confirmation" ? "确认需求与验收条件" : `${item.kind === "objection" ? "裁决" : "答复"} ${item.id}`,
     hint: item.text || "",
     needReason: false,
-    textLabel: item.kind === "objection" ? "裁决意见（关闭该异议）" : "答复内容",
+    textLabel: item.kind === "snapshot_confirmation" ? "确认人姓名" : item.kind === "objection" ? "裁决意见（关闭该异议）" : "答复内容",
     textValue: "",
     requireText: true,
     onOk: async (reason, text) => {
-      markAnswerLocally(item.id, text);
+      if (item.kind !== "snapshot_confirmation") markAnswerLocally(item.id, text);
       try {
         const res = await postJson("/api/job/answer", {
           job_id: S.job.id, question_id: item.id, answer: text,
-          expected_state_version: S.job.state_version, actor: "human:web",
+          expected_state_version: S.job.state_version,
+          actor: item.kind === "snapshot_confirmation" ? text.trim() : "human:web",
         });
         applyAnswerResult(res, item.id, text);
       } catch (error) {
@@ -2629,18 +2715,30 @@ function renderOverlay() {
   const overlay = $("#overlay");
   const hasRun = !!(viewState() && viewState().total);
   const job = viewJob() || null;
-  const jobRunning = !!(job && ["running", "queued", "pending", "starting", "awaiting_human"].includes(job.state));
+  const jobRunning = !!(job && ["running", "queued", "pending", "starting", "awaiting_human", "stopping"].includes(job.state));
   let show = false, title = "", text = "", retry = false;
   if (S.mode === "live" && S.errors.progress && !S.progress) {
     show = true;
     title = "编排器不可用";
     text = `${S.errors.progress.message}。请确认编排器已启动（python modules/orchestrator/python/agent.py serve）。`;
     retry = true;
+  } else if (job?.state === "stopped") {
+    show = true;
+    title = "讨论已停止";
+    text = "本轮调用已结束。可以新建运行，重新选择角色和模型。";
   } else if (job && job.state === "error") {
     show = true;
     title = "需求分析失败";
-    text = `${(job.error && job.error.message) || "需求模块报错"}。可以点重试重新跑；也可以取消勾选「走真实模型」用离线模板。`;
-    retry = true;
+    const reason = (job.error && job.error.message) || "需求模块报错";
+    text = reason.includes("重试")
+      ? reason
+      : `${reason}。可以点重试重新跑；也可以取消勾选「走真实模型」用离线模板。`;
+    if (job.error?.code === "CLI_CLEANUP_FAILED") {
+      title = "无法确认 CLI 已退出";
+      text = "请检查服务所在电脑上的残留进程。为避免重复调用，本轮已禁用重试。";
+    } else {
+      retry = true;
+    }
   } else if (jobRunning || (job && job.state === "done" && !hasRun) || Boolean(getResult())) {
     /* 需求分析进行中/刚完成待提交/已读档历史需求运行：空态会盖住进度，别显示 */
     show = false;
@@ -2655,7 +2753,7 @@ function renderOverlay() {
     $("#overlayTitle").textContent = title;
     $("#overlayText").textContent = text;
     $("#overlayRetry").hidden = !retry;
-    $("#overlayNewRun").hidden = !(retry && !hasRun);
+    $("#overlayNewRun").hidden = job?.state !== "stopped" && !(retry && !hasRun);
   }
 }
 
@@ -3223,6 +3321,7 @@ function questionBlock() {
       </div>
       ${question.if_undecided ? `<p class="muted" style="margin:8px 0 0">不选的后果：${esc(question.if_undecided)}</p>` : ""}
       ${opened ? `<div class="field" style="margin-top:10px"><span>理由（必填）</span>
+        <input id="qActor" placeholder="处理人姓名" maxlength="80" required>
         <textarea id="qReason" rows="2" placeholder="写清取舍理由，会记录到规格修订"></textarea></div>
         <div style="margin-top:8px"><button class="btn primary" id="btnAnswer">提交回答</button></div>` : ""}
     </div></section>`;
@@ -3409,12 +3508,14 @@ function submitAnswer() {
   if (!question) return;
   const picked = document.querySelector('input[name="qopt"]:checked');
   if (!picked) { toast("请选择一个选项（A/B/C）", "error"); return; }
+  const actor = $("#qActor")?.value.trim();
+  if (!actor) { toast("请填写处理人姓名", "error"); return; }
   const reason = ($("#qReason") && $("#qReason").value.trim()) || "";
   if (!reason) { toast("理由必填", "error"); return; }
   const runId = (getResult() && (getResult().run_id || getResult().id)) || (viewJob() && viewJob().id) || runIdFromUrl();
   postJson("/api/spec/answer", {
-    run_id: runId, question_id: question.id, option: picked.value,
-    answer: reason, actor: "human:web",
+    run_id: runId, spec_ref: specRefOf(), question_id: question.id, option: picked.value,
+    answer: reason, actor,
   }).then(async () => {
     toast(`已回答 ${question.id}：${picked.value}`, "ok");
     await loadJob();
@@ -3612,7 +3713,7 @@ function substepDetail(id, data, result) {
   if (id === "synthesize") return logs + roleDetail("synthesizer", data);
   if (id === "sign") {
     const signers = data.matrix?.roles || data.disc?.roles;
-    return logs + detailList("六角色签署立场", signers, role =>
+    return logs + detailList("角色签署立场", signers, role =>
       detailButton("role", role.id, discussionRoleName(role.id, data)) +
       detailList("候选方案立场", roleStances(data, role.id), stanceDetail));
   }
@@ -3622,7 +3723,7 @@ function substepDetail(id, data, result) {
       ["共识结论", consensus?.label || consensus?.state], ["结论依据", consensus?.reason]])
       + detailList("整合复核", data.board?.reviews || data.disc?.reviews, row =>
         detailFields([["复核人", discussionRoleName(row.role, data)], ["主张", row.claim], ["结论", htmlVal(enumBadge(row.verdict))], ["说明", row.note]]))
-      + (runIdOf() ? `<button class="btn ghost small" data-file-url="/api/download?run_id=${encodeURIComponent(runIdOf())}&amp;artifact=prd">查看同源 PRD</button>` : "");
+      + (runIdOf() ? `<button class="btn ghost small" data-file-url="/api/download?run_id=${encodeURIComponent(runIdOf())}&amp;artifact=prd">查看已签核 PRD</button>` : "");
   }
   return logs;
 }
@@ -4512,6 +4613,71 @@ function serverHasLlmConfig() {
   return !!(payload && (payload.llm_configured || payload.mode === "live"));
 }
 
+function renderCliRoles(health) {
+  NR.cliHealth = health;
+  const catalog = health?.cli_catalog;
+  const rows = $("#nrCliRows");
+  rows.replaceChildren();
+  NR.cliRoles = null;
+  $("#nrCliReset").disabled = !catalog;
+  if (!catalog) {
+    $("#nrCliNote").textContent = health?.cli_reason || "未获取到角色配置，请检查需求服务和 --cli-config。";
+    return;
+  }
+  $("#nrCliNote").textContent = "仅对本次运行生效。调用会使用服务所在电脑上各 CLI 的登录账号或密钥额度。"
+    + (catalog.profiles.length === 1 ? " 当前仅配置了一个 CLI。可在服务端 profiles 中添加其他客户端。" : "");
+  if (catalog.unavailable?.length) {
+    $("#nrCliNote").textContent += " 未找到可执行程序，已隐藏 " + catalog.unavailable.join("、") + "。";
+  }
+  const profiles = new Map(catalog.profiles.map(p => [p.id, p]));
+  const roles = new Map();
+  function addRow(name, profileId, modelId, batch) {
+    const row = document.createElement("div");
+    row.className = "nr-cli-row";
+    const label = document.createElement(batch ? "button" : "span");
+    label.textContent = name;
+    const cli = document.createElement("select");
+    const model = document.createElement("select");
+    cli.setAttribute("aria-label", name + " CLI");
+    model.setAttribute("aria-label", name + " 模型");
+    for (const p of profiles.values()) cli.add(new Option(
+      p.label + (p.version ? " v" + p.version : "") + (p.reuse_session ? " · 复用会话" : ""), p.id));
+    function set(id, value) {
+      const p = profiles.get(id);
+      cli.value = id;
+      model.replaceChildren(...p.models.map(m => new Option(m || "CLI 默认模型", m)));
+      model.value = value ?? p.model;
+    }
+    set(profileId, modelId);
+    cli.onchange = () => set(cli.value);
+    if (batch) {
+      label.type = "button";
+      label.className = "btn small";
+      label.onclick = () => roles.forEach(r => r.set(cli.value, model.value));
+    }
+    row.append(label, cli, model);
+    rows.append(row);
+    return { set, read: () => ({ profile: cli.value, model: model.value }) };
+  }
+  addRow("应用到全部角色", catalog.default_profile, null, true);
+  for (const r of catalog.roles) roles.set(r.id, addRow(r.name, r.profile, r.model, false));
+  NR.cliRoles = () => Object.fromEntries(Array.from(roles, ([id, r]) => [id, r.read()]));
+}
+
+function updateNrBackend() {
+  $("#nrCli").hidden = $("#nrBackend").value !== "cli";
+  if (!$("#nrCli").hidden && !NR.cliRoles) renderCliRoles(S.health?.requirements?.payload);
+  const backend = $("#nrBackend").value;
+  $("#nrDiscussionField").hidden = backend === "mock";
+  $("#nrBudget").hidden = backend === "mock";
+  $("#nrBindings").hidden = backend !== "api";
+  $("#nrBackendHint").textContent = {
+    api: "从讨论到设计规格使用已绑定的模型 API。",
+    cli: "由本机配置的角色 CLI 处理讨论、功能归纳和方案草案。",
+    mock: "使用离线模板演示流程。",
+  }[backend];
+}
+
 function openNewRun(tab) {
   if (NR.busy) return;
   setNrTab(tab || "idea");
@@ -4524,12 +4690,15 @@ function openNewRun(tab) {
     : "当前没有运行实例，本次会创建新实例。";
   $("#nrIdea").value = "";
   $("#nrSpec").value = "";
-  $("#nrLive").checked = true;
+  NR.cliRoles = null;
+  $("#nrBackend").value = "api";
+  $("#nrDiscussionMode").value = "auto";
+  $("#nrCallLimit").value = $("#nrTokenLimit").value = "";
   updateModelSummary();
   $("#nrError").hidden = true;
   $("#nrStatus").textContent = "";
   $("#nrStart").disabled = false;
-  $("#nrBindings").hidden = false;
+  updateNrBackend();
   $("#newRunModal").hidden = false;
   setTimeout(() => {
     const box = NR.tab === "idea" ? $("#nrIdea") : $("#nrSpec");
@@ -4583,7 +4752,8 @@ async function startNewRun() {
   try {
     // 文件读取是异步的：等它落地，否则点太快会提交空文本
     if (NR.fileRead) { try { await NR.fileRead; } catch { /* 失败已在弹窗提示 */ } NR.fileRead = null; }
-    const live = $("#nrLive").checked;
+    const backend = $("#nrBackend").value;
+    const live = backend === "api";
     const idea = $("#nrIdea").value.trim();
     const specText = $("#nrSpec").value.trim();
     if (NR.tab === "spec" || (!idea && specText)) {
@@ -4608,14 +4778,34 @@ async function startNewRun() {
     if (!idea) throw new Error("请输入需求文本，或切到入口 2 粘贴规格");
     if (live && !models.bindings.requirements?.default && !serverHasLlmConfig())
       throw new Error("请在模型配置中心绑定需求模块的默认模型");
+    const budget = {};
+    if (backend !== "mock") {
+      for (const [key, field] of [["calls", $("#nrCallLimit")], ["tokens", $("#nrTokenLimit")]]) {
+        if (!field.checkValidity()) throw new Error("预算须为正整数，留空表示不限");
+        if (field.value) budget[key] = field.valueAsNumber;
+      }
+    }
+    const cliRoles = backend === "cli" ? NR.cliRoles?.() : null;
+    if (backend === "cli") {
+      const health = (await getJson("/api/agg/health")).requirements?.payload;
+      if (!health?.cli_catalog || !cliRoles || health.cli_catalog.roles.length !== Object.keys(cliRoles).length ||
+          Object.entries(cliRoles).some(([id, r]) => !health.cli_catalog.roles.some(role => role.id === id)
+            || !health.cli_catalog.profiles.some(p => p.id === r.profile && p.models.includes(r.model)))) {
+        renderCliRoles(health);
+        throw new Error(health?.cli_reason || "CLI 配置已更新，请核对角色配置后重新开始。");
+      }
+    }
     await resetPreviousRun(status);
     status.textContent = "需求分析中：讨论 → 快照 → 草案 → 评审 → 规格…";
-    const payload = { idea, flow: "spec", live, await_answers: true };
+    const payload = { idea, flow: "spec", backend, live, await_answers: true };
+    if (backend !== "mock") payload.discussion_mode = $("#nrDiscussionMode").value;
+    if (Object.keys(budget).length) payload.budget = budget;
+    if (cliRoles) payload.cli_roles = cliRoles;
     const created = await postJson("/api/generate", payload);
     const jobId = created && created.job_id;
     if (!jobId) throw new Error("需求模块没有返回 job_id");
     NR.jobId = jobId;
-    S.job = { id: jobId, state: "queued", live, logs: [] };
+    S.job = { id: jobId, state: "queued", backend, live, logs: [] };
     S.jobResult = null;
     S.runDetail = null;
     // 立刻把 job 写进地址栏并关闭弹窗，切到「讨论」阶段由统一轮询实时展示进度与自动提交
@@ -4678,6 +4868,20 @@ function bindStaticEvents() {
     if (button) exportArrangement(button.dataset.exportArrangement);
   });
   $("#btnGlobalPause").onclick = toggleGlobalPause;
+  $("#btnStopCli").onclick = stopCliDiscussion;
+  $("#btnExtendBudget").onclick = async () => {
+    const job = viewJob();
+    const u = job?.usage;
+    const reason = u?.pause_reason;
+    if (!reason || S.mode !== "live") return;
+    const ask = reason === "unknown" ? "无法统计缺失的 Token。接受这部分未知消耗并继续？"
+      : "确认追加 " + u.step[reason] + (reason === "calls" ? " 次模型调用？" : " 个 Token？");
+    if (!window.confirm(ask)) return;
+    try {
+      await postJson("/api/job/extend-budget", { job_id: job.id, pause_id: u.pause_id });
+      await loadJob(true);
+    } catch (error) { toast(error.message, "error"); }
+  };
   $("#btnLive").addEventListener("click", exitReplay);
   $("#btnReplayMode").addEventListener("click", () => enterReplay());
   $("#btnReplayExit").addEventListener("click", exitReplay);
@@ -4781,7 +4985,28 @@ function bindStaticEvents() {
       enterReplay();
     }
   });
-  $("#overlayRetry").addEventListener("click", () => { pollProgress(); loadHealth(); loadJob(); });
+  $("#overlayRetry").addEventListener("click", async () => {
+    if (S.job && S.job.state === "error") {
+      try {
+        const response = await fetch("/api/job/retry", {
+          method: "POST",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({ job_id: S.job.id }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(payload?.error?.message || `服务返回 ${response.status}`);
+        }
+        toast("已开始重试：复用已完成步骤", "ok");
+      } catch (error) {
+        toast(`重试失败：${error.message}`, "error");
+        return;
+      }
+    }
+    pollProgress();
+    loadHealth();
+    loadJob();
+  });
   $("#modalCancel").addEventListener("click", closeModal);
   $("#modalOk").addEventListener("click", () => { if (modalHandler) modalHandler(); });
   $("#modal").addEventListener("click", (ev) => { if (ev.target.id === "modal") closeModal(); });
@@ -4815,9 +5040,8 @@ function bindStaticEvents() {
   });
   $("#nrTabIdea").addEventListener("click", () => setNrTab("idea"));
   $("#nrTabSpec").addEventListener("click", () => setNrTab("spec"));
-  $("#nrLive").addEventListener("change", () => {
-    $("#nrBindings").hidden = !$("#nrLive").checked;
-  });
+  $("#nrCliReset").onclick = () => renderCliRoles(NR.cliHealth);
+  $("#nrBackend").addEventListener("change", updateNrBackend);
   $("#newRunModal").addEventListener("click", (ev) => {
     if (ev.target.id === "newRunModal") closeNewRun();
   });
@@ -5088,7 +5312,7 @@ const PAN_ROLE_META = [
   { id: "skeptic", name: "质疑者", color: "#0891B2" },
 ];
 const PAN_STAGE_LABELS = {
-  discussion: "① 六角色讨论",
+  discussion: "① 角色讨论",
   snapshot: "② 需求快照",
   draft: "③ A/B 方案草案",
   review: "④ 评审整合 & PRD",
@@ -5355,7 +5579,7 @@ function buildSubgraph(stageKey, ctx, {showGraphGate = true} = {}) {
     parts.push(panEdge(819, 250, 906, 171, panEdgeState(synthState, stepStates.sign),
       {label: "候选方案回传", flow: "synth-to-sign"}));
     parts.push(panNode({x: 906, y: 136, w: 200, h: 70, shape: "role", state: stepStates.sign,
-      title: "回传六角色签署", sub: "赞同 / 有条件 / 反对", nodeId: "discussion-signatures", inspect: ["substep", "sign"]}));
+      title: "回传角色签署", sub: "赞同 / 有条件 / 反对", nodeId: "discussion-signatures", inspect: ["substep", "sign"]}));
     parts.push(panEdge(1006, 206, 1006, 258, panEdgeState(stepStates.sign, stepStates.guard),
       {curve: "v", label: "签署立场与理由"}));
     parts.push(panNode({x: 906, y: 258, w: 200, h: 70, shape: "hex", state: stepStates.guard,
@@ -5441,7 +5665,7 @@ function buildSubgraph(stageKey, ctx, {showGraphGate = true} = {}) {
     parts.push(panEdge(673, 74, 756, 74, panEdgeState(s2, s3), {label: "基线与取舍"}));
     parts.push(panNode({ x: 215, y: 38, w: 186, h: 72, shape: "hex", state: s1, title: "多维加权评分", sub: `${scoreStr} · ${disagN}分歧`, nodeId: "rev-score", inspect: ["review_group", "all"] }));
     parts.push(panNode({ x: 487, y: 38, w: 186, h: 72, shape: "role", state: s2, accent: "#0D9488", title: "基线裁决", sub: `基线：${baseName}`, model: ctx.modelFor("review"), nodeId: "rev-base", inspect: ["review_group", "all"] }));
-    parts.push(panNode({ x: 756, y: 38, w: 176, h: 72, shape: "doc", state: s3, title: "同源 PRD 文档", sub: hasPrd ? "proposal.md 已生成" : "待导出", nodeId: "rev-prd", jump: "spec" }));
+    parts.push(panNode({ x: 756, y: 38, w: 176, h: 72, shape: "doc", state: s3, title: "已签核 PRD 文档", sub: hasPrd ? "prd.md 已生成" : "待导出", nodeId: "rev-prd", jump: "spec" }));
   } else if (stageKey === "spec") {
     width = 924;
     height = 170;
@@ -5750,7 +5974,7 @@ function buildCompactOverview(ctx) {
   const total = ctx.p.total ?? ctx.allTasks.length ?? 0;
   const done = ctx.p.done ?? ctx.allTasks.filter((t) => t.status === "done").length;
   parts.push(panNode({ ...N.e1, shape: "capsule", state: e1State, title: "入口 1 · 一句话需求", sub: ctx.entry1Active ? "已触发" : "需求文本", jump: "discussion", nodeId: "entry-1" }));
-  parts.push(panNode({ ...N.discussion, shape: "role", state: st.discussion.state, accent: "#2563EB", title: "① 六角色讨论", sub: st.discussion.meta, model: ctx.modelFor("discussion"), drill: "discussion", openStage: "discussion", nodeId: "stage-discussion" }));
+  parts.push(panNode({ ...N.discussion, shape: "role", state: st.discussion.state, accent: "#2563EB", title: "① 角色讨论", sub: st.discussion.meta, model: ctx.modelFor("discussion"), drill: "discussion", openStage: "discussion", nodeId: "stage-discussion" }));
   parts.push(panNode({ ...N.snapshot, shape: "doc", state: st.snapshot.state, title: "② 需求快照", sub: st.snapshot.meta, drill: "snapshot", openStage: "snapshot", nodeId: "stage-snapshot" }));
   parts.push(panNode({ ...N.draft, shape: "role", state: st.draft.state, accent: "#7C3AED", title: "③ A/B 方案草案", sub: st.draft.meta, model: ctx.modelFor("draft"), drill: "draft", openStage: "draft", nodeId: "stage-draft" }));
   parts.push(panNode({ ...N.review, shape: "doc", state: st.review.state, title: "④ 评审整合 & PRD", sub: st.review.meta, drill: "review", openStage: "review", nodeId: "stage-review" }));

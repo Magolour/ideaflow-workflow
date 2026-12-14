@@ -16,6 +16,8 @@ from typing import Any
 from .constraints import deadline_days
 from .drafts import SATISFIES_LABEL, Draft
 from .snapshot import Snapshot
+from .contracts import ContractError
+from .prd import acceptance_rows, prd_ref
 
 CRITERIA = (
     {"key": "value", "label": "价值", "reviewer": "产品评审", "weight": 0.40},
@@ -154,6 +156,16 @@ def _disagreements(draft: Draft) -> list[dict[str, Any]]:
 
 def review_draft(snapshot: Snapshot, draft: Draft) -> dict[str, Any]:
     """评审一份草案；函数只接触这一份草案。"""
+    if (draft.snapshot_id, draft.snapshot_version, draft.snapshot_hash) != (
+            snapshot.snapshot_id, snapshot.version, snapshot.hash):
+        raise ContractError("STALE_PRD", "草案与已签核 PRD 版本不一致", "snapshot_ref")
+    checks = []
+    for row in acceptance_rows(snapshot):
+        decision = draft.decision_for(row["requirement_id"])
+        checks.append({"acceptance_id": row["id"], "criterion": row["criterion"],
+                       "requirement_id": row["requirement_id"], "verify": row["verify"],
+                       "decision_id": decision["id"] if decision else None,
+                       "coverage": decision["satisfies"] if decision else "missing"})
     context = review_context(snapshot, draft)
     scores = _score(draft, snapshot)
     criteria = _criteria_rows(draft, scores)
@@ -186,6 +198,7 @@ def review_draft(snapshot: Snapshot, draft: Draft) -> dict[str, Any]:
     return {
         "draft_id": draft.draft_id,
         "group": draft.group,
+        "acceptance_checks": checks,
         "context_keys": sorted(context),
         "scores": scores,
         "criteria": criteria,
@@ -226,6 +239,7 @@ def review_all(snapshot: Snapshot, drafts: dict[str, Draft]) -> dict[str, Any]:
                          "version": snapshot.version, "hash": snapshot.hash},
         "criteria": [dict(row) for row in CRITERIA],
         "drafts": reviews,
+        "prd_ref": prd_ref(snapshot),
         "ranking": [{"draft_id": row["draft_id"], "weighted": row["weighted"]}
                     for row in ranking],
         "verdict": {"base_draft": base["draft_id"], "weighted": base["weighted"],

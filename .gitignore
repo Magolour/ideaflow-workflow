@@ -27,3 +27,5 @@ artifacts/
 .pytest_cache/
 .mypy_cache/
 
+# 本机角色 CLI 配置
+cli-config.local.json

@@ -89,10 +89,34 @@ def build_context(idea: str, snapshot: Snapshot, board: Any) -> dict[str, Any]:
 
 def _allowed_ids(context: dict[str, Any]) -> set[str]:
     allowed = {item["id"] for item in context.get("snapshot", {}).get("items", [])
-               if item.get("id")}
+               if item.get("id") and item.get("status") != "superseded"}
     allowed |= {row["id"] for row in context.get("claims", []) if row.get("id")}
     allowed |= {row["id"] for row in context.get("options", []) if row.get("id")}
     return allowed
+
+
+def structured_interfaces(row: dict[str, Any]) -> list[dict[str, str]]:
+    fields = ("name", "caller", "input", "output")
+    interfaces = row.get("interfaces")
+    if not isinstance(interfaces, list):
+        return []
+    return [{key: interface[key].strip() for key in fields}
+            for interface in interfaces if isinstance(interface, dict)
+            and all(isinstance(interface.get(key), str) and interface[key].strip() for key in fields)]
+
+
+def structured_cases(row: dict[str, Any], refs: list[str]) -> list[dict[str, Any]]:
+    cases = row.get("acceptance_cases")
+    if not isinstance(cases, list):
+        return []
+    return [
+        {"input": case["input"].strip(), "expected": case["expected"].strip(),
+         "requirement_ids": list(dict.fromkeys(ref for ref in case.get("requirement_ids", [])
+                                               if isinstance(ref, str) and ref in refs))}
+        for case in cases if isinstance(case, dict)
+        and all(isinstance(case.get(key), str) and case[key].strip() for key in ("input", "expected"))
+        and isinstance(case.get("requirement_ids"), list)
+    ]
 
 
 def _inferred(value: Any, index: int) -> bool:
@@ -150,14 +174,30 @@ def normalize_features(data: dict[str, Any],
             "inferred": _inferred(row.get("inferred", True), index),
             "priority": (row.get("priority") if row.get("priority") in PRIORITIES
                          else "high"),
+            "interfaces": structured_interfaces(row),
+            "acceptance_cases": structured_cases(row, sorted(allowed)),
         })
     data["features"] = features
     return data
 
 
 def synthesize(idea: str, snapshot: Snapshot, board: Any, agent: Any,
-               out_dir: str | Path) -> dict[str, Any]:
+               out_dir: str | Path, *, ai_srs: bool = False,
+               repair_issues: list[dict[str, Any]] | None = None,
+               previous_features: list[dict[str, Any]] | None = None,
+               publish: bool = True) -> dict[str, Any]:
     context = build_context(idea, snapshot, board)
+    if ai_srs:
+        context["specification_profile"] = "ai-srs/v1"
+        context["snapshot"]["items"] = [row for row in context["snapshot"]["items"]
+                                         if row.get("status") != "superseded"]
+        context["engineering_decisions"] = [
+            row for row in getattr(board, "decisions", [])
+            if row.get("decider") in {"system:architecture", "system:discussion"}
+        ]
+    if repair_issues:
+        context["previous_audit_issues"] = repair_issues
+        context["previous_features"] = previous_features or []
     output = agent.respond("features", FEATURE_ROLE, context)
     if not isinstance(output, dict):
         raise ContractError("FEATURE_OUTPUT", "功能归纳必须返回对象", "features")
@@ -170,5 +210,6 @@ def synthesize(idea: str, snapshot: Snapshot, board: Any, agent: Any,
         "features": features,
         "created_at": now_iso(),
     }
-    write_json(Path(out_dir) / "features.json", payload)
+    if publish:
+        write_json(Path(out_dir) / "features.json", payload)
     return payload

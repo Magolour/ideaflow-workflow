@@ -65,9 +65,9 @@ def _question_topic(text: str) -> str:
     value = re.sub(r"^首版的?", "", value)
     if re.fullmatch(r"交付(?:日期|时间|期限)(?:(?:是|为)?(?:哪天|何时|什么时候)|尚未明确|未确定)", value):
         return f"{scope}_delivery_date"
-    if re.fullmatch(r"(?:最终)?(?:由谁验收|谁来?验收|验收人是谁)", value):
+    if re.fullmatch(r"(?:最终)?(?:由谁(?:负责)?验收|谁(?:来|负责)?验收|验收(?:人|负责人)是谁)", value):
         return f"{scope}_acceptor"
-    if re.fullmatch(r"(?:目标用户|目标人群)(?:是(?:谁|哪些人)|有哪些)", value):
+    if re.fullmatch(r"(?:目标用户|目标人群|主要使用者)(?:是(?:谁|哪些人)|有哪些|包括哪些人)", value):
         return f"{scope}_target_users"
     return ""
 
@@ -182,9 +182,12 @@ class Blackboard:
                 "question_ids": question_ids}
 
     def add_question(self, text: str, *, source: str, blocking: bool = False,
-                     owner: str = "human") -> dict[str, Any]:
+                     owner: str = "human", question_id: str | None = None) -> dict[str, Any]:
+        identifier = question_id or new_id("Q", self.open_questions)
+        if any(row["id"] == identifier for row in self.open_questions):
+            identifier = new_id("Q", self.open_questions)
         row = {
-            "id": new_id("Q", self.open_questions),
+            "id": identifier,
             "text": text,
             "source": source,
             "blocking": blocking,
@@ -390,6 +393,23 @@ class Blackboard:
                 "reason": self.consensus_reason(),
             },
         }
+
+    @classmethod
+    def from_snapshot(cls, data: dict[str, Any]) -> "Blackboard":
+        """从持久快照恢复，只恢复数据，不重新推导决定。"""
+        if not isinstance(data, dict) or not isinstance(data.get("idea"), str):
+            raise ContractError("INVALID_SNAPSHOT", "黑板快照缺少 idea", "snapshot")
+        board = cls(data["idea"], data.get("constraints") or [])
+        for attr in ("assumptions", "claims", "objections", "options", "stances",
+                     "decisions", "non_goals", "not_adopted", "open_questions",
+                     "work_packages", "narrative", "stance_changes", "divergence",
+                     "responses", "reviews", "termination", "pseudo_check", "history"):
+            if attr in data:
+                setattr(board, attr, deepcopy(data[attr]))
+        board.stage = str(data.get("stage") or "guard")
+        board.round = int(data.get("round") or 0)
+        board.version = int(data.get("version") or 1)
+        return board
 
     def claim_by_id(self, claim_id: str) -> dict[str, Any]:
         for claim in self.claims:

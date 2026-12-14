@@ -252,6 +252,21 @@ button { font: inherit; color: inherit; }
 }
 .viewtabs button.on { background: var(--panel); border-color: var(--line); color: var(--ink); font-weight: 600; }
 
+#nrBudget { margin: 10px 0; border: 1px solid var(--line); border-radius: var(--r-card); font-size: 13px; }
+.nr-limits { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 6px; }
+.nr-limits input { min-width: 0; width: 100%; }
+#nrBudget small { color: var(--muted); line-height: 1.6; }
+.usage-box { flex: 1; min-width: 0; }
+#budgetNotice { color: var(--orange); font-weight: 600; }
+#usageDetails summary { cursor: pointer; font-weight: 600; }
+#usageByRole { white-space: pre-line; overflow-y: auto; max-height: 16vh; }
+#cliActivity {
+  display: flex; gap: 12px; align-items: center; justify-content: space-between;
+  border: 1px solid var(--line); background: var(--panel-2); border-radius: var(--r-card);
+  padding: 8px 12px; color: var(--ink-2); font-size: 12px; line-height: 1.65;
+}
+#cliActivityRows { overflow-wrap: anywhere; max-height: 108px; overflow-y: auto; white-space: pre-line; }
+#btnStopCli { flex: none; color: var(--red); }
 .viewport { position: relative; flex: 1; min-height: 0; }
 .view {
   position: absolute; inset: 0; overflow: auto;
@@ -504,6 +519,23 @@ body[data-mode="replay"] .main { background: repeating-linear-gradient(45deg, tr
 .field-inline-text { display: flex; flex-direction: column; gap: 2px; line-height: 1.45; }
 .field-inline-text strong { font-size: 13.5px; font-weight: 600; color: var(--ink); }
 .field-inline-text small { font-size: 12px; color: var(--muted); }
+#newRunModal .modal-card {
+  width: min(680px, 94vw); max-height: 92vh; display: flex; flex-direction: column;
+}
+#newRunModal .modal-body { overflow-y: auto; }
+#nrCli { margin-top: 12px; font-size: 13px; }
+.nr-cli-heading { display: flex; align-items: center; justify-content: space-between; }
+#nrCliNote { margin: 6px 0 10px; line-height: 1.6; font-size: 12px; }
+.nr-cli-row {
+  display: grid; grid-template-columns: 108px 1fr 1.25fr; align-items: center;
+  gap: 8px; padding: 6px 0; border-top: 1px solid var(--line);
+}
+.nr-cli-row select { min-width: 0; width: 100%; padding: 6px; color: var(--ink);
+  border: 1px solid var(--line); border-radius: var(--r-tag); background: var(--panel); }
+@media (max-width: 520px) {
+  .nr-cli-row { grid-template-columns: 1fr 1fr; }
+  .nr-cli-row > :first-child { grid-column: 1 / -1; justify-self: start; }
+}
 .nr-bindings {
   display: flex;
   align-items: center;

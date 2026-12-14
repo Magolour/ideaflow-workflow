@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
-from .constraints import shares_topic
+from .constraints import scope_rule, shares_topic
 from .contracts import ContractError
 from .storage import content_hash, now_iso, read_json, write_json
 
@@ -200,7 +200,10 @@ class Snapshot:
 
     def _content(self) -> dict[str, Any]:
         keys = ("id", "type", "text", "priority", "acceptance")
-        return {"items": [{key: item[key] for key in keys} for item in self.items]}
+        return {"items": [
+            {**{key: item[key] for key in keys},
+             **{key: item[key] for key in ("status", "superseded_by") if key in item}}
+            for item in self.items]}
 
     def by_id(self, item_id: str) -> dict[str, Any]:
         for item in self.items:
@@ -209,7 +212,8 @@ class Snapshot:
         raise ContractError("UNKNOWN_ITEM", f"快照里没有条目 {item_id}", "id")
 
     def of_type(self, kind: str) -> list[dict[str, Any]]:
-        return [item for item in self.items if item["type"] == kind]
+        return [item for item in self.items
+                if item["type"] == kind and item.get("status") != "superseded"]
 
     @property
     def requirements(self) -> list[dict[str, Any]]:
@@ -242,7 +246,9 @@ class Snapshot:
     def confirm(self, by: str) -> "Snapshot":
         if self.status == "confirmed":
             raise ContractError("ALREADY_CONFIRMED", "快照已经是确认状态", "status")
-        if not by.strip():
+        if (not isinstance(by, str) or not by.strip() or len(by.strip()) > 80
+                or len(by.strip().splitlines()) > 1
+                or by.strip() in {"human:web", "工作台用户", "未知，按假设继续", "产品经理"}):
             raise ContractError("INVALID_FIELD", "确认人不能为空", "confirmed_by")
         confirmed = replace(self, status="confirmed", confirmed_by=by.strip(),
                             confirmed_at=now_iso())
@@ -416,7 +422,7 @@ def _normalize_text(text: Any) -> str:
 
 
 def _discussion_items(board: Any, *, existing: Iterable[str] = (),
-                      limit: int | None = None) -> list[dict[str, Any]]:
+                      limit: int | None = None, include_candidates: bool = True) -> list[dict[str, Any]]:
     """把讨论结论映射成快照条目，正文仍以原文切分为准。
 
     - 与原文条目、彼此之间做归一化去重；
@@ -452,6 +458,8 @@ def _discussion_items(board: Any, *, existing: Iterable[str] = (),
     blocking = getattr(board, "unresolved_blocking", None)
     if callable(blocking):
         for row in blocking():
+            if row.get("duplicate_of") or row.get("gate_children"):
+                continue
             text = row.get("text", "")
             consequence = row.get("consequence", "")
             add("open", f"未解决阻断：{text}（{consequence}）" if consequence
@@ -459,12 +467,17 @@ def _discussion_items(board: Any, *, existing: Iterable[str] = (),
                 actor=row.get("role"), round_no=row.get("round"))
 
     # 方案范围先于推断假设入列：可选条目的名额有限，先保住能落模块的范围。
-    for row in getattr(board, "options", []):
+    for row in getattr(board, "options", []) if include_candidates else ():
         if not isinstance(row, dict):
             continue
         for scope in row.get("scope") or []:
             add("requirement", f"范围：{scope}", "should",
                 actor=row.get("role") or "synthesizer", key_text=scope)
+
+    for row in getattr(board, "decisions", []):
+        if row.get("decider") == "system:recommendation":
+            add("open", f"讨论建议：{row['choice']}", "should",
+                actor="system:recommendation", key_text=row["choice"])
 
     for row in getattr(board, "assumptions", []):
         text = row.get("text") if isinstance(row, dict) else row
@@ -474,18 +487,22 @@ def _discussion_items(board: Any, *, existing: Iterable[str] = (),
             key_text=text)
 
     for row in getattr(board, "open_questions", []):
-        if not isinstance(row, dict) or row.get("resolution"):
+        if (not isinstance(row, dict) or row.get("resolution") or row.get("duplicate_of")
+                or row.get("gate_children") or row.get("triage") == "advisory"):
             continue
         add("open", row.get("text", ""), "must" if row.get("blocking") else "should",
             actor=row.get("source"), round_no=row.get("round"))
 
-    for row in getattr(board, "non_goals", []):
+    # 讨论模型的自行建议没有用户授权。只有旧流程把它们升级成硬约束。
+    for row in getattr(board, "non_goals", []) if include_candidates else ():
         if not isinstance(row, dict):
             continue
         item = row.get("item", "")
         reason = row.get("reason", "")
         if item:
-            add("constraint", f"不做 {item}", "must",
+            rule = scope_rule(item)
+            exclusion = item if rule and rule["polarity"] == "negative" else f"不做 {item}"
+            add("constraint", exclusion, "must",
                 [f"确认首版不实现 {item}"])
 
     if limit is not None:
@@ -515,7 +532,7 @@ def _human_resolutions(board: Any) -> list[dict[str, Any]]:
     for row in getattr(board, "open_questions", []):
         if not row.get("resolution") or row.get("owner") != "human":
             continue
-        rows.append({"id": row.get("id"), "kind": "question",
+        rows.append({"id": row.get("id"), "kind": "question", "question": row.get("text", ""),
                      "text": str(row["resolution"]).strip(),
                      "decider": row.get("owner") or "human",
                      "version": getattr(board, "version", 1)})
@@ -535,20 +552,32 @@ def _topic_overlap(resolution: str, item_text: str) -> bool:
     return False
 
 
-def _apply_human_resolutions(items: list[dict[str, Any]], board: Any) -> None:
+def _apply_human_resolutions(items: list[dict[str, Any]], board: Any, *,
+                             preserve_history: bool = False) -> None:
     for resolution in _human_resolutions(board):
         text = resolution["text"]
         if not text:
             continue
+        question = resolution.get("question", "")
+        fact = None
+        if re.search(r"交付期限|交付时间|截止日期", question):
+            fact = "交付期限"
+        elif re.search(r"谁验收|验收人是谁|谁来验收", question):
+            fact = "验收人"
+        elif re.search(r"目标用户|目标人群", question):
+            fact = "目标用户"
+        if fact:
+            text = f"{fact}：{text}"
         # 已裁决的旧候选范围/待裁决条目，不再作为有效规格来源。
-        items[:] = [item for item in items
+        if not preserve_history:
+            items[:] = [item for item in items
                     if not ((("待人工裁决" in item.get("text", "")
                               or "待确认" in item.get("text", "")
                               or "待定" in item.get("text", ""))
                              and _topic_overlap(text, item.get("text", "")))
                             or _normalize_text(item.get("text", "")) == _normalize_text(text))]
         items.append({
-            "type": "requirement",
+            "type": "constraint" if fact else "requirement",
             "text": f"人工裁决：{text}",
             "priority": "must",
             "acceptance": _acceptance(text),
@@ -561,9 +590,38 @@ def _apply_human_resolutions(items: list[dict[str, Any]], board: Any) -> None:
         })
 
 
+def _mark_requirement_history(items: list[dict[str, Any]]) -> None:
+    active: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for item in items:
+        if item["type"] == "open":
+            continue
+        item["status"] = "active"
+        rule = scope_rule(item["text"])
+        subject = rule["subject"] if rule else _normalize_text(item["text"])
+        polarity = rule["polarity"] if rule else "literal"
+        key = item["type"], subject, polarity
+        human = item["source"].get("kind") == "human_resolution"
+        previous = active.get(key)
+        if previous and not human:
+            item.update(status="superseded", superseded_by=previous["id"])
+            previous["priority"] = min(previous["priority"], item["priority"], key=PRIORITIES.index)
+            previous["acceptance"] = list(dict.fromkeys(previous["acceptance"] + item["acceptance"]))
+            continue
+        if previous:
+            previous.update(status="superseded", superseded_by=item["id"])
+        if human and rule:
+            opposite = "negative" if polarity == "positive" else "positive"
+            for kind in ("requirement", "constraint"):
+                contradicted = active.pop((kind, subject, opposite), None)
+                if contradicted:
+                    contradicted.update(status="superseded", superseded_by=item["id"])
+        active[key] = item
+
+
 def build(raw_text: str, *, constraints: Iterable[str] | None = None,
           questions: Iterable[str] | None = None, board: Any | None = None,
-          snapshot_id: str = "REQSET-001", actor: str = "parser") -> Snapshot:
+          snapshot_id: str = "REQSET-001", actor: str = "parser",
+          ai_srs: bool = False, include_candidates: bool = True) -> Snapshot:
     """从原始输入构建 v1 快照。额外约束/问题来自命令行或表单；可选吸收讨论结论。"""
     if not raw_text or not raw_text.strip():
         raise ContractError("EMPTY_INPUT", "输入不能为空", "raw_text")
@@ -595,10 +653,11 @@ def build(raw_text: str, *, constraints: Iterable[str] | None = None,
             board,
             existing=[str(row.get("text") or "") for row in parsed],
             limit=max(8, len(parsed) * 2),
+            include_candidates=not ai_srs and include_candidates,
         ))
-        _apply_human_resolutions(parsed, board)
+        _apply_human_resolutions(parsed, board, preserve_history=ai_srs)
 
-    items = _dedupe(parsed)
+    items = parsed if ai_srs else _dedupe(parsed)
     if not items:
         raise ContractError("EMPTY_INPUT", "没有解析出任何条目", "raw_text")
 
@@ -606,6 +665,8 @@ def build(raw_text: str, *, constraints: Iterable[str] | None = None,
     for item in items:
         item["id"] = _next_id(ITEM_PREFIX[item["type"]], used)
         used.add(item["id"])
+    if ai_srs:
+        _mark_requirement_history(items)
     items.sort(key=lambda item: (ITEM_TYPES.index(item["type"]), item["id"]))
 
     snapshot = Snapshot(snapshot_id=snapshot_id, version=1, status="draft",

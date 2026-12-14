@@ -276,7 +276,9 @@ def validate_role_output(payload: Any, *, role_id: str, stage: str,
         if position_changed["from"] == position_changed["to"]:
             raise ContractError("INVALID_FIELD", "立场变化前后不能相同", "position_changed.to")
 
-    if not claims_out and not objections_out and not questions and not responses_out and not reviews_out:
+    empty_clarification = (stage == "clarify" and payload.get("questions") == []
+                           and not payload.get("question_diagnostics"))
+    if not (empty_clarification or claims_out or objections_out or questions or responses_out or reviews_out):
         raise ContractError("EMPTY_OUTPUT", "本轮没有任何主张、异议、回应或复核", "")
 
     return {

@@ -81,6 +81,18 @@ class ContractTest(unittest.TestCase):
         cls.schemas = {key: load(path) for key, path in FILES.items()}
         cls.by_file = {path: cls.schemas[key] for key, path in FILES.items()}
         cls.by_file["spec-review.schema.json"] = load("spec-review.schema.json")
+        cls.by_file["requirement-item.schema.json"] = load("requirement-item.schema.json")
+
+    def test_requirement_item_contract_rejects_missing_replacement_and_invalid_polarity(self):
+        schema = self.by_file["requirement-item.schema.json"]
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        item = {"id": "C-01", "type": "constraint", "text": "不引入第三方依赖",
+                "status": "active", "priority": "must", "source": {"section": "输入"},
+                "rules": [{"polarity": "negative", "subject": "第三方依赖"}]}
+        validator.validate(item)
+        self.assertFalse(validator.is_valid({**item, "status": "superseded"}))
+        self.assertFalse(validator.is_valid({**item, "rules": [{"polarity": "unknown", "subject": "依赖"}]}))
 
     def inline(self, node):
         """把跨文件 $ref 展开，避免测试依赖网络或 resolver 版本。"""

@@ -36,6 +36,8 @@ Copy-Item python/.env.example python/.env
 
 ## 运行需求分析与设计规格工作台
 
+组员使用 Codex、WorkBuddy 或其他本机客户端时，请按[本机角色 CLI 配置与联调](docs/REQUIREMENTS_CLI_QUICKSTART.md)配置并跑一次计算器用例。
+
 需求模块只依赖 Python 标准库，不需要 Node.js。
 
 ```powershell

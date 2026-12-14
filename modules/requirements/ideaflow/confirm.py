@@ -36,6 +36,24 @@ def confirm_spec(run_dir: str | Path, *, actor: str, reason: str) -> dict[str, A
         raise ContractError("AUDIT_BLOCKED", f"仍有 {blocking} 条阻断，不能确认", "audit")
 
     snapshot = load_snapshot(root / f"snapshot.v{spec.snapshot_version}.json")
+    rebuilding = snapshot.status != "confirmed"
+    if rebuilding:
+        from .drafts import run_groups
+        from .prd import save_prd
+        from .reviews import review_all
+        from .snapshot import save
+        from .spec import build_signed_spec
+        from .storage import content_hash
+
+        if spec.srs is not None:
+            raise ContractError("AUDIT_BLOCKED", "AI 规格变更后须重新生成方案与用例", "snapshot")
+        snapshot = snapshot.confirm(actor)
+        drafts = run_groups(snapshot)
+        reviews = review_all(snapshot, drafts)
+        rebuilt = build_signed_spec(snapshot, drafts, reviews)
+        name = f"review.v{snapshot.version}.json"
+        spec = replace(rebuilt, version=spec.version, revisions=spec.revisions,
+                       review_ref={"file": name, "hash": content_hash(reviews)})
     confirmed = replace(spec, version=spec.version + 1, status="confirmed",
                         created_at=now_iso())
     confirmed_audit = audit_spec(confirmed, snapshot)
@@ -44,6 +62,11 @@ def confirm_spec(run_dir: str | Path, *, actor: str, reason: str) -> dict[str, A
         raise ContractError("AUDIT_BLOCKED", f"仍有 {blocking} 条阻断，不能确认", "audit")
     confirmed_audit["spec_version"] = confirmed.version
     confirmed = finalize_review(confirmed, snapshot, confirmed_audit, root.name)
+    if rebuilding:
+        save_prd(snapshot, root)
+        save(snapshot, root)
+        write_json(root / name, reviews)
+        write_json(root / "review.json", reviews)
     save_reviewed_spec(confirmed, snapshot, root)
     flow_path = root / "flow.json"
     if flow_path.exists():
@@ -51,6 +74,7 @@ def confirm_spec(run_dir: str | Path, *, actor: str, reason: str) -> dict[str, A
         flow["status"] = confirmed.status
         flow["spec"] = {"id": confirmed.spec_id, "version": confirmed.version,
                         "hash": confirmed.hash}
+        flow["prd_ref"] = confirmed.prd_ref
         flow["confirmed_by"] = actor
         flow["confirmed_reason"] = reason
         write_json(flow_path, flow)

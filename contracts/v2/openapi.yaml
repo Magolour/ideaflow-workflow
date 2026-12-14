@@ -249,12 +249,13 @@ components:
     RequirementStart:
       type: object
       additionalProperties: false
-      required: ["requirement"]
+      required: ["requirement", "confirmed_by"]
       description: >-
         一句话想法。编排器须经需求模块生成规格后再分解，
         响应中的 plan_id 与 spec_version 必须来自该规格。
       properties:
         requirement: { type: string, minLength: 1 }
+        confirmed_by: { type: string, pattern: '\S', maxLength: 80, description: 已核对需求的确认人姓名 }
         spec_version: { type: string }
     TasksStart:
       type: object

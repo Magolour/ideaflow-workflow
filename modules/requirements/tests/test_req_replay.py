@@ -21,7 +21,7 @@ class RequirementReplayTest(unittest.TestCase):
                 seen.extend(items)
                 return {row["id"]: "两周内交付" for row in items}
 
-            result = run("登记共享设备", out_dir=root, discuss=True, discuss_rounds=1,
+            result = run("登记共享设备", confirm="test-reviewer", out_dir=root, discuss=True, discuss_rounds=1,
                          await_answers=True, answer_gate=answer)
             self.assertTrue(seen)
             self.assertTrue((result.out_dir / "replay/seq-000000.json").is_file())

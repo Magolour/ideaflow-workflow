@@ -77,8 +77,10 @@ def requirements_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "requirements"
 
 
-def requirement_to_spec(requirement: str, out_dir: Path) -> dict:
+def requirement_to_spec(requirement: str, out_dir: Path, *, confirmed_by: str | None = None) -> dict:
     """一句话需求 -> 需求模块离线生成 spec.json。"""
+    if not isinstance(confirmed_by, str) or not confirmed_by.strip():
+        raise ValueError("请填写需求确认人 confirmed_by，或从工作台入口 1 核对后签署")
     source = requirements_dir()
     if not (source / "ideaflow" / "specflow.py").exists():
         raise RequirementsUnavailable(f"需求模块不可用：{source}")
@@ -97,7 +99,7 @@ def requirement_to_spec(requirement: str, out_dir: Path) -> dict:
         except Exception as exc:
             raise RequirementsUnavailable(f"需求模块模型初始化失败：{exc}") from None
     try:
-        result = run_specflow(requirement, out_dir=out_dir, agent=agent, discuss=True)
+        result = run_specflow(requirement, out_dir=out_dir, confirm=confirmed_by, agent=agent, discuss=True)
         run_dir = Path(result.out_dir)
         spec = json.loads((run_dir / "spec.json").read_text(encoding="utf-8"))
         if spec.get("review") is None:
@@ -155,7 +157,8 @@ def parse_start(data, requirements_output: Path, list_version: str,
     elif isinstance(data, dict) and not data.get("tasks"):
         requirement = str(data.get("requirement") or "").strip()
         if requirement:
-            spec = requirement_to_spec(requirement, requirements_output)
+            spec = requirement_to_spec(requirement, requirements_output,
+                                       confirmed_by=data.get("confirmed_by"))
             try:
                 plan = _build_plan(spec, use_llm)
             except ValueError as exc:

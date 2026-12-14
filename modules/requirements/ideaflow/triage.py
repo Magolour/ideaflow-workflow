@@ -4,7 +4,7 @@
 - 重复问题合并；
 - 非用户事实问题交给正式讨论，不自动写入默认裁决；
 - 用户/组织事实保留给人类；
-- 验收口径、业务规则、输出和错误策略、功能范围由人工裁决；
+- 功能与验收上的疑问先由讨论整理，确认缺少用户输入时才阻断；
 - 所有内部结论必须带依据并写入决策记录。
 """
 
@@ -35,7 +35,10 @@ BUSINESS_DECISION = re.compile(
 
 
 PROCESS_ADVICE = re.compile(
-    r"(?:招募|找|安排|邀请|征集).{0,22}(?:试用|体验|访谈|调研)"
+    r"(?:^待(?:用户|试用|调研)验证|(?:纳入|参与).{0,12}(?:原型验证|小范围试用))"
+    r"|(?:用户|使用者|试用者).{0,36}(?:更习惯|更偏好|最常|是否愿意|是否能接受.{0,12}(?:反复|手动|每次))"
+    r"|(?:验收|验证).{0,14}(?:亲自|首次使用者|真人).{0,14}(?:体验|验证|试用|照抄)"
+    r"|(?:招募|找|安排|邀请|征集).{0,22}(?:试用|体验|访谈|调研)"
     r"|(?:收集|记录).{0,18}(?:首次输入|试用反馈|试用截图|调研样本)"
     r"|(?:验收.{0,8}(?:谁|人员|负责人|负责|排期|组织)|(?:谁|哪个团队).{0,10}(?:验收|主持验收))"
     r"|(?:(?:每|一)(?:年|月|周|天).{0,10}(?:调用|使用).{0,8}(?:几次|多少次)|(?:使用|调用)频次.{0,8}(?:预估|预计|多高))"
@@ -43,6 +46,10 @@ PROCESS_ADVICE = re.compile(
 PRODUCT_CONTRACT = re.compile(
     r"功能范围|是否支持|应用内|系统内|输出格式|输入格式|错误行为|退出码|上限|下限|频率限制|吞吐量"
 )
+
+
+def is_process_advice(text: str) -> bool:
+    return bool(PROCESS_ADVICE.search(text) and not PRODUCT_CONTRACT.search(text))
 
 
 def is_blocking(row: dict) -> bool:
@@ -78,7 +85,8 @@ def merge_duplicates(board: Blackboard, events: EventLog | None = None) -> None:
     seen: dict[tuple, dict] = {}
     rows = {row["id"]: row for row in board.open_questions + board.objections}
     for row in rows.values():
-        if row.get("resolution") or row.get("status") == "resolved" or row.get("duplicate_of"):
+        if (row.get("resolution") or row.get("status") == "resolved" or row.get("duplicate_of")
+                or row.get("triage") == "advisory"):
             continue
         topic = _question_topic(row["text"])
         fingerprint = _question_key(row["text"])
@@ -105,20 +113,19 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
             continue
         text = row["text"]
         if (row["id"].startswith("Q-") and not row.get("parent_id")
-                and PROCESS_ADVICE.search(text) and not PRODUCT_CONTRACT.search(text)):
+                and is_process_advice(text)):
             row.update(blocking=False, human_ready=False, triage="advisory")
             continue
-        if row.get("human_ready") or row.get("triage") == "contract_repair_failed":
+        if row.get("human_ready") or row.get("triage") in {
+                "advisory", "contract_repair_failed", "technical_error", "technical_deferred"}:
             continue
         business = bool(BUSINESS_DECISION.search(text))
         user_fact = bool(USER_FACT.search(text))
         candidate = business or user_fact
-        if row["id"].startswith("Q-") and row.get("blocking_declared") is not False:
-            row["blocking"] = is_blocking(row) or business
         row["triage"] = "needs_human_candidate" if candidate else "needs_discussion"
     merge_duplicates(board, events)
 
-    summary = {"resolved": 0, "duplicates": 0, "needs_human": 0}
+    summary = {"resolved": 0, "duplicates": 0, "needs_human": 0, "technical_errors": 0}
     entries = []
     for row in rows:
         status = row.get("triage", "needs_discussion")
@@ -131,6 +138,11 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
         elif row.get("human_ready"):
             status = "needs_human"
             summary["needs_human"] += 1
+        elif row.get("triage") == "technical_error":
+            status = "technical_error"
+            summary["technical_errors"] += 1
+        elif row.get("triage") == "technical_deferred":
+            status = "technical_deferred"
         entry = {"question_id": row["id"], "status": status,
                  "resolution": row.get("resolution") or "",
                  "evidence": list(row.get("resolution_basis_ids") or []),
@@ -142,7 +154,7 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
             entry.update(duplicate_of=row["duplicate_of"], canonical_id=row.get("canonical_id", row["duplicate_of"]))
         if row.get("options") is not None:
             entry["options"] = row["options"]
-        for field in ("repair_fallback", "review_error"):
+        for field in ("repair_fallback", "review_error", "review_note"):
             if field in row:
                 entry[field] = row[field]
         entries.append(entry)

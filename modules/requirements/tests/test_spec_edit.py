@@ -17,8 +17,8 @@ class SpecEditTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.result = run("做一个校园二手书交易小程序", out_dir=cls.tmp.name,
-                         agent=MockAgent(), discuss=True)
+        cls.result = run("做一个校园二手书交易小程序", confirm="test-reviewer", out_dir=cls.tmp.name,
+                         constraints=["不接入外部服务"], agent=MockAgent(), discuss=True)
         cls.item = cls.result.payload["snapshot"]["items"][0]
 
     @classmethod

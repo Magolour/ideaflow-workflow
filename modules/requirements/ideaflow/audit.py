@@ -12,13 +12,15 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .constraints import deadline_days, forbidden_subjects, headcount, shares_topic
+from .constraints import constraint_rules, deadline_days, forbidden_subjects, headcount, shares_topic
 from .drafts import NEGATIONS
 from .snapshot import Snapshot
 from .spec import Spec
 from .storage import content_hash, write_json
 
 TYPE_SEVERITY = {
+    "PRD_INCONSISTENT": "blocking",
+    "WRITE_PATH_CONFLICT": "blocking",
     "COVERAGE_MISSING_DECISION": "blocking",
     "COVERAGE_MISSING_MODULE": "blocking",
     "COVERAGE_MISSING_ACCEPTANCE": "blocking",
@@ -34,9 +36,15 @@ TYPE_SEVERITY = {
     "DECISION_NO_SOURCE": "blocking",
     "INTERFACE_INCOMPLETE": "major",
     "ESTIMATE_MISSING": "major",
-    "ESTIMATE_MISSING": "major",
+    "SRS_TRACE_INCONSISTENT": "blocking",
+    "SRS_REQUIREMENT_CONTRADICTION": "blocking",
+    "SRS_INTERFACE_PLACEHOLDER": "blocking",
+    "SRS_OPEN_BLOCKER": "blocking",
+    "SRS_QUALITY_BELOW_THRESHOLD": "blocking",
 }
 TYPE_LABEL = {
+    "PRD_INCONSISTENT": "签核、验收或追溯信息不一致",
+    "WRITE_PATH_CONFLICT": "模块写入路径冲突",
     "COVERAGE_MISSING_DECISION": "需求没有对应决策",
     "COVERAGE_MISSING_MODULE": "需求没有对应模块",
     "COVERAGE_MISSING_ACCEPTANCE": "需求没有验收条件",
@@ -51,8 +59,12 @@ TYPE_LABEL = {
     "DECISION_NO_REASON": "决策缺少理由",
     "DECISION_NO_SOURCE": "决策缺少来源",
     "INTERFACE_INCOMPLETE": "接口缺少输入或输出",
-    "ESTIMATE_MISSING": "模块缺少估算",
     "ESTIMATE_MISSING": "模块缺少估时",
+    "SRS_TRACE_INCONSISTENT": "AI-SRS 追溯链不一致",
+    "SRS_REQUIREMENT_CONTRADICTION": "有效条款相互矛盾",
+    "SRS_INTERFACE_PLACEHOLDER": "接口未形成开发契约",
+    "SRS_OPEN_BLOCKER": "仍有规格阻断未解决",
+    "SRS_QUALITY_BELOW_THRESHOLD": "AI-SRS 质量分低于放行线",
 }
 
 MEASURABLE = re.compile(
@@ -83,6 +95,43 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
     mapped = {row["requirement_id"] for row in spec.mapping}
     accepted = {row["requirement_id"] for row in spec.acceptance}
 
+    if spec.prd_ref is not None:
+        from .prd import acceptance_rows, journeys, prd_ref
+        from .ai_srs import case_is_concrete
+        import posixpath
+
+        signed = acceptance_rows(snapshot)
+        actual = [{key: row.get(key) for key in ("id", "requirement_id", "criterion", "cases", "verify")}
+                  for row in spec.acceptance]
+        if (snapshot.status != "confirmed" or spec.prd_ref != prd_ref(snapshot)
+                or (spec.snapshot_id, spec.snapshot_version, spec.snapshot_hash) !=
+                   (snapshot.snapshot_id, snapshot.version, snapshot.hash)
+                or actual != signed or not spec.user_journeys
+                or spec.user_journeys != journeys(snapshot, signed)
+                or any(not case_is_concrete(case) for row in signed for case in row["cases"])):
+            _issue(issues, "PRD_INCONSISTENT", "规格与签核时的版本、验收用例或试玩步骤不一致")
+        decisions = {row["id"]: row for row in spec.decisions}
+        module_index = {row["id"]: row for row in spec.modules}
+        for row in signed:
+            rid = row["requirement_id"]
+            links = [link for link in spec.mapping if link["requirement_id"] == rid]
+            if not links or not all(
+                    link.get("acceptance_ids") == [row["id"]]
+                    and link.get("verification") == [row["verify"]]
+                    and link["decision_ids"] and link["module_ids"]
+                    and all(rid in decisions.get(did, {}).get("requirement_ids", [])
+                            for did in link["decision_ids"])
+                    and all(rid in module_index.get(mid, {}).get("requirement_ids", [])
+                            and set(link["decision_ids"]) <= set(module_index[mid]["decision_ids"])
+                            and f"{row['id']} {row['criterion']}" in module_index[mid]["acceptance_items"]
+                            for mid in link["module_ids"]) for link in links):
+                _issue(issues, "PRD_INCONSISTENT", f"{rid} 缺少有效的决策、模块或验收引用",
+                       requirement_ids=[rid])
+        paths = [posixpath.normpath(p.replace("\\", "/")).casefold()
+                 for m in spec.modules for p in m["write_paths"]]
+        if len(paths) != len(set(paths)) or any(not m["write_paths"] for m in spec.modules):
+            _issue(issues, "WRITE_PATH_CONFLICT", "写入路径重复或为空，请为各模块指定唯一文件")
+
     # 功能清单模式：模块只来自功能，覆盖率按“功能数”计数。
     # 每个功能都必须有需求引用、模块和验收；缺任何一个都按 blocking 报，
     # 不能因为原文需求没有被全部收录就真空通过。
@@ -90,7 +139,8 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
     covered_decisions = 0
     covered_modules = 0
     covered_acceptance = 0
-    if feature_mode:
+    coverage_total = 0
+    if spec.srs is None and feature_mode:
         feature_decisions = [row for row in spec.decisions
                              if row.get("origin") == "features"]
         coverage_total = len(feature_decisions)
@@ -125,7 +175,7 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
                        f"功能「{scope}」没有验收条件",
                        requirement_ids=refs,
                        fix_hint="按功能补充可度量的验收条件")
-    else:
+    elif spec.srs is None:
         decisions = {row["requirement_ids"][0]: row for row in spec.decisions
                      if row["requirement_ids"]}
         coverage_total = len(snapshot.requirements)
@@ -157,7 +207,7 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
                        requirement_ids=[rid], fix_hint="补充可度量的验收条件")
         covered_acceptance = len(accepted & snapshot.ids("requirement"))
 
-    if mapped != snapshot.ids("requirement") and not feature_mode:
+    if mapped != snapshot.ids("requirement") and not feature_mode and spec.srs is None:
         missing = snapshot.ids("requirement") - mapped
         _issue(issues, "MAPPING_INCONSISTENT",
                f"映射表缺少需求：{', '.join(sorted(missing)) or '—'}",
@@ -240,7 +290,27 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
                        f"{len(spec.modules)} 个模块与 {people} 名开发不匹配，并行度过高",
                        constraint_ids=[cid], fix_hint="合并模块或减少并行工作流")
             continue
-        if subjects:
+        if spec.srs is not None:
+            rules = constraint_rules(text)
+            actual = [(rule, row) for row in active_rows if row.get("satisfies") != "declined"
+                      for rule in constraint_rules(str(row.get("responsibility")
+                                                       or row.get("choice", "")).split("：")[-1])]
+            matches = [(required, observed, row) for required in rules
+                       for observed, row in actual if observed["subject"] == required["subject"]]
+            conflicts = [(required, row) for required, observed, row in matches
+                         if observed["polarity"] != required["polarity"]]
+            if conflicts:
+                for required, row in conflicts[:1]:
+                    _issue(issues, "CONSTRAINT_VIOLATION",
+                           f"{row['id']} 与 {cid} 的方向相反：{required['subject']}",
+                           requirement_ids=row.get("requirement_ids"), constraint_ids=[cid],
+                           fix_hint="修正相反的方案描述，保留原约束")
+                continue
+            verified_rules = {required["subject"] for required, _, _ in matches}
+            if rules and all(rule["subject"] in verified_rules for rule in rules):
+                verified += 1
+                continue
+        elif subjects:
             verified += 1
             hit = next(
                 ((row, subject) for row in spec.decisions if row["satisfies"] != "declined"
@@ -262,13 +332,18 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
 
     measurable = 0
     for row in spec.acceptance:
-        if MEASURABLE.search(row["criterion"]):
+        if spec.srs is not None or spec.prd_ref is not None:
+            from .ai_srs import case_is_concrete
+            if row.get("cases") and all(case_is_concrete(case) for case in row["cases"]):
+                measurable += 1
+                continue
+        elif MEASURABLE.search(row["criterion"]):
             measurable += 1
-        else:
-            _issue(issues, "ACCEPTANCE_NOT_MEASURABLE",
-                   f"{row['id']} 的验收条件缺少可度量口径：{row['criterion']}",
-                   requirement_ids=[row["requirement_id"]],
-                   fix_hint="补充阈值、数量或判定方式")
+            continue
+        _issue(issues, "ACCEPTANCE_NOT_MEASURABLE",
+               f"{row['id']} 的验收条件缺少可度量口径：{row['criterion']}",
+               requirement_ids=[row["requirement_id"]],
+               fix_hint="补充具体验收输入、预期结果与判定方式")
 
     for non_goal in spec.non_goals:
         choice = str(non_goal.get("choice", ""))
@@ -277,6 +352,14 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
                    f"非目标「{non_goal['item']}」仍出现在方案中",
                    requirement_ids=non_goal.get("requirement_ids", []),
                    fix_hint="从模块职责或决策中移除该内容")
+
+    coverage = {"requirements": coverage_total, "with_decision": covered_decisions,
+                "with_module": covered_modules, "with_acceptance": covered_acceptance}
+    quality_checks = {}
+    if spec.srs is not None:
+        from .ai_srs import assess
+        coverage, quality = assess(spec, snapshot, issues, _issue)
+        quality_checks["quality"] = quality
 
     counts = {
         "blocking": sum(1 for row in issues if row["severity"] == "blocking"),
@@ -293,12 +376,10 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
         "counts": counts,
         "passed": counts["blocking"] == 0,
         "checks": {
-            "coverage": {"requirements": coverage_total,
-                         "with_decision": covered_decisions,
-                         "with_module": covered_modules,
-                         "with_acceptance": covered_acceptance},
+            "coverage": coverage,
             "constraints": {"total": len(snapshot.constraints), "verified": verified},
             "acceptance": {"total": len(spec.acceptance), "measurable": measurable},
+            **quality_checks,
         },
     }
 

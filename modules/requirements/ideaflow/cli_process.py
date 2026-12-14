@@ -1,0 +1,220 @@
+"""一次需求任务共享取消信号，每次 CLI 调用独占进程树。"""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+from .contracts import ContractError
+
+
+class CliControl:
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.failed_cleanup = threading.Event()
+        self.lock = threading.Lock()
+        self.active = {}
+
+    def check(self):
+        if self.failed_cleanup.is_set():
+            raise ContractError("CLI_CLEANUP_FAILED", "无法确认 CLI 进程树退出", "transport")
+        if self.cancelled.is_set():
+            raise ContractError("CLI_CANCELLED", "已请求停止讨论", "transport")
+
+    def snapshot(self):
+        with self.lock:
+            return [{**{k: v for k, v in row.items() if k != "start"},
+                     "elapsed_ms": int((time.monotonic() - row["start"]) * 1000)}
+                    for row in self.active.values()]
+
+
+# 先等待一个字节。父进程把启动器加入 Job Object 后才允许它创建实际 CLI。
+# os.read 不预读后面的 JSON，子进程直接继承余下的标准输入。
+_GATE = """
+import os, subprocess, sys
+if os.read(0, 1) != b'+':
+    sys.exit(1)
+sys.exit(subprocess.call(sys.argv[1:], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr))
+"""
+
+
+class _WindowsJob:
+    def __init__(self):
+        import ctypes as c
+        from ctypes import wintypes as w
+        self.c = c
+        self.api = c.WinDLL("kernel32", use_last_error=True)
+        for name, args, result in (
+            ("CreateJobObjectW", [c.c_void_p, w.LPCWSTR], w.HANDLE),
+            ("AssignProcessToJobObject", [w.HANDLE, w.HANDLE], w.BOOL),
+            ("TerminateJobObject", [w.HANDLE, w.UINT], w.BOOL),
+            ("QueryInformationJobObject", [w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p], w.BOOL),
+            ("SetInformationJobObject", [w.HANDLE, c.c_int, c.c_void_p, w.DWORD], w.BOOL),
+            ("CloseHandle", [w.HANDLE], w.BOOL),
+        ):
+            fn = getattr(self.api, name)
+            fn.argtypes, fn.restype = args, result
+        self.handle = self.api.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise c.WinError(c.get_last_error())
+        # JOBOBJECT_EXTENDED_LIMIT_INFORMATION.BasicLimitInformation.LimitFlags
+        limits = c.create_string_buffer(144 if c.sizeof(c.c_void_p) == 8 else 112)
+        w.DWORD.from_buffer(limits, 16).value = 0x2000  # KILL_ON_JOB_CLOSE
+        if not self.api.SetInformationJobObject(self.handle, 9, limits, c.sizeof(limits)):
+            error = c.WinError(c.get_last_error())
+            self.close()
+            raise error
+
+    def assign(self, process):
+        if not self.api.AssignProcessToJobObject(self.handle, int(process._handle)):
+            raise self.c.WinError(self.c.get_last_error())
+
+    def stop(self):
+        # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.ActiveProcesses
+        info = self.c.create_string_buffer(48)
+        deadline = time.monotonic() + 4
+        while self.api.QueryInformationJobObject(self.handle, 1, info, len(info), None):
+            if not self.c.c_uint32.from_buffer(info, 40).value:
+                return True
+            if time.monotonic() >= deadline or not self.api.TerminateJobObject(self.handle, 1):
+                break
+            time.sleep(.02)
+        return False
+
+    def close(self):
+        self.api.CloseHandle(self.handle)
+
+
+def _stop_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        deadline = time.monotonic() + .4
+        while time.monotonic() < deadline:
+            process.poll()
+            os.killpg(process.pid, 0)
+            time.sleep(.02)
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=3)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            os.killpg(process.pid, 0)
+            time.sleep(.03)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+_EVENTS = {"thread.started": "会话已建立", "turn.started": "正在生成",
+           "item.started": "正在处理", "item.completed": "已收到一项输出",
+           "turn.completed": "生成完成", "turn.failed": "生成失败"}
+
+
+def run_cli(command, request, cwd, profile, stage, role, control):
+    control.check()
+    key = uuid.uuid4().hex
+    row = dict(role=role, stage=stage, profile=profile.profile_id, model=profile.model,
+               start=time.monotonic(), stdout_bytes=0, stderr_bytes=0, event="正在启动")
+    output = bytearray()
+    errors = bytearray()
+    overflow = threading.Event()
+    limit = 16 * 1024 * 1024
+
+    def drain(stream, channel):
+        pending = b""
+        with stream:
+            while chunk := stream.read1(16384):
+                with control.lock:
+                    row[channel + "_bytes"] += len(chunk)
+                if channel == "stderr":
+                    if len(errors) < 64 * 1024:
+                        errors.extend(chunk[:64 * 1024 - len(errors)])
+                    continue
+                if len(output) + len(chunk) > limit:
+                    overflow.set()
+                    continue
+                output.extend(chunk)
+                # 不向浏览器转发原始提示、模型推理、错误文本或凭据。
+                event = "正在接收答复"
+                if profile.protocol == "codex-jsonl":
+                    *lines, pending = (pending + chunk).split(b"\n")
+                    pending = pending[-65536:]
+                    for line in lines:
+                        try:
+                            obj = json.loads(line)
+                            if isinstance(obj, dict):
+                                event = _EVENTS.get(str(obj.get("type")), event)
+                        except (ValueError, RecursionError):
+                            pass
+                with control.lock:
+                    row["event"] = event
+
+    def feed(stream, data):
+        try:
+            with stream:
+                stream.write(data)
+        except OSError:
+            pass  # CLI 可能在读取请求前就已经退出
+
+    win = os.name == "nt"
+    tree = _WindowsJob() if win else None
+    process = None
+    threads = []
+    with control.lock:
+        control.active[key] = row
+    try:
+        control.check()
+        argv = [sys.executable, "-I", "-S", "-c", _GATE, *command] if win else command
+        process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=not win,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if tree:
+            tree.assign(process)
+        control.check()
+        with control.lock:
+            row.update(pid=process.pid, event="等待输出")
+        data = (b"+" if win else b"") + request.encode("utf-8")
+        for target, args in ((drain, (process.stdout, "stdout")), (drain, (process.stderr, "stderr")),
+                             (feed, (process.stdin, data))):
+            worker = threading.Thread(target=target, args=args, daemon=True)
+            worker.start()
+            threads.append(worker)
+        while process.poll() is None:
+            control.check()
+            if overflow.is_set():
+                break
+            if time.monotonic() - row["start"] >= profile.timeout:
+                raise subprocess.TimeoutExpired(command, profile.timeout)
+            control.cancelled.wait(.05)
+    finally:
+        try:
+            if process is not None:
+                try:
+                    clean = tree.stop() if tree else _stop_group(process)
+                    if process.poll() is None and (not clean or not threads):
+                        process.kill()
+                    process.wait(timeout=4)
+                    for worker in threads:
+                        worker.join(2)
+                    if not clean or any(worker.is_alive() for worker in threads):
+                        control.failed_cleanup.set()
+                except (OSError, subprocess.TimeoutExpired):
+                    control.failed_cleanup.set()
+                if not threads:
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        stream.close()
+        finally:
+            if tree:
+                tree.close()
+            with control.lock:
+                control.active.pop(key, None)
+        control.check()
+    if overflow.is_set():
+        raise ContractError("CLI_OUTPUT_LIMIT", f"{role} 输出超过 16 MiB", stage)
+    return subprocess.CompletedProcess(command, process.returncode,
+                                       output.decode("utf-8", "replace"),
+                                       errors.decode("utf-8", "replace"))

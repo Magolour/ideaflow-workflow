@@ -14,6 +14,9 @@ from .storage import content_hash, write_json
 
 def finalize_review(spec: Spec, snapshot: Snapshot, audit: dict, run_id: str) -> Spec:
     question = None if audit["passed"] else build_question(spec, snapshot, audit)
+    if spec.srs is not None and question and question["type"] != "SCHEDULE_CONFLICT":
+        # 规格生成产生的冲突由规格修订处理，不要求用户放宽已明确的边界。
+        question = None
     if question:
         schedule = question["type"] == "SCHEDULE_CONFLICT"
         question.update({

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+import posixpath
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,7 +32,7 @@ FEATURE_KEYWORD_GROUPS: tuple[tuple[str, ...], ...] = (
     ("详情", "查看", "浏览", "预览"),
     ("提交", "审批", "审核", "通过", "驳回"),
     ("通知", "提醒", "消息", "推送"),
-    ("统计", "导出", "报表", "汇总", "记录"),
+    ("统计", "导出", "报表", "汇总"),
     ("支付", "付款", "结算", "成交"),
     ("收藏", "关注", "订阅"),
     ("自提", "约见", "线下", "面交"),
@@ -150,7 +151,7 @@ def acceptance_for(decision: dict[str, Any], index: int) -> dict[str, Any]:
         criterion = (f"「{decision['scope']}」至少 1 组正常样例和 1 组异常样例通过；"
                      f"缺失能力登记为待决项")
         verify = "自动化用例 + 样例记录"
-    return {"id": f"AC-{index:02d}", "requirement_id": decision["requirement_ids"][0],
+    return {"id": f"ACC-{index:02d}", "requirement_id": decision["requirement_ids"][0],
             "criterion": criterion, "verify": verify}
 
 
@@ -177,6 +178,9 @@ class Spec:
     revisions: list[dict[str, Any]] = field(default_factory=list)
     escalation: dict[str, Any] | None = None
     review: dict[str, Any] | None = None
+    srs: dict[str, Any] | None = None
+    prd_ref: dict[str, Any] | None = None
+    user_journeys: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def hash(self) -> str:
@@ -207,6 +211,9 @@ class Spec:
             "open_items": self.open_items,
             "not_adopted": self.not_adopted,
             "effort": self.effort,
+            **({"prd_ref": self.prd_ref, "user_journeys": self.user_journeys}
+               if self.prd_ref is not None else {}),
+            **({"srs": self.srs} if self.srs is not None else {}),
         }
 
     @property
@@ -242,6 +249,8 @@ class Spec:
                 revisions=list(payload.get("revisions", [])),
                 escalation=payload.get("escalation"),
                 review=payload.get("review"),
+                srs=payload.get("srs"), prd_ref=payload.get("prd_ref"),
+                user_journeys=payload.get("user_journeys", []),
             )
         except KeyError as error:
             raise ContractError("INVALID_SPEC", f"规格缺少字段 {error}", "spec") from None
@@ -276,7 +285,8 @@ def effort_for(modules: list[dict[str, Any]]) -> dict[str, Any]:
 def build_spec(snapshot: Snapshot, drafts: dict[str, Draft],
                reviews: dict[str, Any],
                features: dict[str, Any] | None = None,
-               claim_refs: dict[str, list[str]] | None = None) -> Spec:
+               claim_refs: dict[str, list[str]] | None = None, *,
+               ai_srs: bool = False) -> Spec:
     if len(drafts) < 2:
         raise ContractError("NEED_TWO_DRAFTS", "整合规格需要两份草案", "drafts")
     by_id = {draft.draft_id: draft for draft in drafts.values()}
@@ -285,7 +295,9 @@ def build_spec(snapshot: Snapshot, drafts: dict[str, Draft],
     other = next(draft for draft in drafts.values() if draft.draft_id != base_id)
     if features is not None:
         return _spec_from_features(snapshot, features, reviews, base,
-                                   claim_refs or {})
+                                   claim_refs or {}, ai_srs=ai_srs)
+    if ai_srs:
+        raise ContractError("SRS_FEATURES_REQUIRED", "AI-SRS 需要带接口与验收场景的功能清单", "features")
     if len(snapshot.requirements) > MAX_MODULES:
         raise ContractError("TOO_MANY_MODULES",
                             f"单份规格最多 {MAX_MODULES} 个模块", "requirements")
@@ -428,6 +440,7 @@ def build_spec(snapshot: Snapshot, drafts: dict[str, Draft],
             "resolution": None,
         })
 
+    _dedupe_module_write_paths(modules)
     effort = effort_for(modules)
 
     non_goals = [{
@@ -471,7 +484,7 @@ def _feature_keyword_matches(feature: dict[str, Any],
         return []
     scored: list[tuple[int, int, str]] = []
     for item in snapshot.requirements:
-        requirement_text = str(item.get("text") or "")
+        requirement_text = re.split(r"验收(?:标准)?(?:是|为|[:：])", str(item.get("text") or ""))[0]
         if not requirement_text:
             continue
         score = 0
@@ -608,22 +621,31 @@ def _would_cycle(start: str, goal: str,
 
 
 def _dedupe_module_write_paths(modules: list[dict[str, Any]]) -> None:
-    """同一规格内避免多个模块共用同一个 .py 写入路径，防止下游编排触发跨任务写冲突。"""
-    claimed: set[str] = set()
+    """先保留显式路径的第一个所有者，再为无路径模块分配独立文件。"""
+    claimed = set()
+    extension = ".py"
     for module in modules:
-        kept: list[str] = []
+        kept = []
         for raw in module.get("write_paths") or []:
-            path = str(raw).strip()
-            if not path:
+            path = posixpath.normpath(str(raw).strip().replace("\\", "/"))
+            if path in ("", ".", "..") or path.startswith(("/", "../")) or ":" in path:
                 continue
-            if path.lower().endswith(".py"):
-                key = path.replace("\\", "/").lstrip("./").casefold()
-                if key in claimed:
-                    continue
-                claimed.add(key)
-            if path not in kept:
+            if path.casefold() not in claimed:
+                claimed.add(path.casefold())
                 kept.append(path)
+                extension = posixpath.splitext(path)[1] or extension
         module["write_paths"] = kept
+    for module in modules:
+        if module["write_paths"]:
+            continue
+        stem = "src/module_" + module["id"].split("-")[-1]
+        path = stem + extension
+        suffix = 1
+        while path.casefold() in claimed:
+            suffix += 1
+            path = f"{stem}_{suffix}{extension}"
+        claimed.add(path.casefold())
+        module["write_paths"] = [path]
 
 
 def _assign_dependencies(modules: list[dict[str, Any]]) -> None:
@@ -658,7 +680,10 @@ def _assign_dependencies(modules: list[dict[str, Any]]) -> None:
 
 def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
                         reviews: dict[str, Any], base: Draft,
-                        claim_refs: dict[str, list[str]]) -> Spec:
+                        claim_refs: dict[str, list[str]], *, ai_srs: bool = False) -> Spec:
+    from .ai_srs import requirement_catalog
+    from .features import structured_cases, structured_interfaces
+
     rows = payload.get("features") or []
     if len(rows) > MAX_MODULES:
         raise ContractError("TOO_MANY_MODULES",
@@ -680,7 +705,12 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
         name = _unique_module_name(str(feature.get("name") or f"功能 {index}").strip(),
                                    used_names)
         description = str(feature.get("description") or name).strip() or name
-        refs = _feature_refs(feature, snapshot, claim_refs)
+        if ai_srs:
+            # 正式追溯必须由功能明确引用有效需求，不能靠关键词填满覆盖率。
+            refs = list(dict.fromkeys(ref for ref in feature.get("source_refs", [])
+                                      if ref in snapshot.ids("requirement")))
+        else:
+            refs = feature.get("approved_refs") or _feature_refs(feature, snapshot, claim_refs)
         feature_id = str(feature.get("id") or f"F-{index:02d}")
         if not refs:
             refs = [feature_id]
@@ -688,10 +718,16 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
         elif feature.get("inferred"):
             inferred.append({"feature": feature_id, "name": name, "refs": refs})
 
-        estimate = _feature_estimate(feature, refs, base)
+        estimate = None if feature.get("unestimated") else _feature_estimate(feature, refs, base)
         if estimate is None:
             missing_estimates.append({"feature": feature_id, "name": name})
-        criterion = _feature_criterion(name, description)
+        cases = structured_cases(feature, refs) if ai_srs else []
+        case_lines = [f"输入：{case['input']} → 预期：{case['expected']}"
+                      for case in cases if case["requirement_ids"]]
+        source_acceptance = [criterion for ref in refs if ref.startswith("R-")
+                             for criterion in snapshot.by_id(ref).get("acceptance", [])] if ai_srs else []
+        criterion = "；".join(case_lines) if case_lines else (
+            "缺少具体验收场景" if ai_srs else _feature_criterion(name, description))
         _, module_paths = command_for(f"{name} {description}")
         decision = {
             "id": f"DEC-{index:02d}",
@@ -709,11 +745,13 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
             "responsibility": description,
             "requirement_ids": refs,
             "decision_ids": [decision["id"]],
-            "interfaces": [{"name": f"handle{index:02d}", "caller": "应用层",
-                            "input": "{payload}", "output": "result | error"}],
+            "interfaces": (structured_interfaces(feature) if ai_srs else
+                           [{"name": f"handle{index:02d}", "caller": "应用层",
+                             "input": "{payload}", "output": "result | error"}]),
             "estimate_days": estimate,
             "deliverable": f"{name}交付物",
-            "acceptance_items": module_acceptance(decision, criterion),
+            "acceptance_items": module_acceptance(decision, criterion) +
+            [f"原始验收要求：{item}" for item in dict.fromkeys(source_acceptance)],
             "depends_on": [],
             "write_paths": module_paths,
             "suggested_role": "ai",
@@ -724,12 +762,24 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
             mapping.append({"requirement_id": requirement_id,
                             "module_ids": [module["id"]],
                             "decision_ids": [decision["id"]]})
-        acceptance.append({"id": "", "requirement_id": refs[0],
-                           "criterion": criterion,
-                           "verify": "按验收场景逐条演示，记录实际结果"})
+        if ai_srs:
+            for ref in refs:
+                linked = [{"input": case["input"], "expected": case["expected"]}
+                          for case in cases if ref in case["requirement_ids"]]
+                acceptance.append({
+                    "id": "", "requirement_id": ref, "module_id": module["id"],
+                    "criterion": "；".join(f"输入：{case['input']} → 预期：{case['expected']}"
+                                          for case in linked) or "缺少具体验收场景",
+                    "verify": "执行列出的输入，逐项比对预期结果",
+                    **({"cases": linked} if linked else {}),
+                })
+        else:
+            acceptance.append({"id": "", "requirement_id": refs[0],
+                               "criterion": criterion,
+                               "verify": "按验收场景逐条演示，记录实际结果"})
 
     # 功能清单模式下模块可能只引用 F-xx；若模块确实引用了带命令的需求，补上命令与写路径。
-    for module, acceptance_row in zip(modules, acceptance):
+    for module in modules:
         for requirement_id in module.get("requirement_ids") or []:
             item = next((row for row in snapshot.items
                          if row["id"] == requirement_id), None)
@@ -788,6 +838,14 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
             "origin": "features", "resolution": None,
         })
 
+    if ai_srs:
+        for item in snapshot.questions:
+            open_items.append({
+                "id": f"OPEN-{len(open_items) + 1:02d}", "question": item["text"],
+                "impact": [item["id"]], "blocking": item["priority"] == "must",
+                "candidates": [], "origin": "snapshot", "resolution": None,
+            })
+
     return Spec(
         spec_id="SPEC-001", version=1, status="draft",
         snapshot_id=snapshot.snapshot_id, snapshot_version=snapshot.version,
@@ -798,7 +856,69 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
         non_goals=[], open_items=open_items, not_adopted=[],
         effort=effort_for(modules),
         review_ref={"file": "review.json", "hash": content_hash(reviews)},
+        srs=requirement_catalog(snapshot) if ai_srs else None,
     )
+
+def build_signed_spec(snapshot, drafts, reviews, features=None, claim_refs=None, *, ai_srs=False):
+    """按签核条目建立验收基线，不让方案或自动返修改写已确认的预期。"""
+    from .prd import acceptance_rows, journeys, prd_ref
+
+    reference = prd_ref(snapshot)
+    if reviews.get("prd_ref") != reference or any(
+            (d.snapshot_id, d.snapshot_version, d.snapshot_hash) !=
+            (snapshot.snapshot_id, snapshot.version, snapshot.hash) for d in drafts.values()):
+        raise ContractError("STALE_PRD", "评审与签核快照不一致", "prd_ref")
+    if features and not ai_srs:
+        candidates = []
+        covered = set()
+        for feature in features["features"]:
+            refs = _feature_refs(feature, snapshot, claim_refs or {})
+            if (not refs and len(snapshot.requirements) == 1
+                    and not snapshot.requirements[0]["acceptance"]
+                    and not _feature_keyword_matches(feature, snapshot)
+                    and not any(_feature_keyword_matches(f, snapshot) for f in features["features"])):
+                refs = [snapshot.requirements[0]["id"]]
+            if refs:
+                candidates.append({**feature, "approved_refs": refs,
+                                   "unestimated": not any(ref in feature["source_refs"] for ref in refs)
+                                   and not _feature_keyword_matches(feature, snapshot)})
+                covered.update(refs)
+        # 讨论可能漏掉需求。直接保留原文对应的工作包，禁止拿 F 编号充当已签需求。
+        for item in snapshot.requirements:
+            if item["id"] not in covered:
+                candidates.append({"name": _module_name(item["text"], len(candidates) + 1),
+                                   "description": item["text"], "approved_refs": [item["id"]]})
+        features = {**features, "features": candidates}
+    spec = build_spec(snapshot, drafts, reviews, features, claim_refs, ai_srs=ai_srs)
+    spec.prd_ref = reference
+    signed = acceptance_rows(snapshot)
+    for row in signed:
+        rid = row["requirement_id"]
+        links = [link for link in spec.mapping if link["requirement_id"] == rid]
+        if links:
+            row["module_id"] = links[0]["module_ids"][0]
+    if ai_srs:
+        for row in signed:
+            matches = [a for a in spec.acceptance if a["requirement_id"] == row["requirement_id"]
+                       and a.get("cases")]
+            if matches:
+                row["module_id"] = matches[0]["module_id"]
+            else:
+                row.pop("module_id", None)
+    spec.acceptance = signed
+    for link in spec.mapping:
+        linked = [a for a in signed if a["requirement_id"] == link["requirement_id"]]
+        link["acceptance_ids"] = [a["id"] for a in linked]
+        link["verification"] = [a["verify"] for a in linked]
+    for module in spec.modules:
+        commands = [line for line in module["acceptance_items"] if line.startswith("cmd: ")]
+        examples = [line for line in module["acceptance_items"] if ai_srs and line.startswith("输入：")]
+        module["acceptance_items"] = [
+            f"{a['id']} {a['criterion']}" for a in signed
+            if a["requirement_id"] in module["requirement_ids"]] + examples + commands
+    spec.user_journeys = journeys(snapshot, signed)
+    return spec
+
 
 def save_spec(spec: Spec, directory: str | Path) -> Path:
     root = Path(directory)

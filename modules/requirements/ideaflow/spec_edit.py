@@ -46,19 +46,10 @@ def edit_spec_item(directory: str | Path, *, item_id: str, text: str, actor: str
         raise ContractError("NOT_EDITABLE", "只允许编辑需求或约束条目", "item_id")
 
     old_text = target["text"]
-    snapshot.version += 1
-    snapshot.parent_version = spec.snapshot_version
-    snapshot.created_at = now_iso()
-    snapshot.confirmed_by = actor
-    snapshot.confirmed_at = now_iso()
-    snapshot.items = deepcopy(snapshot.items)
-    for row in snapshot.items:
-        if row["id"] == item_id:
-            row["text"] = text
-    snapshot.history = [*snapshot.history, {
-        "action": "edit_item", "item_id": item_id, "old_text": old_text,
-        "text": text, "actor": actor, "at": now_iso(),
-    }]
+    from .snapshot import _acceptance
+    snapshot = snapshot.revise(
+        [{"op": "update", "id": item_id, "text": text, "acceptance": _acceptance(text)}],
+        reason=f"编辑 {item_id}", actor=actor)
     save_snapshot(snapshot, root)
 
     edited = deepcopy(spec)
@@ -66,6 +57,20 @@ def edit_spec_item(directory: str | Path, *, item_id: str, text: str, actor: str
     edited.created_at = now_iso()
     edited.snapshot_version = snapshot.version
     edited.snapshot_hash = snapshot.hash
+    edited.review = None
+    edited.escalation = None
+    edited.prd_ref = None
+    edited.user_journeys = []
+    if edited.srs is not None:
+        from .ai_srs import requirement_catalog
+        edited.srs = requirement_catalog(snapshot)
+        # 旧规格的映射、方案和用例还没有针对新需求重新生成。
+        edited.open_items.append({
+            "id": f"OPEN-{len(edited.open_items) + 1:02d}",
+            "question": f"{item_id} 的内容已变更，需要重新生成对应设计和验收",
+            "impact": [item_id], "blocking": True,
+            "candidates": [], "origin": "snapshot", "resolution": None,
+        })
     edited.status = "draft"
     edited.revisions = [*edited.revisions, {
         "version": edited.version, "action": "edit_item", "item_id": item_id,
@@ -85,6 +90,7 @@ def edit_spec_item(directory: str | Path, *, item_id: str, text: str, actor: str
     if flow_path.exists():
         flow = read_json(flow_path)
         flow["status"] = edited.status
+        flow.pop("prd_ref", None)
         flow["spec"] = {"id": edited.spec_id, "version": edited.version,
                         "hash": edited.hash}
         write_json(flow_path, flow)

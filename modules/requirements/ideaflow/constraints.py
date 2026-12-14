@@ -69,6 +69,7 @@ def headcount(text: str) -> int | None:
 
 def forbidden_subjects(text: str) -> list[str]:
     """抽取被明确排除的东西：不做在线支付 → 在线支付。"""
+    text = re.sub(r"不做\s*(?=不引入|不使用|不接入|不支持|禁止|不得)", "", text)
     subjects = (_GENERIC_TOPIC.sub("", match).strip() for match in _FORBIDDEN.findall(text))
     return list(dict.fromkeys(subject for subject in subjects if len(subject) >= 2))
 
@@ -95,3 +96,31 @@ def shares_topic(left: str, right: str, *, window: int = 2) -> bool:
             if gram.isalnum() and any(gram in candidate for candidate in right_parts):
                 return True
     return False
+
+
+_ACTION = re.compile(
+    r"^(?:(?:本系统|系统|首版|本期|必须|应当|应|只|仅)\s*)*"
+    r"(?P<negative>不做\s+(?=不|禁止|不得)|不得|禁止|无需|不\s*)?"
+    r"(?:再)?(?:引入|接入|支持|采用|使用|实现|提供|启用|做)?\s*(?P<subject>.+)$"
+)
+
+
+def scope_rule(text: str) -> dict[str, str] | None:
+    """从一个明确的范围条款提取方向与对象。整句保留，避免按共享字符判冲突。"""
+    clean = re.sub(r"^(?:人工裁决|范围|约束|要求)\s*[:：]\s*", "", text.strip())
+    clean = clean.strip(" 。；;！!？?")
+    # 旧导出给已经是否定的条款再加了展示前缀，不是逻辑上的双重取反。
+    clean = re.sub(r"^(?:不做\s*)+(?=不|禁止|不得|无需)", "", clean)
+    if not clean or re.search(r"[，,；;。！？?]|是否|不默认|默认不", clean):
+        return None
+    match = _ACTION.fullmatch(clean)
+    if not match:
+        return None
+    subject = re.sub(r"\s+", "", match["subject"]).casefold()
+    if len(subject) < 2:
+        return None
+    return {"polarity": "negative" if match["negative"] else "positive", "subject": subject}
+
+
+def constraint_rules(text: str) -> list[dict[str, str]]:
+    return [rule for part in re.split(r"[。；;，,]", text) if (rule := scope_rule(part))]

@@ -301,9 +301,46 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(body)["error"]["code"], "UNKNOWN_JOB")
 
+    def test_signing_gate_precedes_prd_and_export(self):
+        payload = {"flow": "spec", "idea": "学生查询库存，验收：输入 A01 → 预期：余量 7"}
+        self.assertEqual(self.post("/api/generate", payload)[0], 400)
+        status, body = self.post("/api/generate", {**payload, "await_answers": True})
+        self.assertEqual(status, 202)
+        job_id = json.loads(body)["job_id"]
+        for _ in range(6):
+            job = self.wait_job_state(job_id, ("awaiting_human", "done", "error"))
+            self.assertEqual(job["state"], "awaiting_human", job.get("error"))
+            if not job["pending_questions"]:
+                time.sleep(.05)
+                continue
+            question = job["pending_questions"][0]
+            answer = {"job_id": job_id, "question_id": question["id"], "actor": "测试员",
+                      "expected_state_version": job["state_version"]}
+            if question["kind"] == "snapshot_confirmation":
+                break
+            self.assertEqual(self.post("/api/job/answer", {**answer, "answer": "30 天内交付"})[0], 200)
+        self.assertIn("ACC-01", question["preview"])
+        self.assertIn("余量 7", question["preview"])
+        self.assertFalse((self.runs / job["replay_run_id"] / "prd.md").exists())
+        self.assertEqual(self.post("/api/job/answer", {**answer, "answer": " "})[0], 400)
+        self.assertEqual(self.post("/api/job/answer", {**answer, "answer": "测试员",
+                                                        "expected_state_version": -1})[0], 409)
+        self.assertEqual(self.post("/api/job/answer", {**answer, "answer": "测试员"})[0], 200)
+        job = self.wait_job(job_id)
+        self.assertEqual(job["state"], "done", job.get("error"))
+        result = job["result"]
+        self.assertEqual(result["snapshot"]["confirmed_by"], "测试员")
+        link = "/api/download?run_id=" + quote(result["run_id"])
+        status, _, data = self.get(link + "&artifact=prd")
+        self.assertEqual(status, 200)
+        self.assertEqual(data.decode(), result["prd"]["markdown"])
+        self.assertNotIn("项目提案", data.decode())
+        self.assertIn("项目提案", self.get(link)[2].decode())
+        self.assertEqual(result["audits"][-1]["issues"], [])
+
     def test_spec_flow_and_downloads(self) -> None:
         status, body = self.post("/api/generate", {
-            "flow": "spec", "case": "campus-books-tight", "idea": "案例",
+            "flow": "spec", "confirmed_by": "test-reviewer", "case": "campus-books-tight", "idea": "案例",
         })
         self.assertEqual(status, 202)
         job = self.wait_job(json.loads(body)["job_id"], timeout=40)
@@ -346,7 +383,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["id"], result["question"]["id"])
 
-        status, body = self.post("/api/generate", {"flow": "spec",
+        status, body = self.post("/api/generate", {"flow": "spec", "confirmed_by": "test-reviewer",
                                                    "case": "campus-books-tight"})
         self.assertEqual(status, 202)
         job = self.wait_job(json.loads(body)["job_id"], timeout=40)

@@ -38,6 +38,9 @@ from .resolutions import answer_question
 from .roles import ALL_ROLES, DISCUSSION_ROLES
 from .spec import load_spec
 from .spec_edit import edit_spec_item
+from .resume import resume_final_gate
+from .cli_process import CliControl
+from .runner import RunLedger
 from .specflow import CASE_NAMES, load_case, run as run_spec
 from .storage import content_hash, read_json, write_json
 
@@ -115,9 +118,16 @@ class Job:
     flow: str = "proposal"
     case: str | None = None
     live: bool = False
+    confirmed_by: str | None = None
     await_answers: bool = False
     answer_timeout: float = 0.0
     llm: dict[str, str] | None = None
+    backend: str = "mock"
+    discussion_mode: str = "auto"
+    cli_profiles: dict | None = field(default=None, repr=False)
+    budget: dict = field(default_factory=dict)
+    ledger: RunLedger = field(init=False, repr=False)
+    cli_control: CliControl = field(default_factory=CliControl, repr=False)
     state: str = "queued"
     paused: bool = False
     pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -135,11 +145,13 @@ class Job:
     run_dir: Path | None = None
     replay_run_id: str | None = None
     replay_root: Path | None = field(default=None, repr=False)
+    checkpoint: Path | None = None
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     _lock: threading.Lock | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
+        self.ledger = RunLedger(self.budget, self.cli_control.cancelled)
         self.pause_event.set()
 
     def set_paused(self, paused: bool):
@@ -148,6 +160,37 @@ class Job:
             self.pause_event.clear()
         else:
             self.pause_event.set()
+
+    def wait_if_paused(self):
+        self.pause_event.wait()
+        self.cli_control.check()
+
+    def sign_snapshot(self, snapshot):
+        from .prd import needs_example, scope_text
+        missing = []
+        for item in snapshot.requirements:
+            if needs_example(item):
+                missing.append({"id": f"CASE-{item['id']}", "kind": "acceptance_example",
+                                "text": f"怎样判断「{item['text']}」完成了？请给一个例子，"
+                                        "按“操作 → 预期结果”填写，例如“搜索 A01 → 只显示 A01”。",
+                                "blocking": True, "options": []})
+        if missing:
+            examples = self.wait_for_answers(missing)
+            for question in missing:
+                key = question["id"]
+                if not examples.get(key):
+                    raise ContractError("MISSING_CASE", "缺少具体验收示例", key)
+                snapshot.by_id(key[5:])["acceptance"] = [examples[key]]
+            snapshot.history[0]["hash"] = snapshot.hash
+        preview = scope_text(snapshot)
+
+        key = f"PRD-v{snapshot.version}-{snapshot.hash[:12]}"
+        answers = self.wait_for_answers([{
+            "id": key, "kind": "snapshot_confirmation", "blocking": True,
+            "text": f"请核对需求快照 v{snapshot.version} 和验收条件，填写本人姓名确认。",
+            "preview": preview, "snapshot_hash": snapshot.hash, "options": [],
+        }])
+        return answers.get(key, "")
 
     def wait_for_answers(self, questions: list[dict[str, Any]]) -> dict[str, str]:
         """阻塞工作线程，直到阻断项都有答复；返回 question_id -> answer。
@@ -160,6 +203,7 @@ class Job:
         blocking = [row["id"] for row in items if row.get("blocking")]
         optional = [row["id"] for row in items if not row.get("blocking")]
         with self._answer_lock:
+            self.cli_control.check()
             self.pending_questions = items
             self.state = "awaiting_human"
             self.state_version += 1
@@ -169,6 +213,7 @@ class Job:
         deadline = (time.monotonic() + self.answer_timeout) if self.answer_timeout > 0 else None
         while True:
             with self._answer_lock:
+                self.cli_control.check()
                 answered = set(self.received_answers)
                 left = [key for key in optional if key not in answered]
                 if all(key in answered for key in blocking) and (
@@ -199,7 +244,7 @@ class Job:
     def request_continue(self) -> dict[str, Any]:
         """可选项不想逐条答时直接继续；阻断项没答完不放行。"""
         with self._answer_lock:
-            if self.state in ("done", "error"):
+            if self.state in ("done", "error", "stopping", "stopped"):
                 raise ContractError("JOB_TERMINAL", "任务已结束，不能继续", "state")
             if self.state != "awaiting_human":
                 raise ContractError("NOT_AWAITING", "当前任务不在等待答复状态", "state")
@@ -242,6 +287,15 @@ class Job:
                                     "expected_state_version")
             option = (option or "").strip().upper()
             answer = (answer or "").strip()
+            if question.get("kind") == "acceptance_example":
+                from .prd import parse_example
+                if not parse_example(answer):
+                    raise ContractError("INVALID_BODY", "请按“具体操作 → 可观察的结果”填写", "answer")
+            if question.get("kind") == "snapshot_confirmation":
+                if expected_version is None or actor != answer or not answer or len(answer) > 80 or (
+                        answer in {"human:web", "工作台用户", "未知，按假设继续", "产品经理", "human"}
+                        or len(answer.splitlines()) > 1):
+                    raise ContractError("INVALID_BODY", "请核对当前版本并填写本人姓名", "actor")
             if option:
                 allowed = {row.get("key") for row in question.get("options") or []}
                 if option not in allowed:
@@ -367,6 +421,7 @@ class Job:
             "flow": self.flow,
             "case": self.case,
             "live": self.live,
+            "backend": self.backend,
             "idea": self.idea,
             "constraints": list(self.constraints),
             "state_version": self.state_version,
@@ -378,6 +433,10 @@ class Job:
             "live_progress": lp_copy,
             "elapsed_ms": round(((self.finished_at or time.time()) - self.started_at) * 1000),
         }
+        if self.backend in {"api", "cli"}:
+            payload["usage"] = self.ledger.snapshot()
+        if self.backend == "cli":
+            payload["cli_active"] = self.cli_control.snapshot()
         if self.replay_run_id:
             payload["replay_run_id"] = self.replay_run_id
         if self.error:
@@ -403,7 +462,8 @@ class JobStore:
             self._jobs[job.id] = job
             if len(self._jobs) > self.keep:
                 for stale in sorted(self._jobs.values(), key=lambda item: item.started_at)[:-self.keep]:
-                    self._jobs.pop(stale.id, None)
+                    if stale.state in {"error", "done", "stopped"}:
+                        self._jobs.pop(stale.id, None)
         return job
 
     def get(self, job_id: str) -> Job | None:
@@ -476,6 +536,20 @@ class JobStore:
                     spec["status"] = status
                     spec["version"] = version
                     spec["hash"] = hash_value
+                root = job.run_dir
+                latest = _read_json(root / "spec.json") or {}
+                if latest.get("hash") == hash_value:
+                    result["spec"] = {**latest, "id": latest["spec_id"]}
+                    result["question"] = latest.get("escalation")
+                    snapshot = _read_json(root / "snapshot.json") or {}
+                    result["snapshot"] = {**snapshot, "id": snapshot.get("snapshot_id")}
+                    result["audits"] = [*result.get("audits", [])[:-1], _read_json(root / "audit.json")]
+                    result["files"].update(json=f"spec.v{version}.json", markdown=f"spec.v{version}.md")
+                    text = (root / "spec.md").read_text("utf-8")
+                    result.update(markdown=text, html=render_markdown(text), prd=None)
+                    if latest.get("prd_ref"):
+                        prd = (root / "prd.md").read_text("utf-8")
+                        result["prd"] = {"markdown": prd, "html": render_markdown(prd)}
 
     def attach_run(self, job: Job, run_id: str, path: Path) -> None:
         with self.lock:
@@ -497,8 +571,41 @@ class JobStore:
 
     # ---------- 后台执行 ----------
 
+    def cancel(self, job: Job) -> None:
+        with job._answer_lock, self.lock:
+            if job.backend != "cli" and not (job.backend == "api" and job.ledger.snapshot()["pause_reason"]):
+                raise ApiError(409, "NOT_CLI", "仅可停止 CLI 讨论或等待预算确认的 API 任务")
+            if job.state in {"stopping", "stopped"}:
+                return
+            if job.state not in {"queued", "running", "awaiting_human"}:
+                raise ApiError(409, "JOB_TERMINAL", "任务已结束")
+            job.state = "stopping"
+            job.state_version += 1
+            job.ledger.cancel()
+            job.set_paused(False)
+            job._answer_event.set()
+
+    def _finish(self, job: Job, state: str, result=None, error=None) -> None:
+        # 到达此处时并行角色已汇合，各自的进程树已完成退出检查。
+        with self.lock:
+            if job.cli_control.failed_cleanup.is_set() or job.cli_control.snapshot():
+                state, result = "error", None
+                error = {"code": "CLI_CLEANUP_FAILED", "message": "无法确认 CLI 进程树退出", "path": "transport"}
+            elif job.cli_control.cancelled.is_set():
+                state, result, error = "stopped", None, None
+                job.pending_questions = []
+            job.finished_at = time.time()
+            job.state, job.result, job.error = state, result, error
+        if state == "stopped":
+            job.log("讨论已停止，本轮调用已结束", self)
+
     def _execute(self, job: Job) -> None:
-        job.state = "running"
+        with self.lock:
+            if not job.cli_control.cancelled.is_set():
+                job.state = "running"
+        if job.cli_control.cancelled.is_set():
+            self._finish(job, "stopped")
+            return
 
         def progress(message: str) -> None:
             job.log(message, self)
@@ -511,7 +618,7 @@ class JobStore:
             return
 
         agent = None
-        if job.live:
+        if job.live or job.backend == "cli":
             try:
                 agent = self._agent(job)
             except ContractError as error:
@@ -521,9 +628,11 @@ class JobStore:
             result = run(job.idea, constraints=job.constraints, out_dir=self.runs_dir,
                          answers=job.answers, max_rounds=job.max_rounds,
                          threshold=job.threshold, progress=progress, agent=agent,
-                         on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait,
+                         discussion_mode=job.discussion_mode,
+                         on_progress_event=on_progress_event, wait_if_paused=job.wait_if_paused,
                          await_answers=job.await_answers,
-                         answer_gate=job.wait_for_answers)
+                         answer_gate=job.wait_for_answers,
+                         on_run_dir=lambda path: self.attach_run(job, path.name, path))
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)
             return
@@ -540,14 +649,12 @@ class JobStore:
         self.attach_run(job, result.run_id, result.out_dir)
         self.record_answers(job)
         job.log("完成：文档已写入运行目录", self)
-        job.finished_at = time.time()
-        job.result = payload
-        job.state = "done"
+        self._finish(job, "done", payload)
 
     def _execute_spec(self, job: Job, progress: Any,
                       on_progress_event: Any = None) -> None:
         agent = None
-        if job.live:
+        if job.live or job.backend == "cli":
             try:
                 agent = self._agent(job)
             except ContractError as error:
@@ -556,11 +663,14 @@ class JobStore:
         try:
             raw = load_case(job.case) if job.case else job.idea
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
+                              confirm=job.confirmed_by,
+                              sign_snapshot=job.sign_snapshot if job.await_answers else None,
                               case_name=job.case, progress=progress, agent=agent,
-                              discuss=True, answers=job.answers,
-                              on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait,
+                              discuss=True, discuss_rounds=job.max_rounds, discussion_mode=job.discussion_mode, answers=job.answers,
+                              on_progress_event=on_progress_event, wait_if_paused=job.wait_if_paused,
                               await_answers=job.await_answers,
-                         answer_gate=job.wait_for_answers)
+                              answer_gate=job.wait_for_answers,
+                              on_run_dir=lambda path: self.attach_run(job, path.name, path))
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)
             return
@@ -571,20 +681,106 @@ class JobStore:
         self.attach_run(job, result.run_id, result.out_dir)
         self.record_answers(job)
         job.log("完成：规格与审查记录已写入运行目录", self)
-        job.finished_at = time.time()
-        job.result = result.payload
-        job.state = "done"
+        self._finish(job, "done", result.payload)
 
     @staticmethod
-    def _agent(job: Job) -> "LLMAgent":
-        config = job.llm or {}
-        return LLMAgent(**config)
+    def _agent(job: Job):
+        if job.backend == "cli":
+            from .cli_agent import CLIAgent
+            runner = CLIAgent(job.cli_profiles, job.cli_control)
+        else:
+            runner = LLMAgent(**(job.llm or {}))
+        runner.ledger = job.ledger
+        return runner
 
     def _fail(self, job: Job, code: str, message: str, path: str) -> None:
-        job.log(f"失败：{code} {message}", self)
-        job.error = {"code": code, "message": message, "path": path}
-        job.finished_at = time.time()
-        job.state = "error"
+        if not job.cli_control.cancelled.is_set():
+            job.log(f"失败：{code} {message}", self)
+        checkpoint = job.run_dir / "checkpoint.json" if job.run_dir else None
+        job.checkpoint = checkpoint if checkpoint and checkpoint.is_file() else None
+        self._finish(job, "error", error={"code": code, "message": message, "path": path})
+
+    def retry(self, job: Job) -> None:
+        """失败任务重跑：有最终门检查点只跑最终门；规格任务用模型输出缓存复用已完成部分。"""
+        if job.cli_control.failed_cleanup.is_set() or job.cli_control.snapshot():
+            raise ContractError("CLI_CLEANUP_FAILED", "请先核实残留进程，无法自动重试", "job_id")
+        if job.state != "error":
+            raise ContractError("NOT_FAILED", "该任务当前不在失败状态", "job_id")
+        recoverable = (self._retry_cache(job) is not None if job.flow == "spec"
+                       else job.checkpoint is not None)
+        if not recoverable:
+            raise ContractError("NO_CHECKPOINT", "该任务没有可恢复的检查点或模型输出缓存", "job_id")
+        with self.lock:
+            if job.state != "error":
+                raise ContractError("NOT_FAILED", "该任务已经在重试", "job_id")
+            job.set_paused(False)
+            job.state = "running"
+            job.error = None
+            job.finished_at = None
+            job.state_version += 1
+        threading.Thread(target=self._retry_execute, args=(job,), daemon=True).start()
+
+    @staticmethod
+    def _retry_cache(job: Job) -> Path | None:
+        if job.run_dir is None:
+            return None
+        path = job.run_dir / "model_cache.json"
+        return path if path.is_file() else None
+
+    def _retry_execute(self, job: Job) -> None:
+        agent = None
+        if job.live or job.backend == "cli":
+            try:
+                agent = self._agent(job)
+            except ContractError as error:
+                self._fail(job, error.code, error.message, error.path)
+                return
+        if job.flow == "spec":
+            self._retry_spec(job, agent)
+            return
+        try:
+            result = resume_final_gate(job.checkpoint, agent=agent, answers=job.answers,
+                                       await_answers=job.await_answers,
+                                       progress=lambda message: job.log(message, self))
+            payload = _result_payload(result)
+        except ContractError as error:
+            self._fail(job, error.code, error.message, error.path)
+            return
+        except Exception as error:  # noqa: BLE001
+            self._fail(job, "INTERNAL_ERROR", f"{type(error).__name__}: {error}", "")
+            return
+        self.attach_run(job, result.run_id, result.out_dir)
+        self.record_answers(job)
+        job.log("恢复完成：文档已写入运行目录", self)
+        self._finish(job, "done", payload)
+
+    def _retry_spec(self, job: Job, agent: Any) -> None:
+        """写回同一运行目录：已完成的模型输出从缓存重放，只重跑失败及之后的步骤。"""
+        cache = self._retry_cache(job)
+        try:
+            raw = load_case(job.case) if job.case else job.idea
+            result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
+                              confirm=job.confirmed_by,
+                              sign_snapshot=job.sign_snapshot if job.await_answers else None,
+                              case_name=job.case, progress=lambda message: job.log(message, self),
+                              agent=agent, discuss=True, answers=job.answers,
+                              wait_if_paused=job.wait_if_paused, discuss_rounds=job.max_rounds, discussion_mode=job.discussion_mode,
+                              on_progress_event=lambda event: job.apply_progress_event(event, self),
+                              await_answers=job.await_answers,
+                              answer_gate=job.wait_for_answers,
+                              on_run_dir=lambda path: self.attach_run(job, path.name, path),
+                              target_dir=job.run_dir, cache_path=cache)
+            payload = result.payload
+        except ContractError as error:
+            self._fail(job, error.code, error.message, error.path)
+            return
+        except Exception as error:  # noqa: BLE001
+            self._fail(job, "INTERNAL_ERROR", f"{type(error).__name__}: {error}", "")
+            return
+        self.attach_run(job, result.run_id, result.out_dir)
+        self.record_answers(job)
+        job.log("恢复完成：规格与审查记录已写入运行目录", self)
+        self._finish(job, "done", payload)
 
 
 
@@ -739,7 +935,10 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ApiError(400, "INVALID_BODY", "请求体必须是 JSON 对象")
 
-    live = bool(payload.get("live"))
+    backend = payload.get("backend", "api" if payload.get("live") else "mock")
+    if backend not in ("api", "cli", "mock"):
+        raise ApiError(400, "INVALID_BACKEND", "backend 只支持 api、cli 或 mock")
+    live = backend == "api"
     await_answers = bool(payload.get("await_answers", False))
     try:
         answer_timeout = float(payload.get("answer_timeout", 0) or 0)
@@ -747,7 +946,7 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
         raise ApiError(400, "INVALID_FIELD", "answer_timeout 必须是秒数") from None
     if answer_timeout < 0 or answer_timeout > 86400:
         raise ApiError(400, "INVALID_FIELD", "answer_timeout 应在 0—86400 秒之间")
-    llm_config = _llm_options(payload)
+    llm_config = _llm_options(payload) if backend != "cli" else {}
     if live and runtime is not None and not payload.get("llm"):
         if not runtime["default"]:
             raise ApiError(400, "LLM_NOT_CONFIGURED", "请先分配需求模块的默认模型")
@@ -810,11 +1009,33 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
     if not 0.3 <= threshold <= 1.0:
         raise ApiError(400, "INVALID_FIELD", "共识阈值应在 0.3—1.0 之间")
 
-    return {"idea": idea or case or "", "constraints": constraints, "answers": answers,
+    discussion_mode = payload.get("discussion_mode", "auto")
+    if discussion_mode not in ("auto", "full"):
+        raise ApiError(400, "INVALID_FIELD", "讨论模式仅支持 auto 或 full")
+    budget = payload.get("budget", {})
+    if (not isinstance(budget, dict) or budget.keys() - {"calls", "tokens"}
+            or any(type(n) is not int or not 1 <= n <= 10**12 for n in budget.values())
+            or (backend == "mock" and budget)):
+        raise ApiError(400, "INVALID_FIELD", "budget 仅支持真实后端的正整数 calls 和 tokens")
+    cli_profiles = None
+    if backend == "cli":
+        from .cli_agent import configured_cli
+        if not isinstance(payload.get("cli_roles", {}), dict):
+            raise ApiError(400, "INVALID_FIELD", "cli_roles 必须是角色配置对象")
+        try:
+            cli_profiles = configured_cli(payload.get("cli_roles", {}))
+        except ContractError as error:
+            raise ApiError(400, error.code, error.message) from error
+
+    signer = _clean_text(payload.get("confirmed_by", ""), field="确认人", limit=80)
+    if flow == "spec" and not await_answers and not signer:
+        raise ApiError(400, "MISSING_CONFIRMATION", "请填写确认人或启用交互式签核")
+    return {"confirmed_by": signer or None, "idea": idea or case or "", "constraints": constraints, "answers": answers,
             "max_rounds": max_rounds, "threshold": round(threshold, 2),
             "flow": flow, "case": case, "live": live,
             "await_answers": await_answers, "answer_timeout": answer_timeout,
-            "llm": llm_config}
+            "discussion_mode": discussion_mode,
+            "llm": llm_config, "backend": backend, "cli_profiles": cli_profiles, "budget": budget}
 
 
 # ---------------------------------------------------------------- HTTP 层
@@ -998,6 +1219,14 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 elif route.path.startswith("/static/"):
                     self._send_static(route.path[len("/static/"):])
                 elif route.path == "/api/health":
+                    from .cli_agent import cli_settings
+                    cli_catalog = None
+                    try:
+                        _, cli_catalog = cli_settings(probe=True)
+                    except ContractError as error:
+                        cli_ready, cli_reason = False, error.message
+                    else:
+                        cli_ready, cli_reason = True, ""
                     config = runtime
                     default = config["default"] if config is not None else {}
                     has_llm = bool(default) if config is not None else bool(
@@ -1006,6 +1235,9 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                         "ok": True,
                         "mode": "mock",
                         "llm_configured": has_llm,
+                        "cli_configured": cli_ready,
+                        "cli_catalog": cli_catalog,
+                        "cli_reason": cli_reason,
                         "llm_model": default.get("model") or os.getenv("AI_MODEL", "") if has_llm else "",
                         "runs_dir": str(base),
                     })
@@ -1039,11 +1271,30 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             try:
                 if route.path not in ("/api/generate", "/api/spec/answer", "/api/clarify",
                                       "/api/spec/confirm", "/api/llm/config", "/api/llm/test",
-                                      "/api/job/pause", "/api/job/resume", "/api/job/answer"):
+                                      "/api/job/pause", "/api/job/resume", "/api/job/answer",
+                                      "/api/job/retry", "/api/job/cancel", "/api/job/extend-budget"):
                     raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
                 payload = self._read_json()
                 if route.path == "/api/job/answer":
                     self._handle_job_answer(payload)
+                    return
+                if route.path in {"/api/job/retry", "/api/job/cancel", "/api/job/extend-budget"}:
+                    job_id = payload.get("job_id") if isinstance(payload, dict) else None
+                    job = store.get(job_id) if isinstance(job_id, str) else None
+                    if job is None:
+                        raise ApiError(404, "UNKNOWN_JOB", "找不到需求任务")
+                    if route.path == "/api/job/cancel":
+                        store.cancel(job)
+                        self._send_json(200, {"job_id": job.id, "state": job.state})
+                        return
+                    try:
+                        if route.path == "/api/job/extend-budget":
+                            job.ledger.extend(payload.get("pause_id"))
+                        else:
+                            store.retry(job)
+                    except ContractError as error:
+                        raise ApiError(409, error.code, error.message) from error
+                    self._send_json(200, {"job_id": job.id, "state": job.state})
                     return
                 if route.path in {"/api/job/pause", "/api/job/resume"}:
                     job_id = payload.get("job_id") if isinstance(payload, dict) else None
@@ -1324,7 +1575,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                         body = json.dumps({"type": "log", **row}, ensure_ascii=False)
                         self.wfile.write(f"data: {body}\n\n".encode("utf-8"))
                     sent = len(logs)
-                    if job.state in ("done", "error"):
+                    if job.state in ("done", "error", "stopped"):
                         body = json.dumps({"type": "state", "state": job.state,
                                            "error": job.error}, ensure_ascii=False)
                         self.wfile.write(f"data: {body}\n\n".encode("utf-8"))
@@ -1375,9 +1626,20 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 raise ApiError(400, "INVALID_ARTIFACT",
                                "artifact 只支持 spec-md、spec-json、spec-input、question、prd")
             if artifact == "prd":
-                target = (run_dir / "proposal.md").resolve()
+                target = (run_dir / "prd.md").resolve()
+                snapshot = _read_json(run_dir / "snapshot.json") or {}
+                if not target.is_file() or not target.is_relative_to(base):
+                    raise ApiError(404, "UNKNOWN_PRD", "当前运行没有正式 PRD")
+                if snapshot.get("status") != "confirmed":
+                    raise ApiError(409, "UNSIGNED_PRD", "快照已修改，须重新签核后导出 PRD")
                 content_type = "text/markdown; charset=utf-8"
-                fallback, suffix = "prd.md", "proposal.md"
+                import hashlib
+                spec = _read_json(run_dir / "spec.json") or {}
+                ref = spec.get("prd_ref") or {}
+                if (ref.get("version") != snapshot.get("version")
+                        or ref.get("hash") != hashlib.sha256(target.read_bytes()).hexdigest()):
+                    raise ApiError(409, "STALE_PRD", "PRD 与签核版本不匹配，请重新核对")
+                fallback = suffix = "prd.md"
             elif artifact == "question":
                 spec = load_spec(run_dir)
                 if not spec.escalation:

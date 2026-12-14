@@ -560,6 +560,35 @@ async function generate() {
   }
 }
 
+async function retryJob() {
+  if (!state.jobId) {
+    generate();
+    return;
+  }
+  setBusy(true);
+  state.result = null;
+  state.pendingVersion = -1;
+  els.timeline.innerHTML = "";
+  els.runTitle.textContent = "正在复用已完成步骤重试";
+  showOnly(els.runPanel);
+  startClock();
+  try {
+    const response = await fetch("/api/job/retry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ job_id: state.jobId }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(payload?.error?.message || `服务返回 ${response.status}`);
+    }
+    watchJobEvents(state.jobId);
+    pollJob();
+  } catch (error) {
+    showError({ code: error.code || "RETRY_FAILED", message: error.message });
+  }
+}
+
 function closeJobEvents() {
   if (state.jobSource) {
     state.jobSource.close();
@@ -603,18 +632,20 @@ function renderPendingQuestions(job) {
   const optionalLeft = pending.filter((row) => !row.blocking && !answered.has(row.id)).length;
   els.timeline.innerHTML = pending.map((row) => {
     const done = answered.has(row.id);
-    const tag = row.blocking ? "阻断" : "待澄清";
+    const signing = row.kind === "snapshot_confirmation";
+    const tag = signing ? "签核" : row.blocking ? "阻断" : "待澄清";
     const hint = row.consequence || row.if_undecided || "";
     return `<li class="pending-q${done ? " done" : ""}" data-qid="${escapeHtml(row.id)}">
     <div><span class="pending-tag${row.blocking ? " blocking" : ""}">${tag}</span>
       <b>${escapeHtml(row.id)}</b> ${escapeHtml(row.text)}</div>
+    ${signing ? `<pre style="white-space:pre-wrap">${escapeHtml(row.preview)}</pre>` : ""}
     ${hint ? `<div class="pending-hint">${escapeHtml(hint)}</div>` : ""}
     ${done
       ? `<div class="pending-actions"><span class="muted">已答复</span></div>`
       : `<div class="pending-actions">
-      <input data-answer="${escapeHtml(row.id)}" placeholder="输入答复，或选择选项">
-      <button type="button" data-submit="${escapeHtml(row.id)}">提交答复</button>
-      <button type="button" class="assume-btn" data-assume="${escapeHtml(row.id)}">不确定，按假设继续</button>
+      <input data-answer="${escapeHtml(row.id)}" placeholder="${signing ? '确认人姓名' : '输入答复，或选择选项'}">
+      <button type="button" data-submit="${escapeHtml(row.id)}">${signing ? "签署需求快照" : "提交答复"}</button>
+      ${signing || row.kind === "acceptance_example" ? "" : `<button type="button" class="assume-btn" data-assume="${escapeHtml(row.id)}">不确定，按假设继续</button>`}
     </div>`}
   </li>`;
   }).join("") + (optionalLeft
@@ -649,7 +680,7 @@ async function submitPendingAnswer(job, questionId, forcedAnswer = "") {
       headers: { "Content-Type": "application/json; charset=utf-8" },
       body: JSON.stringify({
         job_id: state.jobId, question_id: questionId, answer,
-        actor: "工作台用户", expected_state_version: job.state_version,
+        actor: questionId.startsWith("PRD-") ? answer : "工作台用户", expected_state_version: job.state_version,
       }),
     });
     const body = await response.json().catch(() => ({}));
@@ -715,6 +746,13 @@ async function pollJob() {
                       message: `${error.name}: ${error.message}` });
         }
       }, wait);
+      return;
+    }
+    if (job.state === "stopped") {
+      closeJobEvents();
+      stopClock();
+      setBusy(false);
+      renderTimeline(job.logs || []);
       return;
     }
     if (job.state === "error") {
@@ -883,7 +921,7 @@ function renderSpecResult(data) {
     els.specBanner.hidden = false;
     els.specBanner.innerHTML = `<div><b>规格尚未人工确认</b>。确认后升版为 confirmed，并重新导出同版文件。</div>
       <div class="confirm-box">
-        <input id="confirmActor" placeholder="确认人" value="产品负责人">
+        <input id="confirmActor" placeholder="确认人">
         <input id="confirmReason" placeholder="确认理由" value="审查通过，同意进入开发">
         <button class="link-btn" id="btnConfirmSpec" type="button">确认规格</button>
       </div>`;
@@ -1945,7 +1983,7 @@ function bind() {
   });
 
 
-  els.retry.addEventListener("click", () => generate());
+  els.retry.addEventListener("click", () => retryJob());
   els.btnHelp.addEventListener("click", () => els.help.showModal());
 }
 

@@ -31,7 +31,7 @@ class TriageTest(unittest.TestCase):
         self.assertNotIn("计算器", by_id[decimal["id"]]["resolution"])
         self.assertEqual(by_id[duplicate["id"]]["status"], "duplicate")
         self.assertEqual(by_id[owner["id"]]["status"], "advisory")
-        self.assertEqual(saved["summary"], {"resolved": 0, "duplicates": 1, "needs_human": 0})
+        self.assertEqual(saved["summary"], {"resolved": 0, "duplicates": 1, "needs_human": 0, "technical_errors": 0})
         self.assertIsNone(blocking["resolution"])
         self.assertTrue(blocking["blocking"])
         self.assertIsNone(decimal["resolution"])
@@ -66,7 +66,7 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(version["triage"], "needs_discussion")
         self.assertIsNone(zero["resolution"])
         self.assertEqual(zero["triage"], "needs_human_candidate")
-        self.assertTrue(zero["blocking"])
+        self.assertFalse(zero["blocking"])
 
     def test_business_tradeoffs_override_internal_triage(self):
         board = Blackboard("做一个预约系统", [])
@@ -79,7 +79,7 @@ class TriageTest(unittest.TestCase):
         for row in board.open_questions:
             self.assertEqual(row["triage"], "needs_human_candidate", row["text"])
             self.assertFalse(row.get("human_ready"), row["text"])
-            self.assertTrue(row["blocking"], row["text"])
+            self.assertFalse(row["blocking"], row["text"])
 
     def test_merges_normalized_equivalents_with_blocking_and_provenance(self):
         from ideaflow.human_gate import apply_gate_answers

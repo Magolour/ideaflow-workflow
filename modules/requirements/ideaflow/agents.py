@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from typing import Any, Callable, Protocol
 from .contracts import ContractError, normalize_question, validate_stances, validate_synthesis
 from .features import normalize_features
 from .roles import DISCUSSION_ROLES, Role
+from .runner import AgentRunner, current_turn, metered_call
 
 
 class Agent(Protocol):
@@ -43,16 +45,17 @@ def _claim_of(claims: list[dict[str, Any]], role_id: str, index: int = 0) -> dic
     return rows[min(index, len(rows) - 1)]
 
 
-class MockAgent:
+class MockAgent(AgentRunner):
     """离线角色模拟：内容由模板与关键词生成，行为与真实模型一致地受契约约束。
 
     它不是“假装很聪明”的模型，而是让流程、校验、编号、状态机可以在没有
     API Key 的环境里完整跑通，并作为真实模型的回归基线。
     """
 
-    name = "mock"
+    name = backend = "mock"
+    live = False
 
-    def respond(self, stage: str, role: Role, context: dict[str, Any]) -> dict[str, Any]:
+    def _generate(self, stage: str, role: Role, context: dict[str, Any]) -> dict[str, Any]:
         if stage == "human_review":
             # 离线澄清夹具只能整理自身提出的两个事实题。
             facts = set(self._clarify(role)["questions"])
@@ -463,8 +466,11 @@ class MockAgent:
 # ---------------------------------------------------------------- 真实模型
 
 STAGE_HINTS: dict[str, str] = {
-    "human_review": '{"items":[{"id":"原编号","action":"resolved|engineering|human|merge|discuss","target_id":"已有待答卡编号",'
-                    '"resolution":"具体内部结论","reason":"工程取舍理由","basis_ids":["给定依据编号"],'
+    "human_review": '{"items":[{"id":"原编号","action":"resolved|engineering|recommend|defer|human|merge|discuss","target_id":"已有待答卡编号",'
+                    '"resolution":"具体结论","reason":"取舍或延期的理由","basis_ids":["给定依据编号"],'
+                    '"verify_by":"如何验证讨论建议","why_user":"只有用户能提供什么","impact":"缺答卡住什么",'
+                    '"handled":"原题其他维度在讨论中的处理结论",'
+                    '"fields":[{"key":"output.format","question":"一句话业务问题","impact":"影响哪条验收或对外行为","condition":"适用条件"}],'
                     '"questions":[{"text":"一个普通人能判断的业务问题？","options":["具体选择及影响"]}]}]}',
 
     "clarify": '{"role":"<role id>","questions":["没有答复就无法继续的问题"]}',
@@ -499,7 +505,9 @@ STAGE_HINTS: dict[str, str] = {
               '"verdict":"preserved|deferred|omitted|distorted","note":"说明"}],'
               '"claims":[],"assumptions":[],"objections":[],"questions":[]}',
     "features": '{"features":[{"name":"聊天会话","description":"一对一聊天能力",'
-                '"source_refs":["CLM-001"],"inferred":true,"priority":"high"}]}',
+                '"source_refs":["R-01"],"inferred":true,"priority":"high",'
+                '"interfaces":[{"name":"接口名","caller":"调用方","input":"输入契约","output":"输出契约"}],'
+                '"acceptance_cases":[{"input":"具体输入","expected":"可观察结果","requirement_ids":["R-01"]}]}]}',
     "draft": '{"decisions":[{"requirement_ids":["R-01"],"choice":"方案",'
              '"reason":"理由","cost_days":2.0,"satisfies":"full|partial|declined",'
              '"risk":"风险"}],"claims":[{"text":"主张","requirement_ids":["R-01"],'
@@ -509,42 +517,60 @@ STAGE_HINTS: dict[str, str] = {
 }
 
 STAGE_RULES = {
-    "human_review": "逐项整理待答问题和阻断异议，禁止针对任何特定项目写死答案。"
-                    "纯内部实现且确需工程取舍时可用 engineering，填写具体决定、相关依据编号和理由；"
-                    "不得改变对外行为或已确认约束。收敛前应给出可核验的裁决或需要人工答复的问题。"
-                    "resolved 必须逐字摘录 IDEA、约束或已确认人工答复中能完整回答问题的原文。"
-                    "证据不足、相互冲突或只回答部分时用 discuss，保留内部未决。"
-                    "先查 answered_questions；已由人工答复覆盖时用 resolved，原样引用答案和对应编号。"
-                    "等价于 pending_cards 中的待答卡时用 merge 并给出 target_id，不重复生成卡片。"
-                    "对象、条件或所需决策不同就不能合并。默认只生成一道人工题；"
-                    "仅当原题确含多个独立业务决策时拆为最多三道。"
-                    "只有用户独有的事实或影响外部行为的业务取舍才用 human。"
-                    "每个问题只问一件事；可以沿用原始要求的领域词，禁止增加内部命令、代码和实现细节。"
-                    "选项须同一维度、互不重叠，明确各自对用户的影响；不得把人群与场景混为选项。"
-                    "不得使用最小范围/完整范围/待定等模板，不得把终端用户与非技术用户当成互斥类别。"
-                    "数量、日期、负责人等填写题或无法形成可靠互斥选项时 options 返回空数组，允许自由填写。",
+    "human_review": "逐项整理原编号。按已确认原文、讨论决定、用户必须决定的事项依次检查。"
+                    "role 给出的 blocking 是候选判断，不能当作问题必须交人的依据。"
+                    "resolved 逐字引用能完整回答问题的 IDEA、约束或人工答复。"
+                    "engineering 用于纯内部实现，给出具体裁决和依据。"
+                    "recommend 用于普通、可修改的设计取舍，给出可用的具体默认做法、basis_ids、reason 和 verify_by。"
+                    "条目有 review_evidence 时，参考其中的原主张、决定和已接受修订处理整合复核。"
+                    "用 recommend 给出需要补入方案的具体行为或验收用例，引用本条 review_evidence 中的相关编号。"
+                    "保留已明确的约束和已落实的行为，长复核说明只需补齐其中指出的缺口，例子是预期结果而非实测事实。"
+                    "示例、提示文案、默认格式、依赖某功能才出现的实现细节以及落实已有目标的常规方案，优先在讨论中决定。"
+                    "讨论建议保留为备选，可在最终确认时调整。不能违背原始约束、替用户确认事实或凭空增加强制范围。"
+                    "原型招募、用户行为调研、今后才会发生的场景或还未满足前提的事项用 defer，说明为什么当前可以继续。"
+                    "已被待答卡完整覆盖就用 merge，给出 target_id。含义等价的不同问法只留一个决定。"
+                    "只有用户掌握的必要事实、或真实存在且无法合理默认的重大业务取舍才用 human。"
+                    "human 给出已确认来源 basis_ids、why_user、缺答阻断的具体工作 impact。空泛的'影响验收'不算理由。"
+                    "每一问必须独立、完整、能回答。不要把条件、例子、文案建议或调研问题拆成卡片。"
+                    "同一范围的多个说法合成一道题。仅当涉及多项独立且必须由用户做的决定才分题，最多三问。"
+                    "fields 与 questions 一一对应。相同决定使用相同的稳定小写英文 key。"
+                    "原题剩余属于讨论的维度写入 handled，给出已有结论、建议或延期依据。"
+                    "选择题给互斥的具体选项及后果，事实填写题才使用空选项。"
+                    "初审时仍需讨论的用 discuss，最终门不能用 discuss 把事项转交用户。",
 
-    "clarify": "只问必须由人回答、且用业务语言表述的问题，最多 2 个；"
-               "每个问题只问一件事，用一句问句，不要把多个问题塞进一条；"
-               "复杂需求拆成两个独立问题，分别收集信息。不要在问题里附加"
-               "“场景：”“不回答后果：”或解释。出现实现术语（编程语言、库、"
-               "数据结构、退出码等具体技术选型术语）即视为不合格输出，应改写为假设，"
-               "不得作为问题提出。",
+    "clarify": "允许零道问题。最多问两个只有用户知道、缺了就无法讨论的业务事实。"
+               "能合理给出可修改的首版默认方案就留给讨论，首轮不要问具体实现、例行产品取舍或测试组织。"
+               "每个问题用一句话问一件事，不附加技术背景或多段解释。",
+
     "diverge": "从本角色关注点出发，给 2—3 条有依据的主张，至少 1 条假设；"
+               "不要为了填满 questions 制造问题，能建议默认值的放在主张里。无必要外部事实缺口时 questions 为空数组。"
                "主张尽量带上给定快照的需求编号 requirement_ids。",
-    "critique": "只针对其他角色的具体主张提出异议，必须写后果与严重级。",
-    "respond": "逐条回应指到本角色的异议，至少 1 条；objection 只能用给定编号，立场三选一。",
-    "synthesize": "至少 2 个候选方案、2 个工作包；只能引用给定的主张编号。",
+    "critique": "只针对其他角色的具体主张提出异议，必须写后果与严重级。"
+                "有 focused_objections 时只核对这些争议及前次回应，只有发现实质性遗漏才新增异议。"
+                "没有新增时将 objections、claims 和 questions 均返回为空数组。",
+    "respond": "逐条回应指到本角色的异议，至少 1 条；objection 只能用给定编号，立场三选一。"
+               "有 previous_response 时只补充新依据、方案改动或仍需满足的条件。",
+    "synthesize": "至少 2 个候选方案、2 个工作包；只能引用给定的主张编号。"
+                  "正式决策须覆盖原始要求。列入候选方案不代表已经采纳。普通设计取舍给出可调整默认值，"
+                  "open_questions 只保留无法自行解决的具体问题，可以为空。",
     "sign": "对每个候选方案给出四态立场之一；有条件必须写条件，反对必须写理由。",
     "counterexample": "提出一个能推翻当前共识的具体反例。",
-    "review": "至少复核 1 条给定主张；claim 只能用给定编号，结论四选一。",
-    "features": "归纳 5~10 条功能；名称 2~24 字，写能力不写过程约束；"
-                "每条 source_refs 至少一条且只能用给定编号；推断项标 inferred=true。",
+    "review": "复核自己的主张，claim 只能用给定编号。以正式采纳的决策为准，"
+              "仅在候选方案出现、未采纳的主张用 deferred。正式决策漏掉必要内容用 omitted，改变原意用 distorted。",
+    "features": "归纳 3~12 条功能；名称 2~24 字，写能力不写过程约束；"
+                "每条 source_refs 至少一条且只能用给定编号；推断项标 inferred=true。"
+                "当 specification_profile 为 ai-srs/v1，每条有效 R 编号须直接出现在对应功能的 source_refs，"
+                "不得以讨论主张编号代替。不要把未选的替代方案当需求，不得扩大用户范围。"
+                "每个功能补 interfaces 数组，每项 name、caller、input、output 均须具体，"
+                "禁止 handle01、payload、result 等占位接口。补 acceptance_cases 数组，每项含 input、expected、"
+                "requirement_ids，原文给出的样例和预期必须保留，每条关联需求至少一个可复现的场景。"
+                "描述相关约束如何被满足，勿把禁止项描述为实现范围。若有 previous_audit_issues，"
+                "逐项修复并返回完整功能清单。",
     "draft": "覆盖快照里的每一条明确要求；只能引用给定编号；成本必须大于 0。",
 }
 
 
-class LLMAgent:
+class LLMAgent(AgentRunner):
     """OpenAI 兼容接口的角色 Agent。
 
     与 MockAgent 实现同一个 ``respond(stage, role, context)``：调用方不需要知道
@@ -553,18 +579,20 @@ class LLMAgent:
     """
 
     name = "llm"
+    backend = "api"
 
     def __init__(self, *, base_url: str | None = None, api_key: str | None = None,
                  model: str | None = None, timeout: float = 60.0, retries: int = 2,
                  audit_path: str | Path | None = None,
                  role_configs=None, extra_body=None,
+                 audit_backend: str = "api", audit_profile: str = "",
                  transport: Callable[[list[dict[str, str]], float, bool],
                                      tuple[str, dict[str, Any]]] | None = None) -> None:
         self.base_url = (base_url or os.getenv("AI_BASE_URL")
                          or "https://api.openai.com/v1").rstrip("/")
         self.api_key = api_key or os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY") or ""
         self.model = model or os.getenv("AI_MODEL") or ""
-        if not self.api_key:
+        if not self.api_key and transport is None:
             raise ContractError("LLM_NOT_CONFIGURED",
                                 "缺少 AI_API_KEY，无法发起真实模型调用", "api_key")
         if not self.model:
@@ -572,6 +600,8 @@ class LLMAgent:
         self.timeout = timeout
         self.retries = max(0, int(retries))
         self.audit_path = Path(audit_path) if audit_path else None
+        self.audit_backend = audit_backend
+        self.audit_profile = audit_profile
         self.transport = transport
         self.json_mode = os.getenv("AI_JSON_MODE", "1").lower() not in ("0", "false")
         self.extra_body = self._load_extra_body() if extra_body is None else extra_body
@@ -595,35 +625,55 @@ class LLMAgent:
 
     def bind_run(self, run_dir: str | Path) -> None:
         """把审计日志落到某次运行的目录；由 pipeline / specflow 调用。"""
+        super().bind_run(run_dir)
         self.audit_path = Path(run_dir) / "ai_calls.jsonl"
 
-    def respond(self, stage: str, role: Role, context: dict[str, Any]) -> dict[str, Any]:
+    def _generate(self, stage: str, role: Role, context: dict[str, Any]) -> dict[str, Any]:
         if stage not in STAGE_HINTS:
             raise ContractError("UNKNOWN_STAGE", f"LLMAgent 不支持阶段：{stage}", "stage")
         config = self.role_configs.get(role.id)
         if config:
             client = LLMAgent(**config, retries=self.retries, transport=self.transport,
+                              audit_backend=self.audit_backend,
                               audit_path=self.audit_path)
             client._lock = self._lock
-            return client.respond(stage, role, context)
+            return client._generate(stage, role, context)
         messages = [
             {"role": "system", "content": self._system_prompt(stage, role)},
             {"role": "user", "content": json.dumps(
                 {"stage": stage, "role": role.id, "context": context},
                 ensure_ascii=False, sort_keys=True)},
         ]
+        if stage == "review" or (stage == "sign" and context.get("review")):
+            messages[0]["content"] += (
+                "结合 accepted_revisions 复核修订后的主张。已明确接受的取舍不算歪曲。"
+                "仅需增加测试样例且行为已明确时用 deferred，在 note 中列出输入及预期。"
+                "若违反原始需求或明确约束，仍须指出失真及对应决定。")
+        if stage == "sign" and context.get("review"):
+            messages[0]["content"] += (
+                "同时复核 review.claims 中的每条主张。只对正式采纳的决策检查遗漏和歪曲。"
+                "在同一 JSON 中追加 reviews 数组，逐条包含 claim、verdict 和 note。"
+                "verdict 仅用 preserved、deferred、omitted、distorted，候选未采纳用 deferred。")
+        if stage == "critique" and context.get("compact"):
+            messages[0]["content"] += "只指出有具体后果的缺陷，没有则返回空数组，不制造问题。"
         temperature = 0.2 if stage in ("synthesize", "draft") else role.temperature
         last_error = ""
         retries = 0 if stage == "human_review" else self.retries
         for attempt in range(retries + 1):
             started = time.perf_counter()
+            usage = {}
             try:
-                content, usage = self._chat(messages, temperature, stage)
+                content, usage = metered_call(lambda: self._chat(messages, temperature, stage), self.model)
                 data = self._parse_json(content)
                 data = self._postprocess(stage, role, context, data)
             except ContractError as error:
                 last_error = f"{error.code}: {error.message}"
-                self._log(stage, role, attempt, "invalid", started, usage={}, error=last_error)
+                if current_turn.get() and current_turn.get()[1].get("cancelled_before_request"):
+                    raise
+                if error.code.startswith("CLI_"):
+                    self._log(stage, role, attempt, "error", started, usage=usage, error=last_error)
+                    raise
+                self._log(stage, role, attempt, "invalid", started, usage=usage, error=last_error)
                 if attempt >= retries:
                     break
                 messages = messages[:2] + [
@@ -633,7 +683,7 @@ class LLMAgent:
                                                 f"必须符合这个形状：{STAGE_HINTS[stage]}"},
                 ]
                 continue
-            except (urllib.error.URLError, TimeoutError, OSError) as error:
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
                 last_error = f"LLM_UNAVAILABLE: {error}"
                 self._log(stage, role, attempt, "error", started, usage={}, error=last_error)
                 if attempt >= retries:
@@ -735,10 +785,17 @@ class LLMAgent:
                 row["condition"] = str(row.get("condition") or "").strip()
                 rows.append(row)
             data["stances"] = rows
-            return validate_stances(data, role_id=role.id, known_options=known)
+            signed = validate_stances(data, role_id=role.id, known_options=known)
+            if context.get("review") and isinstance(data.get("reviews"), list):
+                signed["reviews"] = data["reviews"]
+            return signed
         if stage == "draft":
             return self._normalize_draft(data, context)
 
+        if stage == "critique" and context.get("compact") and "objections" not in data:
+            raise ContractError("INVALID_OUTPUT", "没有异议时须显式返回 objections 空数组", "objections")
+        if stage == "clarify" and "questions" not in data:
+            raise ContractError("INVALID_OUTPUT", "无需澄清时须显式返回 questions 空数组", "questions")
         for key in ("claims", "assumptions", "objections", "questions"):
             data.setdefault(key, [])
             if not isinstance(data[key], list):
@@ -790,11 +847,10 @@ class LLMAgent:
             # 模型常把 claims 写成字符串数组；澄清阶段不产生主张，直接丢弃非对象项
             for key in ("claims", "assumptions", "objections"):
                 data[key] = [row for row in data.get(key) or [] if isinstance(row, dict)]
-            if not questions:
-                raise ContractError("EMPTY_CLARIFY",
-                                    "澄清阶段没有有效问题 " + " | ".join(diagnostics), "questions")
+            # 信息充分时允许零澄清问题，不再强制模型制造问题。
         if stage == "critique":
             known = {row["id"] for row in context.get("claims", [])}
+            no_new = bool(context.get("focused_objections") or context.get("compact")) and not data["objections"]
             kept = []
             for row in data["objections"]:
                 target = str(row.get("target") or "").strip()
@@ -809,7 +865,7 @@ class LLMAgent:
                 row["text"] = str(row.get("text") or "").strip() or "未说明异议"
                 kept.append(row)
             data["objections"] = kept
-            if not kept and not data["claims"] and not data["questions"]:
+            if not kept and not data["claims"] and not data["questions"] and not no_new:
                 raise ContractError("EMPTY_CRITIQUE",
                                     "至少提出一条针对给定论点的异议", "objections")
         if stage == "respond":
@@ -1002,12 +1058,17 @@ class LLMAgent:
         if self.audit_path is None:
             return
         record = {
+            "turn_id": current_turn.get()[1]["turn_id"] if current_turn.get() else None,
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "stage": stage, "role": role.id, "attempt": attempt,
+            "stage": stage, "role": role.id,
+            "attempt": current_turn.get()[1]["attempt"] - 1 if current_turn.get() else attempt,
             "model": self.model, "status": status,
+            "backend": self.audit_backend,
+            **({"profile": self.audit_profile} if self.audit_profile else {}),
             "latency_ms": int((time.perf_counter() - started) * 1000),
             "prompt_tokens": usage.get("prompt_tokens"),
             "completion_tokens": usage.get("completion_tokens"),
+            "cached_prompt_tokens": usage.get("cached_prompt_tokens"),
             "error": error,
         }
         with self._lock:

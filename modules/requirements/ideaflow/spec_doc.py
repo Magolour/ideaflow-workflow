@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -52,16 +53,59 @@ def _title(snapshot: Snapshot) -> str:
     return "设计规格"
 
 
+def _journey_table(spec):
+    return _table(["剧本", "场景", "操作", "预期结果"],
+                  [[row["journey_id"], row["title"], " → ".join(row["steps"]), row["expected_outcome"]]
+                   for row in spec.user_journeys])
+
+
+def _signature(spec):
+    ref = spec.prd_ref
+    if not ref:
+        return "本版无独立 PRD 签核记录。"
+    return (f"需求文档 `{ref['file']}` ｜ 确认人 {ref['confirmed_by']} ｜ "
+            f"{ref['confirmed_at']} ｜ 哈希 `{ref['hash']}`")
+
+
+def _ids(values) -> str:
+    return "、".join(dict.fromkeys(values)) or "—"
+
+
+def _priority_label(priority: str) -> str:
+    return {"must": "P0", "should": "P1", "could": "P2"}.get(priority, "—")
+
+
+def _trace_rows(spec: Spec, snapshot: Snapshot) -> list[list[str]]:
+    """每条有效需求展示机读规格记录的全部关联。"""
+    decisions = {row["id"]: row for row in spec.decisions}
+    by_requirement = defaultdict(list)
+    for row in spec.mapping:
+        by_requirement[row["requirement_id"]].append(row)
+    acceptance = defaultdict(list)
+    for row in spec.acceptance:
+        acceptance[row["requirement_id"]].append(row["id"])
+
+    rows = []
+    for requirement in snapshot.requirements:
+        rid = requirement["id"]
+        links = by_requirement[rid]
+        decision_ids = list(dict.fromkeys(did for link in links for did in link["decision_ids"]))
+        states = {decisions[did]["satisfies"] for did in decision_ids if did in decisions}
+        satisfies = next((SATISFIES_LABEL[key] for key in ("declined", "partial", "full")
+                          if key in states), "—")
+        rows.append([rid, requirement["text"], _priority_label(requirement.get("priority", "")),
+                     _ids(decision_ids), _ids(mid for link in links for mid in link["module_ids"]),
+                     _ids(acceptance[rid]), satisfies])
+    return rows
+
+
 def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
-    """生成规格正文。内容只来自规格与快照，不含时间戳，保证可复现。"""
-    decision_by_req = {rid: row for row in spec.decisions
-                       for rid in (row.get("requirement_ids") or [])}
-    module_by_req = {rid: row for row in spec.modules
-                     for rid in (row.get("requirement_ids") or [])}
-    acceptance_by_req = {row["requirement_id"]: row for row in spec.acceptance}
+    """用标准样例的章节和表格渲染各模式的同版规格。"""
+    trace_rows = _trace_rows(spec, snapshot)
 
     parts: list[str] = []
     parts += [f"# 设计规格：{_title(snapshot)}", ""]
+    audit_file = f"audit.v{spec.version}.json" if spec.review else None
     parts += [f"> 规格 `{spec.spec_id}` ｜ 版本 {spec.version} ｜ "
               f"内容哈希 `{spec.hash[:16]}…` ｜ 基线草案 {spec.base_draft}",
               ">",
@@ -77,7 +121,7 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
         counts = review["audit"]["counts"]
         label = {"approved": "通过", "awaiting_human": "待人工决策", "blocked": "有阻断"}[review["status"]]
         parts += [">", f"> 规格审查：{label} ｜ 阻断 {counts['blocking']} 条 ｜ "
-                       f"审查记录 `audit.v{spec.version}.json`"]
+                       f"审查记录 `{audit_file}`"]
     parts += [""]
 
     summary = next((row["text"] for row in snapshot.requirements), _title(snapshot))
@@ -97,25 +141,13 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
     parts += [""]
 
     parts += ["## 4 功能需求与优先级", ""]
-    rows = []
-    for requirement in snapshot.requirements:
-        rid = requirement["id"]
-        decision = decision_by_req.get(rid, {})
-        module = module_by_req.get(rid, {})
-        acceptance = acceptance_by_req.get(rid, {})
-        rows.append([
-            rid, requirement["text"], requirement.get("priority", "—"),
-            decision.get("id", "—"), module.get("id", "—"),
-            acceptance.get("id", "—"),
-            SATISFIES_LABEL.get(decision.get("satisfies", ""), "—"),
-        ])
-    parts += [_table(["需求", "内容", "优先级", "决策", "模块", "验收", "满足程度"], rows), ""]
+    parts += [_table(["需求", "内容", "优先级", "决策", "模块", "验收", "满足程度"],
+                     trace_rows), ""]
 
     parts += ["## 5 业务流程与业务规则", ""]
     for decision in spec.decisions:
-        requirement_id = (decision["requirement_ids"][0]
-                          if decision.get("requirement_ids") else "未映射需求")
-        parts += [f"### {decision['id']} · {requirement_id}", ""]
+        requirement_ids = _ids(decision.get("requirement_ids") or [])
+        parts += [f"### {decision['id']} · {requirement_ids}", ""]
         parts += [f"- **选择**：{decision['choice']}",
                   f"- **理由**：{decision['reason']}",
                   f"- **来源**：{'、'.join(decision['draft_ids'])}"
@@ -123,8 +155,15 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
                      if decision["claim_ids"] else ""),
                   f"- **满足程度**：{SATISFIES_LABEL[decision['satisfies']]}" +
                   ("（待人工确认）" if decision["needs_human"] else ""), ""]
-    parts += ["业务规则：每条决策的选择即为该需求的实现规则；"
-              "未采纳方案见第 3 章非目标，未决问题见第 11 章。", ""]
+    if spec.not_adopted:
+        parts += ["### 未采纳方案", ""]
+        for row in spec.not_adopted:
+            choice = row.get("item") or row.get("choice") or row.get("scope")
+            if choice:
+                reason = row.get("reason")
+                parts += [f"- {choice}（{reason}）" if reason else f"- {choice}"]
+        parts += [""]
+    parts += ["未决问题见第 11 章。", ""]
 
     parts += ["## 6 总体系统架构", ""]
     parts += [spec.architecture, ""]
@@ -150,8 +189,7 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
         parts += [_table(["接口", "调用方", "入参", "出参"],
                          [[row["name"], row["caller"], row["input"], row["output"]]
                           for row in module["interfaces"]])]
-    parts += ["数据结构：模块间只传结构化对象；接口统一返回 result | error，"
-              "错误对象包含 code / message / path。", ""]
+    parts += ["各接口的数据类型和返回约定见上表。", ""]
 
     parts += ["## 9 非功能需求与技术约束", ""]
     nfr = [f"- {row['text']}" for row in snapshot.constraints]
@@ -162,6 +200,10 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
     parts += [_table(["编号", "需求", "验收条件", "验证方式"],
                      [[row["id"], row["requirement_id"], row["criterion"], row["verify"]]
                       for row in spec.acceptance])]
+    case_rows = [[row["id"], row["requirement_id"], case["input"], case["expected"]]
+                 for row in spec.acceptance for case in row.get("cases", [])]
+    if case_rows:
+        parts += ["### 验收示例", "", _table(["验收", "需求", "输入", "预期结果"], case_rows), ""]
 
     parts += ["## 11 风险、估算与未决问题", ""]
     parts += ["### 11.1 风险与未决问题", ""]
@@ -196,10 +238,11 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
 
     parts += ["## 12 用户需求清单", ""]
     parts += [_table(["编号", "用户需求", "优先级", "类型", "来源"],
-                     [[row["id"], row["text"], row.get("priority", "—"),
+                     [[row["id"], row["text"], _priority_label(row.get("priority", "")),
                        "非功能" if row["type"] == "constraint" else "功能",
-                       (row.get("source") or {}).get("section", "—")]
-                      for row in snapshot.items if row["type"] in ("requirement", "constraint")]), ""]
+                       row["source"].get("source_id") or row["source"].get("section", "—")]
+                      for row in snapshot.items if row["type"] in ("requirement", "constraint")
+                      and row.get("status") != "superseded"]), ""]
 
     parts += ["## 13 数据结构设计", ""]
     data_rows = []
@@ -208,9 +251,6 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
             data_rows.append([module["id"], interface.get("name", "—"),
                               interface.get("input", "—"), interface.get("output", "—")])
     parts += [_table(["模块", "接口/对象", "输入", "输出"], data_rows), ""]
-    parts += ["对象约定：跨模块只传结构化对象；错误统一返回 `{code, message, path}`，"
-              "前端按 `code` 展示可恢复错误，不解析自然语言。", ""]
-
     parts += ["## 14 API 接口设计", ""]
     api_rows = []
     for module in spec.modules:
@@ -219,21 +259,18 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
                              interface.get("caller", "—"), interface.get("input", "—"),
                              interface.get("output", "—")])
     parts += [_table(["接口", "所属模块", "调用方", "入参", "出参"], api_rows), ""]
-    parts += ["接口为内部应用层契约；对外 HTTP 接口以运行目录的 `manifest.json` 与"
-              "编排器契约为准。", ""]
-
     parts += ["## 15 核心业务流程", ""]
     by_id = {module["id"]: module for module in spec.modules}
     for module in spec.modules:
-        deps = module.get("depends_on") or []
-        if deps:
-            path = " → ".join([by_id[dep]["name"] for dep in deps if dep in by_id]
-                              + [module["name"]])
-            parts += [f"- {path}"]
+        dependencies = [by_id[dep]["name"] for dep in module["depends_on"] if dep in by_id]
+        if dependencies:
+            parts += [f"- 依赖 {'、'.join(dependencies)} → {module['name']}"]
         else:
-            parts += [f"- {module['name']}（入口模块）"]
-    parts += ["", "以上依赖来自功能间最小依赖推断；没有推断出依赖时保留为空并进入待确认。", ""]
+            parts += [f"- {module['name']}（无前置模块）"]
+    parts += [""]
 
+    if spec.user_journeys:
+        parts += ["### 用户试玩剧本", "", _journey_table(spec), ""]
     parts += ["## 16 异常处理", ""]
     exception_rows = []
     for decision in spec.decisions:
@@ -242,8 +279,7 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
                                    SATISFIES_LABEL.get(decision["satisfies"], "—"),
                                    decision.get("choice", "—")])
     parts += [_table(["决策", "范围", "状态", "当前处理"], exception_rows),
-              "阻断与待确认项见第 11 章；接口错误统一用 code/message/path 返回，"
-              "前端提供重试与返回入口。", ""]
+              "具体的错误输入和预期结果见第 10 章验收标准。", ""]
 
     parts += ["## 17 安全与权限设计", ""]
     security = [row["text"] for row in snapshot.constraints
@@ -251,9 +287,8 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
     if security:
         parts += [f"- {text}" for text in security]
     else:
-        parts += ["- 原始输入未声明安全、权限或合规约束；本规格不凭空补充指标，"
-                  "相关项保留为待确认。"]
-    parts += ["- 模型配置只保存在本次会话内存中；API Key 不写入运行产物。", ""]
+        parts += ["- 未声明额外的安全、权限或合规约束。"]
+    parts += [""]
 
     parts += ["## 18 测试与验收计划", ""]
     parts += [_table(["验收编号", "需求", "判据", "验证方式", "状态"],
@@ -264,25 +299,50 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
               "任一阻断项未关闭前不进入开发排期。", ""]
 
     parts += ["## 附录 A 需求追溯矩阵", ""]
-    rows = []
-    for requirement in snapshot.requirements:
-        rid = requirement["id"]
-        decision = decision_by_req.get(rid, {})
-        module = module_by_req.get(rid, {})
-        acceptance = acceptance_by_req.get(rid, {})
-        rows.append([rid, requirement["text"], decision.get("id", "—"),
-                     module.get("id", "—"), acceptance.get("id", "—")])
-    parts += [_table(["需求", "内容", "决策", "模块", "验收"], rows), ""]
+    parts += [_table(["需求", "内容", "决策", "模块", "验收"],
+                     [[rid, text, decisions, modules, acceptance]
+                      for rid, text, _, decisions, modules, acceptance, _ in trace_rows]), ""]
 
-    parts += ["## 附录 版本信息", ""]
-    parts += [_table(["项目", "值"], [
+    superseded = [row for row in snapshot.items if row.get("status") == "superseded"]
+    if superseded:
+        parts += ["### 需求变更记录", "",
+                  _table(["原需求", "原内容", "替代条目", "来源"],
+                         [[row["id"], row["text"], row.get("superseded_by", "—"),
+                           row["source"].get("source_id") or row["source"].get("section", "—")]
+                          for row in superseded]), ""]
+
+    version_rows = [
         ["规格", f"{spec.spec_id} v{spec.version}"],
         ["内容哈希", f"`{spec.hash}`"],
         ["需求快照", f"{spec.snapshot_id} v{spec.snapshot_version} `{spec.snapshot_hash}`"],
         ["同版文件", f"`spec.v{spec.version}.json` ｜ `spec.v{spec.version}.md`"],
-        ["评审记录", f"`{spec.review_ref['file']}`"],
-    ])]
-    return portable_markdown("\n".join(parts).rstrip() + "\n", spec.to_json())
+        ["评审记录", f"`{audit_file or spec.review_ref['file']}`"],
+    ]
+    if audit_file and audit_file != spec.review_ref["file"]:
+        version_rows.append(["草案评审", f"`{spec.review_ref['file']}`"])
+    parts += ["## 附录 版本信息", "", _table(["项目", "值"], version_rows)]
+    if spec.prd_ref:
+        parts += ["### 需求签核", "", _signature(spec), ""]
+    if spec.revisions:
+        parts += ["### 修订记录", "",
+                  _table(["版本", "时间", "修订人", "说明"],
+                         [[row.get("version", (row.get("after") or {}).get("version", "—")),
+                           row.get("at", "—"), row.get("by") or row.get("actor") or "—",
+                           row.get("reason") or row.get("action") or "—"]
+                          for row in spec.revisions]), ""]
+    audit = (spec.review or {}).get("audit", {})
+    quality = audit.get("checks", {}).get("quality")
+    if quality:
+        parts += ["### 规格质量审查", "",
+                  f"综合分 **{quality['score']}**。", "",
+                  _table(["维度", "依据", "分数"],
+                         [[key, value["name"], value["score"]]
+                          for key, value in quality["dimensions"].items()]), ""]
+    if audit.get("issues"):
+        parts += ["### 审查发现", "",
+                  _table(["级别", "问题"],
+                         [[row["severity"], row["message"]] for row in audit["issues"]]), ""]
+    return portable_markdown("\n".join(parts), spec.to_json())
 
 
 def export_spec(spec: Spec, snapshot: Snapshot, directory: str | Path,

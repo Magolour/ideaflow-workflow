@@ -48,12 +48,165 @@ python -m ideaflow.server --port 8000
 服务端未配置 `AI_API_KEY` 会直接返回 `LLM_NOT_CONFIGURED`。真实模型下被跳过的角色
 会以黄色警告条显示在结果顶部，并写入 `run.json` 的 `warnings`。
 
+组员首次配置和联调请参照[本机角色 CLI 配置与联调](../../docs/REQUIREMENTS_CLI_QUICKSTART.md)。
+
+统一工作台的需求入口也可选择「本机角色 CLI」。从仓库根目录执行
+`python start_ideaflow.py --cli-config <本地配置.json>`，配置可参考
+`modules/requirements/cli-config.example.json`。Windows 可将 `profiles.codex.command[0]`
+改为实际的 codex.exe 绝对路径。旧版 `default` 和 `roles` 仍可直接使用。
+
+在「新建运行 → 需求文本 → 本机角色 CLI」中，六个讨论角色、整合者、功能归纳和 A/B
+草案组可分别选客户端和模型。顶部一行选好后点「应用到全部角色」才会批量修改，
+之后可单独调整。「恢复服务端配置」恢复打开面板时的设置。本轮选择不改写配置文件。
+客户端使用运行需求服务的电脑上的登录账号或密钥，可能占用对应额度。
+启动参数 `--mock` 只控制编排器。要完全离线，请同时选择「离线模板」。
+
+下面演示两种客户端。第二项需要自行提供符合下文协议的包装器，路径和模型名均为占位值。
+没有 Codex 时可删除 codex 项并将 default_profile 改为 local。缺失的备用客户端会隐藏，默认客户端和角色已绑定的客户端必须可执行。
+
+```json
+{
+  "default_profile": "codex",
+  "profiles": {
+    "codex": {"label": "Codex", "command": ["codex"], "protocol": "codex-jsonl"},
+    "workbuddy": {
+      "label": "WorkBuddy",
+      "command": ["codebuddy"],
+      "protocol": "workbuddy-jsonl",
+      "probe_version": true
+    },
+    "local": {
+      "label": "本地模型",
+      "command": ["python", "D:/tools/model_bridge.py"],
+      "protocol": "json",
+      "model": "model-a",
+      "models": ["model-a", "model-b"],
+      "retries": 0
+    }
+  },
+  "roles": {
+    "tech": {"profile": "local", "model": "model-b", "instructions": "说明技术取舍。"},
+    "risk": {"profile": "local"}
+  }
+}
+```
+
+`model` 是默认模型，省略时由客户端决定。`models` 是可额外选择的模型 ID。
+`start_ideaflow.py` 未显式传 `--cli-config` 时，会自动读取
+`output/cli-config.local.json`、仓库根 `cli-config.local.json` 或
+`modules/requirements/cli-config.local.json`；找到后注入需求模块。
+
+团队共用仓库时，`profiles` 只写可移植命令，例如 `["codebuddy"]`；
+不要提交个人绝对路径或登录态。若全局 `codebuddy` 不存在，项目会自动尝试
+`output/codebuddy-cli/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy`
+或仓库根同名包。每个成员自行安装并登录 CodeBuddy CLI，配置文件放在本机
+`output/` 下，不进入 Git。
+可执行文件检查不会验证账号、模型权限或包装器内容。各角色可覆盖 instructions、
+timeout 和 retries。命令和协议只在服务端 profiles 中定义。更改文件后刷新工作台即可。
+`GET /api/health` 的 `cli_catalog` 只公开选项和角色绑定。向 `POST /api/generate`
+提交 `"backend": "cli"` 时可附带 `"cli_roles": {"tech": {"profile": "local", "model": "model-b"}}`。
+不指定的角色沿用服务端配置。超时、启动失败、非零退出和协议错误会直接报告，
+retries 控制模型答复不符合任务格式时的修正次数。
+
+- `codex-jsonl` 使用 Codex CLI 的非交互 JSONL 输出，CLI 需已能登录并调用模型。
+- `workbuddy-jsonl` 使用 WorkBuddy / CodeBuddy CLI 的
+  `-p --output-format stream-json --verbose` 输出；`command` 只写可执行文件
+  （如 `["codebuddy"]`），程序会自动追加上述参数和 `--model`。
+  提示词通过 stdin 传入，解析 `assistant` 文本与 `result` 终态，
+  并读取 `usage.input_tokens/output_tokens/cache_read_input_tokens`。
+  Windows 的 `codebuddy.cmd` / `.ps1` shim 会自动解析。
+  讨论调用会追加 `--tools ""`，避免加载无关工具；配置 `reuse_session: true`
+  时按角色复用 CLI 会话，减少重复上下文。
+- `claude-jsonl` / `gemini-jsonl` / `qwen-jsonl` 使用各自
+  `-p --output-format stream-json` 输出，复用 Claude 风格的事件解析。
+- `opencode-jsonl` 使用 `opencode run --format json` 的 NDJSON 事件。
+- 未安装的 profile 会隐藏；默认 profile 和已绑定角色必须可执行。
+- `json` 适合本地包装器。每次从 stdin 读取一个 UTF-8 JSON 对象，内含
+  `stage`、`role`、`model`、`messages` 和 `temperature`。stdout 返回该阶段的 JSON
+  对象，或返回 `{"content":"JSON 答复字符串","usage":{"prompt_tokens":123,"completion_tokens":45}}`。
+  日志写 stderr，命令退出非零表示失败。
+
+API 请求用 `backend: "api" | "cli" | "mock"` 选择后端，旧请求可继续用 `live`。
+`ai_calls.jsonl` 记录后端及 CLI 实际报告的 token，未报告的计数为空。
+
+### 讨论规模与复核
+
+「新建运行 → 需求文本 → 讨论规模」默认自动选择。API 或本机 CLI 在需求简短、明确限定为
+单机小工具且首轮没有待澄清问题时，可由需求分析和技术专家独立提案，质疑者检查，整合者
+生成候选方案。两位提案人签署时同时复核各自的主张，缺少复核内容会单独补做。明确阻断项
+仍需处理。普通非阻断建议保留在讨论记录中，不因提到输入格式、退出码而额外调用技术专家。
+
+选择「完整讨论」可固定六角色流程。接口字段为 `discussion_mode`，可选 `auto`、`full`。
+离线模板保留原流程。实际规模记录在 `discussion_performance.json` 的 `discussion_mode`。
+第 6 阶段显示复核、内部整理批次和修正进度。候选方案引用不等于正式采纳，只有正式决策引用的
+主张被遗漏或歪曲时才自动生成整合阻断项。其他独立提出的阻断异议仍然生效。
+
+### 模型用量与预算
+
+打开统一工作台的「新建运行 → 需求文本」，选择 API 或本机角色 CLI。调用次数和 Token
+上限都可留空。建议首次联调只填调用次数，例如填 3，前三次请求发出后，第四次请求会等待确认。
+计量范围从需求讨论延伸到功能归纳与草案，不包含下游编排器、独立的连接测试或其他任务。
+
+- 每次模型请求占一次额度，包括格式修正、失效会话回退、失败请求。缓存命中和离线模板不占用。
+  CLI 内部可能自行发出多次请求，工作台按启动的 CLI 调用计数。
+- Token 上限按已报告的输入加输出统计，缓存输入已包含在输入中。启用后模型调用串行执行。
+  单次请求可能越过阈值，下一次请求前才暂停。客户端缺少用量时单独提示，需明确接受才能继续。
+- 展开用量栏查看角色和阶段统计。追加预算会在已用量和现有上限的较大值上增加初始设置的数量。
+  全局继续不会绕过预算。等待预算确认时可停止任务。同一服务进程内重试沿用原任务的累计消耗。
+- 创建时可传 `"budget":{"calls":12,"tokens":50000}`。从 `GET /api/job?id=任务编号` 读取
+  `job.usage`，其中 `pause_reason` 为 calls、tokens、unknown 或空字符串。
+  继续时向 `POST /api/job/extend-budget` 发送 job_id 和当前 usage.pause_id，过期确认无效。
+- 可选环境变量 `IDEAFLOW_PRICES_USD` 按「后端:配置编号:模型」指定每百万 Token 的美元单价，
+  顺序为普通输入、输出、缓存输入。例如 `{"api::demo":[2,4,1],"cli:local:model-a":[1,2,1]}`
+  仅演示格式。价格缺失、用量不全或无法区分不同价格的缓存输入时，该调用不计入估算。
+  页面会标明已计价的调用次数。估算不代表订阅额度或实际账单。
+
+### 会话、探测和回合日志
+
+在服务端 profile 或角色项设置 `"reuse_session":true` 可启用同一运行、角色、阶段和客户端配置下的
+会话复用，默认关闭。适用于 clarify、critique、respond，独立评审、签署和最终整合保持隔离。
+Codex 开启时会在其本地会话存储中保留记录，后续显式传入 thread ID 恢复，不使用 --last。
+通用 JSON 包装器在开启时收到 session_id（首次为 null），返回非敏感的 session_id 和 content。
+会话过期可返回 `{"error":"session_expired"}`，进程正常退出后工作台会尝试一次新会话。
+仅明确识别的失效会话允许回退，普通超时和客户端报错不会触发这项额外请求。
+
+服务端检查可执行文件。原生 Codex 自动执行 --version，其他客户端须显式设置
+`"probe_version":true`，仅在已确认包装器支持无模型调用的 --version 后启用。
+探测仅解析标准输出版本号，按命令和文件修改时间缓存，不验证账号或可用模型。
+
+`turns.jsonl` 以 turn_id 关联开始和结束记录，包含阶段、轮次、角色、模型、请求次数、
+Token、状态和会话编号摘要。缓存命中只写 skipped。`ai_calls.jsonl` 通过相同 turn_id
+关联各次尝试。原始会话编号仅在任务内存中用于恢复，服务重启后不自动恢复。
+统一入口为 `AgentRunner.run(AgentRunRequest(...))`，已有 respond 调用保持兼容。
+
+### 暂停和停止 CLI 讨论
+
+工作台在运行期间显示每个活跃角色的客户端、配置模型、用时、已收到的标准输出字节数和
+可识别的 Codex 事件。输出按块读取，标准错误只计数，原始模型推理和错误流不会发给浏览器。
+单次标准输出最多 16 MiB。模型没有报告用量时，不能从字节数推算费用。
+
+- **全局暂停** 会在后续步骤等待，可继续。已启动的 CLI 仍会运行。
+- **停止讨论** 只终止当前需求任务，无法继续本轮，不撤销已产生的费用。支持在排队、执行、
+  暂停或等待人工答复时停止。其他任务和独立的编排器不受影响。
+- 服务端接收 `POST /api/job/cancel`，请求体为 `{"job_id":"任务编号"}`。
+  使用 `GET /api/job?id=任务编号` 查询 `job.cli_active` 和 `job.state`。
+  `stopping` 表示正在退出，确认清理后才进入 `stopped`。停止请求可重复发送。
+- Windows 使用独立 Job Object，启动器在加入后才会创建客户端。其他平台使用独立进程组。
+  超时同样清理进程树。若退出无法确认，任务报告 `CLI_CLEANUP_FAILED` 并禁止自动重试。
+
+API 和 CLI 讨论默认最多 3 个角色同时请求模型。主持人按角色顺序写黑板。
+后续讨论轮每次最多复核 4 项未解决异议，优先阻断项，未排上的异议保留原状态。
+人工入口整理失败时只对未通过条目补做一轮，成功条目直接保留。
+讨论目录的 `discussion_performance.json` 记录分阶段墙钟时间、模型调用次数和耗时、
+人工等待、重试及剩余阻断。Python 调用 `pipeline.run` 时可用
+`role_workers=1, focused=False` 对照串行与完整复核的行为。
+
 **设计方案**的结果页有四个视图：
 
 | 视图 | 内容 |
 | --- | --- |
 | 设计文档 | 11 章正文的排版预览，表格、引用、行内代码按文档样式渲染 |
-| 候选方案 | 每个方案的适用范围、周期、风险、取舍，以及六个角色的立场 |
+| 候选方案 | 每个方案的适用范围、周期、风险、取舍，以及参与签署各角色的立场 |
 | 异议记录 | 级别、状态、分歧类型、后果与回应，未解决的排在前面 |
 | 待澄清 | 阻断与非阻断问题，以及当前的处理方式 |
 
@@ -75,6 +228,12 @@ python -m ideaflow.server --port 8000
 | 下载规格 .json | 规格模式下导出机读 JSON，与 Markdown 同版本、同哈希 |
 
 新导出的规格 Markdown 携带同版机读规格及审查记录，可在统一工作台的“入口 2”直接导入。
+离线模板、真实模型 API 和本机角色 CLI 共用标杆样本的 18 章规格正文与 2 个附录。生效需求逐条关联决策、模块和具体验收，PRD 签核与质量分保留在版本附录。
+明确人工裁决覆盖相同对象的旧口径，被替代条目保留编号与后继关系。质量分按 Q-01 至 Q-10 等权计算，
+规格需同时满足零阻断、总分至少 80、各项至少 60。离线演示默认沿用旧模板和旧规格门禁。
+如需独立导出 Word，在已安装可选依赖 `python-docx` 的环境中执行
+`python scripts/export_spec_docx.py <spec.md> <spec.docx>`（从仓库根目录运行）。
+编排交接仍使用同版 MD 或 JSON。
 导入时同时校验阅读正文、规格哈希和审查绑定；正文编辑后应重新生成并审查，不能沿用旧审批。
 旧版纯阅读 Markdown 需重新导出，或改用对应的 `spec.json`。
 
@@ -415,7 +574,7 @@ python -m ideaflow.spec_cli escalate --dir runs/tight-demo
 | 分歧三分（事实／价值／权衡） | `convergence.classify_objection`，事实缺口转待调研事项 |
 | 关键意见处理表 | `convergence.key_opinions`，采纳／拒绝／延期验证／待人工裁决 |
 | 终止条件显式记录 | `convergence.evaluate_termination`，轮次上限、连续无新增、事实缺口、价值取舍 |
-| 整合复核 | 原角色复核自己的主张，遗漏或歪曲按阻断项处理 |
+| 整合复核 | 原角色复核自己的主张，正式决策遗漏或歪曲已采纳主张时阻断 |
 | 伪共识检测 | 全票通过时强制质疑者给出反例，反例未处理不得判通过 |
 
 ## 与仓库内其他模块的关系

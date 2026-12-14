@@ -36,6 +36,7 @@ TERMINATION_LABEL = {
     "insufficient_info": "事实缺口待验证",
     "consensus": "达成共识",
     "conditional": "有条件通过",
+    "technical_error": "内部整理失败，需技术处理",
 }
 
 
@@ -95,7 +96,7 @@ def evaluate_termination(board: Blackboard, *, max_rounds: int,
     终止条件（任一满足即停）对应文档 3.3；顺序体现优先级：
     价值取舍必须交人 > 达到轮次上限 > 连续两轮无新增 > 事实缺口 > 达成共识。
     """
-    open_rows = board.open_objections()
+    open_rows = [row for row in board.open_objections() if row.get("triage") != "advisory"]
     blocking = board.unresolved_blocking()
     value_open = [row for row in open_rows if board.divergence.get(row["id"]) == "value"]
     fact_open = [row for row in open_rows if board.divergence.get(row["id"]) == "fact"]
@@ -106,6 +107,11 @@ def evaluate_termination(board: Blackboard, *, max_rounds: int,
             "blocking": len(blocking), "value_open": len(value_open),
             "fact_open": len(fact_open), "max_rounds": max_rounds}
 
+    technical_pending = [row for row in board.open_questions
+                         if row.get("triage") == "technical_error"]
+    if technical_pending:
+        return {**base, "stop": True, "reason": "technical_error",
+                "label": f"仍有 {len(technical_pending)} 条内部整理失败需技术处理"}
     internal_pending = [row for row in board.open_questions
                         if row.get("triage") == "needs_discussion"
                         and row.get("blocking") and not row.get("resolution")]
@@ -150,6 +156,8 @@ def consensus_from(board: Blackboard, termination: dict[str, Any]) -> dict[str, 
     if reason == "human_decision":
         return {"state": "no_consensus",
                 "reason": "存在需要真人决定的价值取舍，Agent 不代为选择"}
+    if reason == "technical_error":
+        return {"state": "no_consensus", "reason": termination["label"]}
     if reason == "max_rounds":
         return {"state": "no_consensus", "reason": termination["label"]}
     if reason == "no_new_issues" and termination["blocking"]:
@@ -206,17 +214,16 @@ def key_opinions(board: Blackboard) -> list[dict[str, Any]]:
 
 
 def integrity_issues(board: Blackboard) -> list[dict[str, Any]]:
-    """整合复核中的实质性失真：被遗漏或歪曲且已进入方案的主张。
+    """整合复核中的实质性失真：被遗漏或歪曲且已进入正式决策的主张。
 
     文档 3.4：原角色没有否决权，但实质性失真按阻断项处理。
     """
     cited = {claim_id for row in board.decisions for claim_id in row.get("based_on", [])}
-    for option in board.options:
-        cited.update(option.get("based_on", []))
+    # 候选方案引用代表曾经讨论过，只有 decisions.based_on 代表正式采纳。
     merged = []
     seen_claims = set()
     for row in board.reviews:
-        if row["verdict"] != "omitted" or row["claim"] not in cited:
+        if row["verdict"] not in {"omitted", "distorted"} or row["claim"] not in cited:
             continue
         if row["claim"] in seen_claims:
             continue

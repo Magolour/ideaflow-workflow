@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ideaflow.local/contracts/v2/requirement-item.schema.json",
+  "title": "AI-SRS 可追溯需求条目",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "type", "text", "priority", "status", "source"],
+  "properties": {
+    "id": {"type": "string", "pattern": "^[RC]-[0-9]+$"},
+    "type": {"enum": ["requirement", "constraint"]},
+    "text": {"type": "string", "minLength": 1},
+    "priority": {"enum": ["must", "should", "could"]},
+    "status": {"enum": ["active", "superseded"]},
+    "source": {"type": "object", "required": ["section"], "properties": {
+      "section": {"type": "string", "minLength": 1},
+      "source_id": {"type": ["string", "null"]},
+      "effective_version": {"type": "integer", "minimum": 1}
+    }},
+    "superseded_by": {"type": "string", "pattern": "^[RC]-[0-9]+$"},
+    "rules": {"type": "array", "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["polarity", "subject"],
+      "properties": {
+        "polarity": {"enum": ["positive", "negative"]},
+        "subject": {"type": "string", "minLength": 1}
+      }
+    }}
+  },
+  "allOf": [
+    {"if": {"properties": {"status": {"const": "superseded"}}},
+     "then": {"required": ["superseded_by"]},
+     "else": {"not": {"required": ["superseded_by"]}}},
+    {"if": {"properties": {"type": {"const": "constraint"}}},
+     "then": {"required": ["rules"]}}
+  ]
+}

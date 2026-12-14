@@ -75,8 +75,10 @@ class SpecGateHTTPTest(unittest.TestCase):
     def test_blocked_requirement_answer_is_reaudited_before_planning(self):
         raw = (ROOT / "modules" / "requirements" / "cases" / "campus-books-tight.md"
                ).read_text(encoding="utf-8")
+        # 独立验证工期调整。线上付款与不做在线支付的范围冲突需另行处理。
+        raw = raw.replace("在线付款并", "").replace("9 天内", "3 天内")
         with running_server(self.out) as (base, _):
-            details = self.rejected(base, {"requirement": raw}, 409, "SPEC_HUMAN_REQUIRED")
+            details = self.rejected(base, {"confirmed_by": "test-reviewer", "requirement": raw}, 409, "SPEC_HUMAN_REQUIRED")
             question = details["question"]
             self.assertEqual(question["spec_ref"], details["audit"]["spec_ref"])
             self.assertTrue(question["question"])
@@ -151,7 +153,7 @@ class SpecGateHTTPTest(unittest.TestCase):
         raw = (ROOT / "modules" / "requirements" / "cases" / "device-booking.md"
                ).read_text(encoding="utf-8")
         with running_server(self.out) as (base, _):
-            progress = post_json(f"{base}/api/start", {"requirement": raw})["progress"]
+            progress = post_json(f"{base}/api/start", {"confirmed_by": "test-reviewer", "requirement": raw})["progress"]
         spec = json.loads((self.out / "spec.json").read_text(encoding="utf-8"))
         plan = json.loads((self.out / "plan.json").read_text(encoding="utf-8"))
         self.assertEqual(spec["status"], "confirmed")

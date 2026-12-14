@@ -28,7 +28,7 @@ from .resolutions import answer_question
 from .reviews import SEVERITY_LABEL, review_all
 from .revisions import save_revisions, scope_revision
 from .snapshot import ITEM_TYPE_LABEL, PRIORITY_LABEL, Snapshot, build, load, save
-from .spec import build_spec, load_spec, save_spec
+from .spec import build_signed_spec, load_spec, save_spec
 from .spec_doc import export_spec, verify_export
 from .storage import read_json, write_json
 
@@ -106,6 +106,9 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         target = Path("runs") / f"{stamp}-{slugify(args.idea or raw)}"
     path = save(snapshot, target)
+    if snapshot.status == "confirmed":
+        from .prd import save_prd
+        save_prd(snapshot, target)
 
     if args.json:
         print(json.dumps(snapshot.to_json(), ensure_ascii=False, indent=2))
@@ -292,7 +295,9 @@ def cmd_review(args: argparse.Namespace) -> int:
         return 2
 
     reviews = review_all(snapshot, race.drafts)
-    spec = build_spec(snapshot, race.drafts, reviews)
+    from .prd import save_prd
+    save_prd(snapshot, root)
+    spec = build_signed_spec(snapshot, race.drafts, reviews)
     write_json(root / "review.json", reviews)
     save_spec(spec, root)
 

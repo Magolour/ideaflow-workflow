@@ -66,6 +66,29 @@
               "type": "string"
             }
           },
+          "interfaces": {
+            "type": "array", "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["name", "caller", "input", "output"],
+              "properties": {
+                "name": {"type": "string", "minLength": 1},
+                "caller": {"type": "string", "minLength": 1},
+                "input": {"type": "string", "minLength": 1},
+                "output": {"type": "string", "minLength": 1}
+              }
+            }
+          },
+          "acceptance_cases": {
+            "type": "array", "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["input", "expected", "requirement_ids"],
+              "properties": {
+                "input": {"type": "string", "minLength": 1},
+                "expected": {"type": "string", "minLength": 1},
+                "requirement_ids": {"type": "array", "items": {"type": "string"}}
+              }
+            }
+          },
           "inferred": {
             "type": "boolean",
             "description": "true 表示由讨论推断、尚未经用户确认"

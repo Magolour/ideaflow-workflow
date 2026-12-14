@@ -25,7 +25,77 @@
     "revisions",
     "escalation"
   ],
+  "dependentRequired": {"prd_ref": ["user_journeys"], "user_journeys": ["prd_ref"]},
+  "allOf": [{
+    "if": {"required": ["prd_ref"]},
+    "then": {"properties": {
+      "acceptance": {"items": {"required": ["cases"], "properties": {
+        "id": {"pattern": "^ACC-[0-9]+$"}, "verify": {"pattern": "\\S"}
+      }}},
+      "mapping": {"items": {"required": ["acceptance_ids", "verification"]}}
+    }}
+  }],
   "properties": {
+    "prd_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "version", "hash", "confirmed_by", "confirmed_at"],
+      "properties": {
+        "file": {"type": "string", "pattern": "^prd[.]v[1-9][0-9]*[.]md$"},
+        "version": {"type": "integer", "minimum": 1},
+        "hash": {"$ref": "enums.schema.json#/$defs/hash"},
+        "confirmed_by": {"type": "string", "pattern": "\\S"},
+        "confirmed_at": {"$ref": "enums.schema.json#/$defs/timestamp"}
+      }
+    },
+    "user_journeys": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "journey_id",
+          "title",
+          "steps",
+          "expected_outcome"
+        ],
+        "properties": {
+          "journey_id": {
+            "type": "string",
+            "pattern": "^UJ-[A-Za-z0-9_-]+$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "expected_outcome": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "srs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "requirements"],
+      "properties": {
+        "profile": {"const": "ai-srs/v1"},
+        "requirements": {
+          "type": "array",
+          "items": {"$ref": "requirement-item.schema.json"}
+        }
+      }
+    },
     "review": {
       "description": "绑定当前规格版本的最终审查结论；历史规格可省略",
       "oneOf": [
@@ -192,6 +262,8 @@
           "requirement_id": {
             "type": "string"
           },
+          "acceptance_ids": {"type": "array", "items": {"type": "string", "pattern": "^ACC-[0-9]+$"}},
+          "verification": {"type": "array", "items": {"type": "string", "minLength": 1}},
           "module_ids": {
             "type": "array",
             "items": {
@@ -228,6 +300,20 @@
           },
           "criterion": {
             "type": "string"
+          },
+          "module_id": {"type": "string", "minLength": 1},
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["input", "expected"],
+              "properties": {
+                "input": {"type": "string", "minLength": 1},
+                "expected": {"type": "string", "minLength": 1}
+              }
+            }
           },
           "verify": {
             "type": "string"

@@ -62,7 +62,7 @@ class FeatureSynthesisTest(unittest.TestCase):
         from ideaflow.specflow import run
 
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.result = run(IDEA, out_dir=cls.tmp.name, agent=MockAgent(), discuss=True)
+        cls.result = run(IDEA, confirm="test-reviewer", out_dir=cls.tmp.name, agent=MockAgent(), discuss=True)
         cls.features_path = cls.result.out_dir / "features.json"
 
     @classmethod
@@ -121,7 +121,7 @@ class FeatureSynthesisTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             with self.assertRaises(ContractError) as caught:
-                run(IDEA, out_dir=folder, agent=TooFewAgent(), discuss=True)
+                run(IDEA, confirm="test-reviewer", out_dir=folder, agent=TooFewAgent(), discuss=True)
         self.assertEqual(caught.exception.code, "FEATURE_COUNT")
 
     def test_more_than_twelve_modules_is_rejected(self):
@@ -150,7 +150,7 @@ class FeatureSynthesisTest(unittest.TestCase):
         from ideaflow.specflow import run
 
         with tempfile.TemporaryDirectory() as folder:
-            result = run(IDEA, out_dir=folder, agent=NoRefAgent(), discuss=True)
+            result = run(IDEA, confirm="test-reviewer", out_dir=folder, agent=NoRefAgent(), discuss=True)
             self.assertEqual(len(result.spec.modules), 5)
             payload = json.loads((result.out_dir / "spec.v1.json").read_text(encoding="utf-8"))
             self.assertNotIn("artifacts", payload)
@@ -163,17 +163,19 @@ class FeatureSynthesisTest(unittest.TestCase):
         from ideaflow.specflow import run
 
         with tempfile.TemporaryDirectory() as folder:
-            result = run(IDEA, constraints=["一周内完成"], out_dir=folder,
+            result = run(IDEA, constraints=["一周内完成"], confirm="test-reviewer", out_dir=folder,
                          agent=NoRefAgent(), discuss=True)
             self.assertEqual(result.spec.status, "awaiting_human")
             self.assertEqual(result.spec.revisions, [])
+            self.assertTrue(all(m["estimate_days"] is None for m in result.spec.modules))
+            self.assertTrue(any("估算" in item["question"] for item in result.spec.open_items))
 
     def test_tight_case_mapping_acceptance_estimates_and_dependencies(self):
         """功能匹配需求、验收不重复、缺失估时为 null、依赖不为空，且仍过契约。"""
         from ideaflow.specflow import load_case, run
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-            result = run(load_case("campus-books-tight"), out_dir=folder,
+            result = run(load_case("campus-books-tight"), confirm="test-reviewer", out_dir=folder,
                          agent=None, discuss=True)
             spec = result.spec.to_json()
 
@@ -187,14 +189,17 @@ class FeatureSynthesisTest(unittest.TestCase):
         self.assertEqual(len(criteria), len(set(criteria)), "验收条件不应重复")
 
         estimates = [module["estimate_days"] for module in modules]
-        self.assertTrue(any(value is None for value in estimates),
-                        "拿不到估算时应写 null，不得均摊")
+        self.assertEqual(set(refs), {item["id"] for item in result.snapshot.requirements})
+        self.assertFalse(any(ref.startswith("F-") for ref in refs))
+        self.assertTrue(all(item["acceptance_ids"] for item in spec["mapping"]))
+        self.assertTrue(any(issue["type"] == "CONSTRAINT_VIOLATION"
+                            for issue in result.audits[-1]["issues"]))
         known = {value for value in estimates if value is not None}
         self.assertGreater(len(known), 1, "已知估时不应全部相同")
 
         questions = " ".join(row["question"] for row in spec["open_items"])
-        self.assertIn("估算", questions, "缺失估时应进 open_items")
-        self.assertIn("未对应到明确需求", questions, "未匹配到需求的功能应进 open_items")
+        self.assertNotIn("未对应到明确需求", questions)
+        self.assertNotIn("A 的全部范围", json.dumps(spec, ensure_ascii=False))
 
         self.assertTrue(any(module["depends_on"] for module in modules),
                         "功能之间应推断出最小依赖，避免计划退化成串行链")

@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from threading import Barrier, Lock
 
 from ideaflow.agents import MockAgent
 from ideaflow.blackboard import Blackboard
@@ -68,6 +69,78 @@ class PipelineTest(unittest.TestCase):
             self.assertNotIn("objections", call["context"])
         contexts = [id(call["context"]) for call in diverge]
         self.assertEqual(len(contexts), len(set(contexts)))
+
+    def test_parallel_calls_share_no_context_and_commit_in_role_order(self) -> None:
+        class ConcurrentAgent(RecordingAgent):
+            barrier = Barrier(3)
+            lock = Lock()
+            active = peak = 0
+
+            def respond(self, stage, role, context):
+                if stage != "diverge":
+                    return super().respond(stage, role, context)
+                with self.lock:
+                    self.active += 1
+                    self.peak = max(self.peak, self.active)
+                self.barrier.wait(timeout=3)
+                try:
+                    return super().respond(stage, role, context)
+                finally:
+                    with self.lock:
+                        self.active -= 1
+
+        agent = ConcurrentAgent()
+        baseline = run(IDEA, out_dir=self.out)
+        result = run(IDEA, out_dir=self.out, agent=agent, role_workers=3)
+        self.assertEqual(agent.peak, 3)
+        self.assertEqual(result.board.claims, baseline.board.claims)
+        self.assertEqual(result.board.objections, baseline.board.objections)
+        contexts = [call["context"] for call in agent.calls if call["stage"] == "diverge"]
+        self.assertTrue(all(not context["claims"] for context in contexts))
+        self.assertTrue((result.out_dir / "discussion_performance.json").exists())
+
+    def test_focused_followup_caps_batch_and_keeps_remaining_blockers(self) -> None:
+        role_ids = [role.id for role in DISCUSSION_ROLES]
+
+        class FocusAgent(RecordingAgent):
+            def respond(self, stage, role, context):
+                if stage == "human_review":
+                    return {"items": [{"id": row["id"], "action": "human",
+                                       "questions": [{"text": row["text"] + "是什么？", "options": []}]}
+                                      for row in context["items"]]}
+                if stage == "diverge":
+                    return {"role": role.id, "claims": [{"text": f"规则 {role.id}",
+                            "reason": "需要保持记录一致", "evidence": "rule", "assumes": []}]}
+                if stage == "critique":
+                    self.calls.append({"stage": stage, "context": deepcopy(context)})
+                    objections = []
+                    if "focused_objections" not in context:
+                        next_role = role_ids[(role_ids.index(role.id) + 1) % len(role_ids)]
+                        target = next(row for row in context["claims"] if row["role"] == next_role)
+                        objections = [{"target": target["id"], "text": f"检查流程 {role.id} 的前置条件",
+                                       "consequence": "条件不满足时提交失败", "severity": "blocking"}]
+                    return {"role": role.id, "objections": objections, "claims": [], "questions": []}
+                if stage == "respond":
+                    self.calls.append({"stage": stage, "context": deepcopy(context)})
+                    return {"role": role.id, "responses": [{
+                        "objection": row["id"], "position": "conditional",
+                        "argument": "要确认前置条件", "evidence": "rule",
+                    } for row in context["objections"]]}
+                return super().respond(stage, role, context)
+
+        agent = FocusAgent()
+        result = run(IDEA, out_dir=self.out, agent=agent, role_workers=3, focused=True)
+        followups = [call["context"] for call in agent.calls
+                     if "focused_objections" in call["context"]]
+        self.assertEqual(len(followups), 4)
+        self.assertTrue(all(len(context["claims"]) == 1 for context in followups))
+        second = [row for call in agent.calls if call["stage"] == "respond"
+                  and call["context"]["round"] == 2 for row in call["context"]["objections"]]
+        self.assertEqual(len(second), 4)
+        self.assertTrue(all(row["previous_response"]["position"] == "conditional" for row in second))
+        self.assertEqual(len(result.board.unresolved_blocking()), 6)
+        self.assertEqual(result.report["performance"]["blocking_objections"], 6)
+        self.assertEqual(result.report["consensus"]["state"], "no_consensus")
 
     def test_proposal_has_eleven_chapters(self) -> None:
         result = run(IDEA, out_dir=self.out)
