@@ -1,0 +1,502 @@
+{
+  "spec_id": "SPEC-CALC-001",
+  "version": 1,
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-CALC-001",
+    "version": 1,
+    "hash": "4f51e01d72139329bd24f5f97e30beb6c4cd7df69a6635fcb298054d94f869bd"
+  },
+  "review_ref": {
+    "file": "audit.v1.json",
+    "hash": "87302f7d428682cf6bb39058cc81472252babed44691eb0cf4a44bbf63eb4968"
+  },
+  "architecture": "轻量级分层标准库架构（4 模块无环依赖 + 阶段 3 自动装配主入口 main.py）：M-01（src/calccore/parser.py 表达式解析）与 M-03（src/calccore/formatter.py 格式化与错误文案）作为底层无依赖模块；M-02（src/calccore/calculator.py 核心运算与 math.isfinite 校验）承接解析结果执行实数计算；M-04（src/calccore/engine.py 公开领域门面）汇总编排，导出 evaluate(expression) 原始有限数值函数；CLI 主入口 main.py 由阶段 3 自动装配生成，真实 import 上游 4 个模块并对外暴露 evaluate 与单参数命令行调用。全工程仅使用 Python 3 标准库，支持复制到任意干净空目录独立运行。",
+  "base_draft": "DRAFT-A",
+  "decisions": [
+    {
+      "id": "DEC-01",
+      "scope": "二元四则运算与表达式解析",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "choice": "使用 Python 标准库正则解析器提取左操作数、单二元运算符（+、-、*、/）与右操作数，支持整数、小数、前导负号与任意空白，采用实数真除法保证精度误差 ≤ 1e-6",
+      "reason": "避免 eval() 安全风险，精确界定单步二元运算文法与实数计算精度",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [
+        "CLM-001"
+      ],
+      "satisfies": "full",
+      "cost_days": 0.5,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-02",
+      "scope": "公开函数 evaluate 接口契约",
+      "requirement_ids": [
+        "R-02"
+      ],
+      "choice": "在 M-04（src/calccore/engine.py）导出并通过 main.py 透出 evaluate(expression: str) -> int | float，直接返回原始数值且强制执行 math.isfinite() 有限值校验，不做字符串格式化",
+      "reason": "满足批量校验脚本直接调用与有限值保护要求，与 CLI 显示层解耦",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [
+        "CLM-002"
+      ],
+      "satisfies": "full",
+      "cost_days": 0.35,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-03",
+      "scope": "CLI 单参数调用与数值格式化",
+      "requirement_ids": [
+        "R-03"
+      ],
+      "choice": "由阶段 3 自动装配生成 main.py，支持 python main.py \"<表达式>\" 单参数命令行调用；数学整数（含 -10.0）输出整数形式，非整数固定保留 4 位小数（:.4f），正常退出码为 0",
+      "reason": "保证人工终端可读性与自动化脚本输出格式确定性",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [
+        "CLM-003"
+      ],
+      "satisfies": "full",
+      "cost_days": 0.25,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-04",
+      "scope": "除零错误契约与退出码",
+      "requirement_ids": [
+        "R-04"
+      ],
+      "choice": "除法右操作数为 0 时，函数层抛出 ZeroDivisionError，CLI 捕获后向 stderr 输出精确文案 error: division by zero 并以非 0 退出码 1 结束",
+      "reason": "区分除零与语法错误两类异常，确保函数调用方与命令行调用方均可精准判定",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [
+        "CLM-004"
+      ],
+      "satisfies": "full",
+      "cost_days": 0.25,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-05",
+      "scope": "非法输入与非有限值拒绝策略",
+      "requirement_ids": [
+        "R-05"
+      ],
+      "choice": "遇到非法语法、空输入、超范围表达式或 NaN/Inf 结果时，函数层抛出 ValueError，CLI 向 stderr 输出精确文案 error: invalid expression 并以非 0 退出码 1 结束",
+      "reason": "统一兜底所有非法输入与数值溢出，防止未捕获 traceback 泄漏到终端",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [
+        "CLM-005"
+      ],
+      "satisfies": "full",
+      "cost_days": 0.25,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-06",
+      "scope": "空目录独立运行与全量验收",
+      "requirement_ids": [
+        "R-06"
+      ],
+      "choice": "全工程仅使用 Python 标准库与同目录模块，配套清晰 README.md，复制到任意干净空目录即可通过 6 条 CLI 用例与固定种子 400 题批量校验",
+      "reason": "满足验收 B 的零安装、空目录独立复跑与完整溯源要求",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [
+        "CLM-006"
+      ],
+      "satisfies": "full",
+      "cost_days": 0.4,
+      "needs_human": false
+    }
+  ],
+  "modules": [
+    {
+      "id": "M-01",
+      "name": "表达式解析模块",
+      "responsibility": "解析二元四则运算表达式字符串，支持整数、小数、负号操作数与任意空白，拒绝非法输入并抛出 ValueError",
+      "requirement_ids": [
+        "R-01",
+        "R-05"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-05"
+      ],
+      "interfaces": [
+        {
+          "name": "parse_expression",
+          "caller": "M-02 / M-04",
+          "input": "expression: str",
+          "output": "tuple[int | float, str, int | float] | raises ValueError"
+        }
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/calccore/parser.py",
+      "acceptance_items": [
+        "ACC-01：正确解析 3 + 4、-2.5 * 4、7 / 2、1 / 3 及无空格写法 1+2，返回规范化三元组 (left, op, right)",
+        "ACC-05：拒绝 2 +、空字符串、带括号表达式、多运算符表达式及非 ASCII 运算符，抛出 ValueError"
+      ],
+      "depends_on": [],
+      "write_paths": [
+        "src/calccore/parser.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-02",
+      "name": "核心运算与有限值校验模块",
+      "responsibility": "执行 +、-、*、/ 实数运算，处理除零异常并对全部返回值执行 math.isfinite() 有限值校验",
+      "requirement_ids": [
+        "R-01",
+        "R-04",
+        "R-05"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-04",
+        "DEC-05"
+      ],
+      "interfaces": [
+        {
+          "name": "compute",
+          "caller": "M-04 / main.py",
+          "input": "parsed: tuple[int | float, str, int | float]",
+          "output": "int | float | raises ZeroDivisionError | ValueError"
+        }
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/calccore/calculator.py",
+      "acceptance_items": [
+        "ACC-01：接收 M-01 解析三元组执行实数运算，误差不超过 1e-6，整数精确运算不引入多余浮点噪声",
+        "ACC-04：右操作数为 0 且运算符为 / 时抛出 ZeroDivisionError",
+        "ACC-05：结果非有限值（NaN/Inf）或运算符非法时抛出 ValueError"
+      ],
+      "depends_on": [
+        "M-01"
+      ],
+      "write_paths": [
+        "src/calccore/calculator.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-03",
+      "name": "结果格式化与错误文案模块",
+      "responsibility": "负责命令行输出数值格式化（整数去小数点，非整数保留 4 位小数）与标准错误文案常量管理",
+      "requirement_ids": [
+        "R-03",
+        "R-04",
+        "R-05"
+      ],
+      "decision_ids": [
+        "DEC-03",
+        "DEC-04",
+        "DEC-05"
+      ],
+      "interfaces": [
+        {
+          "name": "format_result",
+          "caller": "M-04",
+          "input": "value: int | float",
+          "output": "str"
+        },
+        {
+          "name": "format_error",
+          "caller": "M-04",
+          "input": "exc: Exception",
+          "output": "tuple[str, int]"
+        }
+      ],
+      "estimate_days": 0.25,
+      "deliverable": "src/calccore/formatter.py",
+      "acceptance_items": [
+        "ACC-03：整数值 7 与 -10.0 分别格式化为 '7' 与 '-10'；非整数 3.5 与 1/3 分别格式化为 '3.5000' 与 '0.3333'",
+        "ACC-04/ACC-05：ZeroDivisionError 映射为 ('error: division by zero', 1)，ValueError 映射为 ('error: invalid expression', 1)"
+      ],
+      "depends_on": [],
+      "write_paths": [
+        "src/calccore/formatter.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-04",
+      "name": "公开求值门面模块",
+      "responsibility": "串联 M-01 解析、M-02 运算校验与 M-03 语义规范，对外导出 evaluate(expression) 原始有限数值函数供主入口 main.py 与批量校验脚本调用",
+      "requirement_ids": [
+        "R-02",
+        "R-03",
+        "R-04",
+        "R-05",
+        "R-06"
+      ],
+      "decision_ids": [
+        "DEC-02",
+        "DEC-03",
+        "DEC-04",
+        "DEC-05",
+        "DEC-06"
+      ],
+      "interfaces": [
+        {
+          "name": "evaluate",
+          "caller": "main.py / 外部 Python 脚本 / eval/arith_check.py",
+          "input": "expression: str",
+          "output": "int | float (math.isfinite == True) | raises ZeroDivisionError | ValueError"
+        }
+      ],
+      "estimate_days": 0.75,
+      "deliverable": "src/calccore/engine.py",
+      "acceptance_items": [
+        "ACC-02：evaluate(expression) 返回原始有限数值（误差 <= 1e-6，400/400 通过 math.isfinite 校验）",
+        "ACC-03/ACC-04/ACC-05：配合自动装配入口 main.py 通过 6 条标准 CLI 场景（3+4->7、-2.5*4->-10、7/2->3.5000、1/3->0.3333、1/0->error: division by zero、2+->error: invalid expression）"
+      ],
+      "depends_on": [
+        "M-01",
+        "M-02",
+        "M-03"
+      ],
+      "write_paths": [
+        "src/calccore/engine.py"
+      ],
+      "suggested_role": "ai"
+    }
+  ],
+  "mapping": [
+    {
+      "requirement_id": "R-01",
+      "module_ids": [
+        "M-01",
+        "M-02"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ]
+    },
+    {
+      "requirement_id": "R-02",
+      "module_ids": [
+        "M-04"
+      ],
+      "decision_ids": [
+        "DEC-02"
+      ]
+    },
+    {
+      "requirement_id": "R-03",
+      "module_ids": [
+        "M-03",
+        "M-04"
+      ],
+      "decision_ids": [
+        "DEC-03"
+      ]
+    },
+    {
+      "requirement_id": "R-04",
+      "module_ids": [
+        "M-02",
+        "M-03",
+        "M-04"
+      ],
+      "decision_ids": [
+        "DEC-04"
+      ]
+    },
+    {
+      "requirement_id": "R-05",
+      "module_ids": [
+        "M-01",
+        "M-02",
+        "M-03",
+        "M-04"
+      ],
+      "decision_ids": [
+        "DEC-05"
+      ]
+    },
+    {
+      "requirement_id": "R-06",
+      "module_ids": [
+        "M-04"
+      ],
+      "decision_ids": [
+        "DEC-06"
+      ]
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "ACC-01",
+      "requirement_id": "R-01",
+      "criterion": "400 条随机四则运算批量用例通过率 100%，实数计算误差 ≤ 1e-6",
+      "verify": "运行 python -B eval/arith_check.py --target main.py --count 400 --seed 20261130 输出 400/400 passed 且退出码 0"
+    },
+    {
+      "id": "ACC-02",
+      "requirement_id": "R-02",
+      "criterion": "main.evaluate(expression) 返回原始数值，400 条用例返回值 100% 通过 math.isfinite() 断言",
+      "verify": "在固定种子 20261130 的 400 题批量测试中对每个返回值执行 math.isfinite() 断言 400/400 通过"
+    },
+    {
+      "id": "ACC-03",
+      "requirement_id": "R-03",
+      "criterion": "4 条正常 CLI 输入样例与预期输出逐项一致（3+4->7、-2.5*4->-10、7/2->3.5000、1/3->0.3333），退出码为 0",
+      "verify": "在干净空目录逐条执行 4 条正常 CLI 命令并比对 stdout 与退出码"
+    },
+    {
+      "id": "ACC-04",
+      "requirement_id": "R-04",
+      "criterion": "除零输入样例 1 / 0 与预期输出逐项一致（stderr 为 error: division by zero 且退出码非 0），函数断言抛出 ZeroDivisionError",
+      "verify": "执行 python -B main.py \"1 / 0\" 检查 stderr 与非 0 退出码，并运行函数级异常单测"
+    },
+    {
+      "id": "ACC-05",
+      "requirement_id": "R-05",
+      "criterion": "非法输入样例 2 + 等全部测试用例与预期输出逐项一致（stderr 为 error: invalid expression 且退出码非 0），函数断言抛出 ValueError",
+      "verify": "执行 python -B main.py \"2 +\" 检查 stderr 与非 0 退出码，并覆盖空输入/括号/多运算符/溢出单测"
+    },
+    {
+      "id": "ACC-06",
+      "requirement_id": "R-06",
+      "criterion": "干净空目录独立复跑 6 条 CLI 与 400 条批量测试用例通过率 100%",
+      "verify": "成员 6 与成员 1 分别在干净空目录按 README.md 复跑并留存完整日志"
+    }
+  ],
+  "non_goals": [
+    {
+      "item": "括号嵌套与多运算符优先级求值（如 (1+2)*3）",
+      "reason": "首版聚焦单步二元四则运算，控制词法复杂度并匹配验收标准"
+    },
+    {
+      "item": "交互式 REPL、历史记录与图形界面（GUI）",
+      "reason": "定位轻量级单次命令行与脚本导入库，首版不引入状态管理"
+    },
+    {
+      "item": "第三方依赖包与 pip 打包分发",
+      "reason": "严格遵守仅用 Python 标准库与零安装空目录运行约束"
+    }
+  ],
+  "open_items": [],
+  "not_adopted": [
+    {
+      "item": "使用内置 eval() 解析表达式",
+      "reason": "存在任意代码执行安全风险，且错误分类与格式化行为不可控"
+    },
+    {
+      "item": "CLI 与 evaluate() 共用字符串返回值",
+      "reason": "违反验收标准中“evaluate 返回原始数值、CLI 单独格式化显示”的契约"
+    }
+  ],
+  "effort": {
+    "rows": [
+      {
+        "name": "M-01 表达式解析模块",
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "M-02 核心运算与有限值校验模块",
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "M-03 结果格式化与错误文案模块",
+        "expected": 0.25,
+        "deviation": 0.05
+      },
+      {
+        "name": "M-04 公开函数与命令行入口模块",
+        "expected": 0.75,
+        "deviation": 0.15
+      }
+    ],
+    "expected_total": 2.0,
+    "deviation_total": 0.21,
+    "commit_days": 2.25,
+    "buffer_low": 2.0,
+    "buffer_high": 2.5
+  },
+  "hash": "f187d185fd5366bf67a9666c86b537e7d2c31afdda7b2d0a5490b8554b99e943",
+  "status": "confirmed",
+  "created_at": "2026-12-10T15:20:00+08:00",
+  "revisions": [
+    {
+      "version": 1,
+      "at": "2026-12-10T15:20:00+08:00",
+      "by": "human:member1",
+      "reason": "拟定计算器标准规格示例样本（SPEC-CALC-001）"
+    },
+    {
+      "version": 1,
+      "at": "2026-12-14T21:45:00+08:00",
+      "by": "human:member1",
+      "reason": "正式入仓为权威标准规格：清理旧版 cmd: py_compile 并对齐 v2.6 阶段 3 自动装配入口 main.py"
+    }
+  ],
+  "escalation": null,
+  "review": {
+    "status": "approved",
+    "spec_ref": {
+      "spec_id": "SPEC-CALC-001",
+      "version": 1,
+      "hash": "f187d185fd5366bf67a9666c86b537e7d2c31afdda7b2d0a5490b8554b99e943"
+    },
+    "snapshot_ref": {
+      "snapshot_id": "REQSET-CALC-001",
+      "version": 1,
+      "hash": "4f51e01d72139329bd24f5f97e30beb6c4cd7df69a6635fcb298054d94f869bd"
+    },
+    "audit": {
+      "spec_ref": {
+        "spec_id": "SPEC-CALC-001",
+        "version": 1,
+        "hash": "f187d185fd5366bf67a9666c86b537e7d2c31afdda7b2d0a5490b8554b99e943"
+      },
+      "snapshot_ref": {
+        "snapshot_id": "REQSET-CALC-001",
+        "version": 1,
+        "hash": "4f51e01d72139329bd24f5f97e30beb6c4cd7df69a6635fcb298054d94f869bd"
+      },
+      "issues": [],
+      "counts": {
+        "blocking": 0,
+        "major": 0,
+        "minor": 0,
+        "total": 0
+      },
+      "passed": true,
+      "checks": {
+        "coverage": {
+          "requirements": 6,
+          "with_decision": 6,
+          "with_module": 6,
+          "with_acceptance": 6
+        },
+        "constraints": {
+          "total": 3,
+          "verified": 3
+        },
+        "acceptance": {
+          "total": 6,
+          "measurable": 6
+        }
+      },
+      "hash": "fdc25d007a98e7cab877fa2ee645ebd0a3a09d303e09c203c50d7e2b13289ba8"
+    },
+    "question": null
+  }
+}
