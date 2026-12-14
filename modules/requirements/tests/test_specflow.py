@@ -71,7 +71,7 @@ class SpecFlowTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_human_confirmation_rebinds_review_to_exported_version(self) -> None:
-        result = run("做一个书目查询工具", out_dir=self.root, discuss=True)
+        result = run("做一个书目查询工具", out_dir=self.root, discuss=True, confirm="测试确认人")
         path = result.out_dir
         draft = replace(load_spec(path), status="draft")
         save_spec(draft, path)
@@ -91,7 +91,7 @@ class SpecFlowTest(unittest.TestCase):
         agent = RecordingAgent()
         with tempfile.TemporaryDirectory() as folder:
             result = run(load_case("campus-books"), out_dir=folder,
-                         agent=agent, discuss=True)
+                         agent=agent, discuss=True, confirm="测试确认人")
             for stage in ("clarify", "diverge", "critique", "synthesize", "sign", "review"):
                 self.assertIn(stage, agent.stages)
             self.assertTrue((result.out_dir / "discussion").exists())
@@ -103,14 +103,14 @@ class SpecFlowTest(unittest.TestCase):
     def test_discussion_is_off_by_default(self) -> None:
         agent = RecordingAgent()
         with tempfile.TemporaryDirectory() as folder:
-            result = run(load_case("campus-books"), out_dir=folder, agent=agent)
+            result = run(load_case("campus-books"), out_dir=folder, agent=agent, confirm="测试确认人")
             self.assertEqual(agent.stages, [])
             self.assertFalse((result.out_dir / "discussion").exists())
             self.assertFalse(any(item["source"]["section"] == "讨论补充"
                                  for item in result.snapshot.items))
 
     def test_tight_case_revises_then_escalates(self) -> None:
-        result = run(load_case(TIGHT), out_dir=self.root, case_name=TIGHT)
+        result = run(load_case(TIGHT), out_dir=self.root, case_name=TIGHT, confirm="测试确认人")
         data = result.payload
         self.assertEqual(data["flow"], "spec")
         self.assertEqual(data["status"], "awaiting_human")
@@ -123,7 +123,7 @@ class SpecFlowTest(unittest.TestCase):
         self.assertIn(data["question"]["id"], data["markdown"])
 
     def test_artifacts_are_written(self) -> None:
-        result = run(load_case(TIGHT), out_dir=self.root, case_name=TIGHT)
+        result = run(load_case(TIGHT), out_dir=self.root, case_name=TIGHT, confirm="测试确认人")
         for name in ("snapshot.v1.json", "race.json", "review.json",
                      "spec.v2.json", "spec.v2.md", "audit.v1.json", "audit.v2.json",
                      "revisions.json", "human_question.json", "manifest.json"):
@@ -133,7 +133,7 @@ class SpecFlowTest(unittest.TestCase):
         self.assertIn("spec.v2.md", manifest["files"])
 
     def test_payload_has_snapshot_drafts_and_tradeoffs(self) -> None:
-        data = run(load_case(TIGHT), out_dir=self.root, case_name=TIGHT).payload
+        data = run(load_case(TIGHT), out_dir=self.root, case_name=TIGHT, confirm="测试确认人").payload
         self.assertEqual(data["snapshot"]["counts"],
                          {"requirement": 4, "constraint": 3, "open": 0})
         self.assertEqual(len(data["snapshot"]["items"]), 7)
@@ -145,7 +145,7 @@ class SpecFlowTest(unittest.TestCase):
 
     def test_normal_case_escalates_without_revision(self) -> None:
         data = run(load_case("campus-books"), out_dir=self.root,
-                   case_name="campus-books").payload
+                   case_name="campus-books", confirm="测试确认人").payload
         self.assertEqual(len(data["audits"]), 1)
         self.assertEqual(data["revisions"], [])
         self.assertIsNotNone(data["question"])
@@ -153,15 +153,15 @@ class SpecFlowTest(unittest.TestCase):
 
     def test_free_idea_can_pass_audit(self) -> None:
         data = run("做一个团队值班排班工具，支持换班和请假。",
-                   out_dir=self.root).payload
+                   out_dir=self.root, confirm="测试确认人").payload
         self.assertEqual(data["status"], "confirmed")
         self.assertIsNone(data["question"])
         self.assertTrue(data["audits"][0]["passed"])
         self.assertTrue(data["html"])
 
     def test_runs_get_unique_directories(self) -> None:
-        first = run(load_case(TIGHT), out_dir=self.root, case_name=TIGHT)
-        second = run(load_case(TIGHT), out_dir=self.root, case_name=TIGHT)
+        first = run(load_case(TIGHT), out_dir=self.root, case_name=TIGHT, confirm="测试确认人")
+        second = run(load_case(TIGHT), out_dir=self.root, case_name=TIGHT, confirm="测试确认人")
         self.assertNotEqual(first.run_id, second.run_id)
 
     def test_unknown_case_is_reported(self) -> None:

@@ -18,7 +18,7 @@ class SpecItemEditTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
-        self.result = run(load_case("campus-books"), out_dir=self.tmp.name)
+        self.result = run(load_case("campus-books"), out_dir=self.tmp.name, confirm="测试确认人")
         self.dir = Path(self.result.out_dir)
         self.spec = json.loads((self.dir / "spec.json").read_text(encoding="utf-8"))
         self.snapshot_version = (self.spec.get("snapshot_version")
