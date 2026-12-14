@@ -298,6 +298,11 @@
   </div>
   <div class="api-config" id="apiConfig">
     <label class="live-toggle"><input type="checkbox" id="liveModel" /> 使用真实 API（不使用离线 Mock）</label>
+    <label class="live-toggle"><input type="checkbox" id="useCli" /> 使用本机 CLI</label>
+    <label id="cliProfileWrap" hidden>本机 CLI
+      <select id="cliProfile"></select>
+    </label>
+    <p class="api-hint" id="cliHint" hidden>CLI 由服务端配置，登录和额度属于当前电脑账号。</p>
     <label>服务商
       <select id="apiPreset">
         <option value="qwen-maas">千问</option>

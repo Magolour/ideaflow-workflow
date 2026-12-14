@@ -87,6 +87,8 @@ def main() -> int:
     parser.add_argument("--orch-port", type=int, default=8012, help="编排器端口（默认 8012）")
     parser.add_argument("--port", type=int, default=8080, help="统一工作台端口（默认 8080）")
     parser.add_argument("--out", default="output/live-run", help="编排器输出目录（默认 output/live-run）")
+    parser.add_argument("--req-out", help="需求运行目录，默认使用需求模块下的 runs")
+    parser.add_argument("--cli-config", type=Path, help="需求模块的本地角色 CLI 配置 JSON")
     parser.add_argument("--mock", action="store_true", help="编排器启用 --mock（完全不调模型）")
     parser.add_argument("--answer-timeout", type=float, default=0.0,
                         help="讨论等待人工答复的秒数，0 表示不超时")
@@ -103,6 +105,22 @@ def main() -> int:
     env = os.environ.copy()
     for key, val in dotenv.items():
         env.setdefault(key, val)
+    if args.cli_config:
+        config_path = args.cli_config.resolve()
+        if not config_path.is_file():
+            parser.error("找不到 --cli-config 指定的文件")
+        env["IDEAFLOW_CLI_CONFIG"] = str(config_path)
+    elif not env.get("IDEAFLOW_CLI_CONFIG"):
+        # 一键启动优先使用本地配置；不把 example 当默认，避免误用未安装的 CLI。
+        for candidate in (
+            ROOT / "output" / "cli-config.local.json",
+            ROOT / "cli-config.local.json",
+            ROOT / "modules" / "requirements" / "cli-config.local.json",
+        ):
+            if candidate.is_file():
+                env["IDEAFLOW_CLI_CONFIG"] = str(candidate.resolve())
+                print(f"CLI 配置: 自动使用 {candidate}")
+                break
 
     # 把虚拟环境 Scripts/bin 放到 PATH 最前，确保编排器内子命令调用同一 Python
     venv_bin = py.parent
@@ -126,7 +144,7 @@ def main() -> int:
     req_cmd = [
         str(py), "-B", "-m", "ideaflow.server",
         "--port", str(args.req_port),
-        "--out", "runs",
+        "--out", str(Path(args.req_out).resolve()) if args.req_out else "runs",
     ]
     if args.answer_timeout > 0:
         req_cmd.extend(["--answer-timeout", str(args.answer_timeout)])

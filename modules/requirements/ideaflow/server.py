@@ -29,6 +29,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import llm_profiles
 from .agents import LLMAgent
+from .cli_agent import cli_settings
+from .cli_process import CliControl
 from .confirm import confirm_spec
 from .contracts import (CONSENSUS_LABEL, DIVERGENCE_LABEL, SEVERITY_LABEL,
                         STANCE_LABEL, ContractError)
@@ -116,6 +118,8 @@ class Job:
     flow: str = "proposal"
     case: str | None = None
     live: bool = False
+    backend: str = "api"
+    cli_profiles: dict | None = None
     await_answers: bool = False
     answer_timeout: float = 0.0
     llm: dict[str, str] | None = None
@@ -140,6 +144,7 @@ class Job:
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     _lock: threading.Lock | None = field(default=None, repr=False, compare=False)
+    cli_control: CliControl = field(default_factory=CliControl, repr=False, compare=False)
 
     def __post_init__(self):
         self.pause_event.set()
@@ -513,7 +518,7 @@ class JobStore:
             return
 
         agent = None
-        if job.live:
+        if job.live or job.backend == "cli":
             try:
                 agent = self._agent(job)
             except ContractError as error:
@@ -550,7 +555,7 @@ class JobStore:
     def _execute_spec(self, job: Job, progress: Any,
                       on_progress_event: Any = None) -> None:
         agent = None
-        if job.live:
+        if job.live or job.backend == "cli":
             try:
                 agent = self._agent(job)
             except ContractError as error:
@@ -580,7 +585,15 @@ class JobStore:
         job.state = "done"
 
     @staticmethod
-    def _agent(job: Job) -> "LLMAgent":
+    def _agent(job: Job):
+        if job.backend == "cli":
+            from .cli_agent import CLIAgent
+            if not job.cli_profiles:
+                raise ContractError("CLI_NOT_CONFIGURED", "CLI 配置未加载", "backend")
+            agent = CLIAgent(job.cli_profiles, job.cli_control)
+            if job.run_dir is not None:
+                agent.bind_run(job.run_dir)
+            return agent
         config = job.llm or {}
         return LLMAgent(**config)
 
@@ -616,7 +629,7 @@ class JobStore:
 
     def _retry_execute(self, job: Job) -> None:
         agent = None
-        if job.live:
+        if job.live or job.backend == "cli":
             try:
                 agent = self._agent(job)
             except ContractError as error:
@@ -822,7 +835,19 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ApiError(400, "INVALID_BODY", "请求体必须是 JSON 对象")
 
+    backend = str(payload.get("backend") or ("api" if payload.get("live") else "api"))
+    if backend not in ("api", "cli", "mock"):
+        raise ApiError(400, "INVALID_BACKEND", "backend 只支持 api、cli 或 mock")
     live = bool(payload.get("live"))
+    cli_profiles = None
+    if backend == "cli":
+        overrides = payload.get("cli_roles", {})
+        if not isinstance(overrides, dict):
+            raise ApiError(400, "INVALID_FIELD", "cli_roles 必须是对象")
+        try:
+            cli_profiles = cli_settings(overrides, probe=False)[0]
+        except ContractError as error:
+            raise ApiError(400, error.code, error.message) from error
     await_answers = bool(payload.get("await_answers", False))
     try:
         answer_timeout = float(payload.get("answer_timeout", 0) or 0)
@@ -895,7 +920,8 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
 
     return {"idea": idea or case or "", "constraints": constraints, "answers": answers,
             "max_rounds": max_rounds, "threshold": round(threshold, 2),
-            "flow": flow, "case": case, "live": live,
+            "flow": flow, "case": case, "live": live, "backend": backend,
+            "cli_profiles": cli_profiles,
             "await_answers": await_answers, "answer_timeout": answer_timeout,
             "llm": llm_config}
 
@@ -1085,11 +1111,18 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     default = config["default"] if config is not None else {}
                     has_llm = bool(default) if config is not None else bool(
                         os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY"))
+                    cli_catalog = None
+                    try:
+                        _, cli_catalog = cli_settings(probe=True)
+                    except ContractError:
+                        pass
                     self._send_json(HTTPStatus.OK, {
                         "ok": True,
                         "mode": "mock",
                         "llm_configured": has_llm,
                         "llm_model": default.get("model") or os.getenv("AI_MODEL", "") if has_llm else "",
+                        "cli_configured": cli_catalog is not None,
+                        "cli_catalog": cli_catalog,
                         "runs_dir": str(base),
                     })
                 elif route.path == "/api/case":

@@ -15,6 +15,7 @@ const state = {
   clarifyAnswers: {},
   clarifyIdea: "",
   llm: { base_url: "", model: "", api_key: "" },
+  cliProfiles: [],
   jobLogs: [],
   jobSource: null,
   sseLive: false,
@@ -105,6 +106,10 @@ const els = {
   specDlPrd: $("#specDlPrd"),
 
   liveModel: $("#liveModel"),
+  useCli: $("#useCli"),
+  cliProfile: $("#cliProfile"),
+  cliProfileWrap: $("#cliProfileWrap"),
+  cliHint: $("#cliHint"),
   apiConfig: $("#apiConfig"),
   apiPreset: $("#apiPreset"),
   apiBase: $("#apiBase"),
@@ -497,6 +502,20 @@ function llmPayload() {
   return payload;
 }
 
+function usingCli() {
+  return Boolean(els.useCli && els.useCli.checked);
+}
+
+function cliPayload() {
+  if (!usingCli()) return {};
+  const profile = (els.cliProfile?.value || "").trim();
+  const roles = ["ba", "user", "tech", "innovation", "risk", "skeptic",
+    "synthesizer", "feature", "group-A", "group-B"];
+  const body = { backend: "cli" };
+  if (profile) body.cli_roles = Object.fromEntries(roles.map((id) => [id, { profile }]));
+  return body;
+}
+
 async function generate() {
   if (state.busy) return;
   const idea = els.idea.value.trim();
@@ -521,8 +540,9 @@ async function generate() {
   setFlow(2, [1]);
   startClock();
 
-  const live = Boolean(els.liveModel && els.liveModel.checked);
-  const llm = llmPayload();
+  const cli = usingCli();
+  const live = !cli && Boolean(els.liveModel && els.liveModel.checked);
+  const llm = cli ? null : llmPayload();
   const body = state.mode === "spec"
     ? { flow: "spec", idea, constraints: constraintsPayload(), case: state.case,
         live, llm, await_answers: true, answers: state.clarifyAnswers }
@@ -534,6 +554,7 @@ async function generate() {
       threshold: Number(els.threshold.value) / 100,
       live, llm, await_answers: true,
     };
+  Object.assign(body, cliPayload());
 
   try {
     const response = await fetch("/api/generate", {
@@ -1846,6 +1867,13 @@ function bind() {
       localStorage.removeItem("if5.llm.model");
       toast("已清除本地模型配置");
     });
+    els.useCli?.addEventListener("change", () => {
+      const enabled = usingCli();
+      if (els.cliProfileWrap) els.cliProfileWrap.hidden = !enabled || state.cliProfiles.length === 0;
+      if (els.cliHint) els.cliHint.hidden = !enabled || state.cliProfiles.length > 0;
+      if (enabled && els.liveModel) els.liveModel.checked = false;
+      updateModeStatus(true);
+    });
     els.liveModel.addEventListener("change", () => {
       updateModeStatus(true);
       if (els.liveModel.checked && !els.apiKey.value) {
@@ -1986,9 +2014,31 @@ function updateModeStatus(ok = true) {
   }
   els.status.className = "status ok";
   const model = (els.apiModel?.value || state.llm.model || "").trim();
-  els.status.innerHTML = els.liveModel?.checked
-    ? `<i></i>真实 API${model ? " · " + model : " · 服务端模型"}`
-    : "<i></i>本地运行 · 离线 Mock";
+  els.status.innerHTML = usingCli()
+    ? `<i></i>本机 CLI${els.cliProfile?.value ? " · " + els.cliProfile.value : ""}`
+    : els.liveModel?.checked
+      ? `<i></i>真实 API${model ? " · " + model : " · 服务端模型"}`
+      : "<i></i>本地运行 · 离线 Mock";
+}
+
+async function loadCliProfiles() {
+  try {
+    const response = await fetch("/api/health");
+    const data = await response.json();
+    const profiles = data?.cli_catalog?.profiles || [];
+    state.cliProfiles = profiles.filter((row) => row.available !== false);
+    if (!els.cliProfile) return;
+    els.cliProfile.innerHTML = state.cliProfiles
+      .map((row) => `<option value="${escapeHtml(row.id)}">${escapeHtml(row.label || row.id)}</option>`)
+      .join("");
+    if (state.cliProfiles.length === 0) {
+      els.cliProfileWrap.hidden = true;
+      els.cliHint.hidden = false;
+      els.cliHint.textContent = "服务端未配置可用 CLI，请设置 IDEAFLOW_CLI_CONFIG。";
+    }
+  } catch {
+    // 健康检查失败时保持隐藏，不影响 API/Mock。
+  }
 }
 
 async function checkServer() {
@@ -2027,6 +2077,7 @@ if (query.get("live") === "1") els.liveModel.checked = true;
 bind();
 renderChips();
 checkServer();
+loadCliProfiles();
 
 if (query.get("restore") === "last") {
   try {

@@ -1,0 +1,109 @@
+{
+  "default_profile": "codex",
+  "profiles": {
+    "codex": {
+      "label": "Codex",
+      "command": [
+        "codex"
+      ],
+      "protocol": "codex-jsonl",
+      "models": [],
+      "reuse_session": false,
+      "probe_version": true,
+      "timeout": 180,
+      "retries": 1
+    },
+    "workbuddy": {
+      "label": "WorkBuddy",
+      "command": [
+        "codebuddy"
+      ],
+      "protocol": "workbuddy-jsonl",
+      "models": [],
+      "reuse_session": false,
+      "probe_version": true,
+      "timeout": 180,
+      "retries": 1
+    },
+    "claude": {
+      "label": "Claude Code",
+      "command": [
+        "claude"
+      ],
+      "protocol": "claude-jsonl",
+      "models": [],
+      "reuse_session": true,
+      "probe_version": true,
+      "timeout": 180,
+      "retries": 1
+    },
+    "opencode": {
+      "label": "OpenCode",
+      "command": [
+        "opencode"
+      ],
+      "protocol": "opencode-jsonl",
+      "models": [],
+      "reuse_session": true,
+      "probe_version": true,
+      "timeout": 180,
+      "retries": 1
+    },
+    "gemini": {
+      "label": "Gemini CLI",
+      "command": [
+        "gemini"
+      ],
+      "protocol": "gemini-jsonl",
+      "models": [],
+      "reuse_session": false,
+      "probe_version": true,
+      "timeout": 180,
+      "retries": 1
+    },
+    "qwen": {
+      "label": "Qwen Code",
+      "command": [
+        "qwen"
+      ],
+      "protocol": "qwen-jsonl",
+      "models": [],
+      "reuse_session": false,
+      "probe_version": true,
+      "timeout": 180,
+      "retries": 1
+    }
+  },
+  "roles": {
+    "ba": {
+      "instructions": "区分原始需求、推断和未决业务问题。每个问题只问一件事。"
+    },
+    "user": {
+      "instructions": "按用户操作步骤提出需求，写出成功和失败时用户能观察到的结果。"
+    },
+    "tech": {
+      "instructions": "比较实现选择及成本。内部裁决要引用现有证据或写清工程取舍。"
+    },
+    "innovation": {
+      "instructions": "给出可比较的替代做法，说明收益和新增成本。"
+    },
+    "risk": {
+      "instructions": "写清风险的触发条件、后果和验证方法。区分阻断和建议。"
+    },
+    "skeptic": {
+      "instructions": "用可复现的反例检验主张，并指出解除异议需要什么证据。"
+    },
+    "synthesizer": {
+      "instructions": "保留观点来源、条件和少数意见。严格区分备选和已决定范围。"
+    },
+    "feature": {
+      "instructions": "逐条关联有效需求编号，提供具体接口和可复现验收场景。"
+    },
+    "group-A": {
+      "instructions": "优先用较少步骤交付核心能力，记录约束与成本。"
+    },
+    "group-B": {
+      "instructions": "优先改善用户关键路径，说明额外工作和验收代价。"
+    }
+  }
+}

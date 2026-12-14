@@ -570,7 +570,7 @@ class LLMAgent:
                          or "https://api.openai.com/v1").rstrip("/")
         self.api_key = api_key or os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY") or ""
         self.model = model or os.getenv("AI_MODEL") or ""
-        if not self.api_key:
+        if not self.api_key and transport is None:
             raise ContractError("LLM_NOT_CONFIGURED",
                                 "缺少 AI_API_KEY，无法发起真实模型调用", "api_key")
         if not self.model:
@@ -628,8 +628,13 @@ class LLMAgent:
                 data = self._parse_json(content)
                 data = self._postprocess(stage, role, context, data)
             except ContractError as error:
+                reported = dict(locals().get("usage") or {})
+                if error.code.startswith("CLI_"):
+                    self._log(stage, role, attempt, "error", started, usage=reported,
+                              error=f"{error.code}: {error.message}")
+                    raise
                 last_error = f"{error.code}: {error.message}"
-                self._log(stage, role, attempt, "invalid", started, usage={}, error=last_error)
+                self._log(stage, role, attempt, "invalid", started, usage=reported, error=last_error)
                 if attempt >= retries:
                     break
                 messages = messages[:2] + [
@@ -1014,6 +1019,10 @@ class LLMAgent:
             "completion_tokens": usage.get("completion_tokens"),
             "error": error,
         }
+        if getattr(self, "audit_backend", None):
+            record["backend"] = self.audit_backend
+        if getattr(self, "audit_profile", None):
+            record["profile"] = self.audit_profile
         with self._lock:
             self.audit_path.parent.mkdir(parents=True, exist_ok=True)
             with self.audit_path.open("a", encoding="utf-8") as stream:
