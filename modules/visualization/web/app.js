@@ -1278,7 +1278,7 @@ function computeStages() {
   const started = waiting?.gate_type !== "plan_approval" &&
     (tasks().some(t => t.status !== "pending") || seen("plan_confirmed") || seen("task_dispatched")
       || waiting?.gate_type === "scaffold_failed" || String(waiting?.gate_type || "").startsWith("t_acc_")
-      || p.phase === "execution");
+      || (progress && progress.phase === "execution"));
   Object.assign(by("execution"), {
     state: started ? (term ? "done" : (waiting ? "waiting" : "running")) : "pending",
     meta: waiting && ["task_execution", "task_failed"].includes(waiting.gate_type)
