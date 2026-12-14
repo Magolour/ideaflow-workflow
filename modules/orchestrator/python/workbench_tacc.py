@@ -7,6 +7,7 @@ import tempfile
 
 import assembly
 import codegen
+import repair as module_repair
 import scaffold_contract
 import tacc_repair
 import testgen
@@ -18,9 +19,10 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def product_profile(spec, provider):
+def product_profile(spec, provider, *, use_paired=True):
     # Only reuse a paired profile for an exact spec match (IDs alone are not unique).
-    for path in (ROOT / "cases/specs").glob("*.spec.json"):
+    paired_specs = (ROOT / "cases/specs").glob("*.spec.json") if use_paired else ()
+    for path in paired_specs:
         paired = path.with_name(path.name.removesuffix(".spec.json") + ".app.json")
         if paired.is_file() and read(path) == spec:
             return read(paired)
@@ -41,8 +43,8 @@ def product_profile(spec, provider):
         json.dumps(spec, ensure_ascii=False), request_id="profile")
 
 
-def prepare(root, spec, provider):
-    profile = product_profile(spec, provider)
+def prepare(root, spec, provider, *, use_paired=True):
+    profile = product_profile(spec, provider, use_paired=use_paired)
     scaffold = scaffold_contract.build_scaffold_contract(spec, package=profile.get("package"))
     entry = ["python", scaffold["assembly"]["entry_file"]]
     checks = [profile.get("health_check", {})] + [
@@ -83,6 +85,20 @@ def generate(root, spec, build, task, provider):
                                              "成品清单")
         build["done"].append(key)
     return result
+
+
+def repair_module(root, build, task, provider, evidence):
+    scaffold = build["scaffold"]
+    module = codegen.match_module(scaffold, task)
+    if not module:
+        raise ValueError("失败测试未绑定骨架模块")
+    round_no = task["repair_round"]
+    rid = f"repair:{module['module_id']}:{round_no}"
+    result = module_repair.apply_module_repair(
+        root, module, scaffold, module_repair.parse_failure(evidence["stdout_tail"]),
+        lambda system, user: provider(system, user, request_id=rid), round_no=round_no)
+    if result.get("proposal"):
+        raise ValueError("需人工批准修改骨架契约")
 
 
 def attempt_dir(root, meta):

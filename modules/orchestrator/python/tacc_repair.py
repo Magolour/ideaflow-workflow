@@ -469,7 +469,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--spec", required=True, help="设计规格 spec.json")
     parser.add_argument("--profile", required=True, help="产品画像 JSON")
     parser.add_argument("--policy", default=str(DEFAULT_POLICY), help="测试考纲 JSON")
-    parser.add_argument("--provider", default="transcript", choices=("transcript", "live"))
+    parser.add_argument("--provider", default="transcript", choices=("transcript", "live", "cli"))
+    parser.add_argument("--cli-config", type=Path, help="共享 CLI 角色配置，默认 IDEAFLOW_CLI_CONFIG")
     parser.add_argument("--transcript", default=None, help="--provider transcript 的回放记录")
     parser.add_argument("--max-rounds", type=int, default=2)
     parser.add_argument("--evidence-dir", default=None, help="返修证据目录")
@@ -478,7 +479,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rerun-tacc", action="store_true", help="返修后重跑完整 T-ACC")
     args = parser.parse_args(argv)
 
-    if args.provider == "transcript":
+    if args.provider == "cli":
+        from cli_provider import CLIError, json_provider
+        try:
+            provider = json_provider(args.cli_config)
+        except CLIError as exc:
+            parser.error(str(exc))
+    elif args.provider == "transcript":
         if not args.transcript:
             parser.error("--provider transcript 需要 --transcript")
         provider = build_project.TranscriptProvider(args.transcript)

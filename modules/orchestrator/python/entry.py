@@ -113,11 +113,12 @@ def requirement_to_spec(requirement: str, out_dir: Path) -> dict:
     return spec
 
 
-def _build_plan(spec: dict, use_llm: bool) -> dict:
+def _build_plan(spec: dict, use_llm: bool, provider=None) -> dict:
     """生成计划；默认追加测试与评审任务，IDE_FLOW_TEST_TASKS=0 可关闭。"""
     with_tests = os.getenv("IDE_FLOW_TEST_TASKS", "1") != "0"
     if use_llm:
-        return plan_from_spec_llm(spec, with_test_tasks=with_tests)
+        return plan_from_spec_llm(spec, with_test_tasks=with_tests, provider=provider,
+                                  backend="cli" if provider else "api")
     return plan_from_spec(spec, with_test_tasks=with_tests)
 
 
@@ -134,7 +135,7 @@ def validate_imported_spec(data) -> dict:
 
 
 def parse_start(data, requirements_output: Path, list_version: str,
-                use_llm: bool = False) -> StartEntry:
+                use_llm: bool = False, provider=None) -> StartEntry:
     spec = None
     requirement = ""
     summary = ""
@@ -149,7 +150,7 @@ def parse_start(data, requirements_output: Path, list_version: str,
         spec = data
         validate_spec_review(spec)
         try:
-            plan = _build_plan(spec, use_llm)
+            plan = _build_plan(spec, use_llm, provider)
         except ValueError as exc:
             raise ValueError(f"设计规格无法生成计划：{exc}") from None
     elif isinstance(data, dict) and not data.get("tasks"):
@@ -157,7 +158,7 @@ def parse_start(data, requirements_output: Path, list_version: str,
         if requirement:
             spec = requirement_to_spec(requirement, requirements_output)
             try:
-                plan = _build_plan(spec, use_llm)
+                plan = _build_plan(spec, use_llm, provider)
             except ValueError as exc:
                 raise ValueError(f"需求规格无法生成计划：{exc}") from None
             summary = f"需求模块生成 {spec['spec_id']} v{spec['version']}"

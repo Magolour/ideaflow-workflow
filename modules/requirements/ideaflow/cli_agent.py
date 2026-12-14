@@ -24,6 +24,11 @@ from .roles import DISCUSSION_ROLES, SYNTHESIZER
 CLI_ROLES = {role.id: role.name for role in (*DISCUSSION_ROLES, SYNTHESIZER)}
 CLI_ROLES.update({"feature": "功能归纳", "group-A": "草案 A", "group-B": "草案 B"})
 
+ORCHESTRATOR_ROLES = {
+    "spec_parse": "规格拆解", "plan_review": "计划评审", "impact": "变更影响",
+    "product_profile": "产品画像", "codegen": "业务编码", "repair": "工程返修",
+}
+
 # WorkBuddy/CodeBuddy CLI 会复用本机登录态和会话资源；允许有限并发，
 # 避免六个角色完全串行把一轮讨论拖到十几分钟。
 try:
@@ -143,9 +148,9 @@ def _probe(command, modified):
         return {"version": None, "verified_at": checked}
 
 
-def cli_settings(overrides=None, *, probe=False):
+def cli_settings(overrides=None, *, probe=False, config_path=None, orchestrator=False):
     """同一次读取生成公开目录和本轮私有调用配置。"""
-    configured = os.environ.get("IDEAFLOW_CLI_CONFIG", "").strip()
+    configured = config_path or os.environ.get("IDEAFLOW_CLI_CONFIG", "").strip()
     if not configured:
         raise ContractError("CLI_NOT_CONFIGURED", "服务未设置 IDEAFLOW_CLI_CONFIG", "backend")
     try:
@@ -153,7 +158,7 @@ def cli_settings(overrides=None, *, probe=False):
     except (OSError, ValueError):
         raise ContractError("CLI_NOT_CONFIGURED", "CLI 配置文件无法读取或 JSON 无效", "backend") from None
     try:
-        return _resolve(data, {} if overrides is None else overrides, probe=probe)
+        return _resolve(data, {} if overrides is None else overrides, probe=probe, orchestrator=orchestrator)
     except ContractError:
         raise
     except (ValueError, TypeError, OverflowError) as error:
@@ -161,7 +166,8 @@ def cli_settings(overrides=None, *, probe=False):
         raise ContractError("CLI_NOT_CONFIGURED", message, "backend") from None
 
 
-def _resolve(data, overrides, *, probe=False):
+def _resolve(data, overrides, *, probe=False, orchestrator=False):
+    role_names = ORCHESTRATOR_ROLES if orchestrator else CLI_ROLES
     if not isinstance(data, dict):
         raise ValueError("CLI 配置需要 JSON 对象")
     roles = data.get("roles", {})
@@ -186,12 +192,13 @@ def _resolve(data, overrides, *, probe=False):
                                  ("command", "protocol", "model") if k in row}}
             converted[rid] = {**row, "profile": pid}
         roles = converted
-    elif set(roles) - CLI_ROLES.keys() or any(
+    elif set(roles) - CLI_ROLES.keys() - ORCHESTRATOR_ROLES.keys() or any(
             r.keys() - {"profile", "model", "instructions", "timeout", "retries", "reuse_session"} for r in roles.values()):
         raise ValueError("CLI roles 存在未知角色或字段，命令请放在 profiles 中")
     if not isinstance(profiles, dict) or not isinstance(default, str) or default not in profiles:
         raise ValueError("CLI 配置需要有效的 default_profile 和 profiles")
 
+    roles = {k: v for k, v in roles.items() if k in role_names}
     catalog, options, unavailable = {}, [], []
     for pid, raw in profiles.items():
         if not pid.strip() or not isinstance(raw, dict):
@@ -226,11 +233,11 @@ def _resolve(data, overrides, *, probe=False):
         options.append({"id": pid, "label": label, "models": allowed, "model": base.model,
                         "reuse_session": base.reuse_session, **metadata})
 
-    if not isinstance(overrides, dict) or overrides.keys() - CLI_ROLES.keys():
+    if not isinstance(overrides, dict) or overrides.keys() - role_names.keys():
         raise ContractError("INVALID_FIELD", "cli_roles 包含未知角色或格式错误", "cli_roles")
     resolved = {"default": catalog[default][0]}
     bindings = []
-    for rid, name in CLI_ROLES.items():
+    for rid, name in role_names.items():
         row = roles.get(rid, {})
         pid = row.get("profile", default)
         if not isinstance(pid, str) or pid not in catalog or row.get("model", catalog[pid][0].model) not in catalog[pid][1]:
@@ -374,7 +381,7 @@ def _text_prompt(messages: list[dict[str, str]]) -> str:
         for row in messages)
 
 
-def _call(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
+def call_cli(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
           role: str, temperature: float, control: CliControl | None = None,
           session: dict | None = None) -> tuple[str, dict[str, Any]]:
     command = list(profile.command)
@@ -492,6 +499,9 @@ def _call(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
         raise
     except (ValueError, AttributeError, TypeError) as error:
         raise ContractError("CLI_BAD_OUTPUT", f"{role} 的 CLI 标准输出不符合 {profile.protocol} 格式", stage) from error
+
+
+_call = call_cli  # preserve existing transport hooks
 
 
 class CLIAgent:

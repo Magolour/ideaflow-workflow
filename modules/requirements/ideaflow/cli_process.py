@@ -90,6 +90,27 @@ class _WindowsJob:
         self.api.CloseHandle(self.handle)
 
 
+def start_windows_tree(command, **kwargs):
+    """Launch a noninteractive command only after its parent belongs to the Job."""
+    tree = _WindowsJob()
+    process = None
+    try:
+        process = subprocess.Popen([sys.executable, "-I", "-S", "-c", _GATE, *command],
+                                   stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+                                   **kwargs)
+        tree.assign(process)
+        with process.stdin:
+            process.stdin.write(b"+")
+        return process, tree
+    except BaseException:
+        tree.close()
+        if process is not None:
+            process.stdin.close()
+            process.kill()
+            process.wait(timeout=5)
+        raise
+
+
 def _stop_group(process):
     try:
         os.killpg(process.pid, signal.SIGTERM)

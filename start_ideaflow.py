@@ -88,7 +88,8 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8080, help="统一工作台端口（默认 8080）")
     parser.add_argument("--out", default="output/live-run", help="编排器输出目录（默认 output/live-run）")
     parser.add_argument("--req-out", help="需求运行目录，默认使用需求模块下的 runs")
-    parser.add_argument("--cli-config", type=Path, help="需求模块的本地角色 CLI 配置 JSON")
+    parser.add_argument("--cli-config", type=Path, help="需求与编排共享的本地角色 CLI 配置 JSON")
+    parser.add_argument("--orch-backend", choices=("api", "cli"), help="编排模型后端，默认 api")
     parser.add_argument("--mock", action="store_true", help="编排器启用 --mock（完全不调模型）")
     parser.add_argument("--answer-timeout", type=float, default=0.0,
                         help="讨论等待人工答复的秒数，0 表示不超时")
@@ -122,6 +123,12 @@ def main() -> int:
                 print(f"CLI 配置: 自动使用 {candidate}")
                 break
 
+    if env.get("IDEAFLOW_CLI_CONFIG"):
+        env["IDEAFLOW_CLI_CONFIG"] = str(Path(env["IDEAFLOW_CLI_CONFIG"]).resolve())
+    backend = args.orch_backend or env.get("IDEAFLOW_ORCH_BACKEND") or "api"
+    if backend == "cli" and not args.mock and not env.get("IDEAFLOW_CLI_CONFIG"):
+        parser.error("CLI 编排需要 --cli-config 或 IDEAFLOW_CLI_CONFIG")
+
     # 把虚拟环境 Scripts/bin 放到 PATH 最前，确保编排器内子命令调用同一 Python
     venv_bin = py.parent
     env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
@@ -129,10 +136,11 @@ def main() -> int:
     has_key = bool(env.get("AI_API_KEY") or env.get("DASHSCOPE_API_KEY"))
     print("=" * 64)
     print(f"IdeaFlow 统一启动器 | Python: {py}")
+    print("编排后端:", "mock" if args.mock else backend)
     if has_key:
         print(f"模型配置: 已加载（{env.get('AI_MODEL', '未指定')} @ {env.get('AI_BASE_URL', '默认')}）")
     else:
-        print("模型配置: 未检测到 AI_API_KEY（仅离线模式，或可在网页端临时填写）")
+        print("模型配置: 未检测到 AI_API_KEY（可用本地 CLI，或在网页配置 API）")
     print("=" * 64)
 
     out_dir = (ROOT / args.out).resolve()
@@ -151,7 +159,7 @@ def main() -> int:
     orch_cmd = [
         str(py), "-B", str(ROOT / "modules" / "orchestrator" / "python" / "agent.py"),
         "serve", "--port", str(args.orch_port),
-        "--out", str(out_dir), "--auto-exec",
+        "--out", str(out_dir), "--auto-exec", "--backend", backend,
     ]
     if args.mock:
         orch_cmd.append("--mock")

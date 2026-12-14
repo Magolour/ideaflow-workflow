@@ -204,6 +204,15 @@ def _launch_argv(project, manifest, python=None):
 def _terminate(proc):
     if proc is None:
         return
+    tree = getattr(proc, "_windows_tree", None)
+    if tree is not None:
+        try:
+            if not tree.stop():
+                raise OSError("无法确认启动器进程树已退出")
+        finally:
+            tree.close()
+            proc.wait(timeout=5)
+        return
     if os.name == "nt":
         if proc.poll() is None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -223,6 +232,15 @@ def _terminate(proc):
 
 
 def _spawn(argv, cwd, env, log):
+    if os.name == "nt" and Path(argv[0]).name.lower() in {"cmd", "cmd.exe"}:
+        # A batch launcher may exit before its service. Own both before it can spawn.
+        modules = str(ROOT / "modules")
+        if modules not in sys.path:
+            sys.path.insert(0, modules)
+        from requirements.ideaflow.cli_process import start_windows_tree
+        proc, tree = start_windows_tree(argv, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
+        proc._windows_tree = tree
+        return proc
     kwargs = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
               if os.name == "nt" else {"start_new_session": True})
     return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,

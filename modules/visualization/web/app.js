@@ -772,7 +772,8 @@ function confirmSpecAndSubmit() {
         closeModal();
         render(true);
         toast("规格已确认，正在生成任务计划…", "ok");
-        const useLiveModel = S.job ? Boolean(S.job.live) : Number(S.runDetail?.flow?.ai_calls || 0) > 0;
+        const useLiveModel = orchBackend === "cli" ||
+          (S.job ? Boolean(S.job.live) : Number(S.runDetail?.flow?.ai_calls || 0) > 0);
         await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`);
         await pollProgress();
         handoffTrack.stage = "ready";
@@ -856,6 +857,8 @@ async function loadHealth() {
   if (specHandoffBusy) return;
   try {
     S.health = await getJson("/api/agg/health");
+    const mode = S.health.orchestrator?.payload?.backend;
+    if (mode && mode !== orchBackend) { orchBackend = mode; updateModelSummary(); }
   } catch (error) {
     S.health = { ok: false };
   }
@@ -5170,6 +5173,7 @@ const modelRoles = {
   requirements: { default: "模块默认", ba: "业务分析", user: "用户代表", tech: "技术架构", innovation: "创新视角", risk: "风险控制", skeptic: "质疑者", synthesizer: "综合评审" },
   orchestrator: { default: "模块默认", codegen: "代码生成", deps: "依赖分析", spec_parse: "规格解析" }
 };
+let orchBackend = "";
 let models = { profiles: [], bindings: {}, sync: {} };
 let draftModels, modelStep = 1;
 const probeResults = new Map();
@@ -5197,13 +5201,17 @@ function boundModel(module, role="default") {
 }
 function updateModelSummary() {
   const button = $("#btnModels");
-  button.textContent = "模型配置 · " + models.profiles.length;
+  button.textContent = "模型配置 · 编排 " + (orchBackend || "未知").toUpperCase();
   button.classList.toggle("model-ready", !!boundModel("requirements") && !!boundModel("orchestrator") && Object.values(models.sync).every(Boolean));
   $("#bindingSummary").textContent = ["需求默认：" + (boundModel("requirements")?.name || "未分配"),
-    "编排默认：" + (boundModel("orchestrator")?.name || "未分配")].join(" · ");
+    "编排默认：" + (orchBackend === "api" ? boundModel("orchestrator")?.name || "未分配" : orchBackend || "未知")].join(" · ");
 }
 async function refreshModels() {
-  try { models = await getJson("/api/llm/config"); updateModelSummary(); }
+  try {
+    models = await getJson("/api/llm/config");
+    orchBackend = (await getJson("/api/health").catch(() => ({}))).backend || orchBackend;
+    updateModelSummary();
+  }
   catch (e) { toast("读取模型配置失败：" + e.message, "error"); }
 }
 function profileOptions(current, empty) {
@@ -5214,9 +5222,28 @@ function renderModelPanel() {
   const panel = $("#modelsPanel");
   $("#modelsDialog").querySelectorAll("[data-model-step]").forEach(b=>b.classList.toggle("primary",Number(b.dataset.modelStep)===modelStep));
   if (modelStep === 2) {
-    panel.innerHTML = `<div class="model-bulk"><label>一键全部设为 <select id="bulkProfile">${profileOptions("", "选择配置")}</select></label> <button id="applyBulk" class="btn">应用</button></div><div class="binding-grid">` +
+    panel.innerHTML = `<div class="model-bulk"><label>编排后端
+      <select id="orchBackend" ${orchBackend === "mock" || S.mode === "replay" ? "disabled" : ""}>
+        <option value="api">API</option><option value="cli">CLI Bot</option>
+        ${orchBackend === "mock" ? '<option value="mock">Mock</option>' : ""}
+      </select></label><span class="muted">重置运行后切换，立即生效。CLI 角色使用本机配置，下方绑定仅用于 API。</span></div>
+      <div class="model-bulk"><label>一键全部设为 <select id="bulkProfile">${profileOptions("", "选择配置")}</select></label> <button id="applyBulk" class="btn">应用</button></div><div class="binding-grid">` +
       Object.entries(modelRoles).map(([m, roles])=>`<section><h3>${m==="requirements"?"需求模块（产品与架构部）":"编排器（研发与测试部）"}</h3>`+
       Object.entries(roles).map(([r,label])=>`<label>${label}<select data-module="${m}" data-role="${r}">${profileOptions(draftModels.bindings[m]?.[r],r==="default"?"未分配":"跟随模块默认")}</select></label>`).join("")+"</section>").join("")+"</div>";
+    const backend = $("#orchBackend");
+    backend.value = orchBackend;
+    backend.onchange = async () => {
+      backend.disabled = true;
+      try {
+        const result = await postJson("/api/llm/config", {backend: backend.value});
+        orchBackend = result.backend;
+        updateModelSummary();
+        $("#modelFeedback").textContent = "编排后端已切换为 " + orchBackend.toUpperCase();
+      } catch (error) {
+        backend.value = orchBackend;
+        $("#modelFeedback").textContent = errorMessage(error);
+      } finally { backend.disabled = false; }
+    };
     panel.querySelectorAll("[data-module]").forEach(el=>el.onchange=()=>{draftModels.bindings[el.dataset.module][el.dataset.role]=el.value;});
     $("#applyBulk").onclick=()=>{
       const pid=$("#bulkProfile").value;

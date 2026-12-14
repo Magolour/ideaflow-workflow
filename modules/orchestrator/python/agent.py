@@ -32,13 +32,14 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit, parse_qs
 
 import workbench_tacc
+from cli_provider import CLIError, backend_name, json_provider
 from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
 from codegen import target_path as codegen_target_path
 from entry import (RequirementsUnavailable, normalize_tasks, parse_start,
                    reviewed_replacement, validate_imported_spec)
 from manifest_probe import probe_manifest
 from plan_adapter import (configure_models, default_test_command, plan_from_spec,
-                          resolve_connection, role_config)
+                          plan_from_spec_llm, resolve_connection, role_config)
 from plan_review import review_plan
 from scaffold_check import (check_scaffold, load_contract, test_fingerprint,
                             test_mutations)
@@ -397,7 +398,7 @@ def planned_edges(tasks: list[dict]) -> list[dict]:
     return edges
 
 
-def model_dependency_edges(tasks: list[dict], existing: list[dict]) -> tuple[list[dict], str]:
+def model_dependency_edges(tasks: list[dict], existing: list[dict], provider=None) -> tuple[list[dict], str]:
     """让模型补充缺失的跨模块依赖；只返回候选边，校验交给调用方。"""
     task_ids = [task["task_id"] for task in tasks]
     present = {(edge["from"], edge["to"]) for edge in existing}
@@ -407,7 +408,11 @@ def model_dependency_edges(tasks: list[dict], existing: list[dict]) -> tuple[lis
     user = json.dumps({"tasks": payload,
                        "existing_edges": [{"from": f, "to": t} for f, t in sorted(present)]},
                       ensure_ascii=False)
-    data = chat_json(DEP_ANALYZE_PROMPT, user)
+    data = (provider(DEP_ANALYZE_PROMPT, user, request_id="deps") if provider
+            else chat_json(DEP_ANALYZE_PROMPT, user))
+    if provider and (not isinstance(data.get("edges"), list)
+                     or not all(isinstance(row, dict) for row in data["edges"])):
+        raise CLIError("CLI_INVALID_DAG", "spec_parse", "缺少有效的 edges 数组")
     proposed = []
     for row in data.get("edges") or []:
         source = str(row.get("from") or "").strip()
@@ -423,7 +428,7 @@ def model_dependency_edges(tasks: list[dict], existing: list[dict]) -> tuple[lis
     return proposed, str(data.get("summary") or "")
 
 
-def analyze(tasks: list[dict], mock: bool, use_model: bool = True) -> tuple[list[dict], str]:
+def analyze(tasks: list[dict], mock: bool, use_model: bool = True, provider=None) -> tuple[list[dict], str]:
     if any(task.get("depends_on") for task in tasks):
         edges = planned_edges(tasks)
         task_ids = [task["task_id"] for task in tasks]
@@ -432,8 +437,10 @@ def analyze(tasks: list[dict], mock: bool, use_model: bool = True) -> tuple[list
                 or os.getenv("IDE_FLOW_DEPS", "1").strip().lower() in {"0", "false", "off", "no"}):
             return edges, "采用计划自带依赖（未调用模型）"
         try:
-            extra, summary = model_dependency_edges(tasks, edges)
+            extra, summary = model_dependency_edges(tasks, edges, provider)
         except (SystemExit, ValueError, KeyError, TypeError) as exc:
+            if provider:
+                raise CLIError("CLI_INVALID_DAG", "spec_parse", str(exc)) from None
             print(f"  模型依赖分析跳过：{exc}")
             return edges, "采用计划自带依赖（模型依赖分析不可用）"
         if not extra:
@@ -452,13 +459,16 @@ def analyze(tasks: list[dict], mock: bool, use_model: bool = True) -> tuple[list
     last_error = None
     for attempt in range(1, 3):
         try:
-            data = chat_json(SYSTEM_PROMPT, user)
+            data = (provider(SYSTEM_PROMPT, user, request_id="deps") if provider
+                    else chat_json(SYSTEM_PROMPT, user))
             edges = validate_edges(data.get("edges"), task_ids)
             topo_layers([task["task_id"] for task in tasks], edges)
             return edges, str(data.get("summary") or "").strip()
         except (ValueError, KeyError, TypeError) as exc:
             last_error = exc
             print(f"  第 {attempt} 次校验未通过：{exc}")
+    if provider:
+        raise CLIError("CLI_INVALID_DAG", "spec_parse", str(last_error))
     raise SystemExit(f"模型输出连续 2 次未通过校验，转人工：{last_error}")
 
 
@@ -557,7 +567,7 @@ PM_PROMPT = (
 )
 
 
-def pm_breakdown(requirement: str, mock: bool = False) -> tuple[list[dict], str]:
+def pm_breakdown(requirement: str, mock: bool = False, *, backend=None) -> tuple[list[dict], str]:
     """把自然语言需求拆成任务清单；mock 模式不调用模型。"""
     if mock:
         return [{
@@ -569,7 +579,8 @@ def pm_breakdown(requirement: str, mock: bool = False) -> tuple[list[dict], str]
     for attempt in range(1, 3):
         try:
             try:
-                data = chat_json(PM_PROMPT, requirement)
+                data = (json_provider()(PM_PROMPT, requirement, request_id="spec_parse")
+                        if backend_name(backend) == "cli" else chat_json(PM_PROMPT, requirement))
             except SystemExit as exc:
                 raise ValueError(str(exc))
             tasks, _ = normalize_tasks(data.get("tasks") or [])
@@ -584,8 +595,11 @@ class RealtimeAgent:
     """按优先级处理数据包，维护实例状态并追加事件流。"""
 
     def __init__(self, out_dir: Path = ROOT / "output", mock: bool = False,
-                 auto_exec: bool = False, upload_path: Path = UPLOAD_PATH, *, provider=None) -> None:
+                 auto_exec: bool = False, upload_path: Path = UPLOAD_PATH, *, provider=None,
+                 backend=None) -> None:
         self.provider = provider
+        self.backend = "mock" if mock else backend_name(backend)
+        self._cli = json_provider() if self.backend == "cli" else None
         self._build = None
         self.lock = threading.RLock()
         self.out_dir = out_dir
@@ -644,6 +658,17 @@ class RealtimeAgent:
         self._active_tasks = 0
         self._idle = threading.Condition(self.lock)
         threading.Thread(target=self._worker, daemon=True).start()
+
+    def switch_backend(self, mode):
+        with self.lock:
+            if self.mock:
+                raise ValueError("mock 模式不允许启用模型")
+            if self.started or self._checkpointing:
+                raise RuntimeError("请先重置工作台，再切换编排后端")
+            if mode not in ("api", "cli"):
+                raise ValueError("backend 必须为 api 或 cli")
+            self._cli = json_provider() if mode == "cli" else None
+            self.backend = mode
 
     def _last_seq(self) -> int:
         if not self.events_path.exists():
@@ -768,10 +793,10 @@ class RealtimeAgent:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
             self.run_files_from = time.time()  # 产物列表只认这之后写入的文件
             use_llm = (not self.mock and self.auto_deps
-                       and os.getenv("IDE_FLOW_LLM", "1").strip().lower()
-                       not in {"0", "false", "off", "no"})
+                       and (self._cli is not None or os.getenv("IDE_FLOW_LLM", "1").strip().lower()
+                            not in {"0", "false", "off", "no"}))
             entry = parse_start(data, self.out_dir / "requirements", self.list_version,
-                                use_llm=use_llm)
+                                use_llm=use_llm, provider=self._cli)
             tasks, spec_obj = entry.tasks, entry.spec
             spec_version, requirement, pm_summary = entry.spec_version, entry.requirement, entry.summary
             plan_id = entry.plan_id or f"PLAN-{self.instance_id}"
@@ -784,6 +809,7 @@ class RealtimeAgent:
             plan = {**plan, "plan_id": plan_id, "version": version, "status": "validated"}
             edges, summary, layers, order = self._build_plan_graph(tasks)
 
+            self.plan_review = self._review(spec_obj, plan)
             self.plan, self.spec = plan, spec_obj
             self.plan_id, self.list_version = plan_id, entry.list_version
             self.spec_version = spec_version
@@ -819,19 +845,38 @@ class RealtimeAgent:
 
     def _build_plan_graph(self, tasks):
         try:
-            edges, summary = analyze(tasks, self.mock, use_model=self.auto_deps)
+            edges, summary = analyze(tasks, self.mock, use_model=self.auto_deps, provider=self._cli)
         except SystemExit as exc:
             raise RuntimeError(str(exc)) from None
         layers, order = topo_layers([task["task_id"] for task in tasks], edges)
         return edges, summary, layers, order
+
+    def _review(self, spec, plan):
+        if spec is None:
+            return None
+        review = review_plan(spec, plan)
+        if self._cli and self.auto_deps:
+            extra = self._provider(
+                '检查计划的规格覆盖、依赖与风险。只输出 {"summary":"简评","issues":[{"message":"建议"}]}。',
+                json.dumps({"spec": spec, "plan": plan}, ensure_ascii=False), request_id="plan_review")
+            if not isinstance(extra.get("issues", []), list) or not isinstance(extra.get("summary", ""), str):
+                raise CLIError("CLI_INVALID_REVIEW", "plan_review", "评审格式无效")
+            review["summary"] = extra.get("summary", "")
+            for row in extra.get("issues", []):
+                if not isinstance(row, dict) or not isinstance(row.get("message"), str):
+                    raise CLIError("CLI_INVALID_REVIEW", "plan_review", "评审意见缺少 message")
+                review["issues"].append({"code": "CLI_REVIEW", "severity": "minor",
+                                         "message": row["message"][:500]})
+                review["counts"]["minor"] += 1
+                review["counts"]["total"] += 1
+        return review
 
     def _publish_plan_for_approval(self) -> None:
         if self.spec is not None:
             spec_json = json.dumps(self.spec, ensure_ascii=False, indent=2)
             for name in ("spec.json", f"spec.v{self.spec['version']}.json"):
                 (self.out_dir / name).write_text(spec_json, encoding="utf-8")
-            review = review_plan(self.spec, self.plan)
-            self.plan_review = review
+            review = self.plan_review
             (self.out_dir / "plan_review.json").write_text(
                 json.dumps(review, ensure_ascii=False, indent=2), encoding="utf-8")
             self.emit("system", "plan", self.plan_id, "plan_validated",
@@ -1049,6 +1094,8 @@ class RealtimeAgent:
             self._dispatch_ready()
 
     def _provider(self, system, user, request_id=None):
+        if self._cli is not None:
+            return self._cli(system, user, request_id=request_id)
         if self.provider is not None:
             return self.provider(system, user, request_id=request_id)
         config = resolve_connection("codegen", DEFAULT_BASE_URL, _model_candidates())
@@ -1059,12 +1106,13 @@ class RealtimeAgent:
         if (self.mock or not self.codegen or spec.get("status") != "confirmed"
                 or not spec.get("modules") or not spec.get("acceptance")
                 or (self.out_dir / "scaffold_contract.json").exists()
-                or not (self.provider or _codegen_enabled())):
+                or not (self._cli or self.provider or _codegen_enabled())):
             return
         try:
             if workbench_tacc.read(self.out_dir / "spec.json") != spec:
                 raise ValueError("落盘规格与批准版本不符")
-            self._build = workbench_tacc.prepare(self.out_dir, spec, self._provider)
+            self._build = workbench_tacc.prepare(self.out_dir, spec, self._provider,
+                                                 use_paired=self._cli is None)
             self._build["baseline_scope"] = uuid4().hex
             self._emit_test_policy(list(self.tasks.values()))
         except (Exception, SystemExit) as exc:
@@ -1116,12 +1164,19 @@ class RealtimeAgent:
                 raise ValueError("本次运行没有可退回的规格正文")
             spec = reviewed_replacement(old_spec, packet.get("spec"))
 
-        plan = (plan_from_spec(spec, plan_id=self.plan_id,
-                               max_parallel=old_plan.get("max_parallel", 2))
-                if spec is not None else {**old_plan, "created_at": now_iso()})
+        if spec is None:
+            plan = {**old_plan, "created_at": now_iso()}
+        else:
+            parallel = old_plan.get("max_parallel", 2)
+            if self._cli and self.auto_deps:
+                plan = plan_from_spec_llm(spec, plan_id=self.plan_id, max_parallel=parallel,
+                                          provider=self._cli)
+            else:
+                plan = plan_from_spec(spec, plan_id=self.plan_id, max_parallel=parallel)
         plan = {**plan, "version": old_plan["version"] + 1, "status": "validated"}
         tasks, _ = normalize_tasks(plan)
         edges, summary, layers, order = self._build_plan_graph(tasks)
+        self.plan_review = self._review(spec, plan)
         artifact = old_spec if target == "spec" else old_plan
         target_id = artifact["spec_id"] if target == "spec" else self.plan_id
         decision = self._record_decision("return", target_id, reason, operator,
@@ -1319,7 +1374,11 @@ class RealtimeAgent:
         last_error = None
         for attempt in range(1, 3):
             try:
-                data = chat_json(IMPACT_PROMPT, json.dumps(payload, ensure_ascii=False))
+                prompt = json.dumps(payload, ensure_ascii=False)
+                data = (self._provider(IMPACT_PROMPT, prompt, request_id="impact")
+                        if self._cli else chat_json(IMPACT_PROMPT, prompt))
+                if self._cli and not isinstance(data.get("impacted_task_ids"), list):
+                    raise CLIError("CLI_INVALID_IMPACT", "impact", "缺少 impacted_task_ids 数组")
                 raw_new = data.get("new_tasks") or []
                 new_tasks, _ = normalize_tasks(raw_new) if raw_new else ([], "")
                 overlap = {t["task_id"] for t in new_tasks} & set(self.tasks)
@@ -1714,9 +1773,9 @@ class RealtimeAgent:
 
     def _execute_codegen(self, task: dict) -> dict:
         """T-19：调用模型生成单文件代码；生成成功也只记 unverified。"""
-        config = None if self._build and self.provider else resolve_connection(
+        config = None if self._cli or (self._build and self.provider) else resolve_connection(
             "codegen", DEFAULT_BASE_URL, _model_candidates())
-        model = config["model"] if config else getattr(self.provider, "name", "injected")
+        model = config["model"] if config else getattr(self._cli or self.provider, "name", "injected")
         started = time.perf_counter()
         generated = None
         released = self._release_lock_if_owned(self.lock)
@@ -1727,7 +1786,7 @@ class RealtimeAgent:
                         self.out_dir, self.spec, self._build, task, self._provider)
                 else:
                     generated = generate_code(task, self.out_dir, model=model,
-                                              chat=lambda system, user: chat_json(system, user, config))
+                                              chat=self._cli or (lambda system, user: chat_json(system, user, config)))
             except CodegenError as exc:
                 output = f"CODEGEN_FAILED: {exc}"
             except SystemExit as exc:  # 未配置模型 key
@@ -1784,7 +1843,8 @@ class RealtimeAgent:
                             task, detail="离线演示未生成源码，语法检查未执行")
                     else:
                         evidence = self._execute_command(task, command)
-                elif self._build and task.get("kind") == "code" and not manual_failure:
+                elif (not manual_failure and self.codegen and task.get("kind") == "code"
+                      and (self._build or (self._cli and codegen_generatable(task)))):
                     evidence = self._execute_codegen(task)
                 elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure,
                                         codegen=self.codegen):
@@ -1851,6 +1911,17 @@ class RealtimeAgent:
                         f"任务 {task_id} 失败，等待人工接管：{summary}", reason=summary)
 
     def _run_task_with_command(self, task: dict) -> None:
+        if (self._cli and self._build and task.get("kind") == "test"
+                and task.get("repair_round") and task.get("last_error")):
+            try:
+                workbench_tacc.repair_module(self.out_dir, self._build, task, self._provider,
+                                             self._latest_evidence(task))
+            except Exception as exc:
+                reason = f"单模块返修失败：{exc}"[:400]
+                evidence = {"command": "repair", "exit_code": 1, "stdout_tail": reason}
+                self._record_evidence(task, evidence)
+                self._finish_task(task, evidence, manual_failure=True, failure_detail=reason)
+                return
         evidence = self._execute_task(task)
         self._finish_task(task, evidence)
 
@@ -2986,7 +3057,7 @@ class AgentHandler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/tacc/report":
             self._send(200, self.agent.tacc_report())
         elif parsed.path == "/api/health":
-            self._send(200, {"status": "ok", "started": self.agent.started,
+            self._send(200, {"status": "ok", "backend": self.agent.backend, "started": self.agent.started,
                              "instance_status": self.agent.status})
         elif parsed.path == "/api/import":
             query = parse_qs(parsed.query)
@@ -3096,8 +3167,14 @@ class AgentHandler(BaseHTTPRequestHandler):
                 if self.headers.get("Origin"):
                     self._send(403, {"error": "ORIGIN_DENIED"})
                     return
-                configure_models(data)
-                self._send(200, {"ok": True})
+                if isinstance(data, dict) and "backend" in data:
+                    if set(data) != {"backend"}:
+                        raise ValueError("后端切换只接受 backend")
+                    self.agent.switch_backend(data["backend"])
+                    self._send(200, {"ok": True, "backend": self.agent.backend})
+                else:
+                    configure_models(data)
+                    self._send(200, {"ok": True})
             elif parsed.path == "/api/validate-spec":
                 spec = validate_imported_spec(data)
                 self._send(200, {"valid": True, "spec_ref": {
@@ -3131,6 +3208,8 @@ class AgentHandler(BaseHTTPRequestHandler):
                                  "queue_size": self.agent.queue.qsize()})
             else:
                 self._send(404, {"error": "not found"})
+        except CLIError as exc:
+            self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc)})
         except SpecGateError as exc:
             self._send(exc.status, {"error": exc.code, "message": str(exc), "details": exc.details})
         except GraphEditError as exc:
@@ -3188,12 +3267,16 @@ def serve_cli(argv: list[str]) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--out", type=Path, default=ROOT / "output")
+    parser.add_argument("--backend", choices=("api", "cli"))
     parser.add_argument("--mock", action="store_true", help="不调模型")
     parser.add_argument("--auto-exec", dest="auto_exec", action="store_true",
                         help="演示模式：计划批准后自动回报 AI 任务完成（默认关闭）")
     args = parser.parse_args(argv)
 
-    agent = RealtimeAgent(args.out, args.mock, args.auto_exec)
+    try:
+        agent = RealtimeAgent(args.out, args.mock, args.auto_exec, backend=args.backend)
+    except CLIError as exc:
+        parser.error(str(exc))
     AgentHandler.agent = agent
     server = AgentServer((args.host, args.port), AgentHandler)
     print(f"编排器已启动：http://{args.host}:{args.port}")

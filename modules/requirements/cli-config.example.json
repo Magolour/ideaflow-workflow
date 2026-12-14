@@ -75,6 +75,12 @@
     }
   },
   "roles": {
+    "spec_parse": {"instructions": "按规格模块拆解任务，保留依赖、需求编号和工期预算。"},
+    "plan_review": {"instructions": "核查任务覆盖、依赖与风险，输出结构化意见。"},
+    "impact": {"instructions": "分析变更影响，只引用计划内的任务或明确声明的新任务。"},
+    "product_profile": {"instructions": "根据规格生成 CLI 画像与可复现的正常、边界、错误用例。"},
+    "codegen": {"instructions": "严格按骨架模块文件、公开接口和依赖约束实现。"},
+    "repair": {"instructions": "仅修改指定白名单目标，禁止修改测试、基线和验收报告。"},
     "ba": {
       "instructions": "区分原始需求、推断和未决业务问题。每个问题只问一件事。"
     },
