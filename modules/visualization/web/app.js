@@ -1161,19 +1161,27 @@ function computeStages() {
       : "";
     const snapshotDone = !!snapshotResult;
     const snapConfirmed = seeAction("snapshot_confirmed") || (spec && spec.snapshot_confirmed);
+    /* v2.4 返修：需求侧等待人工时，左栏不能显示「未开始」，要带待答/阻断数量 */
+    const reqPending = (viewJob() && Array.isArray(viewJob().pending_questions))
+      ? viewJob().pending_questions.filter((row) => row && row.id) : [];
+    const reqBlocking = reqPending.filter((row) => row.blocking).length;
+    const awaitingAnswer = jobState === "awaiting_human" && reqPending.length > 0;
     const discDone = snapshotDone || lpDoneSteps.has("discussion");
     const discRunning = !discDone && lpRunning && (lpStep === "discussion" || !lpStep || (lp && lp.phase === "discussion"));
     const discMeta = discDone
       ? "已生成快照"
       : (errStage === "discussion" ? "失败"
-        : (discRunning
-          ? ([lp && lp.substage, lpActiveRoles.length ? lpActiveRoles.join(",") : ""].filter(Boolean).join(" · ") || "进行中")
-          : "未开始"));
+        : (awaitingAnswer
+          ? `待答 ${reqPending.length} 项（阻断 ${reqBlocking} 项）`
+          : (discRunning
+            ? ([lp && lp.substage, lpActiveRoles.length ? lpActiveRoles.join(",") : ""].filter(Boolean).join(" · ") || "进行中")
+            : "未开始")));
     Object.assign(by("discussion"), {
       state: jobState === "error" && !discDone && errStage === "discussion" ? "failed"
-        : (discDone ? "done" : (discRunning ? "running" : "pending")),
+        : (discDone ? "done" : (awaitingAnswer ? "waiting" : (discRunning ? "running" : "pending"))),
       meta: discMeta,
       at: firstAt("snapshot_created"),
+      blocked: awaitingAnswer ? `等待人工处理：${reqPending.length} 项待答，阻断 ${reqBlocking} 项` : null,
     });
     const snapStepDone = snapshotDone || lpDoneSteps.has("snapshot");
     const snapStepRunning = !snapStepDone && lpRunning && (lpStep === "snapshot" || lpStep === "features" || (!lp && jobState === "running"));
@@ -1476,8 +1484,14 @@ function renderTopbar() {
   const waiting = stageWaitingGate();
   const todo = $("#todoChip");
   if (todo) {
+    const reqPending = (viewJob() && Array.isArray(viewJob().pending_questions))
+      ? viewJob().pending_questions.filter((row) => row && row.id) : [];
+    const reqBlocking = reqPending.filter((row) => row.blocking).length;
     if (S.mode === "live" && specHumanGate().ready) {
       todo.textContent = "待处理：规格待确认";
+      todo.hidden = false;
+    } else if (reqPending.length) {
+      todo.textContent = `待处理：需求待答 ${reqPending.length} 项（阻断 ${reqBlocking} 项）`;
       todo.hidden = false;
     } else if (waiting) {
       const label = { plan_approval: "执行前待审批", task_failed: "任务失败待处理",
@@ -5052,6 +5066,9 @@ function bindStaticEvents() {
   $("#modal").addEventListener("click", (ev) => { if (ev.target.id === "modal") closeModal(); });
   $("#todoChip").addEventListener("click", () => {
     if (S.mode === "live" && specHumanGate().ready) { selectStage("spec"); return; }
+    const reqPendingNow = (viewJob() && Array.isArray(viewJob().pending_questions))
+      ? viewJob().pending_questions.filter((row) => row && row.id) : [];
+    if (reqPendingNow.length) { selectStage("discussion"); return; }
     const waiting = (viewState() || {}).waiting_on;
     if (!waiting) { if (viewState().status === "delivery_pending") selectStage("delivery"); return; }
     const target = { plan_approval: "graph", task_failed: "execution",
