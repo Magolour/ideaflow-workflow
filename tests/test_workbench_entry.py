@@ -23,7 +23,7 @@ def load_spec(name: str) -> dict:
 
 class WorkbenchEntryTest(unittest.TestCase):
     def test_specs_are_importable_by_the_orchestrator(self):
-        for name in ("calculator", "wordcount"):
+        for name in ("calculator", "calculator.standard", "wordcount"):
             with self.subTest(spec=name):
                 spec = load_spec(name)
                 self.assertEqual([], sc.validate_contract(spec, "spec.schema.json"))
@@ -37,7 +37,7 @@ class WorkbenchEntryTest(unittest.TestCase):
                 self.assertIn("test", kinds, "计划应包含 T{n}T 测试任务（真单测由成员 4 接）")
 
     def test_plan_code_tasks_match_scaffold_modules(self):
-        for name in ("calculator", "wordcount"):
+        for name in ("calculator", "calculator.standard", "wordcount"):
             with self.subTest(spec=name):
                 spec = load_spec(name)
                 contract = sc.build_scaffold_contract(spec)
@@ -53,13 +53,29 @@ class WorkbenchEntryTest(unittest.TestCase):
                     self.assertIs(codegen.match_module(contract, task), module)
 
     def test_spec_review_is_self_consistent(self):
-        spec = load_spec("calculator")
-        self.assertEqual(spec["review"]["status"], "approved")
-        self.assertEqual(spec_gate.spec_body_hash(spec), spec["hash"])
-        broken = json.loads(json.dumps(spec))
-        broken["architecture"] = broken["architecture"] + "（改动正文）"
-        with self.assertRaises(spec_gate.SpecGateError):
-            spec_gate.validate_spec_review(broken)
+        for name in ("calculator", "calculator.standard"):
+            with self.subTest(spec=name):
+                spec = load_spec(name)
+                self.assertEqual(spec["review"]["status"], "approved")
+                self.assertEqual(spec_gate.spec_body_hash(spec), spec["hash"])
+                broken = json.loads(json.dumps(spec))
+                broken["architecture"] = broken["architecture"] + "（改动正文）"
+                with self.assertRaises(spec_gate.SpecGateError):
+                    spec_gate.validate_spec_review(broken)
+
+    def test_standard_calculator_spec_preserves_full_traceability_without_legacy_cmd(self):
+        spec = load_spec("calculator.standard")
+        self.assertEqual(spec["spec_id"], "SPEC-CALC-001")
+        self.assertEqual(len(spec["decisions"]), 6)
+        self.assertEqual(len(spec["mapping"]), 6)
+        self.assertEqual(len(spec["acceptance"]), 6)
+        self.assertEqual(len(spec["modules"]), 4)
+        for module in spec["modules"]:
+            for item in module.get("acceptance_items") or []:
+                self.assertFalse(
+                    str(item).strip().lower().startswith(("cmd:", "command:")),
+                    f"标准规格代码模块不应含短路 codegen 的旧 cmd 项：{item}",
+                )
 
 
 if __name__ == "__main__":
