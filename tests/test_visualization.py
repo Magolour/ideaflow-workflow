@@ -337,7 +337,8 @@ console.log("ok");
     def test_w02_three_documents_and_signature(self):
         """W-02：讨论纪要 / 正式需求 / 快照分开呈现，签核要真实姓名并留痕。"""
         for token in ("需求三件套", "讨论纪要", "正式需求", "需求快照 JSON",
-                      "artifact=prd", "artifact=spec-md", "artifact=spec-input"):
+                      "artifact=proposal", "artifact=prd", "artifact=snapshot",
+                      "artifact=spec-md", "artifact=spec-input", "confirmed_by: confirmedBy"):
             self.assertIn(token, self.js, f"W-02 三件套缺少 {token}")
         for token in ("确认人姓名", "rememberSignature", "signatureOf", "已签核"):
             self.assertIn(token, self.js, f"W-02 签核缺少 {token}")
@@ -345,7 +346,7 @@ console.log("ok");
     def test_w02_requirement_trace_view(self):
         """W-02：单需求反向追溯要一屏给出验收标准、设计决定、任务与证据。"""
         for token in ("requirementTrace", "单需求反向追溯", "data-trace-req", "traceSelect",
-                      "验收标准", "设计决定", "任务与证据"):
+                      "验收标准", "设计决定", "任务与证据", "/api/spec/trace?"):
             self.assertIn(token, self.js, f"追溯缺少 {token}")
 
     def test_beta_manifest_and_acceptance_report(self):

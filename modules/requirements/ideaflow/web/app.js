@@ -36,6 +36,7 @@ const els = {
   ideaCount: $("#ideaCount"),
   ideaError: $("#ideaError"),
   constraintInput: $("#constraintInput"),
+  confirmedBy: $("#confirmedBy"),
   addConstraint: $("#btnAddConstraint"),
   chips: $("#chips"),
   rounds: $("#rounds"),
@@ -543,9 +544,17 @@ async function generate() {
   const cli = usingCli();
   const live = !cli && Boolean(els.liveModel && els.liveModel.checked);
   const llm = cli ? null : llmPayload();
+  const confirmedBy = (els.confirmedBy?.value || "").trim();
+  if (state.mode === "spec" && !confirmedBy) {
+    toast("规格需要填写真实需求确认人");
+    els.confirmedBy?.focus();
+    setBusy(false);
+    return;
+  }
   const body = state.mode === "spec"
     ? { flow: "spec", idea, constraints: constraintsPayload(), case: state.case,
-        live, llm, await_answers: true, answers: state.clarifyAnswers }
+        live, llm, await_answers: true, answers: state.clarifyAnswers,
+        confirmed_by: confirmedBy }
     : {
       flow: "proposal",
       idea,

@@ -263,6 +263,7 @@ const S = {
   retryingTask: "",
   retryError: "",
   traceReq: "",
+  traceResponse: null,
   beta: null,
   betaLoaded: false,
   betaLoading: false,
@@ -396,17 +397,33 @@ function rememberSignature(record) {
 }
 
 /* W-02：单需求反向追溯 —— 验收标准 / 设计决定 / 任务与证据，全部来自服务端数据。 */
-function requirementTrace(reqId) {
+function requirementTrace(reqId, runId, specVersion) {
   const detail = getResult() || {};
   const spec = currentSpecOf() || detail.spec || {};
   const refsOf = (row) => row.requirement_ids || row.requirement_refs || row.requirements || [];
+  const relatedTasks = tasks().filter((row) => (row.requirement_refs || []).includes(reqId));
+  if (runId && !fullReplay()) {
+    const key = JSON.stringify([runId, reqId, specVersion]);
+    if (S.traceResponse?.key !== key) {
+      const response = {key};
+      S.traceResponse = response;
+      const query = new URLSearchParams({run_id: runId, requirement_id: reqId});
+      getJson("/api/spec/trace?" + query).then((data) => {
+        response.data = data;
+      }).catch((error) => {
+        response.error = errorMessage(error);
+      }).finally(() => {
+        if (S.traceResponse === response) render(true);
+      });
+    }
+    if (!S.traceResponse.data) return {error: S.traceResponse.error, loading: !S.traceResponse.error};
+    return {...S.traceResponse.data, tasks: relatedTasks};
+  }
   return {
     requirement: ((detail.snapshot || {}).items || []).find((row) => row.id === reqId) || null,
-    acceptance: (spec.acceptance || []).filter((row) => refsOf(row).includes(reqId)),
+    acceptance: (spec.acceptance || []).filter((row) => row.requirement_id === reqId || refsOf(row).includes(reqId)),
     decisions: (spec.decisions || []).filter((row) => refsOf(row).includes(reqId)),
-    tasks: tasks().filter((row) => (row.requirement_refs || []).includes(reqId)),
-    evidence: tasks().filter((row) => (row.requirement_refs || []).includes(reqId))
-      .flatMap((row) => (row.evidence || []).map((entry) => ({ ...entry, task_id: row.task_id }))),
+    tasks: relatedTasks,
   };
 }
 
@@ -2613,23 +2630,24 @@ function pageSpec() {
   const signatureLine = signature
     ? `<p class="sign-line">已签核：<b>${esc(signature.signer || "")}</b> · v${esc(signature.version ?? "—")} · ${esc(signature.at || "")}</p>`
     : `<p class="muted">尚未签核：确认规格时需填写真实确认人姓名，签核记录会显示在这里。</p>`;
+  const files = (viewRunDetail() || {}).files || (viewJobResult() || {}).files || {};
+  const snapshot = (viewRunDetail() || {}).snapshot || (viewJobResult() || {}).snapshot;
   const docItems = runId && !fullReplay() ? [
-    { key: "proposal", label: "讨论纪要 proposal.md", hint: "讨论阶段的纪要，不是正式合同",
+    { key: "proposal", available: files.proposal, label: "讨论纪要 proposal.md", hint: "记录讨论结论和分歧",
+      url: `/api/download?run_id=${encodeURIComponent(runId)}&artifact=proposal` },
+    { key: "prd", available: files.prd, label: "正式需求 PRD", hint: "从已签核的需求快照生成",
       url: `/api/download?run_id=${encodeURIComponent(runId)}&artifact=prd` },
-    { key: "spec", label: "正式需求（PRD / 规格正文）", hint: "本次交付的正式需求，签署以这份为准",
-      url: `/api/download?run_id=${encodeURIComponent(runId)}&artifact=spec-md` },
-    { key: "snapshot", label: "需求快照 JSON", hint: "条目级快照，用于对照修改",
-      url: `/api/download?run_id=${encodeURIComponent(runId)}&artifact=spec-input` },
-  ] : [];
-  const demandPack = runId && !fullReplay() ? `<div class="card prd-card">
+    { key: "snapshot", available: snapshot?.id || snapshot?.snapshot_id, label: "需求快照 JSON", hint: "条目级快照，用于对照修改",
+      url: `/api/download?run_id=${encodeURIComponent(runId)}&artifact=snapshot` },
+  ].filter((item) => item.available) : [];
+  const demandPack = docItems.length ? `<div class="card prd-card">
       <h4>${icon("prd")}需求三件套</h4>
-      <p class="muted">讨论纪要、正式需求与快照分开呈现；独立 prd.md 端点由成员 2 提供后会自动显示为单独一项。</p>
       <ul class="doc-list">${docItems.map((item) => `<li data-doc="${item.key}">
         <div><b>${esc(item.label)}</b><div class="muted">${esc(item.hint)}</div></div>
         <button class="btn ghost small" data-file-url="${item.url}">预览</button>
         <a class="btn ghost small" href="${item.url}" download>下载</a></li>`).join("")}</ul>
     </div>` : "";
-  const trace = S.traceReq ? requirementTrace(S.traceReq) : null;
+  const trace = S.traceReq ? requirementTrace(S.traceReq, runId, spec.version) : null;
   const traceCard = (() => {
     const reqs = (((viewRunDetail() || {}).snapshot || (viewJobResult() || {}).snapshot || {}).items || [])
       .filter((row) => row.type === "requirement").slice(0, 80);
@@ -2640,14 +2658,16 @@ function pageSpec() {
       </select>`;
     if (!trace) return `<div class="card"><h4>${icon("link")}单需求反向追溯</h4>
       <div class="body">${picker}<p class="muted">选择一条需求，展开它的验收标准、设计决定、相关任务与证据。</p></div></div>`;
+    if (trace.loading || trace.error) return `<div class="card"><h4>${icon("link")}单需求反向追溯</h4>
+      <div class="body">${picker}<p class="muted">${esc(trace.error || "正在读取追溯记录…")}</p></div></div>`;
     return `<div class="card"><h4>${icon("link")}单需求反向追溯 · ${esc(S.traceReq)}</h4>
       <div class="body">${picker}
         ${trace.requirement ? `<p><b>${esc(trace.requirement.id)}</b> ${esc(detailText(trace.requirement.text))}
           <span class="badge kind">${esc(trace.requirement.type || "requirement")}</span></p>` : ""}
         <div class="sect"><div class="st">验收标准（${trace.acceptance.length}）</div>
           ${trace.acceptance.length ? `<ul class="claim-list">${trace.acceptance.map((row) => `<li><span class="mono">${esc(row.id || "—")}</span>
-            <span>${esc(detailText(row.criteria || row.text || row.check || ""))}</span>
-            ${row.verification ? `<span class="muted">验证：${esc(detailText(row.verification))}</span>` : ""}</li>`).join("")}</ul>`
+            <span>${esc(detailText(row.criterion || row.criteria || row.text || row.check || ""))}</span>
+            ${(row.verify || row.verification) ? `<span class="muted">验证：${esc(detailText(row.verify || row.verification))}</span>` : ""}</li>`).join("")}</ul>`
             : '<p class="muted">未提供：规格里没有绑定这条需求的验收项。</p>'}</div>
         <div class="sect"><div class="st">设计决定（${trace.decisions.length}）</div>
           ${trace.decisions.length ? `<ul class="claim-list">${trace.decisions.map((row) => `<li><span class="mono">${esc(row.id || "—")}</span>
@@ -2930,6 +2950,7 @@ async function loadWorkspace() {
 function closeFileView() { $("#fileModal").hidden = true; }
 
 async function openUrl(url) {
+  FILE_VIEW.path = "";
   $("#fileModal").hidden = false;
   $("#fileTitle").textContent = "预览";
   $("#fileMeta").textContent = "加载中…";
@@ -2938,7 +2959,8 @@ async function openUrl(url) {
     const response = await fetch(url, { headers: { Accept: "text/markdown, text/plain, */*" } });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const text = await response.text();
-    FILE_VIEW.path = (url.split("artifact=")[1] || "preview").split("&")[0] + ".md";
+    const filename = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1];
+    FILE_VIEW.path = filename || "preview.txt";
     FILE_VIEW.content = text;
     $("#fileMeta").textContent = `${text.length} 字符`;
     $("#fileBody").textContent = text;
@@ -4748,6 +4770,7 @@ function openNewRun(tab) {
     ? `当前实例 ${st.instance_id || ""} · ${INSTANCE_LABEL[st.status] || st.status}。开始新运行会先重置这一轮，旧记录归档到 output/archive/。`
     : "当前没有运行实例，本次会创建新实例。";
   $("#nrIdea").value = "";
+  $("#nrConfirmedBy").value = "";
   $("#nrSpec").value = "";
   $("#nrLive").checked = true;
   updateModelSummary();
@@ -4833,11 +4856,16 @@ async function startNewRun() {
       return;
     }
     if (!idea) throw new Error("请输入需求文本，或切到入口 2 粘贴规格");
+    const confirmedBy = $("#nrConfirmedBy").value.trim();
+    if (!confirmedBy) {
+      $("#nrConfirmedBy").focus();
+      throw new Error("请填写需求确认人姓名");
+    }
     if (live && !models.bindings.requirements?.default && !serverHasLlmConfig())
       throw new Error("请在模型配置中心绑定需求模块的默认模型");
     await resetPreviousRun(status);
     status.textContent = "需求分析中：讨论 → 快照 → 草案 → 评审 → 规格…";
-    const payload = { idea, flow: "spec", live, await_answers: true };
+    const payload = { idea, flow: "spec", live, await_answers: true, confirmed_by: confirmedBy };
     const created = await postJson("/api/generate", payload);
     const jobId = created && created.job_id;
     if (!jobId) throw new Error("需求模块没有返回 job_id");
@@ -4845,6 +4873,8 @@ async function startNewRun() {
     S.job = { id: jobId, state: "queued", live, logs: [] };
     S.jobResult = null;
     S.runDetail = null;
+    S.traceReq = "";
+    S.traceResponse = null;
     // 立刻把 job 写进地址栏并关闭弹窗，切到「讨论」阶段由统一轮询实时展示进度与自动提交
     const url = new URL(location.href);
     url.searchParams.set("job", jobId);

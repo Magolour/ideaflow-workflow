@@ -40,7 +40,9 @@ from .resolutions import answer_question
 from .roles import ALL_ROLES, DISCUSSION_ROLES
 from .spec import load_spec
 from .spec_edit import edit_spec_item
+from .prd import trace_requirement
 from .resume import resume_final_gate
+from .snapshot import load as load_snapshot
 from .specflow import CASE_NAMES, load_case, run as run_spec
 from .storage import content_hash, read_json, write_json
 
@@ -117,6 +119,7 @@ class Job:
     threshold: float
     flow: str = "proposal"
     case: str | None = None
+    confirmed_by: str | None = None
     live: bool = False
     backend: str = "api"
     cli_profiles: dict | None = None
@@ -565,6 +568,7 @@ class JobStore:
             raw = load_case(job.case) if job.case else job.idea
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
                               case_name=job.case, progress=progress, agent=agent,
+                              confirm=job.confirmed_by,
                               discuss=True, answers=job.answers,
                               on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait,
                               await_answers=job.await_answers,
@@ -663,7 +667,7 @@ class JobStore:
             raw = load_case(job.case) if job.case else job.idea
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
                               case_name=job.case, progress=lambda message: job.log(message, self),
-                              agent=agent, discuss=True, answers=job.answers,
+                              agent=agent, confirm=job.confirmed_by, discuss=True, answers=job.answers,
                               await_answers=job.await_answers,
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path),
@@ -918,9 +922,15 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
     if not 0.3 <= threshold <= 1.0:
         raise ApiError(400, "INVALID_FIELD", "共识阈值应在 0.3—1.0 之间")
 
+    raw_confirmer = payload.get("confirmed_by")
+    confirmed_by = (_clean_text(raw_confirmer, field="确认人", limit=80) or None
+                    if raw_confirmer is not None else None)
+    if flow == "spec" and not confirmed_by:
+        raise ApiError(400, "MISSING_CONFIRMED_BY", "生成设计规格需要填写需求确认人 confirmed_by")
     return {"idea": idea or case or "", "constraints": constraints, "answers": answers,
             "max_rounds": max_rounds, "threshold": round(threshold, 2),
-            "flow": flow, "case": case, "live": live, "backend": backend,
+            "flow": flow, "case": case, "confirmed_by": confirmed_by,
+            "live": live, "backend": backend,
             "cli_profiles": cli_profiles,
             "await_answers": await_answers, "answer_timeout": answer_timeout,
             "llm": llm_config}
@@ -1026,6 +1036,20 @@ def _discussion_view(board: dict[str, Any] | None, events: list[dict[str, Any]])
     }
 
 
+def _document_artifact(folder: Path, artifact: str) -> Path | None:
+    names = [f"{artifact}.md"]
+    if artifact == "prd" and not (folder / "prd.md").is_file():
+        spec = _read_json(folder / "spec.json") or {}
+        version = (spec.get("snapshot_ref") or {}).get("version")
+        if isinstance(version, int):
+            names.append(f"prd.v{version}.md")
+    for name in names:
+        path = (folder / name).resolve()
+        if path.parent == folder.resolve() and path.is_file():
+            return path
+    return None
+
+
 def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
     """把一个运行目录聚合成控制台需要的单份 payload。"""
     folder = _safe_run_dir(base, run_id)
@@ -1070,6 +1094,8 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
     return {
         "id": folder.name,
         "flow": flow,
+        "files": {key: path.name for key in ("prd", "proposal")
+                  if (path := _document_artifact(folder, key)) is not None},
         "snapshot": snapshot,
         "drafts": drafts,
         "reviews": reviews,
@@ -1131,6 +1157,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     self._handle_job(parse_qs(route.query))
                 elif route.path == "/api/job/events":
                     self._handle_job_events(parse_qs(route.query))
+                elif route.path == "/api/spec/trace":
+                    self._handle_spec_trace(parse_qs(route.query))
                 elif route.path == "/api/runs":
                     self._send_json(HTTPStatus.OK, {"runs": scan_runs(base)})
                 elif route.path == "/api/req/replay":
@@ -1434,6 +1462,27 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                           for line in raw.splitlines() if line.strip()), name)
             self._send_json(HTTPStatus.OK, {"name": name, "title": title, "text": text})
 
+        def _handle_spec_trace(self, query: dict[str, list[str]]) -> None:
+            run_id = (query.get("run_id") or [""])[0]
+            requirement_id = (query.get("requirement_id") or [""])[0]
+            run_dir = store.run_dir(run_id)
+            if run_dir is None:
+                raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
+            if not requirement_id:
+                raise ApiError(400, "MISSING_REQUIREMENT", "需要 requirement_id")
+            if not (run_dir / "spec.json").is_file():
+                raise ApiError(404, "UNKNOWN_SPEC", "该次运行没有规格文件")
+            spec = load_spec(run_dir)
+            snapshot_path = run_dir / f"snapshot.v{spec.snapshot_version}.json"
+            if not snapshot_path.is_file():
+                raise ApiError(404, "UNKNOWN_SNAPSHOT", "找不到规格对应的需求快照")
+            snapshot = load_snapshot(snapshot_path)
+            try:
+                trace = trace_requirement(spec, snapshot, requirement_id)
+            except ContractError as error:
+                raise ApiError(404, error.code, error.message) from error
+            self._send_json(HTTPStatus.OK, trace)
+
         def _handle_job_events(self, query: dict[str, list[str]]) -> None:
             job_id = (query.get("id") or [""])[0]
             job = store.get(job_id)
@@ -1499,13 +1548,19 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             self._send_file(body, content_type, f"{run_id}.{fmt}", f"design-document.{fmt}")
 
         def _send_artifact(self, run_dir: Path, artifact: str, run_id: str) -> None:
-            if artifact not in ("spec-md", "spec-json", "spec-input", "question", "prd"):
+            if artifact not in ("spec-md", "spec-json", "spec-input", "question", "prd", "proposal", "snapshot"):
                 raise ApiError(400, "INVALID_ARTIFACT",
-                               "artifact 只支持 spec-md、spec-json、spec-input、question、prd")
-            if artifact == "prd":
-                target = (run_dir / "proposal.md").resolve()
+                               "artifact 只支持 spec-md、spec-json、spec-input、question、prd、proposal、snapshot")
+            if artifact in ("prd", "proposal"):
+                target = _document_artifact(run_dir, artifact)
+                if target is None:
+                    raise ApiError(404, "ARTIFACT_NOT_FOUND", f"该次运行没有 {artifact}.md")
                 content_type = "text/markdown; charset=utf-8"
-                fallback, suffix = "prd.md", "proposal.md"
+                fallback = suffix = f"{artifact}.md"
+            elif artifact == "snapshot":
+                target = (run_dir / "snapshot.json").resolve()
+                content_type = "application/json; charset=utf-8"
+                fallback = suffix = "snapshot.json"
             elif artifact == "question":
                 spec = load_spec(run_dir)
                 if not spec.escalation:

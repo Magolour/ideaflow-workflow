@@ -51,7 +51,7 @@ class CalculatorProbeSampleTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.TemporaryDirectory()
         cls.result = run(load_case("calculator-probe"), out_dir=cls.tmp.name,
-                         agent=MockAgent(), discuss=False)
+                         agent=MockAgent(), discuss=False, confirm="测试确认人")
         cls.spec = json.loads((cls.result.out_dir / "spec.json").read_text(encoding="utf-8"))
 
     @classmethod
@@ -71,7 +71,7 @@ class SpecCommandPayloadTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.TemporaryDirectory()
         raw = "做一个算术练习工具。\n- 运行 python eval/arith_check.py 验证结果。\n"
-        cls.result = run(raw, out_dir=cls.tmp.name, agent=MockAgent(), discuss=False)
+        cls.result = run(raw, out_dir=cls.tmp.name, agent=MockAgent(), discuss=False, confirm="测试确认人")
         cls.spec = json.loads((cls.result.out_dir / "spec.json").read_text(encoding="utf-8"))
 
     @classmethod

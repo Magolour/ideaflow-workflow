@@ -72,6 +72,7 @@ class CliAgentTest(unittest.TestCase):
                 self.assertNotIn("private", json.dumps(catalog))
                 self.assertNotIn("command", json.dumps(catalog))
                 payload = {"backend": "cli", "idea": "命令行计算器", "flow": "spec",
+                           "confirmed_by": "测试确认人",
                            "await_answers": True, "cli_roles": {"tech": {"profile": "b", "model": "b2"}}}
                 options = _parse_generate(payload)
                 agent = CLIAgent(options["cli_profiles"])

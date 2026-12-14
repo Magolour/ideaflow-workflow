@@ -64,11 +64,11 @@ class CacheReplayTest(unittest.TestCase):
 class SameDirectoryRetryTest(unittest.TestCase):
     def test_retry_writes_into_the_same_run_directory(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            first = run_spec(CASE, out_dir=folder, agent=MockAgent())
+            first = run_spec(CASE, out_dir=folder, agent=MockAgent(), confirm="测试确认人")
             created = first.out_dir
             self.assertTrue((created / "spec.v1.json").exists())
 
-            second = run_spec(CASE, out_dir=folder, agent=MockAgent(),
+            second = run_spec(CASE, out_dir=folder, agent=MockAgent(), confirm="测试确认人",
                               target_dir=created, cache_path=created / "model_cache.json")
             self.assertEqual(second.out_dir, created)
             self.assertTrue((created / "spec.json").exists())
@@ -104,13 +104,13 @@ class SynthesisFailureRetryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             first = Flaky()
             with self.assertRaises(ContractError):
-                run_spec(CASE, out_dir=folder, discuss=True, agent=first)
+                run_spec(CASE, out_dir=folder, discuss=True, agent=first, confirm="测试确认人")
             run_dir = next(Path(folder).glob("*-spec-*"))
             cache = run_dir / "model_cache.json"
             self.assertTrue(cache.is_file())
 
             second = Recorder()
-            result = run_spec(CASE, out_dir=folder, discuss=True, agent=second,
+            result = run_spec(CASE, out_dir=folder, discuss=True, agent=second, confirm="测试确认人",
                               target_dir=run_dir, cache_path=cache)
             self.assertTrue((run_dir / "spec.json").exists())
             self.assertEqual(result.out_dir, run_dir)
@@ -124,7 +124,7 @@ class RetryGuardTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             store = JobStore(Path(folder))
             job = store.create(idea=CASE, constraints=[], answers={},
-                               max_rounds=2, threshold=0.7, flow="spec")
+                               max_rounds=2, threshold=0.7, flow="spec", confirmed_by="测试确认人")
             job.state = "error"
             job.run_dir = Path(folder) / "missing-run"
             with self.assertRaises(ContractError) as caught:
@@ -135,7 +135,7 @@ class RetryGuardTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             store = JobStore(Path(folder))
             job = store.create(idea=CASE, constraints=[], answers={},
-                               max_rounds=2, threshold=0.7, flow="spec")
+                               max_rounds=2, threshold=0.7, flow="spec", confirmed_by="测试确认人")
             job.state = "error"
             job.run_dir = Path(folder) / "run"
             job.run_dir.mkdir()
@@ -176,7 +176,7 @@ class SpecJobRetryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             store = JobStore(Path(folder))
             job = store.create(idea=CASE, constraints=[], answers={},
-                               max_rounds=2, threshold=0.7, flow="spec")
+                               max_rounds=2, threshold=0.7, flow="spec", confirmed_by="测试确认人")
             with patch("ideaflow.pipeline.prepare_human_gate", side_effect=flaky_prepare):
                 store._execute(job)
 

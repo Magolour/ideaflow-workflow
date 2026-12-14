@@ -109,7 +109,7 @@ class LiveProgressTests(unittest.TestCase):
                 answers={},
                 max_rounds=1,
                 threshold=0.7,
-                flow="spec",
+                flow="spec", confirmed_by="测试确认人",
             )
             seen_steps: list[str] = []
 
@@ -124,7 +124,7 @@ class LiveProgressTests(unittest.TestCase):
                 job.idea,
                 job.constraints,
                 out_dir=Path(tmp),
-                discuss=True,
+                discuss=True, confirm="测试确认人",
                 discuss_rounds=1,
                 on_progress_event=on_event,
             )
@@ -149,7 +149,7 @@ class LiveProgressTests(unittest.TestCase):
                 answers={},
                 max_rounds=1,
                 threshold=0.7,
-                flow="spec",
+                flow="spec", confirmed_by="测试确认人",
                 live=False,
             )
             store._execute(job)

@@ -14,7 +14,7 @@ class DiscussionPayloadTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.TemporaryDirectory()
         cls.result = run("做一个校园二手书交易小程序", out_dir=cls.tmp.name,
-                         agent=MockAgent(), discuss=True)
+                         agent=MockAgent(), discuss=True, confirm="测试确认人")
         cls.disc = cls.result.payload["discussion"]
 
     @classmethod
@@ -51,7 +51,7 @@ class DiscussionPayloadTest(unittest.TestCase):
 
     def test_without_discussion_payload_is_none(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            result = run("做一个登录页", out_dir=folder, agent=MockAgent())
+            result = run("做一个登录页", out_dir=folder, agent=MockAgent(), confirm="测试确认人")
             self.assertIsNone(result.payload["discussion"])
 
 

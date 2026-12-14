@@ -42,7 +42,7 @@ class GeneratedArtifactContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.result = run(load_case("campus-books"), out_dir=cls.tmp.name)
+        cls.result = run(load_case("campus-books"), out_dir=cls.tmp.name, confirm="测试确认人")
 
     @classmethod
     def tearDownClass(cls):
@@ -74,7 +74,7 @@ class DiscussionEnrichedContractTest(unittest.TestCase):
 
         cls.tmp = tempfile.TemporaryDirectory()
         cls.result = run(load_case("campus-books"), out_dir=cls.tmp.name,
-                         agent=MockAgent(), discuss=True)
+                         agent=MockAgent(), discuss=True, confirm="测试确认人")
 
     @classmethod
     def tearDownClass(cls):

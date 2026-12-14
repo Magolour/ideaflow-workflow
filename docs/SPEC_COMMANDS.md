@@ -50,17 +50,32 @@ cmd: python {file} --input cases/arith.json
 
 ## 3. PRD 与规格同目录
 
-`specflow.run(discuss=True)` 在讨论结束后，用同一个 `board` 渲染：
+`specflow.run(discuss=True, confirm="真实确认人")` 在讨论结束后：
 
 ```text
-<run>/proposal.md
+<run>/proposal.md        讨论提案，不等于 PRD
+<run>/prd.md             从已确认快照生成的 PRD
+<run>/prd.vN.md          版本化 PRD
 <run>/spec.vN.md
 <run>/spec.vN.json
 ```
 
-`proposal.md` 与 `spec.md` 共享同一份需求快照和讨论结论，不再是两条独立流程。
+`prd.md` 只读取已确认快照，不使用 `proposal.md` 或规格正文。缺少真实确认人时
+不生成 PRD，也不写默认签核。
 
-`flow.json` 和导出清单中会记录 `proposal.md`。
+在统一工作台入口 1 填写需求确认人。调用 `POST /api/generate` 时，`flow: "spec"` 必须
+提供非空的 `confirmed_by`，仅生成讨论提案的 `flow: "proposal"` 可省略。
+需求签核用于生成 PRD，设计规格在交给编排器前仍需核对确认。
+
+| 下载参数 | 对应文件 |
+| --- | --- |
+| `artifact=proposal` | 讨论提案 `proposal.md` |
+| `artifact=prd` | 已签核的 `prd.md`，旧运行可读取对应快照版本的 `prd.vN.md` |
+| `artifact=snapshot` | `snapshot.json` |
+
+`GET /api/run?id=<run_id>` 的 `files` 与 `flow.json` 的 `artifacts` 分别列出本次
+生成的 PRD 和讨论提案。按需求编号查询追溯记录可调用
+`GET /api/spec/trace?run_id=<run_id>&requirement_id=R-01`。
 
 ## 4. 当前实现位置
 
