@@ -25,6 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import llm_profiles
 from codegen import target_path
+from cli_provider import CLIError, backend_name, json_provider
 
 _runtime_models = {"default": {}, "roles": {}}
 
@@ -801,8 +802,8 @@ def _validate_plan_tasks(data: dict, spec: dict) -> list[dict]:
 
 def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
                        max_parallel: int = 2,
-                       with_test_tasks: bool = True) -> dict:
-    """调用模型，根据规格生成更细的任务清单；失败时回退确定性映射。"""
+                       with_test_tasks: bool = True, backend=None, provider=None) -> dict:
+    """API 失败保留确定性回退，显式 CLI 路由失败时返回结构化错误。"""
     modules = spec.get("modules") or []
     spec_id = spec.get("spec_id")
     version = spec.get("version")
@@ -813,13 +814,17 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
 
     budget = _budget_days(spec)
     budget_text = f"；所有任务 estimate_days 之和不得超过规格预算 {budget} 天" if budget else ""
+    if provider is None and backend_name(backend) == "cli":
+        provider = json_provider()
+    task_count = ("每个模块恰好一个编码任务，按规格顺序编号 T1、T2 等，不生成测试或评审任务"
+                  if provider else "任务数 8~20")
     user = json.dumps(_task_payload(spec), ensure_ascii=False)
     rules = (
         "输出格式：{\"tasks\":[{\"task_id\":\"T1\",\"name\":\"\",\"deliverable\":\"\","
         "\"acceptance_items\":[\"\"],\"requirement_refs\":[\"R-01\"],"
         "\"design_refs\":[\"M-01\"],\"depends_on\":[\"T0\"],\"write_paths\":[\"\"],"
         "\"suggested_role\":\"ai\",\"priority\":\"high\",\"estimate_days\":1.5}]}。"
-        "要求：任务数 8~20；每个任务 0.5~3 天；design_refs 必须使用规格里的模块 id；"
+        f"要求：{task_count}；每个任务 0.5~3 天；design_refs 必须使用规格里的模块 id；"
         "requirement_refs 只能使用规格里出现过的编号；不得增加规格没有的需求或功能；"
         "suggested_role 必须取所引用模块的角色，模块是 ai 就用 ai；"
         f"不要输出解释{budget_text}。"
@@ -827,8 +832,12 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
     last_error: Exception | None = None
     for _ in range(2):
         try:
-            data = chat_json(PLAN_SYSTEM_PROMPT, rules + "\n规格：" + user)
+            prompt = rules + "\n规格：" + user
+            data = (provider(PLAN_SYSTEM_PROMPT, prompt, request_id="spec_parse")
+                    if provider else chat_json(PLAN_SYSTEM_PROMPT, prompt))
             tasks = _validate_plan_tasks(data, spec)
+            if provider and [t["design_refs"] for t in tasks] != [[m["id"]] for m in modules]:
+                raise ValueError("CLI 计划必须按规格顺序覆盖每个模块一次")
             fallback_tasks = _prepare_write_paths(tasks)
             return {
                 "plan_id": plan_id or f"PLAN-{spec_id}",
@@ -844,20 +853,24 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
                 "status": "draft",
                 "created_at": _now(),
             }
-        except (ValueError, KeyError, TypeError, RuntimeError) as exc:
+        except CLIError:
+            raise
+        except (ValueError, KeyError, TypeError, RuntimeError, AttributeError) as exc:
             last_error = exc
+    if provider:
+        raise CLIError("CLI_INVALID_PLAN", "spec_parse", str(last_error))
     print(f"[plan] 模型规划失败，回退确定性映射：{last_error}", file=sys.stderr)
     return plan_from_spec(spec, plan_id=plan_id, max_parallel=max_parallel)
 
 
 def write_plan(spec_path: str | Path, out_dir: str | Path,
                plan_id: str | None = None, max_parallel: int = 2,
-               use_llm: bool = False, with_test_tasks: bool = True) -> Path:
+               use_llm: bool = False, with_test_tasks: bool = True, backend=None) -> Path:
     """读取 spec.json，生成 plan.json 并返回文件路径。"""
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     if use_llm:
         plan = plan_from_spec_llm(spec, plan_id=plan_id, max_parallel=max_parallel,
-                                  with_test_tasks=with_test_tasks)
+                                  with_test_tasks=with_test_tasks, backend=backend)
     else:
         plan = plan_from_spec(spec, plan_id=plan_id, max_parallel=max_parallel,
                               with_test_tasks=with_test_tasks)
@@ -874,13 +887,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default="output/plan", help="输出目录，默认 output/plan")
     parser.add_argument("--plan-id", default=None, help="自定义计划号，默认 PLAN-<spec_id>")
     parser.add_argument("--max-parallel", type=int, default=2, help="最大并行数，默认 2")
+    parser.add_argument("--backend", choices=("api", "cli"))
     parser.add_argument("--llm", action="store_true", help="调用模型拆出更细的任务清单")
     parser.add_argument("--no-tests", action="store_true",
                         help="不生成测试任务 T{n}T 与评审任务 T{n}R（默认生成）")
     args = parser.parse_args(argv)
 
     path = write_plan(args.spec, args.out, args.plan_id, args.max_parallel,
-                      use_llm=args.llm, with_test_tasks=not args.no_tests)
+                      use_llm=args.llm or backend_name(args.backend) == "cli",
+                      with_test_tasks=not args.no_tests, backend=args.backend)
     plan = json.loads(path.read_text(encoding="utf-8"))
     layers = {}
     for task in plan["tasks"]:

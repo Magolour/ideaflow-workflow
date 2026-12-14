@@ -436,7 +436,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-dir", default="project", help="工程子目录名")
     parser.add_argument("--evidence-dir", default="evidence", help="证据子目录名")
     parser.add_argument("--package", default=None, help="源码包名")
-    parser.add_argument("--provider", default="transcript", choices=("transcript", "live"))
+    parser.add_argument("--provider", default="transcript", choices=("transcript", "live", "cli"))
+    parser.add_argument("--cli-config", type=Path, help="共享 CLI 角色配置，默认 IDEAFLOW_CLI_CONFIG")
     parser.add_argument("--transcript", default=None, help="--provider transcript 时的回放记录")
     parser.add_argument("--max-unit-rounds", type=int, default=2)
     parser.add_argument("--max-integration-rounds", type=int, default=2)
@@ -444,7 +445,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="外部 T-ACC 报告相对路径（只登记，不伪造）")
     args = parser.parse_args(argv)
 
-    if args.provider == "transcript":
+    if args.provider == "cli":
+        from cli_provider import CLIError, json_provider
+        try:
+            provider = json_provider(args.cli_config)
+        except CLIError as exc:
+            parser.error(str(exc))
+    elif args.provider == "transcript":
         if not args.transcript:
             parser.error("--provider transcript 需要 --transcript")
         provider = TranscriptProvider(args.transcript)

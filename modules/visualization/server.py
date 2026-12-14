@@ -562,6 +562,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(payload, dict):
                     raise ValueError("需要 JSON 对象")
                 route = self.path.split("?")[0]
+                if route == "/api/llm/config" and "backend" in payload:
+                    if set(payload) != {"backend"} or payload["backend"] not in ("api", "cli"):
+                        raise ValueError("切换只接受 backend=api 或 cli")
+                    status, result = _http_json("POST", Config.orchestrator + route, payload)
+                    if not status:
+                        self._error(502, "UPSTREAM_UNAVAILABLE", "编排器不可用")
+                    else:
+                        self._json(status, result)
+                    return
                 if route.endswith("/test"):
                     result = probe(payload)
                 elif route.endswith("/models"):
