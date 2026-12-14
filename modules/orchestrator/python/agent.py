@@ -655,6 +655,7 @@ class RealtimeAgent:
         self._tick = itertools.count()
         self._generation = 0
         self._checkpointing = False
+        self._starting = False
         self._active_tasks = 0
         self._idle = threading.Condition(self.lock)
         threading.Thread(target=self._worker, daemon=True).start()
@@ -787,19 +788,25 @@ class RealtimeAgent:
 
     def start(self, data, raw: bytes) -> dict:
         with self.lock:
-            if self._checkpointing:
-                raise RuntimeError("正在处理存档")
+            if self._checkpointing or self._starting:
+                raise RuntimeError("正在处理存档或启动")
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
+            self._starting = True
             self.run_files_from = time.time()  # 产物列表只认这之后写入的文件
             use_llm = (not self.mock and self.auto_deps
                        and (self._cli is not None or os.getenv("IDE_FLOW_LLM", "1").strip().lower()
                             not in {"0", "false", "off", "no"}))
-            entry = parse_start(data, self.out_dir / "requirements", self.list_version,
-                                use_llm=use_llm, provider=self._cli)
+            req_out = self.out_dir / "requirements"
+            list_version = self.list_version
+            cli_provider = self._cli
+            instance_id = self.instance_id
+        try:
+            entry = parse_start(data, req_out, list_version,
+                                use_llm=use_llm, provider=cli_provider)
             tasks, spec_obj = entry.tasks, entry.spec
             spec_version, requirement, pm_summary = entry.spec_version, entry.requirement, entry.summary
-            plan_id = entry.plan_id or f"PLAN-{self.instance_id}"
+            plan_id = entry.plan_id or f"PLAN-{instance_id}"
             if not re.fullmatch(r"PLAN-[A-Za-z0-9_-]+", plan_id):
                 raise ValueError("计划 ID 格式无效")
             plan = entry.plan or {"spec_ref": None, "tasks": tasks, "created_at": now_iso()}
@@ -808,40 +815,46 @@ class RealtimeAgent:
                 raise ValueError("计划版本必须是正整数")
             plan = {**plan, "plan_id": plan_id, "version": version, "status": "validated"}
             edges, summary, layers, order = self._build_plan_graph(tasks)
+            plan_review = self._review(spec_obj, plan)
+            with self.lock:
+                if self.started:
+                    raise RuntimeError("实例已启动，不能重复输入任务清单")
+                self.plan_review = plan_review
+                self.plan, self.spec = plan, spec_obj
+                self.plan_id, self.list_version = plan_id, entry.list_version
+                self.spec_version = spec_version
+                self.auto_execute = self.auto_exec
 
-            self.plan_review = self._review(spec_obj, plan)
-            self.plan, self.spec = plan, spec_obj
-            self.plan_id, self.list_version = plan_id, entry.list_version
-            self.spec_version = spec_version
-            self.auto_execute = self.auto_exec
-
-            self.tasks = {
-                task["task_id"]: {**task, "status": "pending", "attempts": 0,
-                                  "kind": task.get("kind") or "code",
-                                  "started_at": None, "finished_at": None}
-                for task in tasks
-            }
-            self.edges, self.layers, self.order = edges, layers, order
-            self.analysis_summary = f"{pm_summary}｜{summary}".strip("｜") if pm_summary else summary
-            self.started = True
-            self._emit_test_policy(tasks)
-            self.upload_path.parent.mkdir(parents=True, exist_ok=True)
-            self.upload_path.write_bytes(raw)
-            self._checkpoint_replay(0, now_iso())
-            self.emit("system", "instance", self.instance_id, "created",
-                      f"实例创建，绑定计划 {self.plan_id}（规格 {spec_version}）"
-                      if self.plan_id else f"实例创建，绑定规格 {spec_version}")
-            if requirement:
+                self.tasks = {
+                    task["task_id"]: {**task, "status": "pending", "attempts": 0,
+                                      "kind": task.get("kind") or "code",
+                                      "started_at": None, "finished_at": None}
+                    for task in tasks
+                }
+                self.edges, self.layers, self.order = edges, layers, order
+                self.analysis_summary = f"{pm_summary}｜{summary}".strip("｜") if pm_summary else summary
+                self.started = True
+                self._emit_test_policy(tasks)
+                self.upload_path.parent.mkdir(parents=True, exist_ok=True)
+                self.upload_path.write_bytes(raw)
+                self._checkpoint_replay(0, now_iso())
+                self.emit("system", "instance", self.instance_id, "created",
+                          f"实例创建，绑定计划 {self.plan_id}（规格 {spec_version}）"
+                          if self.plan_id else f"实例创建，绑定规格 {spec_version}")
+                if requirement:
+                    self.emit("system", "task_list", f"TL-{self.list_version}",
+                              "requirement_parsed",
+                              f"PM Agent 拆解需求为 {len(tasks)} 个任务：{pm_summary or requirement[:40]}")
                 self.emit("system", "task_list", f"TL-{self.list_version}",
-                          "requirement_parsed",
-                          f"PM Agent 拆解需求为 {len(tasks)} 个任务：{pm_summary or requirement[:40]}")
-            self.emit("system", "task_list", f"TL-{self.list_version}",
-                      "dependency_confirmed",
-                      f"确认 {len(edges)} 条依赖边（AI 分析：{summary or '无'}）")
-            self.emit("system", "graph", self.graph_id, "graph_built",
-                      f"建图完成：{len(tasks)} 个任务、{len(layers)} 个并行组、无环")
-            self._publish_plan_for_approval()
-            return self.snapshot()
+                          "dependency_confirmed",
+                          f"确认 {len(edges)} 条依赖边（AI 分析：{summary or '无'}）")
+                self.emit("system", "graph", self.graph_id, "graph_built",
+                          f"建图完成：{len(tasks)} 个任务、{len(layers)} 个并行组、无环")
+                self._publish_plan_for_approval()
+                return self.snapshot()
+        finally:
+            with self.lock:
+                self._starting = False
 
     def _build_plan_graph(self, tasks):
         try:
@@ -1108,17 +1121,29 @@ class RealtimeAgent:
                 or (self.out_dir / "scaffold_contract.json").exists()
                 or not (self._cli or self.provider or _codegen_enabled())):
             return
+        out_dir = self.out_dir
+        use_paired = self._cli is None
+        provider = self._provider
+        released = self._release_lock_if_owned(self.lock)
         try:
-            if workbench_tacc.read(self.out_dir / "spec.json") != spec:
+            if workbench_tacc.read(out_dir / "spec.json") != spec:
                 raise ValueError("落盘规格与批准版本不符")
-            self._build = workbench_tacc.prepare(self.out_dir, spec, self._provider,
-                                                 use_paired=self._cli is None)
-            self._build["baseline_scope"] = uuid4().hex
-            self._emit_test_policy(list(self.tasks.values()))
+            build = workbench_tacc.prepare(out_dir, spec, provider,
+                                           use_paired=use_paired)
+            build["baseline_scope"] = uuid4().hex
         except (Exception, SystemExit) as exc:
+            if released:
+                self.lock.acquire()
+                released = False
             detail = f"自动装配准备失败：{type(exc).__name__}: {exc}"[:400]
             self.emit("system", "scaffold", self.plan_id, "scaffold_failed", detail)
             self._open_gate("scaffold_failed", self.plan_id, detail, reason=detail)
+            return
+        finally:
+            if released:
+                self.lock.acquire()
+        self._build = build
+        self._emit_test_policy(list(self.tasks.values()))
 
     def _plan_op(self, packet: dict) -> None:
         if not self._waiting_for_plan():

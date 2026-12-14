@@ -199,3 +199,37 @@ class WiringTest(unittest.TestCase):
             "FAILED (failures=2, errors=1)",
         )
 
+    def test_prepare_normalizes_python_flags_and_retries_invalid_profile(self):
+        import workbench_tacc
+
+        self.assertEqual(
+            workbench_tacc._normalize_entry_command(["python", "-B", "main.py", "1 + 2"], "main.py"),
+            ["python", "main.py", "1 + 2"],
+        )
+        self.assertEqual(
+            workbench_tacc._normalize_entry_command(["python3", "./main.py", "hi"], "main.py"),
+            ["python", "main.py", "hi"],
+        )
+        self.assertEqual(
+            workbench_tacc._normalize_entry_command(["python", "-B", "eval/check.py"], "main.py"),
+            ["python", "-B", "eval/check.py"],
+        )
+
+        spec = json.loads((SPECS / "wordcount.spec.json").read_text(encoding="utf-8"))
+        good = json.loads((SPECS / "wordcount.app.json").read_text(encoding="utf-8"))
+        bad = json.loads(json.dumps(good))
+        bad["external_cases"][0]["execution"]["command"] = ["python", "eval/external.py"]
+        good["health_check"]["command"] = ["python", "-B", "./main.py", "hello world"]
+        seen = []
+
+        def provider(system, user, request_id=None):
+            seen.append(request_id)
+            return bad if len(seen) == 1 else good
+
+        out = self.out / "prepare-retry"
+        out.mkdir()
+        build = workbench_tacc.prepare(out, spec, provider, use_paired=False)
+        self.assertEqual(seen, ["profile", "profile:retry"])
+        self.assertEqual(build["profile"]["health_check"]["command"][:2], ["python", "main.py"])
+        self.assertTrue((out / "scaffold_contract.json").is_file())
+
