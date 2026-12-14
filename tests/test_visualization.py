@@ -483,6 +483,14 @@ async function getJson(url) {
             self.assertEqual(resolve(path), "requirements", f"{path} 没落到需求模块")
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 做语法检查")
+    def test_requirement_pending_shows_in_rail_and_todo_chip(self):
+        """需求侧 awaiting_human 时：左栏讨论显示待答/阻断，顶栏芯片给出需求待答并点击跳到讨论。"""
+        for token in ("reqPending", "reqBlocking", "awaitingAnswer",
+                      "待答 ${reqPending.length} 项（阻断 ${reqBlocking} 项）",
+                      "待处理：需求待答", "等待人工处理：${reqPending.length} 项待答"):
+            self.assertIn(token, self.js, f"需求待答提示缺少 {token}")
+        self.assertIn('if (reqPendingNow.length) { selectStage("discussion"); return; }', self.js)
+
     def test_app_js_parses(self):
         result = subprocess.run(["node", "--check", str(self.web / "app.js")],
                                 capture_output=True, text=True, timeout=20)
