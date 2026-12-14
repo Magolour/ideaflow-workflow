@@ -414,7 +414,11 @@ function requirementTrace(reqId) {
 async function loadBetaArtifacts(force = false) {
   if (S.betaLoading || (S.betaLoaded && !force)) return;
   S.betaLoading = true;
+  const generation = workspaceGeneration;
+  const progress = S.progress;
+  let control = null;
   try {
+    try { control = await getJson("/api/tacc/report"); } catch { /* legacy server */ }
     const workspace = await getJson("/api/workspace");
     const files = (workspace && workspace.files) || [];
     const has = (name) => files.some((row) => (row.path || "") === name || (row.path || "").split("/").pop() === name);
@@ -425,24 +429,26 @@ async function loadBetaArtifacts(force = false) {
     }
     const reportPath = (manifest && manifest.verification && manifest.verification.acceptance_report_path)
       || "acceptance_report.json";
-    let report = null;
-    if (has(reportPath)) {
+    let report = control?.report || null;
+    if (!report && has(reportPath)) {
       const body = await getJson("/api/file?path=" + encodeURIComponent(reportPath));
       try { report = JSON.parse(body.content); } catch { report = null; }
     }
-    S.beta = { manifest, report, reportPath, files, error: "" };
+    S.beta = { manifest, report, pipeline: control?.pipeline, reportPath, files, error: "" };
   } catch (error) {
-    S.beta = { manifest: null, report: null, reportPath: "", files: [], error: errorMessage(error) };
+    S.beta = { manifest: null, report: control?.report, pipeline: control?.pipeline, reportPath: "", files: [], error: errorMessage(error) };
   } finally {
-    S.betaLoaded = true;
+    S.betaLoaded = generation === workspaceGeneration && progress?.status === S.progress?.status
+      && progress?.done === S.progress?.done;
+    if (!S.betaLoaded) S.beta = null;
     S.betaLoading = false;
     render(true);
   }
 }
 
 function betaCard() {
-  if (!S.betaLoaded && !S.betaLoading) { loadBetaArtifacts(); }
-  const beta = S.beta || {};
+  if (!fullReplay() && !S.betaLoaded && !S.betaLoading) { loadBetaArtifacts(); }
+  const beta = fullReplay() ? {} : (S.beta || {});
   const manifest = beta.manifest;
   const report = beta.report;
   const statusBadge = (status) => {
@@ -457,8 +463,9 @@ function betaCard() {
   const checks = Array.isArray(report?.checks) ? report.checks : [];
   const head = `<header><h3>${icon("rocket")}Beta 上手 + T-ACC 体检单</h3><span class="grow"></span>
       ${report?.status ? statusBadge(report.status) : '<span class="badge unverified">体检单未提供</span>'}
-      <button class="btn ghost small" data-beta-reload title="重新读取 app_manifest.json 与体检单">刷新</button>
-      <button class="btn ghost small" data-repair-request>定向返修单</button></header>`;
+      ${beta.pipeline?.attempt ? `<span class="muted">第 ${esc(beta.pipeline.attempt)} 次验收</span>` : ""}
+      <button class="btn ghost small" data-beta-reload ${fullReplay() ? "disabled" : ""} title="重新读取 app_manifest.json 与体检单">刷新</button>
+      <button class="btn ghost small" data-repair-request ${fullReplay() ? "disabled" : ""}>定向返修单</button></header>`;
   if (!manifest && !report) {
     return `<section class="card beta-card">${head}<div class="body">
       <p class="muted">未提供：工作区里还没有 app_manifest.json / acceptance_report.json（老存档或尚未跑 T-ACC）。该区域优雅降级，不影响交付操作。</p>
@@ -502,7 +509,7 @@ async function submitRepairRequest() {
       const failed = tasks().filter((row) => row.status === "failed").map((row) => row.task_id);
       try {
         await postJson("/api/events", {
-          type: "change", change_id: `CR-REPAIR-${Date.now()}`, reason,
+          type: "change", change_id: `CR-REPAIR-${Date.now()}`, reason, summary: reason, change_type: "repair",
           reopen: failed, actor: "human:web",
         });
         toast(failed.length ? `返修单已提交，已重开 ${failed.length} 个失败任务` : "返修单已提交（当前没有失败任务）", "ok");
@@ -604,6 +611,10 @@ async function pollProgress() {
     const data = await getJson(`/api/progress?since=${S.cursor}&limit=200`);
     if (generation !== workspaceGeneration) return;
     if (S.mode === "replay") return;
+    if (S.progress?.status !== data.status || S.progress?.done !== data.done) {
+      S.betaLoaded = false;
+      S.beta = null;
+    }
     S.progress = data;
     if (["completed", "blocked", "aborted"].includes(data.status)) void loadSummary();
     S.lastSync = Date.now();
@@ -4765,6 +4776,8 @@ async function resetPreviousRun(status) {
   await postJson("/api/reset", {});
   workspaceGeneration++;
   jobLoading = false;
+  S.betaLoaded = false;
+  S.beta = null;
   S.progress = null;
   S.events = [];
   S.cursor = 0;

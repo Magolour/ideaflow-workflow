@@ -18,6 +18,7 @@ import os
 import platform
 import queue as queuelib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit, parse_qs
 
+import workbench_tacc
 from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
 from codegen import target_path as codegen_target_path
 from entry import (RequirementsUnavailable, normalize_tasks, parse_start,
@@ -582,7 +584,9 @@ class RealtimeAgent:
     """按优先级处理数据包，维护实例状态并追加事件流。"""
 
     def __init__(self, out_dir: Path = ROOT / "output", mock: bool = False,
-                 auto_exec: bool = False, upload_path: Path = UPLOAD_PATH) -> None:
+                 auto_exec: bool = False, upload_path: Path = UPLOAD_PATH, *, provider=None) -> None:
+        self.provider = provider
+        self._build = None
         self.lock = threading.RLock()
         self.out_dir = out_dir
         self.upload_path = upload_path
@@ -966,6 +970,26 @@ class RealtimeAgent:
                 or task["status"] != "failed" or packet.get("task_id", task_id) != task_id):
             raise ValueError("只能重试队首失败人工门对应的任务")
 
+        if gate["gate_type"].startswith("t_acc_") or gate["gate_type"] == "scaffold_failed":
+            target_type = "plan" if gate["gate_type"] == "scaffold_failed" else "task"
+            decision = self._record_decision(action, task_id, reason, operator, target_type)
+            self._gate_pop(decision["actor"], decision["decision_id"])
+            if action != "approve":
+                self.status = "blocked"
+                self.emit(f"human:{operator}", "instance", self.instance_id, "human_gate_rejected", reason)
+                return
+            self.emit(f"human:{operator}", "instance", self.instance_id, "human_gate_exited",
+                      f"人工授权重新检查 {task_id}")
+            self.status = "running"
+            if gate["gate_type"] == "scaffold_failed":
+                self._prepare_project()
+                if self.pending_gates:
+                    return
+                if self.auto_execute:
+                    self._start_auto_executor()
+            self._dispatch_ready()
+            return
+
         self.status = "running"
         if task:
             task["status"] = {"approve": "done", "reject": "blocked",
@@ -1024,6 +1048,30 @@ class RealtimeAgent:
                       f"恢复 {task['name']}")
             self._dispatch_ready()
 
+    def _provider(self, system, user, request_id=None):
+        if self.provider is not None:
+            return self.provider(system, user, request_id=request_id)
+        config = resolve_connection("codegen", DEFAULT_BASE_URL, _model_candidates())
+        return chat_json(system, user, config)
+
+    def _prepare_project(self):
+        spec = self.spec or {}
+        if (self.mock or not self.codegen or spec.get("status") != "confirmed"
+                or not spec.get("modules") or not spec.get("acceptance")
+                or (self.out_dir / "scaffold_contract.json").exists()
+                or not (self.provider or _codegen_enabled())):
+            return
+        try:
+            if workbench_tacc.read(self.out_dir / "spec.json") != spec:
+                raise ValueError("落盘规格与批准版本不符")
+            self._build = workbench_tacc.prepare(self.out_dir, spec, self._provider)
+            self._build["baseline_scope"] = uuid4().hex
+            self._emit_test_policy(list(self.tasks.values()))
+        except (Exception, SystemExit) as exc:
+            detail = f"自动装配准备失败：{type(exc).__name__}: {exc}"[:400]
+            self.emit("system", "scaffold", self.plan_id, "scaffold_failed", detail)
+            self._open_gate("scaffold_failed", self.plan_id, detail, reason=detail)
+
     def _plan_op(self, packet: dict) -> None:
         if not self._waiting_for_plan():
             raise ValueError("当前没有待批准的计划")
@@ -1045,6 +1093,9 @@ class RealtimeAgent:
             self.status = "running"
             self.emit(f"human:{operator}", "instance", self.instance_id, "human_gate_exited",
                       f"计划 {self.plan_id} v{plan['version']} 已批准")
+            self._prepare_project()
+            if self.pending_gates:
+                return
             self._dispatch_ready()
             if self.auto_execute:
                 self._start_auto_executor()
@@ -1153,6 +1204,8 @@ class RealtimeAgent:
         self.emit("human:demo", "change_request", change_id, "change_submitted",
                   f"变更提交（{change_type}）：{summary}")
 
+        if change_type == "repair":
+            return  # 无指定目标时只登记返修意见，不擅自改图
         impact = self._impact_analysis(summary)
         self.emit("human:demo", "change_request", change_id, "change_confirmed",
                   f"变更确认：影响 {len(impact['impacted_task_ids'])} 个任务，"
@@ -1192,6 +1245,12 @@ class RealtimeAgent:
                 raise ValueError(f"恢复操作引用了不存在的任务：{task_id}")
             if task["status"] not in {"blocked", "failed", "done", "skipped"}:
                 continue
+            # Only a manual repair needs a new execution gate. Ordinary retries
+            # keep their failure review separate from the delivery confirmation.
+            if task.get("suggested_role") == "human" and task_id.startswith("T-ACC-R"):
+                for gate in list(self.pending_gates):
+                    if gate["object_id"] == task_id and gate["gate_type"] == "task_failed":
+                        self._gate_close("human:web", row=gate)
             task["status"] = "pending"
             task["attempts"] = 0
             reopened.append(task_id)
@@ -1295,14 +1354,20 @@ class RealtimeAgent:
                    for edge in self.edges
                    if edge["to"] == task_id and edge.get("type") in BLOCKING_EDGE_TYPES)
 
+    def _unit_command(self) -> str:
+        contract = load_contract(self.out_dir) or {}
+        unit = (contract.get("testing") or {}).get("unit_command")
+        if isinstance(unit, list) and unit and all(isinstance(s, str) for s in unit):
+            return subprocess.list2cmdline(unit) if os.name == "nt" else shlex.join(unit)
+        return unit.strip() if isinstance(unit, str) else ""
+
     def _effective_command(self, task: dict) -> str | None:
         """test 任务优先用骨架契约的真实单测命令，避免退化成 py_compile。"""
         base = _task_command(task)
         if str(task.get("kind") or "") != "test":
             return base
-        contract = load_contract(self.out_dir) or {}
-        unit = (contract.get("testing") or {}).get("unit_command") if isinstance(contract, dict) else None
-        if isinstance(unit, str) and unit.strip():
+        unit = self._unit_command()
+        if unit:
             return _normalise_command(unit.strip())
         return base
 
@@ -1310,9 +1375,8 @@ class RealtimeAgent:
         """启动时说明测试命令来源；无骨架契约时显式标记降级，不静默。"""
         if not any(str(task.get("kind") or "") == "test" for task in tasks):
             return
-        contract = load_contract(self.out_dir) or {}
-        unit = (contract.get("testing") or {}).get("unit_command") if isinstance(contract, dict) else None
-        if isinstance(unit, str) and unit.strip():
+        unit = self._unit_command()
+        if unit:
             action, detail = "test_command_bound", f"测试任务使用契约单测命令：{unit}"
         else:
             action, detail = "test_command_degraded", "未找到 scaffold_contract.testing.unit_command，测试任务暂用规格命令"
@@ -1432,7 +1496,11 @@ class RealtimeAgent:
         if all(state in TERMINAL or state in {"blocked", "failed"} for state in states):
             if all_terminal:
                 if self.delivery is None:
-                    self._run_delivery_checks()
+                    if not self.pending_gates:
+                        self._run_delivery_checks()
+                    if self.pending_gates:
+                        self.status = "waiting_human"
+                        return
                     if any(row["status"] not in TERMINAL for row in self.tasks.values()):
                         self.status = "waiting_human" if self.pending_gates else "running"
                         return
@@ -1568,13 +1636,21 @@ class RealtimeAgent:
         try:
             try:
                 shell_command = _normalise_command(command)
-                if os.name == "nt":
+                unit = None
+                if task.get("kind") == "test":
+                    unit = ((load_contract(cwd) or {}).get("testing") or {}).get("unit_command")
+                if isinstance(unit, list) and unit and all(isinstance(s, str) for s in unit):
+                    # Keep argv boundaries (including wildcards) without a command shell.
+                    shell_command = list(unit)
+                    if unit[0] in {"python", "python3", "py"}:
+                        shell_command[0] = sys.executable
+                elif os.name == "nt":
                     cmd = os.environ.get("ComSpec") or str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
                     # 必须用归一化后的命令，否则 Windows 上的解释器替换不会生效
                     shell_command = f'"{cmd}" /d /s /c "{shell_command}"'
                 completed = subprocess.run(
                     shell_command,
-                    shell=os.name != "nt",
+                    shell=isinstance(shell_command, str) and os.name != "nt",
                     cwd=str(cwd),
                     # 无参读 stdin 的任务会一直等待输入；显式关闭 stdin 防止挂死
                     stdin=subprocess.DEVNULL,
@@ -1638,15 +1714,20 @@ class RealtimeAgent:
 
     def _execute_codegen(self, task: dict) -> dict:
         """T-19：调用模型生成单文件代码；生成成功也只记 unverified。"""
-        config = resolve_connection("codegen", DEFAULT_BASE_URL, _model_candidates())
-        model = config["model"]
+        config = None if self._build and self.provider else resolve_connection(
+            "codegen", DEFAULT_BASE_URL, _model_candidates())
+        model = config["model"] if config else getattr(self.provider, "name", "injected")
         started = time.perf_counter()
         generated = None
         released = self._release_lock_if_owned(self.lock)
         try:
             try:
-                generated = generate_code(task, self.out_dir, model=model,
-                                          chat=lambda system, user: chat_json(system, user, config))
+                if self._build:
+                    generated = workbench_tacc.generate(
+                        self.out_dir, self.spec, self._build, task, self._provider)
+                else:
+                    generated = generate_code(task, self.out_dir, model=model,
+                                              chat=lambda system, user: chat_json(system, user, config))
             except CodegenError as exc:
                 output = f"CODEGEN_FAILED: {exc}"
             except SystemExit as exc:  # 未配置模型 key
@@ -1703,6 +1784,8 @@ class RealtimeAgent:
                             task, detail="离线演示未生成源码，语法检查未执行")
                     else:
                         evidence = self._execute_command(task, command)
+                elif self._build and task.get("kind") == "code" and not manual_failure:
+                    evidence = self._execute_codegen(task)
                 elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure,
                                         codegen=self.codegen):
                     evidence = self._execute_codegen(task)
@@ -1855,9 +1938,10 @@ class RealtimeAgent:
 
     def _ensure_tacc_baseline(self) -> dict:
         """第一次自修前把可信基线冻结到工程外的控制区，整个 run 只冻一次。"""
-        if self._tacc_baseline is None:
+        if not self._tacc_baseline or self._tacc_baseline.get("status") != "frozen":
             spec = self.out_dir / "spec.json"
-            state = ensure_baseline(self.out_dir, spec if spec.is_file() else None)
+            options = {"scope": self._build["baseline_scope"]} if self._build else {}
+            state = ensure_baseline(self.out_dir, spec if spec.is_file() else None, **options)
             self._tacc_baseline = state
             if state.get("status") == "frozen":
                 self.emit("system", "t_acc", "T-ACC", "t_acc_baseline_frozen",
@@ -1871,7 +1955,6 @@ class RealtimeAgent:
         """交付前做关系级核验与成品探活；缺契约/清单时降级为 missing，不阻断交付。"""
         scaffold = check_scaffold(self.out_dir)
         manifest = probe_manifest(self.out_dir)
-        self.delivery_checks = {"scaffold": scaffold, "manifest": manifest}
         for kind, report, prefix in (
                 ("scaffold", scaffold, "scaffold_check"),
                 ("manifest", manifest, "manifest_probe")):
@@ -1888,20 +1971,24 @@ class RealtimeAgent:
             self.emit("system", kind, kind, f"{prefix}_{status}", detail)
 
         baseline = self._ensure_tacc_baseline()
-        t_acc = run_t_acc(self.out_dir, attempt=self._t_acc_round + 1, baseline=baseline)
-        self.delivery_checks["t_acc"] = t_acc
+        t_acc = run_t_acc(self.out_dir, spec_path=self.out_dir / "spec.json",
+                          attempt=self._t_acc_round + 1, baseline=baseline)
+        self.delivery_checks = {"scaffold": scaffold, "manifest": manifest, "t_acc": t_acc}
         status = str(t_acc.get("status") or "skipped")
         failures = t_acc.get("failures") or []
         brief = "；".join(
             str(row.get("code") or row.get("target") or "未知失败") for row in failures[:3]
         ) or str(t_acc.get("detail") or "见 acceptance_report.json")
-        if status == "passed":
+        if status == "passed" and t_acc.get("exit_code") == 0:
             detail = "T-ACC 通过：run_t_acc.py 退出码 0，门禁报告已落盘"
-        elif status == "failed":
+        elif status == "failed" and t_acc.get("exit_code") == 1:
             detail = f"T-ACC 未通过（退出码 1）：{brief}"
             if self._t_acc_round < MAX_T_ACC_REPAIR_ROUNDS:
                 self._t_acc_round += 1
-                self._schedule_t_acc_repair(detail)
+                self.emit("system", "t_acc", "T-ACC", "t_acc_failed", detail)
+                if self._schedule_t_acc_repair(detail):
+                    self._run_delivery_checks()
+                return
             else:
                 detail += "（已超二级自修额度）"
                 self._open_gate("t_acc_failed", "T-ACC", detail, reason=detail)
@@ -1914,35 +2001,68 @@ class RealtimeAgent:
             detail = f"T-ACC 环境或裁判故障（退出码 3），恢复后重跑：{brief}"
             self._open_gate("t_acc_internal_error", "T-ACC", detail, reason=detail)
         else:
-            detail = "T-ACC 跳过：未找到 scripts/run_t_acc.py，已降级为内置轻量核验"
+            detail = f"T-ACC 未完成：{brief}"
+            if self._build or status != "skipped":
+                self._open_gate("t_acc_internal_error", "T-ACC", detail, reason=detail)
         self.emit("system", "t_acc", "T-ACC", f"t_acc_{status}", detail)
 
-    def _schedule_t_acc_repair(self, detail: str) -> None:
+    def tacc_report(self):
+        meta = (self.delivery_checks or {}).get("t_acc") or {}
+        return workbench_tacc.latest(self.out_dir, meta)
+
+    def _repair_attempt(self):
+        return workbench_tacc.repair(self.out_dir, self.delivery_checks["t_acc"],
+                                     (self._build or {}).get("profile", {}), self._provider)
+
+    def _schedule_t_acc_repair(self, detail: str) -> bool:
         """二级自愈：把 T-ACC 失败明细生成返修任务，最多两轮，超限转人工门。"""
         task_id = f"T-ACC-R{self._t_acc_round}"
         if task_id in self.tasks:
-            return
+            self._open_gate("t_acc_failed", "T-ACC", "返修任务编号冲突")
+            return False
+        auto = self.auto_execute and not self.mock and self.codegen
         task = {
             "task_id": task_id,
             "name": f"T-ACC 集成返修（第 {self._t_acc_round}/{MAX_T_ACC_REPAIR_ROUNDS} 轮）",
             "kind": "assembly",
-            "suggested_role": "human",
+            "priority": 1,
+            "suggested_role": "ai" if auto else "human",
             "status": "pending",
             "attempts": 0,
             "repair_round": self._t_acc_round,
             "last_error": detail,
-            "deliverable": "acceptance_report.json",
-            "acceptance_items": [f"manual: 按 acceptance_report.json 修复：{detail}"],
+            "deliverable": "返修后的工程代码",
+            "acceptance_items": ["按失败报告返修，等待独立验收"] if auto else [f"manual: {detail}"],
             "artifact_ids": [],
             "evidence": [],
         }
         self.tasks[task_id] = task
         self.order.append(task_id)
         self.delivery = None
-        self.delivery_checks = {}
+        self.layers.append([task_id])
         self.emit("system", "task", task_id, "t_acc_repair_dispatched",
                   f"T-ACC 失败，派发二级返修任务 {task_id}：{detail}")
-        self._dispatch_ready()
+        if not auto:
+            self._dispatch_ready()
+            return False
+        task["status"] = "running"
+        task["started_at"] = now_iso()
+        started = time.perf_counter()
+        try:
+            result = self._repair_attempt()
+        except (Exception, SystemExit) as exc:
+            result = {"status": "failed", "detail": f"{type(exc).__name__}: {exc}"[:400]}
+        ok = result.get("status") == "repaired"
+        reason = f"{result.get('status')}: {result.get('detail', '')}"
+        task["last_error"] = "" if ok else reason
+        if not ok:
+            task["suggested_role"] = "human"
+        evidence = {"command": "tacc_repair", "exit_code": 0 if ok else 1, "stdout_tail": reason,
+                    "duration_ms": int((time.perf_counter() - started) * 1000),
+                    "content_hash": _sha256_text(reason)}
+        self._record_evidence(task, evidence)
+        self._finish_task(task, evidence, failure_detail=reason)
+        return ok
 
     def _create_delivery(self) -> None:
         items = []
@@ -2546,6 +2666,9 @@ class RealtimeAgent:
             self.status = "aborted"  # 先让自动执行线程退出
             self.started = False
             archived = self._archive_outputs(previous["instance_id"])
+            self._build = self.delivery_checks = self._tacc_baseline = None
+            self._t_acc_round = 0
+            self._test_baselines.clear()
             self.spec = None
             self.plan = None
             self.plan_id = None
@@ -2613,7 +2736,7 @@ class RealtimeAgent:
         "spec", "plan_review", "auto_execute", "analysis_summary", "tasks", "edges",
         "layers", "order", "status", "waiting_on", "started", "last_error", "seq",
         "log", "decisions", "delivery", "global_paused", "artifact_seq", "gate_log",
-        "pending_gates",
+        "pending_gates", "_build", "delivery_checks", "_tacc_baseline", "_t_acc_round",
         "codegen", "auto_deps", "run_files_from", "request_context",
     )
     _SAVE_EXCLUDE = {"archive", "saves", ".env", ".llm_config.json", ".git", "__pycache__"}
@@ -2726,6 +2849,8 @@ class RealtimeAgent:
             path = self._save_path(save_id)
             meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
             data = json.loads((path / "state.json").read_text(encoding="utf-8"))
+            for key in ("_build", "delivery_checks", "_tacc_baseline", "_t_acc_round"):
+                data.setdefault(key, 0 if key == "_t_acc_round" else None)
             state = {key: data[key] for key in self._SAVE_FIELDS}
             paused = set(data["paused_tasks"])
             if state["status"] == "running":
@@ -2766,6 +2891,7 @@ class RealtimeAgent:
             self._auto_thread = None
             for key, value in state.items():
                 setattr(self, key, value)
+            self._test_baselines.clear()
             self.paused = paused
             self.replay_dir.mkdir(exist_ok=True)
             self._auto_wakeup.set()
@@ -2857,6 +2983,8 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._send_empty(204)
         elif parsed.path == "/api/saves":
             self._send(200, {"saves": self.agent.list_saves()})
+        elif parsed.path == "/api/tacc/report":
+            self._send(200, self.agent.tacc_report())
         elif parsed.path == "/api/health":
             self._send(200, {"status": "ok", "started": self.agent.started,
                              "instance_status": self.agent.status})

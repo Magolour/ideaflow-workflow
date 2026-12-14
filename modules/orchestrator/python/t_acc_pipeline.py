@@ -132,10 +132,15 @@ def _baseline_meta(path: Path) -> dict:
             "baseline_id": data.get("baseline_id")}
 
 
-def ensure_baseline(out_dir, spec_path=None) -> dict:
+def ensure_baseline(out_dir, spec_path=None, *, scope=None) -> dict:
     """自修前冻结可信基线；已冻结就复用，绝不写进被测工程。"""
     workspace = Path(out_dir).resolve()
     directory = control_root(workspace) / "baseline"
+    if scope is not None:
+        # A reset reuses out_dir, but each approved workbench build owns its baseline.
+        if not isinstance(scope, str) or not scope.isalnum():
+            raise ValueError("非法基线作用域")
+        directory = directory / scope
     existing = sorted(directory.glob("baseline-v*.json")) if directory.is_dir() else []
     if existing:
         return {"status": "frozen", "path": str(existing[-1]), "reused": True,

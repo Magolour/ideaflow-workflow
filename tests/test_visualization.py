@@ -361,6 +361,56 @@ console.log("ok");
         self.assertIn("定向返修单", self.js)
         self.assertIn("submitRepairRequest", self.js)
 
+    def test_beta_control_fallback_replay_and_repair(self):
+        source = self.js[self.js.index("async function loadBetaArtifacts"):
+                         self.js.index("async function skipOptionalPending")]
+        script = """
+const assert = require("node:assert/strict");
+let control = true, legacy = true, replay = false, modal, packet, reads = 0;
+const S = {}, workspaceGeneration = 1, render = () => {}, fullReplay = () => replay;
+const esc = String, icon = String, toast = () => {}, pollProgress = async () => {};
+const tasks = () => [{task_id:"T1",status:"failed"}, {task_id:"T2",status:"done"}];
+const openModal = x => modal = x;
+const postJson = async (url, data) => { assert.equal(url,"/api/events"); packet = data; };
+async function getJson(url) {
+  reads++;
+  if (url === "/api/tacc/report") {
+    if (!control) throw new Error("404");
+    return {report:{status:"failed"},pipeline:{attempt:2}};
+  }
+  if (url === "/api/workspace") return {files:legacy ? [{path:"acceptance_report.json"}] : []};
+  assert.equal(url,"/api/file?path=acceptance_report.json");
+  return {content:JSON.stringify({status:"passed"})};
+}
+""" + source + """
+(async () => {
+  await loadBetaArtifacts();
+  assert.equal(reads,2);
+  assert.equal(S.beta.report.status,"failed");
+  assert.match(betaCard(), /第 2 次验收/);
+  control = false;
+  await loadBetaArtifacts(true);
+  assert.equal(S.beta.report.status,"passed");
+  legacy = false;
+  await loadBetaArtifacts(true);
+  assert.equal(S.beta.report,null);
+  assert.equal(S.beta.error,"");
+  replay = true;
+  S.betaLoaded = false;
+  const before = reads;
+  for (let frame=0; frame<205; frame++) assert.match(betaCard(), /体检单未提供/);
+  assert.equal(reads,before);
+  replay = false;
+  await submitRepairRequest();
+  await modal.onOk("fix");
+  assert.equal(packet.summary,"fix");
+  assert.equal(packet.type,"change");
+  assert.deepEqual(packet.reopen,["T1"]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode(), capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     def test_old_interactions_preserved(self):
         """v2.4 要求保留：交付二次确认、交接跳秒、回放只读。"""
         for token in ("确认交付", "handoffElapsed", "dataset.mode", "SEQ_OUT_OF_RANGE"):
@@ -420,6 +470,7 @@ console.log("ok");
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         routes = module.ROUTES
+        self.assertIn(("/api/tacc/report", "orchestrator"), routes)
 
         def resolve(path: str) -> str | None:
             for prefix, name in routes:
