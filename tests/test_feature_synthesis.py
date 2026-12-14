@@ -62,7 +62,7 @@ class FeatureSynthesisTest(unittest.TestCase):
         from ideaflow.specflow import run
 
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.result = run(IDEA, out_dir=cls.tmp.name, agent=MockAgent(), discuss=True)
+        cls.result = run(IDEA, out_dir=cls.tmp.name, agent=MockAgent(), discuss=True, confirm="测试确认人")
         cls.features_path = cls.result.out_dir / "features.json"
 
     @classmethod
@@ -121,7 +121,7 @@ class FeatureSynthesisTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             with self.assertRaises(ContractError) as caught:
-                run(IDEA, out_dir=folder, agent=TooFewAgent(), discuss=True)
+                run(IDEA, out_dir=folder, agent=TooFewAgent(), discuss=True, confirm="测试确认人")
         self.assertEqual(caught.exception.code, "FEATURE_COUNT")
 
     def test_more_than_twelve_modules_is_rejected(self):
@@ -150,7 +150,7 @@ class FeatureSynthesisTest(unittest.TestCase):
         from ideaflow.specflow import run
 
         with tempfile.TemporaryDirectory() as folder:
-            result = run(IDEA, out_dir=folder, agent=NoRefAgent(), discuss=True)
+            result = run(IDEA, out_dir=folder, agent=NoRefAgent(), discuss=True, confirm="测试确认人")
             self.assertEqual(len(result.spec.modules), 5)
             payload = json.loads((result.out_dir / "spec.v1.json").read_text(encoding="utf-8"))
             self.assertNotIn("artifacts", payload)
@@ -164,7 +164,7 @@ class FeatureSynthesisTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             result = run(IDEA, constraints=["一周内完成"], out_dir=folder,
-                         agent=NoRefAgent(), discuss=True)
+                         agent=NoRefAgent(), discuss=True, confirm="测试确认人")
             self.assertEqual(result.spec.status, "awaiting_human")
             self.assertEqual(result.spec.revisions, [])
 
@@ -174,7 +174,7 @@ class FeatureSynthesisTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
             result = run(load_case("campus-books-tight"), out_dir=folder,
-                         agent=None, discuss=True)
+                         agent=None, discuss=True, confirm="测试确认人")
             spec = result.spec.to_json()
 
         modules = spec["modules"]

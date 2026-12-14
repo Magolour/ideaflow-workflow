@@ -96,8 +96,14 @@ def requirement_to_spec(requirement: str, out_dir: Path) -> dict:
             agent = LLMAgent()
         except Exception as exc:
             raise RequirementsUnavailable(f"需求模块模型初始化失败：{exc}") from None
+    confirm = os.getenv("REQUIREMENTS_CONFIRM_BY", "").strip()
+    if not confirm:
+        if agent is not None:
+            raise RequirementsUnavailable("真实需求规格需要设置 REQUIREMENTS_CONFIRM_BY 为确认人")
+        confirm = "离线演示确认人"
     try:
-        result = run_specflow(requirement, out_dir=out_dir, agent=agent, discuss=True)
+        result = run_specflow(requirement, out_dir=out_dir, agent=agent, discuss=True,
+                              confirm=confirm)
         run_dir = Path(result.out_dir)
         spec = json.loads((run_dir / "spec.json").read_text(encoding="utf-8"))
         if spec.get("review") is None:
