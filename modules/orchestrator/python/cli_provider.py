@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 
@@ -64,16 +65,37 @@ class OrchestratorCLIProvider:
                           "CLI_START_FAILED": "无法启动本地 CLI"}.get(exc.code, "CLI 调用失败")
                 raise CLIError(exc.code, role, detail) from None
 
+    @staticmethod
+    def _extract_json_object(text: str) -> dict:
+        candidates = [text.strip()]
+        for match in re.finditer(r"```(?:json)?\s*\r?\n(.*?)```", text, re.S | re.I):
+            candidates.append(match.group(1).strip())
+        decoder = json.JSONDecoder()
+        for candidate in candidates:
+            if not candidate:
+                continue
+            try:
+                result = json.loads(candidate)
+                if isinstance(result, dict):
+                    return result
+            except (ValueError, RecursionError):
+                pass
+            idx = candidate.find("{")
+            while idx != -1:
+                try:
+                    result, _ = decoder.raw_decode(candidate, idx)
+                    if isinstance(result, dict):
+                        return result
+                except (ValueError, RecursionError):
+                    pass
+                idx = candidate.find("{", idx + 1)
+        raise ValueError("not a JSON object")
+
     def json(self, system, user, *, request_id=None, role=None):
         role = role or request_role(request_id)
         text = self(system, user, role=role, request_id=request_id).strip()
-        if text.startswith(("```json\n", "```\n")) and text.endswith("```"):
-            text = text.split("\n", 1)[1][:-3]
         try:
-            result = json.loads(text)
-            if not isinstance(result, dict):
-                raise ValueError
-            return result
+            return self._extract_json_object(text)
         except (ValueError, RecursionError):
             raise CLIError("CLI_BAD_JSON", role, "模型答复必须是 JSON 对象") from None
 

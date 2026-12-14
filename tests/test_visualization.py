@@ -490,6 +490,16 @@ async function getJson(url) {
             self.assertIn(token, self.js, f"需求待答提示缺少 {token}")
         self.assertIn('if (reqPendingNow.length) { selectStage("discussion"); return; }', self.js)
 
+    def test_spec_import_run_preserves_stage_progress_and_scaffold_gate_actions(self):
+        """入口 2 直接导入规格启动编排后，左栏与阶段标题不得被洗白成未开始；scaffold_failed 需提供重试入口。"""
+        self.assertIn(
+            "if (!fullReplay() && !viewJob() && !viewRunDetail() && !(viewState() && (viewState().total || viewState().plan_id)))",
+            self.js,
+        )
+        self.assertIn('scaffold_failed: "execution"', self.js)
+        self.assertIn('waitStage !== S.stage', self.js)
+        self.assertIn('重试检查', self.js)
+
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 做语法检查")
     def test_app_js_parses(self):
         result = subprocess.run(["node", "--check", str(self.web / "app.js")],

@@ -1276,7 +1276,9 @@ function computeStages() {
     at: lastAt("graph_built"),
   });
   const started = waiting?.gate_type !== "plan_approval" &&
-    (tasks().some(t => t.status !== "pending") || seen("plan_confirmed") || seen("task_dispatched"));
+    (tasks().some(t => t.status !== "pending") || seen("plan_confirmed") || seen("task_dispatched")
+      || waiting?.gate_type === "scaffold_failed" || String(waiting?.gate_type || "").startsWith("t_acc_")
+      || p.phase === "execution");
   Object.assign(by("execution"), {
     state: started ? (term ? "done" : (waiting ? "waiting" : "running")) : "pending",
     meta: waiting && ["task_execution", "task_failed"].includes(waiting.gate_type)
@@ -1546,7 +1548,7 @@ function forcePlanIdleUntilSpec(stages) {
 
 function renderRail() {
   const stages = computeStages();
-  if (!fullReplay() && !viewJob() && !viewRunDetail()) stages.forEach((stage) => {
+  if (!fullReplay() && !viewJob() && !viewRunDetail() && !(viewState() && (viewState().total || viewState().plan_id))) stages.forEach((stage) => {
     stage.state = "pending";
     stage.meta = "未开始";
     stage.blocked = null;
@@ -1728,7 +1730,7 @@ function renderStageHead() {
     return;
   }
   const stages = computeStages();
-  if (!fullReplay() && !viewJob() && !viewRunDetail()) stages.forEach((row) => {
+  if (!fullReplay() && !viewJob() && !viewRunDetail() && !(viewState() && (viewState().total || viewState().plan_id))) stages.forEach((row) => {
     row.state = "pending";
     row.meta = "未开始";
   });
@@ -1738,12 +1740,15 @@ function renderStageHead() {
     failed: "失败", blocked: "阻塞", pending: "未开始", skipped: "跳过" };
   const wait = stageWaitingGate();
   const waitStage = { plan_approval: "graph", task_execution: "execution",
-    task_failed: "execution", delivery_confirm: "delivery" }[wait && wait.gate_type] || "plan";
+    task_failed: "execution", scaffold_failed: "execution", delivery_confirm: "delivery" }[wait && wait.gate_type]
+    || (String(wait && wait.gate_type || "").startsWith("t_acc_") ? "execution" : "plan");
   const waitName = (STAGES.find((row) => row.key === waitStage) || {}).name || "任务计划";
+  const gotoBtn = waitStage !== S.stage
+    ? `<button class="btn primary small" data-goto-wait="${waitStage}">去「${esc(waitName)}」处理</button>` : "";
   const banner = wait ? `<div class="gate-banner">${icon("alert")}
       <span>流程停在人工门：<b>${esc(humanGateTitle(wait.gate_type))}</b>（${esc(wait.object_id || "")}），系统不会自己继续。
         ${wait.gate_type === "task_failed" ? `<span class="fail-reason">失败原因：${esc(failureReasonOf(wait, taskById(wait.object_id)))}</span>` : ""}</span>
-      <button class="btn primary small" data-goto-wait="${waitStage}">去「${esc(waitName)}」处理</button></div>` : "";
+      ${gotoBtn}</div>` : "";
   $("#stageHead").innerHTML = `
     <div class="sh-main">
       <span class="sh-icon">${icon(STAGE_ICON[stage.key] || "file")}</span>
@@ -1822,6 +1827,12 @@ function stageActions(key) {
     buttons.push(`<button class="btn primary" data-task-op="approve" data-task-id="${id}">放行</button>`,
       `<button class="btn ghost" data-task-op="retry" data-task-id="${id}">重试</button>`,
       `<button class="btn ghost" data-task-op="skip" data-task-id="${id}">跳过</button>`);
+  }
+  if (key === "execution" && waiting && (waiting.gate_type === "scaffold_failed"
+      || String(waiting.gate_type || "").startsWith("t_acc_"))) {
+    const id = esc(waiting.object_id);
+    buttons.push(`<button class="btn primary" data-task-op="approve" data-task-id="${id}">重试检查</button>`,
+      `<button class="btn ghost" data-task-op="reject" data-task-id="${id}">终止</button>`);
   }
   if ((key === "plan" || key === "execution") && hasRun && !instanceDone && S.mode === "live") {
     buttons.push(`<button class="btn ghost" data-change="1">变更</button>`);

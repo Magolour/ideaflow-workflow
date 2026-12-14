@@ -230,3 +230,13 @@ class CliIntegration(unittest.TestCase):
         a.start(self.data, self.spec.read_bytes())
         self.assertEqual(a.backend, "mock")
         self.assertFalse((self.root / "calls").exists())
+
+    def test_json_extractor_handles_crlf_fences_and_prose(self):
+        from cli_provider import OrchestratorCLIProvider
+
+        extract = OrchestratorCLIProvider._extract_json_object
+        self.assertEqual(extract('```json\r\n{"ok": 1}\r\n```'), {"ok": 1})
+        self.assertEqual(extract('说明文字：\n```json\n{"a": [1, 2]}\n```\n结束。'), {"a": [1, 2]})
+        self.assertEqual(extract('Result: {"nested": {"x": true}} done'), {"nested": {"x": True}})
+        with self.assertRaises(ValueError):
+            extract("plain text without json")
