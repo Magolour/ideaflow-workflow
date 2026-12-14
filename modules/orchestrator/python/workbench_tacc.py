@@ -95,7 +95,8 @@ def repair_module(root, build, task, provider, evidence):
     round_no = task["repair_round"]
     rid = f"repair:{module['module_id']}:{round_no}"
     result = module_repair.apply_module_repair(
-        root, module, scaffold, module_repair.parse_failure(evidence["stdout_tail"]),
+        root, module, scaffold,
+        module_repair.parse_failure(str((evidence or {}).get("stdout_tail") or "")),
         lambda system, user: provider(system, user, request_id=rid), round_no=round_no)
     if result.get("proposal"):
         raise ValueError("需人工批准修改骨架契约")

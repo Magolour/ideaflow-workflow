@@ -150,3 +150,52 @@ class WiringTest(unittest.TestCase):
         self.a.delivery_checks = None
         self.assertIsNone(self.a.tacc_report()["report"])
 
+    @patch("agent.run_t_acc", return_value={"status": "passed", "exit_code": 0})
+    def test_level1_module_repair_runs_without_cli_backend(self, _gate):
+        base = TranscriptProvider(SPECS / "wordcount.transcript.json")
+        calls = []
+
+        def provider(system, user, request_id=None):
+            calls.append(request_id)
+            if request_id == "codegen:MOD-M-01":
+                reply = base(system, user, request_id="codegen:MOD-M-01")
+                return {
+                    "code": reply["code"] + "\nraise TypeError('illegal char %r at %d' % (0,))\n",
+                    "notes": "intentional bug for level-1 repair",
+                }
+            if request_id == "repair:MOD-M-01:1":
+                reply = base(system, user, request_id="codegen:MOD-M-01")
+                return {"code": reply["code"], "notes": "fixed tokenizer"}
+            return base(system, user, request_id=request_id)
+
+        self.a.provider = provider
+        self.assertIsNone(self.a._cli)
+        self.run_plan()
+        self.assertIn("repair:MOD-M-01:1", calls)
+        self.assertEqual(self.a.status, "delivery_pending")
+        self.assertEqual(self.a.tasks["T1T"]["status"], "done")
+        self.assertEqual(self.a.tasks["T1T"]["repair_round"], 1)
+
+    def test_failure_summary_skips_caret_and_truncated_lines(self):
+        caret_tail = (
+            "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+            "TypeError: not enough arguments for format string\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 5 tests in 0.002s\n\n"
+            "FAILED (errors=1)\n"
+        )
+        self.assertEqual(
+            agent.RealtimeAgent._summarize_failure_output(caret_tail),
+            "TypeError: not enough arguments for format string",
+        )
+        truncated_tail = (
+            'gal character %r at position %d" % (current_index)\n'
+            "  File \"src/calccore/parser.py\", line 42, in parse_expression\n"
+            "    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+            "FAILED (failures=2, errors=1)\n"
+        )
+        self.assertEqual(
+            agent.RealtimeAgent._summarize_failure_output(truncated_tail),
+            "FAILED (failures=2, errors=1)",
+        )
+

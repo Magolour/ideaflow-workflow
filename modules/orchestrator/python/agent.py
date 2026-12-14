@@ -1876,8 +1876,9 @@ class RealtimeAgent:
         summary = str(failure_detail or "").strip()
         if not summary or summary == "自动执行完成（--auto-exec）":
             summary = f"退出码 {evidence['exit_code']}"
-            if output:
-                summary += f"：{output.splitlines()[0]}"
+            brief = self._summarize_failure_output(output)
+            if brief:
+                summary += f"：{brief}"
         summary = summary.splitlines()[0][:400]
         # 自动执行模式下，命令类失败先做定向自修（重新派发），超限再转人工门。
         if (not manual_failure and self.auto_execute and self._effective_command(task)
@@ -1910,18 +1911,43 @@ class RealtimeAgent:
         self._open_gate("task_failed", task_id,
                         f"任务 {task_id} 失败，等待人工接管：{summary}", reason=summary)
 
+    @staticmethod
+    def _summarize_failure_output(output: str) -> str:
+        """从截断后的命令输出尾部提取有意义的报错摘要，避开截断残片和 ^^^^ 下划线。"""
+        lines = [line.strip() for line in str(output or "").splitlines() if line.strip()]
+        if not lines:
+            return ""
+        meaningful = [line for line in lines if not re.fullmatch(r"[\^~\-=._\s]+", line)]
+        if not meaningful:
+            return lines[-1]
+        for line in reversed(meaningful):
+            if re.match(r"^[A-Za-z_][\w.]*(?:Error|Exception)\s*:", line):
+                return line
+        for line in reversed(meaningful):
+            if re.match(r"^(?:FAIL|ERROR|FAILED|TIMEOUT|PATH_VIOLATION|START_FAILED|EXEC_ERROR|CODEGEN_FAILED|CODEGEN_ERROR)\b", line):
+                return line
+        return meaningful[-1]
+
     def _run_task_with_command(self, task: dict) -> None:
-        if (self._cli and self._build and task.get("kind") == "test"
+        if (not self.mock and self._build and task.get("kind") == "test"
                 and task.get("repair_round") and task.get("last_error")):
+            latest = self._latest_evidence(task) or {}
+            released = self._release_lock_if_owned(self.lock)
             try:
                 workbench_tacc.repair_module(self.out_dir, self._build, task, self._provider,
-                                             self._latest_evidence(task))
+                                             latest)
             except Exception as exc:
+                if released:
+                    self.lock.acquire()
+                    released = False
                 reason = f"单模块返修失败：{exc}"[:400]
                 evidence = {"command": "repair", "exit_code": 1, "stdout_tail": reason}
                 self._record_evidence(task, evidence)
                 self._finish_task(task, evidence, manual_failure=True, failure_detail=reason)
                 return
+            finally:
+                if released:
+                    self.lock.acquire()
         evidence = self._execute_task(task)
         self._finish_task(task, evidence)
 
