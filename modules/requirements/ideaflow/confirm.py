@@ -10,6 +10,7 @@ from .audit import audit_spec
 from .contracts import ContractError
 from .snapshot import load as load_snapshot
 from .spec import load_spec
+from .prd import prd_ref, save_prd
 from .spec_review import finalize_review, save_reviewed_spec
 from .storage import now_iso, read_json, write_json
 from .replay import record_spec
@@ -45,6 +46,8 @@ def confirm_spec(run_dir: str | Path, *, actor: str, reason: str) -> dict[str, A
     confirmed_audit["spec_version"] = confirmed.version
     confirmed = finalize_review(confirmed, snapshot, confirmed_audit, root.name)
     save_reviewed_spec(confirmed, snapshot, root)
+    prd_text = save_prd(snapshot, root)
+    prd = prd_ref(snapshot)
     flow_path = root / "flow.json"
     if flow_path.exists():
         flow = read_json(flow_path)
@@ -53,8 +56,12 @@ def confirm_spec(run_dir: str | Path, *, actor: str, reason: str) -> dict[str, A
                         "hash": confirmed.hash}
         flow["confirmed_by"] = actor
         flow["confirmed_reason"] = reason
+        flow["prd"] = prd
+        flow["files"] = [*dict.fromkeys([*(flow.get("files") or []),
+                                         "prd.md", prd["file"]])]
         write_json(flow_path, flow)
     record_spec(root, "spec_confirmed", actor=actor, reason=reason)
     return {"spec_id": confirmed.spec_id, "version": confirmed.version,
             "status": confirmed.status, "hash": confirmed.hash,
-            "confirmed_by": actor, "reason": reason}
+            "confirmed_by": actor, "reason": reason, "prd": prd,
+            "prd_markdown": prd_text}

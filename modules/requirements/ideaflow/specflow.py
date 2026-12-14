@@ -19,6 +19,7 @@ from .convergence import key_opinions
 from .features import claim_requirements, synthesize
 from .pipeline import require_resolved_blockers, run as run_discussion
 from .proposal import render_proposal
+from .prd import prd_ref, save_prd
 from .pipeline import slugify
 from .race import run_race, save_race
 from .reviews import review_all
@@ -72,7 +73,7 @@ def load_case(name: str) -> str:
 
 
 def run(raw_text: str, constraints: list[str] | None = None, *,
-        out_dir: str | Path = "runs", confirm: str = "产品经理",
+        out_dir: str | Path = "runs", confirm: str | None = None,
         case_name: str | None = None, progress: Progress | None = None,
         agent: Any | None = None, discuss: bool = False,
         discuss_rounds: int = 2, answers: dict[str, str] | None = None,
@@ -162,7 +163,10 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         emit_progress({"type": "spec_step_end", "phase": "discussion", "spec_step": "discussion"})
 
     emit_progress({"type": "spec_step_start", "phase": "snapshot", "spec_step": "snapshot"})
-    snapshot = build(raw_text, constraints=constraints, board=board).confirm(confirm)
+    snapshot = build(raw_text, constraints=constraints, board=board)
+    if confirm is not None and confirm.strip():
+        snapshot = snapshot.confirm(confirm)
+        save_prd(snapshot, target)
     save(snapshot, target)
     counts = snapshot.counts()
     append_replay(target, "snapshot", "snapshot_created", f"快照 {snapshot.snapshot_id} v{snapshot.version}",
@@ -248,12 +252,14 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     if question:
         say(f"人工问题 {question['id']}：{question['question']}")
 
+    prd_path = target / "prd.md"
+    prd_markdown = prd_path.read_text(encoding="utf-8") if prd_path.exists() else None
     files = {
         "json": f"spec.v{spec.version}.json",
         "markdown": f"spec.v{spec.version}.md",
         "question": "human_question.json" if question else "",
         "manifest": "manifest.json",
-        "prd": "proposal.md" if proposal_markdown else "",
+        "prd": "prd.md" if prd_markdown else "",
     }
     markdown = saved["markdown_text"]
     log = target / "ai_calls.jsonl"
@@ -263,7 +269,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                         if line.strip()])
     payload = _payload(run_id, snapshot, race, reviews, spec, audits, question, files,
                        markdown, case_name, ai_calls=ai_calls, board=board,
-                       discussion=discussion, prd_markdown=proposal_markdown)
+                       discussion=discussion, prd_markdown=prd_markdown)
     write_json(target / "flow.json", {
         "run_id": run_id, "flow": "spec", "case": case_name,
         "status": spec.status,
@@ -289,6 +295,10 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     texts = {files["markdown"]: markdown, "spec.md": markdown}
     if proposal_markdown:
         texts["proposal.md"] = proposal_markdown
+    if prd_markdown:
+        texts["prd.md"] = prd_markdown
+        if snapshot.status == "confirmed":
+            texts[f"prd.v{snapshot.version}.md"] = prd_markdown
     deliver(target, snapshot, race.drafts, extras=extras, texts=texts)
     record_spec(target, "spec_generated")
     emit_progress({"type": "spec_step_end", "phase": "spec", "spec_step": "audit"})

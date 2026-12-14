@@ -304,6 +304,7 @@ class ApiTest(unittest.TestCase):
     def test_spec_flow_and_downloads(self) -> None:
         status, body = self.post("/api/generate", {
             "flow": "spec", "case": "campus-books-tight", "idea": "案例",
+            "confirmed_by": "测试确认人",
         })
         self.assertEqual(status, 202)
         job = self.wait_job(json.loads(body)["job_id"], timeout=40)
@@ -318,8 +319,21 @@ class ApiTest(unittest.TestCase):
         self.assertRegex(result["question"]["id"], r"^HUMAN-Q-[0-9a-f]{12}$")
         self.assertEqual(len(result["drafts"]), 2)
         self.assertEqual(result["ai_calls"], 0)
+        self.assertEqual(result["files"]["prd"], "prd.md")
 
         run_id = quote(result["run_id"])
+        status, _, body = self.get(
+            f"/api/spec/trace?run_id={run_id}&requirement_id=R-01")
+        self.assertEqual(status, 200)
+        trace = json.loads(body)
+        self.assertTrue(trace["decisions"])
+        self.assertTrue(trace["acceptance"])
+        self.assertFalse(trace["stale"])
+
+        status, headers, body = self.get(
+            f"/api/download?run_id={run_id}&artifact=prd")
+        self.assertEqual(status, 200)
+        self.assertIn("产品需求文档", body.decode("utf-8"))
         status, headers, body = self.get(
             f"/api/download?run_id={run_id}&artifact=spec-md")
         self.assertEqual(status, 200)
@@ -347,7 +361,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(json.loads(body)["id"], result["question"]["id"])
 
         status, body = self.post("/api/generate", {"flow": "spec",
-                                                   "case": "campus-books-tight"})
+                                                   "case": "campus-books-tight",
+                                                   "confirmed_by": "测试确认人"})
         self.assertEqual(status, 202)
         job = self.wait_job(json.loads(body)["job_id"], timeout=40)
         status, _, body = self.get(

@@ -103,7 +103,7 @@ class DraftAgentTest(unittest.TestCase):
 
         agent = LLMAgent(api_key="test", model="test", transport=transport)
         with tempfile.TemporaryDirectory() as folder:
-            result = run(load_case("device-booking"), out_dir=folder, agent=agent)
+            result = run(load_case("device-booking"), out_dir=folder, agent=agent, confirm="测试确认人")
             log = result.out_dir / "ai_calls.jsonl"
             self.assertTrue(log.exists())
             rows = [json.loads(line) for line in
@@ -116,7 +116,7 @@ class DraftAgentTest(unittest.TestCase):
     def test_specflow_passes_agent_and_binds_run(self) -> None:
         agent = FakeDraftAgent()
         with tempfile.TemporaryDirectory() as folder:
-            result = run(CASE.read_text(encoding="utf-8"), out_dir=folder, agent=agent)
+            result = run(CASE.read_text(encoding="utf-8"), out_dir=folder, agent=agent, confirm="测试确认人")
             self.assertTrue(result.out_dir.exists())
             self.assertEqual(len(agent.calls), 2)
             self.assertEqual(agent.bound, result.out_dir)

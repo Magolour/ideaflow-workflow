@@ -50,17 +50,21 @@ cmd: python {file} --input cases/arith.json
 
 ## 3. PRD 与规格同目录
 
-`specflow.run(discuss=True)` 在讨论结束后，用同一个 `board` 渲染：
+`specflow.run(discuss=True, confirm="真实确认人")` 在讨论结束后：
 
 ```text
-<run>/proposal.md
+<run>/proposal.md        讨论提案，不等于 PRD
+<run>/prd.md             从已确认快照生成的 PRD
+<run>/prd.vN.md          版本化 PRD
 <run>/spec.vN.md
 <run>/spec.vN.json
 ```
 
-`proposal.md` 与 `spec.md` 共享同一份需求快照和讨论结论，不再是两条独立流程。
+`prd.md` 只读取已确认快照，不使用 `proposal.md` 或规格正文。缺少真实确认人时
+不生成 PRD，也不写默认签核。
 
-`flow.json` 和导出清单中会记录 `proposal.md`。
+导出 `artifact=prd` 读取 `prd.md`（旧运行回退到 `prd.vN.md`），不再回退到
+`proposal.md`。`flow.json` 和 `manifest.json` 记录 PRD 文件与哈希。
 
 ## 4. 当前实现位置
 

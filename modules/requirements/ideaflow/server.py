@@ -40,7 +40,9 @@ from .resolutions import answer_question
 from .roles import ALL_ROLES, DISCUSSION_ROLES
 from .spec import load_spec
 from .spec_edit import edit_spec_item
+from .prd import trace_requirement
 from .resume import resume_final_gate
+from .snapshot import load as load_snapshot
 from .specflow import CASE_NAMES, load_case, run as run_spec
 from .storage import content_hash, read_json, write_json
 
@@ -117,6 +119,7 @@ class Job:
     threshold: float
     flow: str = "proposal"
     case: str | None = None
+    confirmed_by: str | None = None
     live: bool = False
     backend: str = "api"
     cli_profiles: dict | None = None
@@ -565,6 +568,7 @@ class JobStore:
             raw = load_case(job.case) if job.case else job.idea
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
                               case_name=job.case, progress=progress, agent=agent,
+                              confirm=job.confirmed_by,
                               discuss=True, answers=job.answers,
                               on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait,
                               await_answers=job.await_answers,
@@ -663,7 +667,7 @@ class JobStore:
             raw = load_case(job.case) if job.case else job.idea
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
                               case_name=job.case, progress=lambda message: job.log(message, self),
-                              agent=agent, discuss=True, answers=job.answers,
+                              agent=agent, confirm=job.confirmed_by, discuss=True, answers=job.answers,
                               await_answers=job.await_answers,
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path),
@@ -918,9 +922,11 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
     if not 0.3 <= threshold <= 1.0:
         raise ApiError(400, "INVALID_FIELD", "共识阈值应在 0.3—1.0 之间")
 
+    confirmed_by = _clean_text(payload.get("confirmed_by", "") or "", field="确认人", limit=80) or None
     return {"idea": idea or case or "", "constraints": constraints, "answers": answers,
             "max_rounds": max_rounds, "threshold": round(threshold, 2),
-            "flow": flow, "case": case, "live": live, "backend": backend,
+            "flow": flow, "case": case, "confirmed_by": confirmed_by,
+            "live": live, "backend": backend,
             "cli_profiles": cli_profiles,
             "await_answers": await_answers, "answer_timeout": answer_timeout,
             "llm": llm_config}
@@ -1131,6 +1137,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     self._handle_job(parse_qs(route.query))
                 elif route.path == "/api/job/events":
                     self._handle_job_events(parse_qs(route.query))
+                elif route.path == "/api/spec/trace":
+                    self._handle_spec_trace(parse_qs(route.query))
                 elif route.path == "/api/runs":
                     self._send_json(HTTPStatus.OK, {"runs": scan_runs(base)})
                 elif route.path == "/api/req/replay":
@@ -1434,6 +1442,19 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                           for line in raw.splitlines() if line.strip()), name)
             self._send_json(HTTPStatus.OK, {"name": name, "title": title, "text": text})
 
+        def _handle_spec_trace(self, query: dict[str, list[str]]) -> None:
+            run_id = (query.get("run_id") or [""])[0]
+            requirement_id = (query.get("requirement_id") or [""])[0]
+            run_dir = store.run_dir(run_id)
+            if run_dir is None:
+                raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
+            if not requirement_id:
+                raise ApiError(400, "MISSING_REQUIREMENT", "需要 requirement_id")
+            spec = load_spec(run_dir)
+            snapshot = load_snapshot(run_dir / f"snapshot.v{spec.snapshot_version}.json")
+            trace = trace_requirement(spec, snapshot, requirement_id)
+            self._send_json(HTTPStatus.OK, trace)
+
         def _handle_job_events(self, query: dict[str, list[str]]) -> None:
             job_id = (query.get("id") or [""])[0]
             job = store.get(job_id)
@@ -1503,9 +1524,12 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 raise ApiError(400, "INVALID_ARTIFACT",
                                "artifact 只支持 spec-md、spec-json、spec-input、question、prd")
             if artifact == "prd":
-                target = (run_dir / "proposal.md").resolve()
+                target = (run_dir / "prd.md").resolve()
+                if not target.exists():
+                    spec = load_spec(run_dir)
+                    target = (run_dir / f"prd.v{spec.version}.md").resolve()
                 content_type = "text/markdown; charset=utf-8"
-                fallback, suffix = "prd.md", "proposal.md"
+                fallback, suffix = "prd.md", "prd.md"
             elif artifact == "question":
                 spec = load_spec(run_dir)
                 if not spec.escalation:
