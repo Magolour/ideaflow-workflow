@@ -1,0 +1,152 @@
+"""Workbench approval, scaffolded execution, independent gate attempts and read-only reports."""
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SPECS = ROOT / "cases/specs"
+sys.path.insert(0, str(ROOT / "modules/orchestrator/python"))
+import agent
+from build_project import TranscriptProvider
+from t_acc_pipeline import control_root
+
+
+class WiringTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.out = self.root / "project"
+        self.a = agent.RealtimeAgent(self.out, auto_exec=True, upload_path=self.root / "input")
+        self.a.auto_deps = False
+        self.a.provider = TranscriptProvider(SPECS / "wordcount.transcript.json")
+        self.raw = (SPECS / "wordcount.spec.json").read_bytes()
+
+    def run_plan(self):
+        self.a.start(json.loads(self.raw), self.raw)
+        self.assertFalse((self.out / "scaffold_contract.json").exists())
+        with self.a.lock, patch.object(self.a, "_start_auto_executor"):
+            self.a.process({"type": "human_op", "action": "approve"})
+            for _ in range(20):
+                task = next((t for t in self.a.tasks.values() if t["status"] == "running"), None)
+                if not task:
+                    break
+                self.a.process({"type": "ai_report", "result": "done", "task_id": task["task_id"]})
+
+    @patch("agent.run_t_acc", return_value={"status": "passed", "exit_code": 0})
+    def test_spec_builds_project_and_runs_tests(self, gate):
+        self.run_plan()
+        for name in ("scaffold_contract.json", "app_manifest.json", "requirements.lock",
+                     "tests/test_integration.py", "tests/t_acc_cases.json", "README.md"):
+            self.assertTrue((self.out / name).is_file(), name)
+        contract = json.loads((self.out / "scaffold_contract.json").read_bytes())
+        self.assertTrue((self.out / contract["assembly"]["entry_file"]).is_file())
+        for module in contract["modules"]:
+            self.assertTrue((self.out / module["test_file"]).is_file())
+        for task in self.a.tasks.values():
+            if task["kind"] == "test":
+                evidence = self.a._latest_evidence(task)
+                self.assertIn("unittest", evidence["command"])
+                self.assertIn("Ran ", evidence["stdout_tail"])
+                self.assertEqual(evidence["exit_code"], 0)
+        self.assertEqual(gate.call_args.kwargs["spec_path"], self.out / "spec.json")
+        self.assertEqual(gate.call_args.kwargs["baseline"]["status"], "frozen")
+        self.assertEqual(self.a.status, "delivery_pending")
+
+    def attempt(self, out, *, attempt, **kwargs):
+        folder = control_root(out) / "attempts" / f"attempt-{attempt:02d}"
+        folder.mkdir(parents=True)
+        report = folder / "acceptance_report.json"
+        report.write_text(json.dumps({"status": "failed", "exit_code": 1, "attempt": attempt}))
+        meta = {"attempt_dir": str(folder), "report_path": str(report), "attempt": attempt,
+                "exit_code": 1, "status": "failed", "repair_eligible": True}
+        (folder / "pipeline.json").write_text(json.dumps(meta))
+        return meta
+
+    def terminal_plan(self):
+        self.a.auto_execute = True
+        self.a.started = True
+        self.a.tasks = {"T1": {"task_id": "T1", "status": "done", "name": "one", "priority": 1, "deliverable": "a",
+                                 "acceptance_items": [], "attempts": 0, "suggested_role": "ai"}}
+        self.a.order = ["T1"]
+
+    def test_repair_uses_isolated_copy_and_new_attempt(self):
+        def gate(out, *, attempt, **kwargs):
+            if attempt == 2:
+                return {"status": "passed", "exit_code": 0}
+            meta = self.attempt(out, attempt=attempt)
+            shutil.copytree(out, Path(meta["attempt_dir"]) / "app")
+            return meta
+
+        def repair(**options):
+            self.assertEqual(options["max_rounds"], 1)
+            self.assertFalse(options["rerun_tacc_gate"])
+            self.assertEqual(options["spec_path"], self.out / "spec.json")
+            entry = options["scaffold"]["assembly"]["entry_file"]
+            self.assertNotEqual(options["workspace"], self.out)
+            path = options["workspace"] / entry
+            path.write_bytes(path.read_bytes() + b"# fixed")
+            return {"status": "repaired"}
+
+        with patch("agent.run_t_acc", side_effect=gate), \
+                patch("workbench_tacc.tacc_repair.repair_from_report", side_effect=repair) as bridge:
+            self.run_plan()
+            bridge.assert_called_once()
+            self.assertEqual(self.a.status, "delivery_pending")
+            entry = self.a._build["scaffold"]["assembly"]["entry_file"]
+            original = control_root(self.out) / "attempts/attempt-01/app" / entry
+            self.assertEqual((self.out / entry).read_bytes(), original.read_bytes() + b"# fixed")
+
+    def test_attempt_limit_and_blocked(self):
+        self.terminal_plan()
+        with self.a.lock, patch("agent.run_t_acc", side_effect=self.attempt) as gate, \
+                patch.object(self.a, "_repair_attempt",
+                             side_effect=[{"status": "repaired"}, {"status": "blocked",
+                                                                   "detail": "TEST_MUTATION"}]) as repair:
+            self.a._maybe_complete()
+            self.assertEqual(repair.call_count, 2)
+            self.assertEqual(gate.call_count, 2)
+            self.assertEqual(self.a.status, "waiting_human")
+            self.assertIn("TEST_MUTATION", str(self.a.pending_gates))
+            self.assertIsNone(self.a.delivery)
+
+    def test_exhausted_repairs_stop_before_delivery(self):
+        self.terminal_plan()
+        with self.a.lock, patch("agent.run_t_acc", side_effect=self.attempt) as gate, \
+                patch.object(self.a, "_repair_attempt", return_value={"status": "repaired"}) as repair:
+            self.a._maybe_complete()
+            self.assertEqual(repair.call_count, 2)
+            self.assertEqual([c.kwargs["attempt"] for c in gate.call_args_list], [1, 2, 3])
+            self.assertEqual(self.a.waiting_on["gate_type"], "t_acc_failed")
+            self.assertIsNone(self.a.delivery)
+            self.assertEqual(self.a.tacc_report()["report"]["attempt"], 3)
+
+    def test_input_error_requires_new_gate_before_delivery(self):
+        self.terminal_plan()
+        with self.a.lock, patch("agent.run_t_acc", side_effect=[
+                {"status": "input_error", "exit_code": 2},
+                {"status": "internal_error", "exit_code": 3},
+                {"status": "passed", "exit_code": 0}]), patch.object(self.a, "_repair_attempt") as repair:
+            self.a._maybe_complete()
+            for gate in ("t_acc_input_error", "t_acc_internal_error"):
+                self.assertEqual(self.a.waiting_on["gate_type"], gate)
+                self.assertIsNone(self.a.delivery)
+                self.a.process({"type": "human_op", "action": "approve"})
+            repair.assert_not_called()
+            self.assertEqual(self.a.status, "delivery_pending")
+
+    def test_latest_report_is_read_only_and_bound_to_run(self):
+        self.attempt(self.out, attempt=1)
+        latest = self.attempt(self.out, attempt=2)
+        self.a.delivery_checks = {"t_acc": latest}
+        result = self.a.tacc_report()
+        self.assertEqual(result["report"], json.loads(Path(latest["report_path"]).read_bytes()))
+        self.assertEqual(result["pipeline"]["attempt"], 2)
+        self.assertFalse((self.out / "acceptance_report.json").exists())
+        self.a.delivery_checks = None
+        self.assertIsNone(self.a.tacc_report()["report"])
+

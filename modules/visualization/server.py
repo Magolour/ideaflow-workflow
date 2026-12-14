@@ -193,6 +193,7 @@ ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/validate-spec", "orchestrator"),
     ("/api/reset", "orchestrator"),
     ("/api/import", "orchestrator"),
+    ("/api/tacc/report", "orchestrator"),
     ("/api/workspace", "orchestrator"),
     ("/api/file", "orchestrator"),
     ("/api/events", "orchestrator"),
