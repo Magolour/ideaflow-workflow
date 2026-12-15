@@ -27,6 +27,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from delivery_files import excluded
 from scaffold_contract import write_json
 
 DEFAULT_PYTHON = "python"
@@ -107,6 +108,19 @@ def _imports_for(scaffold: dict, profile: dict) -> dict[str, list[str]]:
             raise AssemblyError(
                 "UNKNOWN_EXPORT", f"cli.render 调用了未声明的导出 {name!r}")
         wanted.setdefault(module["import_path"], set()).add(name)
+    exceptions = cli.get("exceptions", [])
+    if not isinstance(exceptions, list) or not all(isinstance(item, dict) for item in exceptions):
+        raise AssemblyError("BAD_PROFILE", "cli.exceptions 必须是对象数组")
+    for item in exceptions:
+        if "module" not in item and "function" not in item:
+            continue
+        if not item.get("module") or not item.get("function"):
+            raise AssemblyError("BAD_PROFILE", "cli.exceptions 必须同时指定 module 和 function")
+        module = _module_lookup(lookup, str(item["module"]), "cli.exceptions")
+        name = str(item["function"])
+        if not any(export["name"] == name for export in module["exports"]):
+            raise AssemblyError("UNKNOWN_EXPORT", f"cli.exceptions 调用了未声明的导出 {name!r}")
+        wanted.setdefault(module["import_path"], set()).add(name)
     return {path: sorted(names) for path, names in wanted.items()}
 
 
@@ -180,7 +194,9 @@ def generate_entry_source(scaffold: dict, profile: dict) -> str:
     cli = _profile_cli(profile)
     lookup = module_by_spec_id(scaffold)
     imports = _imports_for(scaffold, profile)
+    exceptions = cli.get("exceptions", [])
     referenced = {str(step["module"]) for step in cli["steps"]}
+    referenced.update(str(item["module"]) for item in exceptions if "module" in item)
     if cli["render"].get("module"):
         referenced.add(str(cli["render"]["module"]))
     missing = sorted(set(lookup) - referenced)
@@ -192,9 +208,8 @@ def generate_entry_source(scaffold: dict, profile: dict) -> str:
     argument_names = _arg_names(cli)
     app_name = str(profile.get("app_name") or "IdeaFlow App")
     missing_args = cli.get("missing_args") or {}
-    missing_stderr = str(missing_args.get("stderr") or "error: missing arguments")
+    missing_stderr = str(missing_args.get("stderr") or "error: missing arguments").rstrip("\r\n")
     missing_exit = int(missing_args.get("exit_code", 2))
-    exceptions = [item for item in cli.get("exceptions") or [] if isinstance(item, dict)]
 
     lines = [
         f'"""{app_name} 命令行入口（由 IdeaFlow 阶段 3 自动装配生成，请勿手改）。',
@@ -245,8 +260,19 @@ def generate_entry_source(scaffold: dict, profile: dict) -> str:
             exception_name = str(item.get("exception") or "")
             if not re.match(r"^[A-Za-z_][\w.]*$", exception_name):
                 raise AssemblyError("BAD_PROFILE", f"cli.exceptions 的 exception 非法：{exception_name!r}")
-            stderr = str(item.get("stderr") or "")
+            stderr = str(item.get("stderr") or "").rstrip("\r\n")
             exit_code = int(item.get("exit_code", 1))
+            if "function" in item:
+                lines.extend([
+                    f"    except {exception_name} as _exc:",
+                    f"        _message = {item['function']}(_exc)",
+                    f"        _code = {exit_code}",
+                    "        if isinstance(_message, tuple):",
+                    "            _message, _code = _message",
+                    "        print(_message, file=sys.stderr)",
+                    "        return _code",
+                ])
+                continue
             lines.append(f"    except {exception_name}:")
             if stderr:
                 lines.append(f"        print({stderr!r}, file=sys.stderr)")
@@ -270,17 +296,15 @@ def check_entry_calls(entry_source: str, scaffold: dict) -> list[str]:
         tree = ast.parse(entry_source)
     except SyntaxError as error:
         return [f"入口语法错误：第 {error.lineno} 行 {error.msg}"]
-    imported: set[str] = set()
+    imported: dict[str, tuple[str | None, str]] = {}
     called: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                imported.add(alias.asname or alias.name)
+                imported[alias.asname or alias.name] = (node.module, alias.name)
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 called.add(node.func.id)
-            elif isinstance(node.func, ast.Attribute):
-                called.add(node.func.attr)
     problems: list[str] = []
     modules = {module["module_id"]: module for module in scaffold.get("modules") or []}
     for module_id in scaffold["assembly"][REQUIRED_MODEL]:
@@ -289,11 +313,15 @@ def check_entry_calls(entry_source: str, scaffold: dict) -> list[str]:
             problems.append(f"must_import_modules 引用了不存在的模块 {module_id}")
             continue
         for export in module["exports"]:
-            if export["name"] not in imported:
+            if imported.get(export["name"]) != (module["import_path"], export["name"]):
                 problems.append(f"入口没有 import {module_id}.{export['name']}")
             elif export["name"] not in called:
                 problems.append(f"入口只 import 未调用 {module_id}.{export['name']}")
     return problems
+
+
+def _example_output(value: object) -> str:
+    return str(value or "").replace("\r\n", "\n").strip()
 
 
 def _py_literal(value) -> str:
@@ -309,8 +337,8 @@ def generate_integration_test_source(scaffold: dict, profile: dict, manifest: di
             continue
         examples.append({
             "argv": [str(item) for item in example["argv"]],
-            "stdout": str(example.get("stdout") or ""),
-            "stderr": str(example.get("stderr") or ""),
+            "stdout": _example_output(example.get("stdout")),
+            "stderr": _example_output(example.get("stderr")),
             "exit_code": int(example.get("exit_code", 0)),
         })
     if not examples:
@@ -352,11 +380,15 @@ def generate_integration_test_source(scaffold: dict, profile: dict, manifest: di
         "class IntegrationTest(unittest.TestCase):",
         '    """入口调用链 + 上游模块覆盖 + 端到端使用示例。"""',
         "",
+        "    @staticmethod",
+        "    def normalize(text):",
+        r'        return text.replace("\r\n", "\n").strip()',
+        "",
         "    def run_cli(self, argv):",
         "        out, err = io.StringIO(), io.StringIO()",
         "        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):",
         "            code = entry.main(list(argv))",
-        "        return code, out.getvalue().strip(), err.getvalue().strip()",
+        "        return code, self.normalize(out.getvalue()), self.normalize(err.getvalue())",
         "",
         "    def test_entry_imports_and_calls_upstream_modules(self):",
         '        source = (PROJECT_ROOT / "main.py").read_text(encoding="utf-8")',
@@ -394,7 +426,9 @@ def generate_integration_test_source(scaffold: dict, profile: dict, manifest: di
         "        )",
         "        self.assertEqual(example[\"exit_code\"], proc.returncode, proc.stderr)",
         "        if example[\"stdout\"]:",
-        "            self.assertEqual(example[\"stdout\"], proc.stdout.strip())",
+        "            self.assertEqual(example[\"stdout\"], self.normalize(proc.stdout))",
+        "        if example[\"stderr\"]:",
+        "            self.assertEqual(example[\"stderr\"], self.normalize(proc.stderr))",
         "",
         "",
         'if __name__ == "__main__":',
@@ -519,10 +553,10 @@ def run_checks(workspace: str | Path, manifest: dict, scaffold: dict,
         health_result = _run(_resolve_command(list(health["command"]), python), root,
                              float(health.get("timeout_seconds") or 60))
         expected = [int(code) for code in health.get("expected_exit_codes") or [0]]
-        contains = health.get("expected_stdout_contains")
+        contains = str(health.get("expected_stdout_contains") or "").replace("\r\n", "\n")
         health_result["passed"] = (
             health_result["exit_code"] in expected
-            and (not contains or str(contains) in health_result["stdout"])
+            and (not contains or (contains.rstrip("\n") or contains) in health_result["stdout"])
         )
     example_results = []
     entry_file = str(scaffold["assembly"]["entry_file"])
@@ -531,11 +565,11 @@ def run_checks(workspace: str | Path, manifest: dict, scaffold: dict,
             continue
         command = [python, entry_file, *[str(item) for item in example["argv"]]]
         result = _run(command, root, 60)
-        stdout = result["stdout"].strip()
-        stderr = result["stderr"].strip()
+        stdout = _example_output(result["stdout"])
+        stderr = _example_output(result["stderr"])
         expected_exit = int(example.get("exit_code", 0))
-        expected_stdout = str(example.get("stdout") or "").strip()
-        expected_stderr = str(example.get("stderr") or "").strip()
+        expected_stdout = _example_output(example.get("stdout"))
+        expected_stderr = _example_output(example.get("stderr"))
         passed = result["exit_code"] == expected_exit
         if expected_stdout:
             passed = passed and stdout == expected_stdout
@@ -578,9 +612,7 @@ def write_g1_manifest(workspace: str | Path, manifest: dict) -> dict:
         if not path.is_file():
             continue
         relative = path.relative_to(root).as_posix()
-        if relative == "manifest.json" or relative.startswith(".git/"):
-            continue
-        if any(part in {"__pycache__", ".venv", "venv"} for part in relative.split("/")):
+        if relative == "manifest.json" or excluded(Path(relative)):
             continue
         files.append({
             "path": relative,
@@ -636,8 +668,7 @@ def verify_g1_manifest(workspace: str | Path) -> list[str]:
         if not path.is_file():
             continue
         relative = path.relative_to(root).as_posix()
-        if relative == "manifest.json" or any(
-                part in {"__pycache__", ".venv", "venv"} for part in relative.split("/")):
+        if relative == "manifest.json" or excluded(Path(relative)):
             continue
         if relative not in listed:
             problems.append(f"{relative} 未写入 manifest")

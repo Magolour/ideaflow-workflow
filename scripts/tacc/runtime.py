@@ -13,7 +13,9 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
+import sys
 import threading
 import time
 import venv
@@ -21,7 +23,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache"}
+ORCHESTRATOR = Path(__file__).resolve().parents[2] / "modules/orchestrator/python"
+if str(ORCHESTRATOR) not in sys.path:
+    sys.path.insert(0, str(ORCHESTRATOR))
+from delivery_files import excluded, snapshot_ignore
+
 LOCK_LINE = re.compile(
     r"^[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?==[A-Za-z0-9_.+!-]+$"
 )
@@ -88,7 +94,7 @@ def tree_digest(root: Path) -> str:
         if not path.is_file():
             continue
         relative = path.relative_to(root)
-        if any(part in SKIP_DIRS for part in relative.parts):
+        if excluded(relative):
             continue
         digest.update(relative.as_posix().encode("utf-8"))
         digest.update(b"\0")
@@ -236,6 +242,8 @@ def _python_matches(requirement: str, actual: str) -> bool:
     operator = match.group(1) or "=="
     wanted = _version_tuple(match.group(2))
     current = _version_tuple(actual)
+    if match.group(1) is None and len(wanted) == 2:
+        return current[:2] == wanted
     width = max(len(wanted), len(current))
     wanted += (0,) * (width - len(wanted))
     current += (0,) * (width - len(current))
@@ -255,9 +263,7 @@ def _venv_python(root: Path) -> Path:
 
 
 def _copy_snapshot(source: Path, target: Path) -> None:
-    def ignore(directory: str, names: list[str]) -> set[str]:
-        return {name for name in names if name in SKIP_DIRS}
-    shutil.copytree(source, target, ignore=ignore)
+    shutil.copytree(source, target, ignore=snapshot_ignore(source))
 
 
 def prepare(source: str | Path, *, attempt_id: str, work_root: str | Path,
@@ -375,6 +381,35 @@ def prepare(source: str | Path, *, attempt_id: str, work_root: str | Path,
     return context
 
 
+def _retry_readonly_delete(operation, path, error_info):
+    """copytree preserves Windows read-only attributes, including on directories."""
+    error = error_info[1]
+    if (os.name != "nt" or not isinstance(error, PermissionError)
+            or operation not in (os.unlink, os.remove, os.rmdir)):
+        raise error
+    attrs = os.lstat(path).st_file_attributes
+    if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT or not attrs & stat.FILE_ATTRIBUTE_READONLY:
+        raise error
+    os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    operation(path)
+
+
+def _remove_tree_with_retry(target: Path, *, attempts: int = 3, delay_seconds: float = 0.15) -> None:
+    last_error: OSError | None = None
+    for attempt in range(attempts):
+        if not target.exists():
+            return
+        try:
+            shutil.rmtree(target, onerror=_retry_readonly_delete)
+            return
+        except OSError as error:
+            last_error = error
+            if attempt + 1 < attempts:
+                time.sleep(delay_seconds)
+    if last_error is not None:
+        raise last_error
+
+
 def cleanup(context: RuntimeContext, *, keep_project: bool = False) -> dict[str, Any]:
     """Remove only the resources this attempt created and record the result."""
     removed: list[str] = []
@@ -385,7 +420,7 @@ def cleanup(context: RuntimeContext, *, keep_project: bool = False) -> dict[str,
     for target in targets:
         try:
             if target.exists():
-                shutil.rmtree(target)
+                _remove_tree_with_retry(target)
             removed.append(str(target))
         except OSError as error:
             failed.append(f"{target}: {error}")

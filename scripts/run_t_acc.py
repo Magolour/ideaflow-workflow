@@ -32,6 +32,7 @@ from tacc import (CaseError, anti_shell, compare as compare_baseline,
                   load_cases, run_cases)
 from tacc.g1_adapter import adapt
 from tacc.runtime import RuntimeFailure, cleanup, prepare, run_command
+from delivery_files import excluded as excluded_from_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_POLICY = ROOT / "docs" / "testing_policy.json"
@@ -215,7 +216,7 @@ def workspace_digest(workspace: Path, exclude: set[Path] | None = None) -> str:
         if path.resolve() in excluded:
             continue
         relative = path.relative_to(workspace)
-        if any(part in SKIP_DIRS for part in relative.parts):
+        if excluded_from_snapshot(relative):
             continue
         if path.name == ATTEMPT_LOCK:
             continue

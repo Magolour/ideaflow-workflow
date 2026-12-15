@@ -1,5 +1,6 @@
 import ast
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -60,6 +61,39 @@ class EntryGenerationTest(unittest.TestCase):
         self.assertIn("print(format_result(result))", source)
         self.assertIn("except ZeroDivisionError:", source)
         self.assertEqual([], assembly.check_entry_calls(source, self.contract))
+
+    def test_exception_export_receives_exception_and_controls_stderr_and_exit(self):
+        module = next(m for m in self.contract["modules"] if m["module_id"] == "MOD-M-03")
+        module["exports"].append({"name": "describe_failure"})
+        root = Path(self.tmp.name)
+        with (root / module["file_path"]).open("a", encoding="utf-8") as handle:
+            handle.write("\n\ndef describe_failure(exc):\n    return type(exc).__name__, 7\n")
+        cli = self.profile["cli"]
+        cli["exceptions"] = [{"exception": "ValueError", "module": "M-03", "function": "describe_failure"}]
+        cli["steps"][0]["args"] = ["int('invalid')"]
+        source = assembly.generate_entry_source(self.contract, self.profile)
+        self.assertEqual([], assembly.check_entry_calls(source, self.contract))
+        (root / "main.py").write_text(source, encoding="utf-8")
+        result = subprocess.run([sys.executable, "main.py", "input"], cwd=root, capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (7, "", "ValueError\n"))
+        cli["exceptions"][0]["function"] = "unknown"
+        with self.assertRaisesRegex(assembly.AssemblyError, "UNKNOWN_EXPORT"):
+            assembly.generate_entry_source(self.contract, self.profile)
+
+    def test_exception_only_module_requires_its_own_import_and_direct_call(self):
+        self.contract["modules"].append({
+            "module_id": "MOD-ERR", "file_path": "errors.py", "import_path": "errors",
+            "exports": [{"name": "describe_failure"}],
+        })
+        self.contract["assembly"]["must_import_modules"].append("MOD-ERR")
+        self.profile["cli"]["exceptions"] = [
+            dict(exception="ValueError", module="ERR", function="describe_failure")]
+        source = assembly.generate_entry_source(self.contract, self.profile)
+        self.assertEqual([], assembly.check_entry_calls(source, self.contract))
+        for tampered in (source.replace("from errors import", "from unrelated import"),
+                         source.replace("describe_failure(_exc)", "other.describe_failure(_exc)")):
+            problems = assembly.check_entry_calls(tampered, self.contract)
+            self.assertTrue(any("MOD-ERR.describe_failure" in item for item in problems))
 
     def test_ast_check_flags_missing_import(self):
         source = assembly.generate_entry_source(self.contract, self.profile)
@@ -147,6 +181,22 @@ class AssembleWorkspaceTest(unittest.TestCase):
             external_cases=self.profile.get("external_cases"))
         self.mapping = testgen.build_case_mapping_document(entries)
 
+    def test_delivery_files_exclude_only_root_runtime_and_caches(self):
+        keep = {"main.py", "spec.v1.json", "src/plan.json", "tests/replay/sample.txt"}
+        ignored = {"events.jsonl", "decisions.jsonl", "event_stream_example.json",
+                   "runtime_state.json", "plan_review.json", "plan-v1.md",
+                   "replay/a.py", "artifacts/g1/log", "src/.pytest_cache/a",
+                   "tests/__pycache__/x.pyc"}
+        for name in keep | ignored:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"data")
+        result = assembly.write_g1_manifest(self.root, {"entrypoint": {"path": "main.py"}})
+        paths = {row["path"] for row in result["files"]}
+        self.assertEqual(keep, paths & (keep | ignored))
+        (self.root / "events.jsonl").write_bytes(b"changed")
+        self.assertEqual([], assembly.verify_g1_manifest(self.root))
+
     def test_assemble_writes_the_five_deliverables(self):
         result = assembly.assemble(self.root, self.spec, self.contract, self.profile,
                                    case_mapping=self.mapping)
@@ -161,6 +211,24 @@ class AssembleWorkspaceTest(unittest.TestCase):
         self.assertEqual([], assembly.verify_g1_manifest(self.root))
         self.assertEqual(assembly.check_entry_calls(
             (self.root / "main.py").read_text(encoding="utf-8"), self.contract), [])
+
+    def test_cli_line_endings(self):
+        missing = self.profile["cli"]["missing_args"]
+        message = missing["stderr"]
+        missing["stderr"] += "\r\n"
+        examples = self.profile["usage_examples"]
+        examples[0]["stdout"] += "\n"
+        examples.append({"argv": [], "exit_code": missing["exit_code"],
+                         "stderr": message + "\r\n"})
+        manifest = assembly.assemble(
+            self.root, self.spec, self.contract, self.profile,
+            case_mapping=self.mapping)["manifest"]
+        manifest["health_check"]["expected_stdout_contains"] += "\r\n"
+        checks = assembly.run_checks(self.root, manifest, self.contract, self.profile)
+        self.assertEqual([], checks["problems"], checks["integration"]["stderr"])
+        proc = subprocess.run([sys.executable, "main.py"], cwd=self.root,
+                              capture_output=True, text=True)
+        self.assertEqual(message + "\n", proc.stderr)
 
     def test_run_checks_passes_on_assembled_project(self):
         manifest = assembly.assemble(

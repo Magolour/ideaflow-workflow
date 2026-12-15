@@ -92,6 +92,14 @@ class TaccCoreTest(unittest.TestCase):
             self.assertIn("ACC-01:error", coverage["missing_scenarios"])
             self.assertFalse(is_complete(coverage))
 
+    def test_external_stream_line_endings(self):
+        from scripts.tacc.runner import _compare_expected
+        expected = {"stdout": "one\r\ntwo\r\n", "stderr": "warning\n"}
+        self.assertEqual([], _compare_expected(
+            expected, stdout="one\ntwo\n", stderr="warning\r\n", exit_code=0))
+        self.assertEqual(2, len(_compare_expected(
+            expected, stdout="one\nother", stderr="wrong", exit_code=0)))
+
     def test_external_case_compares_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

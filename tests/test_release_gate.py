@@ -233,6 +233,26 @@ class GateBase(unittest.TestCase):
 
 
 class G1Test(GateBase):
+    def test_static_version_uses_only_reported_runtime_components(self):
+        for declared, actual, expected in (
+            ("3.11", "3.11", "passed"),
+            ("3.11", "3.11.18", "passed"),
+            ("3.11.18", "3.11.18", "passed"),
+            ("3.12", "3.11.18", "failed"),
+            ("3.11.17", "3.11.18", "failed"),
+            ("3.11", "3.110.1", "failed"),
+            (f"3.11.{sys.version_info.micro}", "3.11", "failed"),
+        ):
+            with self.subTest(declared=declared, actual=actual):
+                checks = gate._static_checks(self.tmp, {"python_version": declared}, actual)
+                version = next(item for item in checks if item["id"] == "python_version")
+                self.assertEqual(expected, version["status"])
+
+    def test_minor_declaration_accepts_patch_but_respects_pins(self):
+        self.assertTrue(gate._python_satisfies("3.11", "3.11.18"))
+        for version in ("3.10", "3.11.0", "==3.11.0", ">=3.12"):
+            self.assertFalse(gate._python_satisfies(version, "3.11.18"))
+
     def test_healthy_project_passes_start_probe_restart_and_import(self):
         project = write_project(self.tmp)
         report = self.run_g1(project)
@@ -325,6 +345,19 @@ class G1Test(GateBase):
         log = (self.evidence / "A1" / "g1-start.txt").read_text(encoding="utf-8")
         self.assertIn("boom", log)
 
+    def test_smoke_requires_stdout_not_arguments_or_stderr(self):
+        project = self.tmp / "echo"
+        project.mkdir()
+        (project / "echo.py").write_text(
+            "import sys\nif __name__ == '__main__': print(sys.argv[1], file=sys.stderr)\n",
+            encoding="utf-8")
+        manifest = {"smoke_cmd": "{python} echo.py marker",
+                    "smoke_expect_stdout": "marker\r\n"}
+        checks = gate._runtime_body(project, manifest, self.tmp, 20, None, None,
+                                    False, sys.executable, None)
+        self.assertEqual(["passed", "failed", "failed"], [c["status"] for c in checks])
+        self.assertIn("exit=0", (self.tmp / "cli_smoke.txt").read_text(encoding="utf-8"))
+
     def test_cli_project_passes_with_smoke_command(self):
         project = self.tmp / "cli-calc"
         project.mkdir()
@@ -353,6 +386,10 @@ class G1Test(GateBase):
         (project / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
                                                encoding="utf-8")
         report = self.run_g1(project, attempt="CLI1")
+        self.assertEqual("passed", report["status"], report)
+        manifest["smoke_expect_stdout"] += "\r\n"
+        (project / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        report = self.run_g1(project, attempt="CLI2")
         checks = {item["id"]: item for item in report["checks"]}
         self.assertEqual("passed", report["status"], report)
         self.assertEqual("passed", checks["cli_smoke"]["status"])

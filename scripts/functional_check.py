@@ -301,6 +301,10 @@ def resolve_argv(raw: list, python: Path, project: Path) -> list[str]:
     return mapped
 
 
+def _normalize_lines(text: str) -> str:
+    return text.replace("\r\n", "\n")
+
+
 def assert_step(expect: dict, result: dict) -> list[str]:
     problems = []
     if result.get("status") is not None:
@@ -325,10 +329,13 @@ def assert_step(expect: dict, result: dict) -> list[str]:
         problems.append(f"exit_code 不应为 {code['not']}")
     for key in ("stdout", "stderr"):
         if key in expect:
-            actual = result[key].rstrip()
-            if actual != str(expect[key]):
+            actual = _normalize_lines(result[key]).rstrip()
+            if actual != _normalize_lines(str(expect[key])).rstrip():
                 problems.append(f"{key} 期望 {expect[key]!r} 实际 {actual!r}")
-        if f"{key}_contains" in expect and str(expect[f"{key}_contains"]) not in result[key]:
+        if f"{key}_contains" in expect:
+            needle = _normalize_lines(str(expect[f"{key}_contains"]))
+            if (needle.rstrip("\n") or needle) in _normalize_lines(result[key]):
+                continue
             problems.append(f"{key} 未包含 {expect[f'{key}_contains']!r}")
     return problems
 

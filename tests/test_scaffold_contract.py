@@ -21,6 +21,11 @@ def load_profile(name: str = "calculator") -> dict:
 
 
 class ScaffoldContractTest(unittest.TestCase):
+    def test_nested_schema_error_has_json_path(self):
+        errors = sc.validate_contract({"health_check": {"expected_stdout_contains": ["ok"]}},
+                                      "app-manifest.schema.json")
+        self.assertTrue(any(e.startswith("$.health_check.expected_stdout_contains: ") for e in errors))
+
     def test_calculator_spec_is_a_valid_v2_spec(self):
         errors = sc.validate_contract(load_spec("calculator"), "spec.schema.json")
         self.assertEqual([], errors)

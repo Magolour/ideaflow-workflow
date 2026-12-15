@@ -16,6 +16,40 @@ import testgen  # noqa: E402
 SPECS = ROOT / "cases" / "specs"
 
 
+class SiblingContextTest(unittest.TestCase):
+    def test_real_signatures_reach_generation_and_repair(self):
+        import codegen
+        contract = sc.build_scaffold_contract(load_spec("wordcount"))
+        upstream, target = contract["modules"][:2]
+        name = upstream["exports"][0]["name"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / upstream["file_path"]
+            path.parent.mkdir(parents=True)
+            path.write_text("raise RuntimeError('must not import')\n"
+                            f"def {name}(row: tuple, /, *, limit: int = 2) -> str:\n"
+                            '    """First line.\nHidden line."""\n'
+                            'def _private(): pass', encoding="utf8")
+            for key in ("file_path", "test_file"):
+                file = root / target[key]
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            for invoke in (
+                lambda chat: codegen.generate_scaffolded({}, root, chat, target, contract),
+                lambda chat: repair.apply_module_repair(root, target, contract, "failed", chat),
+            ):
+                with self.subTest(invoke=invoke):
+                    chat = mock.Mock(side_effect=StopIteration)
+                    with self.assertRaises(StopIteration):
+                        invoke(chat)
+                    prompt = chat.call_args.args[1]
+                    self.assertIn(upstream["import_path"], prompt)
+                    self.assertRegex(prompt, rf"{name}\(row: tuple, /, \*, limit: int\s*=\s*2\) -> str")
+                    self.assertIn("First line.", prompt)
+                    self.assertNotIn("Hidden line", prompt)
+                    self.assertNotIn("_private", prompt)
+
+
 def load_spec(name: str = "calculator") -> dict:
     return json.loads((SPECS / f"{name}.spec.json").read_text(encoding="utf-8"))
 

@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import json
 import re
+import symtable
 from pathlib import Path
 
 REQUIRED_CATEGORIES = ("normal", "boundary", "error")
@@ -63,6 +65,34 @@ def spec_module_id(module_id: str) -> str:
     return module_id[4:] if module_id.startswith("MOD-") else module_id
 
 
+def _call_names(call: str, module_id: str, index: int) -> set[str]:
+    try:
+        tree = ast.parse(call, mode="eval")
+        scopes = [symtable.symtable(call, "<unit_test>", "eval")]
+    except SyntaxError:
+        raise TestgenError(
+            "BAD_CASE", f"{module_id} unit_tests[{index}] 的 call 不是合法表达式：{call!r}"
+        ) from None
+    loads = {node.id for node in ast.walk(tree)
+             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+    # Python 的符号表区分推导式、lambda 的局部绑定与外层求值的迭代源、默认参数。
+    names = set()
+    while scopes:
+        scope = scopes.pop()
+        scopes.extend(scope.get_children())
+        names.update(symbol.get_name() for symbol in scope.get_symbols()
+                     if symbol.is_global() and symbol.is_referenced() and not symbol.is_assigned())
+    return names & loads
+
+
+def _check_call(call: str, module_id: str, index: int, exports: set[str]) -> None:
+    unknown = _call_names(call, module_id, index).difference(exports, vars(builtins))
+    if unknown:
+        raise TestgenError(
+            "UNDEFINED_SYMBOL", f"{module_id} unit_tests[{index}] 的 call 引用了未定义符号 "
+            f"{', '.join(sorted(unknown))}，只能使用本模块导出或 Python 内置名称")
+
+
 def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | None,
                  acceptance_ids: list[str], *, revision: int = 1) -> dict:
     profile_modules = (profile or {}).get("modules") or {}
@@ -111,12 +141,7 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
         call = str(raw.get("call") or "").strip()
         if not call or "\n" in call:
             raise TestgenError("BAD_CASE", f"{spec_module_id} unit_tests[{index}] 缺少单行 call")
-        try:
-            ast.parse(call, mode="eval")
-        except SyntaxError:
-            raise TestgenError(
-                "BAD_CASE", f"{spec_module_id} unit_tests[{index}] 的 call 不是合法表达式：{call!r}"
-            ) from None
+        _check_call(call, scaffold_module["module_id"], index, set(exports))
         kinds = [key for key in ("expect", "expect_almost", "raises") if key in raw]
         if len(kinds) != 1:
             raise TestgenError(
@@ -158,7 +183,9 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
             suffix = 2
             while f"{method}_{suffix}" in seen_names:
                 suffix += 1
-            case["name"] = f"{case['name']}_{suffix}"
+            # Suffix the slug itself: appending "_2" to any all-Chinese name
+            # before slugging would turn every such collision into test_c_2.
+            case["name"] = f"{method.removeprefix('test_')}_{suffix}"
             method = test_method_name(case)
         seen_names.add(method)
         case["method"] = method
@@ -237,11 +264,18 @@ def _repr(value) -> str:
     return repr(value)
 
 
+def _contains_array(value) -> bool:
+    return isinstance(value, list) or (
+        isinstance(value, dict) and any(_contains_array(v) for v in value.values()))
+
+
 def build_unit_test_source(module: dict, plan: dict) -> str:
     """把一个模块的用例渲染成 `tests/test_<module>.py` 源码。"""
-    exports = [export["name"] for export in module["exports"]]
-    used = sorted({case["export"] for case in plan["cases"]},
-                  key=lambda name: exports.index(name) if name in exports else len(exports))
+    exports = {export["name"]: export for export in module["exports"]}
+    referenced = {case["export"] for case in plan["cases"]}
+    for index, case in enumerate(plan["cases"]):
+        referenced.update(_call_names(case["call"], module["module_id"], index))
+    used = [name for name in exports if name in referenced]
     class_name = test_class_name(module)
     lines = [
         '"""由 IdeaFlow 依据测试考纲 v1 自动生成的模块单测。',
@@ -261,13 +295,27 @@ def build_unit_test_source(module: dict, plan: dict) -> str:
         target = "PROJECT_ROOT" if root == "." else f'PROJECT_ROOT / "{root}"'
         lines.append(f"sys.path.insert(0, str({target}))")
     lines.extend(["", f"from {module['import_path']} import {', '.join(used)}  # noqa: E402", "", ""])
+    if any(_contains_array(case.get("expect")) for case in plan["cases"]):
+        lines.extend([
+            "def _norm(v):",
+            "    if isinstance(v, (tuple, list)):",
+            "        return [_norm(item) for item in v]",
+            "    if type(v) is dict:",
+            "        return {key: _norm(item) for key, item in v.items()}",
+            "    # 保留标量类型，避免 True、1 和 1.0 被判为相等。",
+            "    return type(v), v",
+            "", "",
+        ])
     lines.append(f"class {class_name}(unittest.TestCase):")
     lines.append(f'    """{module["module_id"]}：{module["responsibility"]}"""')
     lines.append("")
     for case in plan["cases"]:
         lines.append(f"    def {case['method']}(self):")
         if "expect" in case:
-            lines.append(f"        self.assertEqual({case['call']}, {_repr(case['expect'])})")
+            actual, expected = case["call"], _repr(case["expect"])
+            if _contains_array(case["expect"]):
+                actual, expected = f"_norm({actual})", f"_norm({expected})"
+            lines.append(f"        self.assertEqual({actual}, {expected})")
         elif "expect_almost" in case:
             lines.append(
                 f"        self.assertAlmostEqual({case['call']}, {_repr(case['expect_almost'])}, "
@@ -302,6 +350,9 @@ def _only_exit_code(assert_call: ast.Call) -> bool:
 
 def validate_unit_test_source(source: str, module: dict, plan: dict) -> list[str]:
     """静态质量检查：空断言、恒真断言、跳过测试、用例数不足都算不合格。"""
+    exports = {export["name"] for export in module["exports"]}
+    for index, case in enumerate(plan["cases"]):
+        _check_call(case["call"], module["module_id"], index, exports)
     problems: list[str] = []
     try:
         tree = ast.parse(source)
@@ -468,10 +519,10 @@ def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
             "framework": "unittest",
             "test_ref": test_ref,
             "expected": expected,
-            "oracle_ref": str(raw.get("oracle_ref") or f"spec.json#{acc}"),
+            "oracle_ref": raw.get("oracle_ref", f"spec.json#{acc}"),
             "timeout_seconds": float(raw.get("timeout_seconds") or 120),
             "execution": {
-                "command": [str(item) for item in execution["command"]],
+                "command": list(execution["command"]),
                 **({"stdin": str(execution["stdin"])} if "stdin" in execution else {}),
             },
         }

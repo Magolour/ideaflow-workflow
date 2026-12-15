@@ -115,7 +115,7 @@ def validate_contract(payload: dict, schema_name: str) -> list[str]:
         return []
     schema = _inline_refs(_schema_document(schema_name), {})
     errors = sorted(Draft202012Validator(schema).iter_errors(payload), key=str)
-    return [error.message for error in errors]
+    return [f"{error.json_path}: {error.message}" if error.path else error.message for error in errors]
 
 
 def require_valid(payload: dict, schema_name: str, label: str) -> None:

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -193,6 +194,34 @@ class CodegenExecutionTest(unittest.TestCase):
                 "priority": "high", "depends_on": [], "requirement_refs": [],
                 "design_refs": [], "review_required": False}
 
+    def test_unit_discovery_prepends_src_and_workspace_to_pythonpath(self):
+        agent = self._agent()
+        package = self.out / "src" / "sample_pkg"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+        tests = self.out / "tests"
+        tests.mkdir()
+        (tests / "test_sample.py").write_text(
+            "import os, unittest\n"
+            "from pathlib import Path\n"
+            "from sample_pkg import VALUE\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            "        self.assertEqual(VALUE, 42)\n"
+            "        root = Path.cwd()\n"
+            "        self.assertEqual(os.environ['PYTHONPATH'].split(os.pathsep),\n"
+            "                         [str(root / 'src'), str(root), 'existing'])\n",
+            encoding="utf-8")
+        module = {"task_id": "U1", "test_file": "tests/test_sample.py"}
+        (self.out / "scaffold_contract.json").write_text(
+            json.dumps({"modules": [module]}), encoding="utf-8")
+        task = {"kind": "test", "task_id": "U1"}
+        with mock.patch.dict(os.environ, PYTHONPATH="existing"):
+            result = agent._execute_command(task, " ".join(agent._unit_spec(task)))
+            self.assertEqual(os.environ["PYTHONPATH"], "existing")
+        self.assertEqual(result["exit_code"], 0, result["stdout_tail"])
+        self.assertIn("Ran 1 test", result["stdout_tail"])
+
     def test_generated_code_stays_unverified(self):
         import agent as agent_module
 
@@ -350,6 +379,45 @@ class CodegenScaffoldTest(unittest.TestCase):
         self.assertEqual((self.out / "tests/test_parser.py").read_text(encoding="utf-8"),
                          test_code)
         self.assertEqual(result["notes"], "按图纸生成")
+
+    def test_unused_test_draft_is_ignored_only_in_code_only_mode(self):
+        from codegen import generate_scaffolded
+
+        module = self.contract["modules"][0]
+        key = module["module_id"]
+        code = self.module_source(key)
+        weak = "def test_empty(): pass\n"
+
+        def generate_pair(draft, required, write):
+            return generate_scaffolded(
+                self.task(key), self.out, lambda *_: {"code": code, "test_code": draft},
+                module=module, scaffold=self.contract, require_test=required, write_test=write)
+
+        for draft in (weak, ""):
+            with self.subTest(draft=draft):
+                result = generate_pair(draft, False, False)
+                self.assertTrue((self.out / module["file_path"]).is_file())
+                self.assertNotIn("test_path", result)
+                self.assertFalse((self.out / module["test_file"]).exists())
+        for required, write in ((True, False), (False, True)):
+            with self.subTest(required=required, write=write):
+                with self.assertRaises(CodegenError) as ctx:
+                    generate_pair(weak, required, write)
+                self.assertEqual(ctx.exception.reason, "WEAK_TEST")
+
+    def test_parent_import_allows_only_target_module(self):
+        from codegen import validate_test_source_quality
+
+        module = {"import_path": "pkg.target_mod"}
+        for names in ("target_mod", "target_mod as target", "other_mod", "target_mod, other_mod", "*"):
+            with self.subTest(names=names):
+                source = (f"from pkg import {names}\n"
+                          "def test_value(self): self.assertEqual(target_mod.value(), 42)\n")
+                problems = validate_test_source_quality(source, module)
+                if names in ("target_mod", "target_mod as target"):
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("越权 import" in p for p in problems), problems)
 
     def test_generate_requires_paired_test_when_requested(self):
         from codegen import CodegenError, generate_scaffolded

@@ -26,6 +26,31 @@ class WiringTest(unittest.TestCase):
         self.a.provider = TranscriptProvider(SPECS / "wordcount.transcript.json")
         self.raw = (SPECS / "wordcount.spec.json").read_bytes()
 
+    def test_module_command_isolates_real_subprocess(self):
+        folder = self.out / "unit tests"
+        folder.mkdir(parents=True)
+        contract = {"modules": [{"module_id": "MOD-A", "test_file": "unit tests/test_alpha.py"}],
+                    "testing": {"unit_command": ["python", "-B", "-m", "unittest", "discover",
+                                                 "-s", "unit tests", "-p", "test_*.py"]}}
+        (self.out / "scaffold_contract.json").write_text(json.dumps(contract), encoding="utf8")
+        for name in ("test_other.py", "test_integration.py"):
+            (folder / name).write_text("raise RuntimeError('unrelated')", encoding="utf8")
+        target = folder / "test_alpha.py"
+        target.write_text("import unittest\nclass A(unittest.TestCase):\n"
+                          "    def test_alpha(self): self.assertEqual(2, 2)", encoding="utf8")
+        task = {"kind": "test", "design_refs": ["A"]}
+        result = self.a._execute_command(task, self.a._effective_command(task))
+        self.assertEqual(result["exit_code"], 0, result)
+        self.assertIn("test_alpha.py", result["command"])
+        self.assertIn("Ran 1 test", result["stdout_tail"])
+        target.unlink()
+        missing = self.a._execute_command(task, self.a._effective_command(task))
+        self.assertNotEqual(missing["exit_code"], 0)
+        other = {"kind": "test"}
+        full = self.a._execute_command(other, self.a._effective_command(other))
+        self.assertNotEqual(full["exit_code"], 0)
+        self.assertIn("unrelated", full["stdout_tail"])
+
     def run_plan(self):
         self.a.start(json.loads(self.raw), self.raw)
         self.assertFalse((self.out / "scaffold_contract.json").exists())
@@ -36,6 +61,23 @@ class WiringTest(unittest.TestCase):
                 if not task:
                     break
                 self.a.process({"type": "ai_report", "result": "done", "task_id": task["task_id"]})
+
+    @patch("agent.run_t_acc", return_value={"status": "passed", "exit_code": 0})
+    def test_gate_sees_source_changes_after_assembly(self, gate):
+        def check_latest(root, **kwargs):
+            from assembly import verify_g1_manifest
+            self.assertEqual([], verify_g1_manifest(root))
+            return {"status": "passed", "exit_code": 0}
+
+        def probe(root):
+            with (root / "main.py").open("a", encoding="utf-8") as stream:
+                stream.write("\n# late repair\n")
+            return {"status": "passed"}
+
+        gate.side_effect = check_latest
+        with patch("agent.probe_manifest", side_effect=probe):
+            self.run_plan()
+        gate.assert_called_once()
 
     @patch("agent.run_t_acc", return_value={"status": "passed", "exit_code": 0})
     def test_spec_builds_project_and_runs_tests(self, gate):
@@ -56,6 +98,35 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(gate.call_args.kwargs["spec_path"], self.out / "spec.json")
         self.assertEqual(gate.call_args.kwargs["baseline"]["status"], "frozen")
         self.assertEqual(self.a.status, "delivery_pending")
+        from assembly import verify_g1_manifest
+        from scaffold_contract import require_valid
+        manifest = json.loads((self.out / "app_manifest.json").read_bytes())
+        self.assertEqual(manifest["stage"], "verified")
+        self.assertTrue(manifest["verification"]["verified_at"])
+        require_valid(manifest, "app-manifest.schema.json", "成品清单")
+        self.assertEqual(verify_g1_manifest(self.out), [])
+
+    @patch.object(agent.RealtimeAgent, "emit")
+    def test_discovery_verifies_direct_code_only(self, _emit):
+        self.a.tasks = {}
+        for key, kind in (("src", "code"), ("review", "review"), ("suite", "test")):
+            task = {"task_id": key, "name": key, "status": "done", "kind": kind}
+            self.a.tasks[key] = task
+            self.a._record_evidence(task, {
+                "command": {"src": "codegen:model", "review": "manual",
+                            "suite": "python -m unittest discover -s tests -p test_*.py -v"}[key],
+                "exit_code": -1 if key == "review" else 0,
+            })
+        src, review, suite = self.a.tasks.values()
+        src["write_paths"] = ["lib/source.py"]
+        suite["depends_on"] = ["src", "review"]
+        self.assertEqual(self.a._acceptance_verifier(src), "suite")
+        self.assertEqual(self.a._acceptance_for_task(review), "unverified")
+        stats = self.a._progress_stats()
+        self.assertEqual(stats["manual_placeholder_count"], 1)
+        self.assertEqual(stats["unverified_count"], 1)
+        suite["_latest_evidence"]["exit_code"] = 1
+        self.assertIsNone(self.a._acceptance_verifier(src))
 
     def attempt(self, out, *, attempt, **kwargs):
         folder = control_root(out) / "attempts" / f"attempt-{attempt:02d}"
@@ -175,6 +246,14 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(self.a.status, "delivery_pending")
         self.assertEqual(self.a.tasks["T1T"]["status"], "done")
         self.assertEqual(self.a.tasks["T1T"]["repair_round"], 1)
+        src = self.a.tasks["T1"]
+        target = self.out / agent.codegen_target_path(src)
+        self.assertEqual(self.a._latest_evidence(src)["content_hash"], agent._file_hash(target))
+        src.pop("_latest_evidence")
+        total = len(self.a._build["scaffold"]["modules"])
+        self.assertEqual(self.a._progress_stats()["generated_file_count"], total)
+        target.write_bytes(target.read_bytes() + b"# unrelated edit")
+        self.assertEqual(self.a._progress_stats()["generated_file_count"], total - 1)
 
     def test_failure_summary_skips_caret_and_truncated_lines(self):
         caret_tail = (
@@ -198,6 +277,88 @@ class WiringTest(unittest.TestCase):
             agent.RealtimeAgent._summarize_failure_output(truncated_tail),
             "FAILED (failures=2, errors=1)",
         )
+
+    def test_prepare_repairs_manifest_cases_and_scenario_reuse_before_writing(self):
+        import workbench_tacc
+
+        raw = (SPECS / "wordcount.app.json").read_text(encoding="utf-8")
+        for problem, message in [
+            ("manifest", "ScaffoldError: SCHEMA_INVALID"),
+            ("command", ".execution.command[3]"),
+            ("oracle", ".oracle_ref:"),
+            ("reuse", "TestgenError: SCENARIO_REUSED"),
+            ("symbol", "TestgenError: UNDEFINED_SYMBOL"),
+            ("weak", "TestgenError: WEAK_TEST"),
+        ]:
+            with self.subTest(problem=problem):
+                bad = json.loads(raw)
+                cases = bad["external_cases"]
+                if problem == "manifest":
+                    bad["health_check"]["expected_stdout_contains"] = ["a", "b"]
+                elif problem == "oracle":
+                    cases[0]["oracle_ref"] = ""
+                elif problem in ("symbol", "weak"):
+                    bad["modules"]["M-01"]["unit_tests"][0]["call"] = (
+                        "split_words(summarize('a'))" if problem == "symbol" else "split_words('a').exit_code")
+                elif problem == "command":
+                    cases[0]["execution"]["command"] = ["python", "main.py", "x", ""]
+                else:
+                    cases[1]["test_ref"] = cases[0]["test_ref"]
+                out = self.out / problem
+                calls = []
+
+                def provider(system, user, request_id):
+                    calls.append(request_id)
+                    if request_id == "profile":
+                        return bad
+                    self.assertFalse((out / "app_manifest.json").exists())
+                    repair = json.loads(user)
+                    self.assertIn(message, repair["validation_error"])
+                    if problem == "manifest":
+                        self.assertIn("$.health_check.expected_stdout_contains", repair["validation_error"])
+                    for token in ("oracle_ref", "expected_stdout_contains", "expected_exit_codes",
+                                  "execution.command", "(export, category)"):
+                        self.assertIn(token, system)
+                        self.assertIn(token, repair["requirement"])
+                    good = json.loads(raw)
+                    good["health_check"]["expected_stdout_contains"] = ["ok\n"]
+                    return good
+
+                workbench_tacc.prepare(out, json.loads(self.raw), provider, use_paired=False)
+                self.assertEqual(calls, ["profile", "profile:retry"])
+                manifest = workbench_tacc.read(out / "app_manifest.json")
+                self.assertEqual(manifest["health_check"]["expected_stdout_contains"], "ok\n")
+
+    def test_prepare_retries_missing_exception_export_before_planning(self):
+        import workbench_tacc
+
+        spec = json.loads(self.raw)
+        spec["modules"][2]["interfaces"].append("describe_failure(exc)")
+        profile = workbench_tacc.read(SPECS / "wordcount.app.json")
+        tests = profile["modules"]["M-03"]["unit_tests"]
+        for category in ("normal", "boundary", "error"):
+            tests.append(dict(category=category, name="failure_" + category, export="describe_failure",
+                              call="describe_failure(TypeError())", expect="invalid", acc=["ACC-03"]))
+        seen = []
+        self.out.mkdir(exist_ok=True)
+
+        def provider(system, user, request_id):
+            seen.append(request_id)
+            if request_id == "profile:retry":
+                repair = json.loads(user)
+                self.assertIn("SHELL_ENTRY", repair["validation_error"])
+                self.assertIn("MOD-M-03.describe_failure", repair["validation_error"])
+                self.assertIn("cli.exceptions", repair["requirement"])
+                self.assertFalse((self.out / "app_manifest.json").exists())
+                profile["cli"]["exceptions"] = [
+                    dict(exception="TypeError", module="M-03", function="describe_failure")]
+            return profile
+
+        with patch.object(workbench_tacc.testgen, "plan_unit_tests",
+                          wraps=workbench_tacc.testgen.plan_unit_tests) as plan:
+            workbench_tacc.prepare(self.out, spec, provider, use_paired=False)
+            plan.assert_called_once()
+        self.assertEqual(seen, ["profile", "profile:retry"])
 
     def test_prepare_normalizes_python_flags_and_retries_invalid_profile(self):
         import workbench_tacc

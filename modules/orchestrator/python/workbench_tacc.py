@@ -19,13 +19,23 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+_PROFILE_RULES = (
+    'cli.steps、cli.render 与 cli.exceptions 合计须直接调用全部模块的每个导出。'
+    'cli.exceptions 数组项用 {exception,module,function} 调用错误处理导出，传入异常对象，'
+    '返回 (stderr,退出码) 或字符串（exit_code 默认 1）；静态映射用 {exception,stderr,exit_code}。'
+    'health_check.expected_stdout_contains 必须为字符串（string），不能是数组，'
+    'health_check.expected_exit_codes 必须为整数数组。'
+    'execution.command 每项必须是非空字符串，测空白或空输入用 "   " 或省略参数，禁止传 ""。'
+    'oracle_ref 必须是引用对应 ACC-xx 的非空字符串，如 spec.json#ACC-01。'
+    '每个 (export, category) 至少一条独立 unit_test，模块内 name 唯一，'
+    '不得跨类别复用名称或用同一测试覆盖同一 ACC 的多个场景。'
+)
+
 _PROFILE_SYSTEM_PROMPT = (
     "为已确认规格生成纯标准库 Python CLI 产品画像，仅输出单个合法 JSON 对象。"
     "cli.arguments 为 [{name,count:1}]，missing_args 含 stderr/exit_code，"
     "cli.steps 为 [{module:模块ID,function,args:[参数名],var:结果变量名}]，"
-    "须调用所有模块（steps 与 render 合并须覆盖规格全部模块 ID），"
     "cli.render 含 module,function,arg,to:stdout，"
-    "cli.exceptions 为 [{exception,stderr,exit_code}]。"
     "顶层含 app_name,app_type:cli,summary,health_check(mode:cli_smoke,command 数组"
     "必须严格以 [\"python\", \"main.py\"] 开头且不加 -B 等解释器选项,"
     "expected_exit_codes,expected_stdout_contains,timeout_seconds),"
@@ -36,6 +46,7 @@ _PROFILE_SYSTEM_PROMPT = (
     "test_ref(cli:唯一名),execution.command(必须严格以 [\"python\", \"main.py\"] 开头，"
     "不得加 -B 且不得调用 eval/ 等外部脚本),expected(stdout 或 stderr 含换行、exit_code),"
     "oracle_ref。所有验收ID均覆盖 normal/boundary/error 三类场景，预期以规格为准。"
+    + _PROFILE_RULES
 )
 
 
@@ -72,8 +83,12 @@ def _normalize_profile_commands(profile, entry_file):
     if not isinstance(profile, dict):
         return profile
     hc = profile.get("health_check")
-    if isinstance(hc, dict) and isinstance(hc.get("command"), list):
-        hc["command"] = _normalize_entry_command(hc["command"], entry_file)
+    if isinstance(hc, dict):
+        if isinstance(hc.get("command"), list):
+            hc["command"] = _normalize_entry_command(hc["command"], entry_file)
+        contains = hc.get("expected_stdout_contains")
+        if isinstance(contains, list) and len(contains) == 1 and isinstance(contains[0], str):
+            hc["expected_stdout_contains"] = contains[0]
     for case in profile.get("external_cases") or []:
         execution = case.get("execution") if isinstance(case, dict) else None
         if isinstance(execution, dict) and isinstance(execution.get("command"), list):
@@ -95,13 +110,22 @@ def _validate_profile_and_plan(spec, profile, policy):
     scaffold = scaffold_contract.build_scaffold_contract(spec, package=profile.get("package"))
     entry_file = scaffold["assembly"]["entry_file"]
     _normalize_profile_commands(profile, entry_file)
+    # Run the same manifest validation as write_stage1 before leaving the retry boundary.
+    scaffold_contract.build_manifest_draft(spec, scaffold, profile=profile, created_at=scaffold["created_at"])
     entry = ["python", entry_file]
     checks = [profile.get("health_check", {})] + [
         case.get("execution", {}) for case in profile.get("external_cases", [])]
     if any(check.get("command", [])[:2] != entry for check in checks):
         raise ValueError("CLI 探活和外部测试必须直接运行工程入口")
-    assembly.generate_entry_source(scaffold, profile)
+    entry_source = assembly.generate_entry_source(scaffold, profile)
+    problems = assembly.check_entry_calls(entry_source, scaffold)
+    if problems:
+        raise assembly.AssemblyError("SHELL_ENTRY", "；".join(problems))
     plan = testgen.plan_unit_tests(spec, scaffold, profile, policy=policy)
+    for module in scaffold["modules"]:
+        module_plan = plan[module["module_id"]]
+        source = testgen.build_unit_test_source(module, module_plan)
+        testgen.require_unit_test_quality(source, module, module_plan)
     cases = testgen.build_case_mapping_document(testgen.case_mapping_entries(
         spec, scaffold, plan, external_cases=profile.get("external_cases"), policy=policy))
     scaffold_contract.require_valid(cases, "test-case.schema.json", "验收用例")
@@ -123,8 +147,9 @@ def prepare(root, spec, provider, *, use_paired=True):
             "validation_error": f"{type(exc).__name__}: {exc}",
             "requirement": (
                 "修正产品画像使其通过全部校验：health_check.command 和所有 external_cases[*].execution.command "
-                "必须以 [\"python\", \"main.py\"] 开头（不调用外部脚本）；cli.steps 与 cli.render 覆盖全部规格模块；"
+                "必须以 [\"python\", \"main.py\"] 开头（不调用外部脚本）；"
                 "所有验收 ID 覆盖 normal/boundary/error 三类场景且 test_ref 唯一。"
+                + _PROFILE_RULES
             ),
         }, ensure_ascii=False)
         profile = provider(_PROFILE_SYSTEM_PROMPT, repair_user, request_id="profile:retry")
@@ -160,6 +185,21 @@ def generate(root, spec, build, task, provider):
     return result
 
 
+def refresh_delivery_manifest(root):
+    """Bind the final source bytes after module repairs and before snapshotting."""
+    assembly.write_g1_manifest(root, read(root / "app_manifest.json"))
+
+
+def mark_manifest_verified(root):
+    """Update only the live delivery files. The gate report stays in its immutable attempt."""
+    path = root / "app_manifest.json"
+    manifest = assembly._manifest_document(
+        read(path), verified=True, acceptance_report_path=None, verified_at=None)
+    manifest["verification"]["notes"] = "T-ACC 验收通过，报告保存在本次验收的控制区。"
+    scaffold_contract.write_json(path, manifest)
+    assembly.write_g1_manifest(root, manifest)
+
+
 def repair_module(root, build, task, provider, evidence):
     scaffold = build["scaffold"]
     module = codegen.match_module(scaffold, task)
@@ -173,6 +213,7 @@ def repair_module(root, build, task, provider, evidence):
         lambda system, user: provider(system, user, request_id=rid), round_no=round_no)
     if result.get("proposal"):
         raise ValueError("需人工批准修改骨架契约")
+    return result
 
 
 def attempt_dir(root, meta):
@@ -208,7 +249,7 @@ def repair(root, meta, profile, provider):
     original = folder / "app"
     scaffold = read(original / "scaffold_contract.json")
     paths = [scaffold["assembly"]["entry_file"]] + [m["file_path"] for m in scaffold["modules"]]
-    # The report binds the exact sandbox digest, including event files at snapshot time.
+    # The report binds the exact sandbox digest, excluding orchestrator logs.
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp) / "app"
         shutil.copytree(original, work)
@@ -226,5 +267,5 @@ def repair(root, meta, profile, provider):
             for rel in paths:
                 if (work / rel).read_bytes() != (original / rel).read_bytes():
                     shutil.copyfile(work / rel, root / rel)
-            assembly.write_g1_manifest(root, read(root / "app_manifest.json"))
+            refresh_delivery_manifest(root)
         return outcome

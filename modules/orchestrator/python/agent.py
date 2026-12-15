@@ -34,7 +34,7 @@ from urllib.parse import urlsplit, parse_qs
 import workbench_tacc
 from cli_provider import CLIError, backend_name, json_provider
 from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
-from codegen import target_path as codegen_target_path
+from codegen import match_module, target_path as codegen_target_path
 from entry import (RequirementsUnavailable, normalize_tasks, parse_start,
                    reviewed_replacement, validate_imported_spec)
 from manifest_probe import probe_manifest
@@ -793,6 +793,8 @@ class RealtimeAgent:
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
             self._starting = True
+            if any((self.out_dir / name).exists() for name in ("runtime_state.json", "events.jsonl")):
+                self._archive_outputs("stale")
             self.run_files_from = time.time()  # 产物列表只认这之后写入的文件
             use_llm = (not self.mock and self.auto_deps
                        and (self._cli is not None or os.getenv("IDE_FLOW_LLM", "1").strip().lower()
@@ -1438,9 +1440,22 @@ class RealtimeAgent:
                    for edge in self.edges
                    if edge["to"] == task_id and edge.get("type") in BLOCKING_EDGE_TYPES)
 
-    def _unit_command(self) -> str:
+    def _unit_spec(self, task: dict, *, check_file: bool = False) -> list[str] | str | None:
         contract = load_contract(self.out_dir) or {}
-        unit = (contract.get("testing") or {}).get("unit_command")
+        module = match_module(contract, task)
+        if module and module.get("test_file"):
+            path = Path(module["test_file"])
+            if check_file:
+                # discover 在目标缺失时会以 0 个测试成功退出。
+                target = (self.out_dir / path).resolve()
+                if not target.is_relative_to(self.out_dir.resolve()) or not target.is_file():
+                    raise ValueError(f"模块测试文件缺失或越界：{path}")
+            return ["python", "-B", "-m", "unittest", "discover",
+                    "-s", str(path.parent), "-p", path.name, "-v"]
+        return (contract.get("testing") or {}).get("unit_command")
+
+    def _unit_command(self, task: dict) -> str:
+        unit = self._unit_spec(task)
         if isinstance(unit, list) and unit and all(isinstance(s, str) for s in unit):
             return subprocess.list2cmdline(unit) if os.name == "nt" else shlex.join(unit)
         return unit.strip() if isinstance(unit, str) else ""
@@ -1450,7 +1465,7 @@ class RealtimeAgent:
         base = _task_command(task)
         if str(task.get("kind") or "") != "test":
             return base
-        unit = self._unit_command()
+        unit = self._unit_command(task)
         if unit:
             return _normalise_command(unit.strip())
         return base
@@ -1459,9 +1474,9 @@ class RealtimeAgent:
         """启动时说明测试命令来源；无骨架契约时显式标记降级，不静默。"""
         if not any(str(task.get("kind") or "") == "test" for task in tasks):
             return
-        unit = self._unit_command()
-        if unit:
-            action, detail = "test_command_bound", f"测试任务使用契约单测命令：{unit}"
+        commands = dict.fromkeys(self._unit_command(t) for t in tasks if t.get("kind") == "test")
+        if all(commands):
+            action, detail = "test_command_bound", "测试任务使用契约单测命令：" + "；".join(commands)
         else:
             action, detail = "test_command_degraded", "未找到 scaffold_contract.testing.unit_command，测试任务暂用规格命令"
         self.emit("system", "task_list", f"TL-{self.list_version}", action, detail)
@@ -1722,7 +1737,7 @@ class RealtimeAgent:
                 shell_command = _normalise_command(command)
                 unit = None
                 if task.get("kind") == "test":
-                    unit = ((load_contract(cwd) or {}).get("testing") or {}).get("unit_command")
+                    unit = self._unit_spec(task, check_file=True)
                 if isinstance(unit, list) and unit and all(isinstance(s, str) for s in unit):
                     # Keep argv boundaries (including wildcards) without a command shell.
                     shell_command = list(unit)
@@ -1732,8 +1747,16 @@ class RealtimeAgent:
                     cmd = os.environ.get("ComSpec") or str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
                     # 必须用归一化后的命令，否则 Windows 上的解释器替换不会生效
                     shell_command = f'"{cmd}" /d /s /c "{shell_command}"'
+                env = os.environ.copy()
+                src = cwd / "src"
+                if src.is_dir():
+                    paths = [str(src), str(cwd)]
+                    if env.get("PYTHONPATH"):
+                        paths.append(env["PYTHONPATH"])
+                    env["PYTHONPATH"] = os.pathsep.join(paths)
                 completed = subprocess.run(
                     shell_command,
+                    env=env,
                     shell=isinstance(shell_command, str) and os.name != "nt",
                     cwd=str(cwd),
                     # 无参读 stdin 的任务会一直等待输入；显式关闭 stdin 防止挂死
@@ -1953,14 +1976,35 @@ class RealtimeAgent:
                 return line
         return meaningful[-1]
 
+    def _record_module_repair(self, result: dict) -> None:
+        """仅为返修路径与返修哈希均匹配的代码任务换版证据。"""
+        if not result.get("changed"):
+            return
+        root = self.out_dir.resolve()
+        target = (root / result["path"]).resolve()
+        for owner in self.tasks.values():
+            if owner.get("kind") != "code":
+                continue
+            previous = self._latest_evidence(owner) or {}
+            if (previous.get("exit_code") == 0
+                    and str(previous.get("command")).startswith("codegen:")
+                    and self._verified_codegen_file(root, owner, result) == target):
+                self._record_evidence(owner, {
+                    "command": "codegen:repair",
+                    "exit_code": 0,
+                    "content_hash": result["content_hash"],
+                    "stdout_tail": f"Level 1 repair {result['path']} round={result['round']}",
+                })
+                return
+
     def _run_task_with_command(self, task: dict) -> None:
         if (not self.mock and self._build and task.get("kind") == "test"
                 and task.get("repair_round") and task.get("last_error")):
             latest = self._latest_evidence(task) or {}
             released = self._release_lock_if_owned(self.lock)
             try:
-                workbench_tacc.repair_module(self.out_dir, self._build, task, self._provider,
-                                             latest)
+                result = workbench_tacc.repair_module(
+                    self.out_dir, self._build, task, self._provider, latest)
             except Exception as exc:
                 if released:
                     self.lock.acquire()
@@ -1973,6 +2017,7 @@ class RealtimeAgent:
             finally:
                 if released:
                     self.lock.acquire()
+            self._record_module_repair(result)
         evidence = self._execute_task(task)
         self._finish_task(task, evidence)
 
@@ -2039,7 +2084,7 @@ class RealtimeAgent:
         deliverable = Path(str(task.get("deliverable") or "").strip()).name
         if deliverable and "." in deliverable:
             names.add(deliverable)
-        if not names:
+        if not names and task.get("kind") != "code":
             return None
         for other_id in self.order or list(self.tasks):
             other = self.tasks.get(other_id) or {}
@@ -2047,6 +2092,9 @@ class RealtimeAgent:
                 continue
             if other.get("status") != "done" or self._own_acceptance(other) != "passed":
                 continue
+            # unittest discover 等测试命令不一定包含被测源码名。
+            if task.get("kind") == "code" and other.get("kind") == "test":
+                return other_id
             command = str((self._latest_evidence(other) or {}).get("command") or "")
             if any(name in command for name in names):
                 return other_id
@@ -2093,6 +2141,8 @@ class RealtimeAgent:
             self.emit("system", kind, kind, f"{prefix}_{status}", detail)
 
         baseline = self._ensure_tacc_baseline()
+        if self._build and manifest.get("status") in {"passed", "skipped", "failed"}:
+            workbench_tacc.refresh_delivery_manifest(self.out_dir)
         t_acc = run_t_acc(self.out_dir, spec_path=self.out_dir / "spec.json",
                           attempt=self._t_acc_round + 1, baseline=baseline)
         self.delivery_checks = {"scaffold": scaffold, "manifest": manifest, "t_acc": t_acc}
@@ -2102,6 +2152,8 @@ class RealtimeAgent:
             str(row.get("code") or row.get("target") or "未知失败") for row in failures[:3]
         ) or str(t_acc.get("detail") or "见 acceptance_report.json")
         if status == "passed" and t_acc.get("exit_code") == 0:
+            if self._build:
+                workbench_tacc.mark_manifest_verified(self.out_dir)
             detail = "T-ACC 通过：run_t_acc.py 退出码 0，门禁报告已落盘"
         elif status == "failed" and t_acc.get("exit_code") == 1:
             detail = f"T-ACC 未通过（退出码 1）：{brief}"
@@ -2780,6 +2832,13 @@ class RealtimeAgent:
             if self._active_tasks or self._checkpointing:
                 raise RuntimeError("正在执行任务或处理存档，请稍后重置")
             if not self.started:
+                if any((self.out_dir / name).exists() for name in (
+                        "runtime_state.json", "events.jsonl", "scaffold_contract.json", "app_manifest.json")):
+                    archived = self._archive_outputs("stale")
+                    self._build = self.delivery_checks = self._tacc_baseline = None
+                    self._t_acc_round = 0
+                    self._test_baselines.clear()
+                    return {"reset": True, "status": "created", "archived_to": str(archived)}
                 return {"reset": False, "status": "created",
                         "message": "当前没有运行实例"}
             previous = {"instance_id": self.instance_id, "status": self.status,

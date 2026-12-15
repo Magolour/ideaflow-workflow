@@ -15,8 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
-IGNORE_DIRS = {"__pycache__", ".git", ".venv", "venv", "node_modules",
-               "artifacts", "output", "requirements"}
+from delivery_files import snapshot_ignore
 
 
 def load_manifest(out_dir) -> dict | None:
@@ -78,7 +77,7 @@ def _copy_sandbox(out_dir: Path, target: Path | None = None) -> Path:
     """复制一份干净工程；传入 target 时复制到 target/app，否则用临时目录。"""
     root = Path(target) if target else Path(tempfile.mkdtemp(prefix="ideaflow-probe-"))
     shutil.copytree(out_dir, root / "app", dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns(*IGNORE_DIRS, "*.pyc"))
+                    ignore=snapshot_ignore(Path(out_dir)))
     return root / "app"
 
 

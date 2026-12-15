@@ -31,6 +31,59 @@ def build_pair(name: str = "calculator"):
 
 
 class PlanUnitTestsTest(unittest.TestCase):
+    def test_nested_json_sequences_keep_scalar_types(self):
+        from unittest.mock import Mock, patch
+        spec, profile, contract = build_pair("wordcount")
+        module = contract["modules"][0]
+        plan = testgen.plan_unit_tests(spec, contract, profile)[module["module_id"]]
+        case = plan["cases"][0]
+        case["expect"] = {"rows": [["item", 1]]}
+        fake = Mock()
+        for signature in ("f()", "f() -> tuple", "f(x: tuple) -> list[tuple]"):
+            module["exports"][0].update(signature=signature, description="")
+            source = testgen.build_unit_test_source(module, plan)
+            testgen.require_unit_test_quality(source, module, plan)
+            scope = {"__file__": __file__}
+            with patch.dict(sys.modules, {module["import_path"]: fake}), patch.object(sys, "path", sys.path[:]):
+                exec(source, scope)
+            run = scope[testgen.test_class_name(module)](case["method"])
+            func = getattr(fake, case["export"])
+            func.return_value = {"rows": (("item", 1),)}
+            run.debug()
+            for wrong in (True, 1.0, "1", None, 2):
+                func.return_value = {"rows": [["item", wrong]]}
+                with self.assertRaises(AssertionError):
+                    run.debug()
+            self.assertEqual(case["expect"], {"rows": [["item", 1]]})
+
+    def test_call_scope_checked_at_planning_and_source_validation(self):
+        spec, profile, contract = build_pair("wordcount")
+        module = contract["modules"][0]
+        case = profile["modules"]["M-01"]["unit_tests"][1]
+        case["call"] = "split_words(''.join(map(lambda x: x.strip(), [s for s in sorted(['a'], reverse=True)])))"
+        plan = testgen.plan_unit_tests(spec, contract, profile)["MOD-M-01"]
+        source = testgen.build_unit_test_source(module, plan)
+        self.assertEqual(testgen.validate_unit_test_source(source, module, plan), [])
+        for expr, name in [("split_words(summarize('a'))", "summarize"),
+                           ("[s for s in s]", "s"), ("(lambda x=x: x)()", "x"),
+                           ("[x for x in []] + [x]", "x")]:
+            with self.subTest(expr=expr):
+                case["call"] = plan["cases"][1]["call"] = expr
+                error = rf"UNDEFINED_SYMBOL.*MOD-M-01.*unit_tests\[1\].*\b{name}\b"
+                with self.assertRaisesRegex(testgen.TestgenError, error):
+                    testgen.plan_unit_tests(spec, contract, profile)
+                with self.assertRaisesRegex(testgen.TestgenError, error):
+                    testgen.validate_unit_test_source(source, module, plan)
+
+    def test_distinct_non_ascii_names_do_not_collide_after_suffixing(self):
+        spec, profile, contract = build_pair("wordcount")
+        for case, name in zip(profile["modules"]["M-01"]["unit_tests"], ["通常", "边界", "异常"]):
+            case["name"] = name
+        plan = testgen.plan_unit_tests(spec, contract, profile)
+        methods = [case["method"] for case in plan["MOD-M-01"]["cases"]]
+        self.assertEqual(len(set(methods)), 3)
+        testgen.case_mapping_entries(spec, contract, plan, external_cases=profile["external_cases"])
+
     def test_plan_covers_every_export_and_category(self):
         spec, profile, contract = build_pair()
         plan = testgen.plan_unit_tests(spec, contract, profile)

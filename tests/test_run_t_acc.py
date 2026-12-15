@@ -169,6 +169,18 @@ def freeze(workspace: Path, spec: Path, path: Path) -> Path:
 
 
 class RunTaccInputTest(unittest.TestCase):
+    def test_snapshot_omits_runtime_but_keeps_nested_project_data(self):
+        from tacc.runtime import _copy_snapshot
+        with tempfile.TemporaryDirectory() as folder:
+            source, target = Path(folder) / "source", Path(folder) / "snapshot"
+            for name in ("replay/log", "artifacts/g1/report", "events.jsonl", "src/replay/log"):
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"log")
+            _copy_snapshot(source, target)
+            self.assertEqual(["src"], [p.name for p in target.iterdir()])
+            self.assertTrue((target / "src/replay/log").is_file())
+
     def make_workspace(self, root: Path, *, scaffold: bool = True,
                        acceptance: list[dict] | None = None) -> tuple[Path, Path]:
         workspace = root / "workspace"

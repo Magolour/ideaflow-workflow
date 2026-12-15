@@ -52,12 +52,18 @@ def _external_command(case: dict[str, Any], python: str) -> tuple[list[str], str
     return argv, str(stdin)
 
 
+def _stream_matches(actual: str, expected: object) -> bool:
+    if not isinstance(expected, str):
+        return False
+    return actual.replace("\r\n", "\n").rstrip("\n") == expected.replace("\r\n", "\n").rstrip("\n")
+
+
 def _compare_expected(expected: dict[str, Any], *, stdout: str, stderr: str,
                       exit_code: int) -> list[str]:
     problems: list[str] = []
-    if "stdout" in expected and stdout != expected["stdout"]:
+    if "stdout" in expected and not _stream_matches(stdout, expected["stdout"]):
         problems.append(f"stdout 期望 {expected['stdout']!r}，实际 {stdout!r}")
-    if "stderr" in expected and stderr != expected["stderr"]:
+    if "stderr" in expected and not _stream_matches(stderr, expected["stderr"]):
         problems.append(f"stderr 期望 {expected['stderr']!r}，实际 {stderr!r}")
     if "exit_code" in expected and exit_code != expected["exit_code"]:
         problems.append(f"exit_code 期望 {expected['exit_code']}，实际 {exit_code}")

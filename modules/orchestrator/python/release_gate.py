@@ -24,6 +24,8 @@ import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
+from delivery_files import excluded, snapshot_ignore
+
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_EVIDENCE_ROOT = ROOT / "artifacts"
 MAX_UNCOMPRESSED_BYTES = 300 * 1024 * 1024
@@ -231,27 +233,30 @@ def _terminate(proc):
         proc.wait(timeout=5)
 
 
-def _spawn(argv, cwd, env, log):
+def _spawn(argv, cwd, env, log, *, stderr=subprocess.STDOUT):
     if os.name == "nt" and Path(argv[0]).name.lower() in {"cmd", "cmd.exe"}:
         # A batch launcher may exit before its service. Own both before it can spawn.
         modules = str(ROOT / "modules")
         if modules not in sys.path:
             sys.path.insert(0, modules)
         from requirements.ideaflow.cli_process import start_windows_tree
-        proc, tree = start_windows_tree(argv, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
+        proc, tree = start_windows_tree(argv, cwd=cwd, env=env, stdout=log, stderr=stderr)
         proc._windows_tree = tree
         return proc
     kwargs = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
               if os.name == "nt" else {"start_new_session": True})
     return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                            stdout=log, stderr=subprocess.STDOUT, **kwargs)
+                            stdout=log, stderr=stderr, **kwargs)
 
 
-def _command(argv, cwd, env, log_path, timeout=90):
+def _command(argv, cwd, env, log_path, timeout=90, *, stdout=None):
     with log_path.open("w", encoding="utf-8") as log:
         log.write("$ " + json.dumps([str(a) for a in argv], ensure_ascii=False) + chr(10))
         log.flush()
-        proc = _spawn(argv, cwd, env, log)
+        if stdout is None:
+            proc = _spawn(argv, cwd, env, log)
+        else:
+            proc = _spawn(argv, cwd, env, stdout, stderr=log)
         try:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -260,6 +265,11 @@ def _command(argv, cwd, env, log_path, timeout=90):
             log.flush()
         finally:
             _terminate(proc)
+        if stdout is not None:
+            stdout.seek(0)
+            log.write("\n[stdout]\n")
+            shutil.copyfileobj(stdout, log)
+            stdout.seek(0)
         log.write(chr(10) + f"exit={code}" + chr(10))
     return code
 
@@ -328,6 +338,8 @@ def _wait_health(url, proc, path, timeout):
 
 
 def _python_satisfies(declared, actual):
+    if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", declared):
+        return actual == declared or (declared.count(".") == 1 and actual.startswith(declared + "."))
     match = re.match(r"\s*(>=|<=|==|>|<)?\s*(\d+(?:\.\d+)*)", str(declared))
     if not match:
         return False
@@ -350,10 +362,9 @@ def _python_satisfies(declared, actual):
 
 def _static_checks(project, manifest, python_version=None):
     checks = []
-    version = str(manifest.get("python_version", ""))
-    actual = python_version or f"{sys.version_info.major}.{sys.version_info.minor}"
-    full = actual if actual.count(".") >= 2 else actual + f".{sys.version_info.micro}"
-    version_ok = version in {actual, full} or _python_satisfies(version, full)
+    version = str(manifest.get("python_version", "")).strip()
+    full = python_version or ".".join(map(str, sys.version_info[:3]))
+    version_ok = _python_satisfies(version, full)
     checks.append(_check("python_version", "Python 版本与声明一致", "passed" if version_ok else "failed",
                          f"声明 {version}，实际 {full}" + ("" if version_ok else "，不一致")))
     entry = manifest.get("entry")
@@ -433,11 +444,14 @@ def _runtime_body(project, manifest, evidence, timeout, port, probe_path, releas
         if argv is None:
             checks.append(_check("cli_smoke", "CLI 冒烟", "failed", reason))
             return checks
-        expected = manifest.get("smoke_expect_stdout")
+        expected = str(manifest.get("smoke_expect_stdout") or "").replace("\r\n", "\n")
+        expected = expected.rstrip("\n") or expected
         for name, title in (("cli_smoke", "CLI 冒烟"), ("cli_repeat", "CLI 重复执行")):
-            code = _command(argv, project, env, evidence / f"{name}.txt", timeout)
-            log_text = (evidence / f"{name}.txt").read_text(encoding="utf-8", errors="replace")
-            ok = code == 0 and (not expected or str(expected) in log_text)
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace",
+                                        dir=evidence) as stdout:
+                code = _command(argv, project, env, evidence / f"{name}.txt", timeout,
+                                stdout=stdout)
+                ok = code == 0 and (not expected or expected in stdout.read())
             checks.append(_check(name, title, "passed" if ok else "failed",
                                  f"exit={code}" + ("" if ok else f"；期望输出 {expected!r}"),
                                  f"{name}.txt"))
@@ -520,7 +534,7 @@ def _verify_project_files(project, manifest, evidence):
     base = project / "src" if (project / "src").is_dir() else project
     for file in sorted(base.rglob("*.py")):
         rel = file.relative_to(project).as_posix()
-        if rel not in listed:
+        if not excluded(file.relative_to(project)) and rel not in listed:
             problems.append(f"{rel}（未写入 manifest）")
     detail = "; ".join(problems[:5]) or "全部项目文件与清单匹配"
     _write_text(evidence, detail)
@@ -568,7 +582,7 @@ def run_g1(project_dir, *, run_id, attempt_id, operator=None, port=None,
                 for file in project.rglob("*"):
                     if file.is_symlink() or (hasattr(file, "is_junction") and file.is_junction()):
                         raise ValueError("项目包含符号链接或目录联接")
-                shutil.copytree(project, isolated, ignore=shutil.ignore_patterns(".git", ".venv", "__pycache__"))
+                shutil.copytree(project, isolated, ignore=snapshot_ignore(project))
                 checks.extend(_runtime(isolated, manifest, evidence, timeout, port, probe_path))
     except Exception as exc:
         checks.append(_check("execution", "判定完整执行", "failed", f"{type(exc).__name__}: {exc}"))

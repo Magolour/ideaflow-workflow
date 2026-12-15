@@ -16,7 +16,8 @@ import re
 import shutil
 from pathlib import Path
 
-from codegen import CodegenError, parse_reply, validate_module_source
+from codegen import (SIGNATURE_RULE, CodegenError, parse_reply, sibling_context,
+                     validate_module_source)
 from scaffold_contract import revise_scaffold
 
 SYSTEM_PROMPT = (
@@ -109,7 +110,7 @@ def _failure_brief(failure: dict | str) -> str:
 
 def build_module_repair_prompt(module: dict, scaffold: dict, current_code: str,
                                test_code: str, failure: dict | str, *,
-                               round_no: int = 1) -> tuple[str, str]:
+                               round_no: int = 1, workspace: Path | None = None) -> tuple[str, str]:
     """单模块定向返修提示：只带本模块契约、当前源码、冻结单测与报错。"""
     payload = {
         "round": round_no,
@@ -121,12 +122,7 @@ def build_module_repair_prompt(module: dict, scaffold: dict, current_code: str,
             "allowed_imports": module["allowed_imports"],
             "responsibility": module["responsibility"],
         },
-        "sibling_modules": [
-            {"module_id": item["module_id"], "import_path": item["import_path"],
-             "exports": [export["name"] for export in item["exports"]]}
-            for item in scaffold.get("modules") or []
-            if item["module_id"] != module["module_id"]
-        ],
+        "sibling_modules": sibling_context(scaffold, module, workspace),
         "testing": scaffold.get("testing"),
     }
     user = (
@@ -140,7 +136,7 @@ def build_module_repair_prompt(module: dict, scaffold: dict, current_code: str,
         f"{_failure_brief(failure)}\n\n"
         "请修复模块源码，使冻结单测通过；只返回 JSON。"
     )
-    return SYSTEM_PROMPT, user
+    return SYSTEM_PROMPT + SIGNATURE_RULE, user
 
 
 def build_integration_repair_prompt(scaffold: dict, entry_source: str,
@@ -239,7 +235,7 @@ def apply_module_repair(workspace: str | Path, module: dict, scaffold: dict,
     current_code = _read(module_path)
     test_code = _read(test_path)
     system, user = build_module_repair_prompt(
-        module, scaffold, current_code, test_code, failure, round_no=round_no)
+        module, scaffold, current_code, test_code, failure, round_no=round_no, workspace=root)
     reply = chat(system, user)
     _, code, notes, proposal = _parse_repair_reply(reply)
     if proposal is not None:

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import stat
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
@@ -40,6 +45,67 @@ class LockRulesTest(unittest.TestCase):
 
 
 class PrepareTest(unittest.TestCase):
+    def test_cleanup_readonly_snapshot_preserves_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            context = SimpleNamespace(attempt_id="readonly", evidence_dir=root,
+                                      project_root=root / "project", venv_root=root / "venv")
+            nested = root / "source" / "replay"
+            nested.mkdir(parents=True)
+            data = nested / "data"
+            data.write_bytes(b"test")
+            try:
+                if os.name == "nt":
+                    data.chmod(stat.S_IREAD)
+                    nested.chmod(stat.S_IREAD)
+                shutil.copytree(nested.parent, context.project_root)
+                result = cleanup(context)
+                self.assertEqual("ok", result["status"])
+                self.assertFalse(context.project_root.exists())
+                self.assertEqual(b"test", data.read_bytes())
+                if os.name == "nt":
+                    for path in (data, nested):
+                        self.assertTrue(path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+            finally:
+                if os.name == "nt":
+                    for path in (nested, data):
+                        path.chmod(stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+
+    def test_cleanup_recovers_after_transient_access_errors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            context = SimpleNamespace(attempt_id="transient", evidence_dir=root,
+                                      project_root=root / "project", venv_root=root / "venv")
+            context.project_root.mkdir()
+            remove_tree = shutil.rmtree
+            errors = iter([PermissionError("busy"), OSError("locked"), None])
+
+            def transient(*args, **kwargs):
+                error = next(errors)
+                if error:
+                    raise error
+                return remove_tree(*args, **kwargs)
+
+            with patch("tacc.runtime.shutil.rmtree", side_effect=transient), \
+                    patch("tacc.runtime.time.sleep") as sleep:
+                result = cleanup(context)
+            self.assertEqual("ok", result["status"])
+            self.assertFalse(context.project_root.exists())
+            self.assertEqual(2, sleep.call_count)
+
+    def test_persistent_access_error_stays_residual(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            context = SimpleNamespace(attempt_id="blocked", evidence_dir=root,
+                                      project_root=root / "project", venv_root=root / "venv")
+            context.project_root.mkdir()
+            with patch("tacc.runtime.shutil.rmtree", side_effect=PermissionError("busy")):
+                result = cleanup(context)
+            self.assertEqual("residual", result["status"])
+            self.assertIn("busy", result["failed"][0])
+            self.assertTrue(context.project_root.exists())
+
+
     def test_snapshot_venv_and_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -59,6 +125,13 @@ class PrepareTest(unittest.TestCase):
                 self.assertTrue((evidence / "runtime.json").is_file())
                 self.assertTrue((evidence / "pip-check.log").is_file())
             finally:
+                if os.name == "nt":
+                    nested = context.project_root / "nested"
+                    nested.mkdir()
+                    file = nested / "data"
+                    file.write_bytes(b"test")
+                    file.chmod(stat.S_IREAD)
+                    nested.chmod(stat.S_IREAD)
                 result = cleanup(context)
             self.assertEqual("ok", result["status"])
             self.assertFalse(context.venv_root.exists())

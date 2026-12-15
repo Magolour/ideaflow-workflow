@@ -26,6 +26,13 @@ REFERENCE = ROOT / "eval" / "arith_ref.py"
 
 
 class FunctionalCheckTest(unittest.TestCase):
+    def test_cli_stream_line_endings(self):
+        result = {"stdout": "one\ntwo\n", "stderr": "warning\r\n"}
+        expect = {"stdout": "one\r\ntwo\r\n", "stderr": "warning\n",
+                  "stdout_contains": "one\r\ntwo", "stderr_contains": "warning\n"}
+        self.assertEqual([], fc.assert_step(expect, result))
+        self.assertTrue(fc.assert_step({"stderr": "other\n"}, result))
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
