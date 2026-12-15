@@ -490,21 +490,539 @@ async function getJson(url) {
             self.assertIn(token, self.js, f"需求待答提示缺少 {token}")
         self.assertIn('if (reqPendingNow.length) { selectStage("discussion"); return; }', self.js)
 
+    def test_imported_spec_and_execution_ui(self):
+        self.assertIn('id="specBindingSummary"', self.html)
+        css = (self.web / "app.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"#todoChip\s*\{[^}]*max-width")
+        self.assertRegex(css, r"\.topbar \.chip[^{}]*\{[^}]*white-space: nowrap[^}]*text-overflow: ellipsis")
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {querySelector: key => nodes[key] ||= {
+  dataset: {}, options: [], classList: {toggle() {}}, addEventListener() {}
+}};
+const location = {search: "", href: "http://localhost/"};
+const window = {location};
+""" + self.js.rsplit("init();", 1)[0] + r"""
+const p = S.progress = {spec: {status:"confirmed", version:1}, plan_id:"PLAN-X", total:12,
+  plan_review:{issues:[{severity:"minor"}]}, phase:"graph", status:"waiting_human",
+  waiting_on:{gate_type:"plan_approval"}, generated_file_count:0, unverified_count:0,
+  manual_placeholder_count:0, tasks:Array.from({length:12}, () => ({status:"pending"}))};
+function stage(key) {
+  return displayStages()[STAGE_INDEX[key]];
+}
+S.progress = {spec:p.spec};
+assert.equal(stage("spec").state, "done");
+S.progress = p;
+assert.equal(stage("spec").state, "done");
+assert.equal(stage("plan").state, "running");
+p.phase = "execution";
+p.waiting_on = {gate_type:"scaffold_failed", object_id:"PLAN-X", detail:"SCENARIO_REUSED <bad>\nline2"};
+assert.equal(stage("plan").state, "done");
+assert.equal(stage("plan").blocked, null);
+assert.match(gateBanner(p.waiting_on), /SCENARIO_REUSED &lt;bad&gt;\nline2/);
+assert.match(gateBanner({gate_type:"t_acc_failed",reason:"reason only"}), /reason only/);
+S.events = ["plan_validated","human_gate_entered","scaffold_failed","human_gate_entered",
+  "decision_recorded","human_gate_exited","scaffold_ready","t_acc_failed"].map((action,seq)=>({action,seq}));
+assert.deepEqual(eventsForStage(S.events,"execution").map(e=>e.seq),[2,3,4,5,6,7]);
+renderStageInspector("execution");
+assert.match($("#inspector").innerHTML, /scaffold_failed/);
+assert.equal(showExecutionRisk(),false);
+p.tasks[0].status="done";
+assert.equal(showExecutionRisk(),true);
+p.tasks[0].status="pending";
+renderTopbar();
+assert.match($("#todoChip").title, /scaffold_failed.*PLAN-X/);
+p.phase="delivery";
+assert.equal(showExecutionRisk(),true);
+p.generated_file_count=1;
+assert.equal(showExecutionRisk(),false);
+orchBackend="cli";
+updateModelSummary();
+assert.match($("#specBindingSummary").textContent,/CLI/);
+orchBackend="api";
+models.profiles=[{id:"m",name:"TestModel"}];
+models.bindings.orchestrator={default:"m"};
+updateModelSummary();
+assert.match($("#specBindingSummary").textContent,/API.*TestModel/);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode(), capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
     def test_spec_import_run_preserves_stage_progress_and_scaffold_gate_actions(self):
         """入口 2 直接导入规格启动编排后，左栏与阶段标题不得被洗白成未开始；scaffold_failed 需提供重试入口。"""
         self.assertIn(
-            "if (!fullReplay() && !viewJob() && !viewRunDetail() && !(viewState() && (viewState().total || viewState().plan_id)))",
+            "if (!fullReplay() && !viewJob() && !viewRunDetail() && !p.spec && !p.total && !p.plan_id)",
             self.js,
         )
         self.assertIn('scaffold_failed: "execution"', self.js)
         self.assertIn('waitStage !== S.stage', self.js)
         self.assertIn('重试检查', self.js)
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证讨论失败态与待答恢复态")
+    def test_discussion_error_resuming_and_todo_chip_no_misleading_empty(self):
+        """讨论阶段失败态与刚提交完待答问题的恢复态，不得误显「讨论数据没有被保存」；顶栏待处理芯片文案紧凑且宽度合理。"""
+        self.assertIn("#todoChip { max-width: clamp(220px, 24vw, 380px); }", self.css)
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {querySelector: key => nodes[key] ||= {
+  dataset: {}, options: [], classList: {toggle() {}}, addEventListener() {}
+}};
+const location = {search: "", href: "http://localhost/"};
+const window = {location};
+""" + self.js.rsplit("init();", 1)[0] + r"""
+render = () => {};
+
+// 1. 失败态：无 disc 时应渲染明确失败视图，包含失败原因、重试/新建按钮和已确认答复，不得出现「讨论数据没有被保存」
+S.mode = "live";
+S.progress = {};
+S.runDetail = null;
+S.jobResult = null;
+S.job = {
+  id: "job-err-1",
+  state: "error",
+  error: { message: "模型调用超时：upstream timeout" },
+  pending_questions: [],
+  answered_questions: [
+    { question_id: "Q-1", answer: "采用单页交互", actor: "human:web", created_at: "2026-01-01T00:00:00Z" }
+  ],
+};
+const errHtml = pageDiscussion();
+assert.doesNotMatch(errHtml, /讨论数据没有被保存/);
+assert.doesNotMatch(errHtml, /旧版本需求模块/);
+assert.match(errHtml, /需求分析失败/);
+assert.match(errHtml, /模型调用超时：upstream timeout/);
+assert.match(errHtml, /data-retry-job/);
+assert.match(errHtml, /data-nr="idea"/);
+assert.match(errHtml, /采用单页交互/);
+
+// 2. 顶栏待处理芯片：在 awaiting_human 有 2 项阻断待答时展示紧凑文案，完整文案在 title
+S.job = {
+  id: "job-wait-1",
+  state: "awaiting_human",
+  state_version: 2,
+  pending_questions: [
+    { id: "Q-1", text: "问题1", blocking: true },
+    { id: "Q-2", text: "问题2", blocking: true },
+  ],
+  answered_questions: [],
+};
+renderTopbar();
+assert.equal($("#todoChip").hidden, false);
+assert.equal($("#todoChip").textContent, "待处理：需求待答 2（阻断 2）");
+assert.equal($("#todoChip").title, "待处理：需求待答 2 项（阻断 2 项）");
+
+// 3. 提交最后一道待答问题后（markAnswerLocally + waiting_answers 空队列），不闪烁「讨论数据没有被保存」
+markAnswerLocally("Q-1", "答复1");
+assert.equal(S.job.state, "awaiting_human");
+markAnswerLocally("Q-2", "答复2");
+assert.equal(S.job.pending_questions.length, 0);
+assert.equal(S.job.state, "running");
+assert.equal(jobRunning(), true);
+const resumingHtml = pageDiscussion();
+assert.doesNotMatch(resumingHtml, /讨论数据没有被保存/);
+assert.match(resumingHtml, /需求分析进行中/);
+assert.match(resumingHtml, /答复2/);
+
+// 后端短暂返回 waiting_answers + 空 pending_questions 时同样不误落入 stageEmpty
+S.job = {
+  id: "job-wait-1",
+  state: "waiting_answers",
+  pending_questions: [],
+  answered_questions: [{ question_id: "Q-2", answer: "答复2" }],
+};
+assert.equal(jobRunning(), true);
+const waitingEmptyHtml = pageDiscussion();
+assert.doesNotMatch(waitingEmptyHtml, /讨论数据没有被保存/);
+assert.match(waitingEmptyHtml, /需求分析进行中/);
+
+// applyAnswerResult 收到后端仍标 awaiting_human 但 pending_questions 为空时，也切回 running
+applyAnswerResult({ job: { state: "awaiting_human", pending_questions: [] } }, "Q-2", "答复2");
+assert.equal(S.job.state, "running");
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 做语法检查")
     def test_app_js_parses(self):
         result = subprocess.run(["node", "--check", str(self.web / "app.js")],
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证全景流程图回归")
+    def test_panorama_entry2_spec_execution_edges_gates_and_navigation(self):
+        """全景流程图回归：入口 2 ⑤ 规格不误标跳过、执行子图补齐环节且不误染红、人工门含任务与排队数、展开自动聚焦。"""
+        js = self.js
+        pan_start = js.index("const PAN_ROLE_META = [")
+        pan_end = js.index("function portOf(", pan_start)
+        pan_src = js[pan_start:pan_end]
+
+        self.assertIn('S.overviewMode = "compact";', js)
+        self.assertIn('.dot.skipped', self.css)
+        self.assertIn('.pan-shape-diamond .pan-node-title', self.css)
+        self.assertIn('.pan-edge-back-failed', self.css)
+
+        script = r"""
+const assert = require("node:assert/strict");
+const STAGES = [
+  { key: "discussion", name: "讨论", src: "req" },
+  { key: "snapshot", name: "需求快照", src: "req" },
+  { key: "draft", name: "方案草案", src: "req" },
+  { key: "review", name: "评审整合", src: "req" },
+  { key: "spec", name: "设计规格", src: "req" },
+  { key: "plan", name: "任务计划", src: "orch" },
+  { key: "graph", name: "依赖编排", src: "orch" },
+  { key: "execution", name: "执行", src: "orch" },
+  { key: "delivery", name: "交付确认", src: "orch" },
+];
+const STAGE_INDEX = Object.fromEntries(STAGES.map((s, i) => [s.key, i]));
+const GENERIC_FAILURE = /^(执行失败|任务失败|失败|执行失败，退出码非 0|command failed|failed)$/i;
+const PAUSED_TEXT = "已暂停";
+const S = {
+  mode: "live",
+  stage: "execution",
+  view: "panorama",
+  overviewMode: "compact",
+  panZoom: "fit",
+  panOffset: { x: 0, y: 0 },
+  panAutoFocus: false,
+  selected: null,
+  handoffError: "",
+  summary: null,
+  beta: null,
+  workspace: { files: Array.from({ length: 11 }, (_, i) => ({ path: `src/f${i}.py`, size: 100 })) },
+  progress: {
+    status: "waiting_human",
+    phase: "execution",
+    plan_id: "PLAN-E2",
+    plan_version: 1,
+    total: 6,
+    done: 2,
+    pending_gate_count: 4,
+    spec: { spec_id: "SPEC-DEMO", version: 2, status: "confirmed", hash: "sha256:abc" },
+    waiting_on: { gate_type: "task_failed", object_id: "T1T", reason: "pytest failed" },
+    tasks: [
+      { task_id: "T1", name: "核心引擎", kind: "code", status: "done", depends_on: [], design_refs: ["M1"], artifact_ids: ["A1"] },
+      { task_id: "T2", name: "接口适配", kind: "code", status: "done", depends_on: ["T1"], design_refs: ["M2"], artifact_ids: ["A2"] },
+      { task_id: "T1T", name: "核心测试", kind: "test", status: "failed", depends_on: ["T1"], repair_round: 3, max_retry: 3,
+        evidence: [{ command: "pytest tests/test_core.py", exit_code: 1, stdout_tail: "AssertionError: expected 2" }] },
+      { task_id: "T2T", name: "接口测试", kind: "test", status: "failed", depends_on: ["T2"], repair_round: 2, max_retry: 3,
+        evidence: [{ command: "pytest tests/test_api.py", exit_code: 2, stdout_tail: "ImportError: missing mod" }] },
+      { task_id: "T1R", name: "核心评审", kind: "review", status: "pending", depends_on: ["T1T"] },
+      { task_id: "T2R", name: "接口评审", kind: "review", status: "pending", depends_on: ["T2T"] },
+    ],
+  },
+  events: [
+    { seq: 1, action: "scaffold_ready", detail: "ok" },
+    { seq: 2, action: "task_dispatched", detail: "T1" },
+  ],
+};
+const esc = s => String(s ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+const $ = () => null;
+const viewState = () => S.progress;
+const getResult = () => ({});
+const viewJob = () => null;
+const viewRunDetail = () => null;
+const viewEvents = () => S.events;
+const tasks = () => S.progress.tasks;
+const isTestTask = t => t.kind === "test";
+const isReviewTask = t => t.kind === "review";
+const graphTasks = () => tasks().filter(t => !isTestTask(t) && !isReviewTask(t));
+const graphLayers = () => [["T1"], ["T2"]];
+const graphEdges = () => [{ from: "T1", to: "T2", type: "force" }];
+const taskById = id => tasks().find(t => t.task_id === id) || null;
+const testsFor = id => tasks().filter(t => isTestTask(t) && (t.depends_on || []).includes(id));
+const reviewsFor = id => tasks().filter(t => isReviewTask(t) && (t.depends_on || []).includes(id));
+const currentSpecOf = () => null;
+const delivery = () => null;
+const boundModel = () => ({ model: "gpt-test" });
+const specHumanGate = () => ({ state: "done", ready: false, audit: null, text: "已确认并提交" });
+const progressStats = () => ({ pendingGates: S.progress.pending_gate_count });
+const jobRunning = () => false;
+const isPaused = () => false;
+const isPlanReviewHandled = () => true;
+const planReviewText = () => "已处理";
+const escalationOf = () => null;
+const discussionData = () => ({});
+const discussionStatsText = () => "未提供";
+const inspectAttrs = () => "";
+const arrangementButtons = () => "";
+const portOf = (_, fb) => fb;
+const gateStage = gt => ({ plan_approval: "graph", task_failed: "execution", scaffold_failed: "execution", delivery_confirm: "delivery" }[gt] || "execution");
+const isGeneratedEvidence = ev => !ev || ev.command === "manual" || String(ev.command || "").startsWith("codegen");
+const latestEvidenceText = t => (t && t.evidence && t.evidence.length ? String(t.evidence[t.evidence.length - 1].stdout_tail || "") : "");
+const failureReasonOf = (g, t) => String(g?.reason || latestEvidenceText(t) || "");
+const computeStages = () => STAGES.map(st => ({
+  ...st,
+  state: st.key === "spec" ? "done" : (["plan", "graph"].includes(st.key) ? "done" : (st.key === "execution" ? "waiting" : "pending")),
+  meta: st.key === "spec" ? "入口 2 已导入 · v2 · 已确认" : "ok",
+}));
+""" + pan_src + r"""
+// 1. 入口 2：仅 ①~④ 跳过，⑤ 设计规格保持 done 且不显示 0 模块
+const ctx = panContext();
+assert.equal(ctx.entry2Active, true);
+for (const k of ["discussion", "snapshot", "draft", "review"]) {
+  assert.equal(ctx.stages[k].state, "skipped");
+  assert.equal(ctx.stages[k].meta, "入口 2 跳过");
+}
+assert.equal(ctx.stages.spec.state, "done");
+assert.match(ctx.stages.spec.meta, /入口 2 已导入.*v2.*已确认/);
+
+const specSub = buildSubgraph("spec", ctx);
+assert.doesNotMatch(specSub.svg, /0 模块/);
+assert.match(specSub.svg, /入口 2 已导入/);
+assert.match(specSub.svg, /data-node-id="spec-gate"[^>]*data-state="done"|data-state="done"[^>]*data-node-id="spec-gate"/);
+
+// 2. 总览：⑤ 规格与硬门 1 为 done，阻塞人工门含任务 ID 与排队数
+const compact = buildCompactOverview(ctx);
+assert.match(compact.svg, /data-state="done" data-node-id="stage-spec"/);
+assert.match(compact.svg, /data-state="done" data-node-id="gate-spec"/);
+assert.match(compact.svg, /T1T · 共 4 项排队/);
+
+// 3. 边状态着色：上游成功不染红，未开始不染红
+assert.equal(panEdgeState("done", "failed"), "done");
+assert.equal(panEdgeState("pending", "done"), "pending");
+assert.equal(panEdgeState("failed", "pending"), "pending");
+assert.equal(panEdgeState("failed", "waiting"), "failed");
+
+// 4. 执行子图：含装配准备、T-ACC、人工门、定向自修、跨模块依赖，且产物落盘为 done 且无误染红叉
+const execSub = buildSubgraph("execution", ctx);
+assert.match(execSub.svg, /data-node-id="exec-scaffold"/);
+assert.match(execSub.svg, /data-node-id="exec-tacc"/);
+assert.match(execSub.svg, /data-node-id="exec-human-gate"/);
+assert.match(execSub.svg, /T1T · 共 4 项排队/);
+assert.match(execSub.svg, /data-state="done" data-node-id="exec-artifacts"/);
+assert.match(execSub.svg, /11 份产物已落盘/);
+assert.match(execSub.svg, /自修 3\/3 · exit=1/);
+assert.match(execSub.svg, /data-flow="self-heal-T1"/);
+assert.match(execSub.svg, /依赖 T1/);
+assert.match(execSub.svg, /data-edge-dep="1"/);
+assert.doesNotMatch(execSub.svg, /pan-edge-breaker/);
+
+// 5. 全部展开自动定位到活跃/阻塞阶段（execution）
+const expanded = buildExpandedOverview(ctx);
+assert.equal(expanded.focusKey, "execution");
+assert.ok(expanded.focusBox && expanded.focusBox.y > 0);
+S.overviewMode = "expanded";
+const html = panorama();
+assert.match(html, /data-focus-stage="execution"/);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证全景流程图第 9 轮打磨回归")
+    def test_panorama_round9_scroll_preserve_failure_anchor_and_dev_error(self):
+        """第 9 轮打磨回归：展开轮询保留滚动位置、阻断转人工从真实失败节点连出、Scaffold 防截断、失败代码节点展示报错摘要。"""
+        js = self.js
+        pan_start = js.index("const PAN_ROLE_META = [")
+        pan_end = js.index("function portOf(", pan_start)
+        pan_src = js[pan_start:pan_end]
+
+        self.assertIn("capturePanScroll(host);", js)
+        self.assertIn(".pan-node.pan-state-failed .pan-node-model", self.css)
+
+        script = r"""
+const assert = require("node:assert/strict");
+const STAGES = [
+  { key: "discussion", name: "讨论", src: "req" },
+  { key: "snapshot", name: "需求快照", src: "req" },
+  { key: "draft", name: "方案草案", src: "req" },
+  { key: "review", name: "评审整合", src: "req" },
+  { key: "spec", name: "设计规格", src: "req" },
+  { key: "plan", name: "任务计划", src: "orch" },
+  { key: "graph", name: "依赖编排", src: "orch" },
+  { key: "execution", name: "执行", src: "orch" },
+  { key: "delivery", name: "交付确认", src: "orch" },
+];
+const STAGE_INDEX = Object.fromEntries(STAGES.map((s, i) => [s.key, i]));
+const GENERIC_FAILURE = /^(执行失败|任务失败|失败|执行失败，退出码非 0|command failed|failed)$/i;
+const PAUSED_TEXT = "已暂停";
+const window = { addEventListener() {}, removeEventListener() {} };
+const S = {
+  mode: "live",
+  stage: "execution",
+  view: "panorama",
+  overviewMode: "expanded",
+  panZoom: "fit",
+  panOffset: { x: 0, y: 0 },
+  panAutoFocus: false,
+  panScroll: null,
+  selected: null,
+  handoffError: "",
+  summary: null,
+  beta: null,
+  workspace: { files: [{ path: "src/a.py", size: 42 }] },
+  progress: {
+    status: "waiting_human",
+    phase: "execution",
+    plan_id: "PLAN-R9",
+    plan_version: 1,
+    total: 8,
+    done: 3,
+    pending_gate_count: 2,
+    spec: { spec_id: "SPEC-R9", version: 1, status: "confirmed", hash: "sha256:r9" },
+    waiting_on: { gate_type: "task_failed", object_id: "T1T", reason: "pytest failed" },
+    tasks: [
+      { task_id: "T1", name: "核心引擎", kind: "code", status: "done", depends_on: [], artifact_ids: ["A1"] },
+      { task_id: "T2", name: "存储模块", kind: "code", status: "done", depends_on: ["T1"], artifact_ids: ["A2"] },
+      { task_id: "T3", name: "解析模块", kind: "code", status: "failed", depends_on: ["T1"],
+        evidence: [{ command: "codegen", exit_code: 1, stdout_tail: "SyntaxError: invalid token" }] },
+      { task_id: "T4", name: "接口适配", kind: "code", status: "failed", depends_on: ["T2"],
+        last_error: "WEAK_TEST: assert True only" },
+      { task_id: "T1T", name: "核心测试", kind: "test", status: "failed", depends_on: ["T1"], repair_round: 3, max_retry: 3,
+        evidence: [{ command: "pytest tests/test_core.py", exit_code: 1, stdout_tail: "AssertionError: boom" }] },
+      { task_id: "T2T", name: "存储测试", kind: "test", status: "done", depends_on: ["T2"] },
+      { task_id: "T3T", name: "解析测试", kind: "test", status: "pending", depends_on: ["T3"] },
+      { task_id: "T4T", name: "接口测试", kind: "test", status: "pending", depends_on: ["T4"] },
+    ],
+  },
+  events: [{ seq: 1, action: "scaffold_ready", detail: "ok" }],
+};
+const esc = s => String(s ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+const $ = () => null;
+const viewState = () => S.progress;
+const getResult = () => ({});
+const viewJob = () => null;
+const viewRunDetail = () => null;
+const viewEvents = () => S.events;
+const tasks = () => S.progress.tasks;
+const isTestTask = t => t.kind === "test";
+const isReviewTask = t => t.kind === "review";
+const graphTasks = () => tasks().filter(t => !isTestTask(t) && !isReviewTask(t));
+const graphLayers = () => [["T1"], ["T2", "T3"], ["T4"]];
+const graphEdges = () => [{ from: "T1", to: "T2" }, { from: "T1", to: "T3" }, { from: "T2", to: "T4" }];
+const taskById = id => tasks().find(t => t.task_id === id) || null;
+const testsFor = id => tasks().filter(t => isTestTask(t) && (t.depends_on || []).includes(id));
+const reviewsFor = id => tasks().filter(t => isReviewTask(t) && (t.depends_on || []).includes(id));
+const currentSpecOf = () => null;
+const delivery = () => null;
+const boundModel = () => ({ model: "gpt-test" });
+const specHumanGate = () => ({ state: "done", ready: false, audit: null, text: "已确认" });
+const progressStats = () => ({ pendingGates: S.progress.pending_gate_count });
+const jobRunning = () => false;
+const isPaused = () => false;
+const isPlanReviewHandled = () => true;
+const planReviewText = () => "已处理";
+const escalationOf = () => null;
+const discussionData = () => ({});
+const discussionStatsText = () => "未提供";
+const inspectAttrs = () => "";
+const arrangementButtons = () => "";
+const portOf = (_, fb) => fb;
+const gateStage = gt => ({ plan_approval: "graph", task_failed: "execution", scaffold_failed: "execution", delivery_confirm: "delivery" }[gt] || "execution");
+const isGeneratedEvidence = ev => !ev || ev.command === "manual" || String(ev.command || "").startsWith("codegen");
+const latestEvidenceText = t => (t && t.evidence && t.evidence.length ? String(t.evidence[t.evidence.length - 1].stdout_tail || "") : "");
+const failureReasonOf = (g, t) => String(g?.reason || latestEvidenceText(t) || "");
+const computeStages = () => STAGES.map(st => ({
+  ...st,
+  state: ["spec", "plan", "graph"].includes(st.key) ? "done" : (st.key === "execution" ? "waiting" : "pending"),
+  meta: "ok",
+}));
+""" + pan_src + r"""
+// 1. 「全部展开」轮询重绘保留 scrollLeft / scrollTop，仅首次切入或聚焦阶段变化时自动聚焦
+function makeHost(mode, focusStage, fx, fy) {
+  const canvas = {
+    scrollLeft: 0,
+    scrollTop: 0,
+    clientWidth: 800,
+    clientHeight: 500,
+    dataset: { focusStage, focusX: String(fx), focusY: String(fy), focusW: "400", focusH: "260", scale: "1" },
+    classList: { add() {}, remove() {} },
+    addEventListener() {},
+  };
+  const stage = { style: {} };
+  const shell = { dataset: { overviewMode: mode } };
+  return {
+    canvas,
+    querySelector(sel) {
+      if (sel === "#panCanvas") return canvas;
+      if (sel === "#panStage") return stage;
+      if (sel === ".pan-shell") return shell;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+}
+
+S.overviewMode = "expanded";
+S.panAutoFocus = true;
+S.panScroll = null;
+const host1 = makeHost("expanded", "execution", 1200, 900);
+bindPanorama(host1);
+assert.equal(S.panAutoFocus, false);
+assert.equal(host1.canvas.scrollLeft, 1000);
+assert.equal(host1.canvas.scrollTop, 780);
+
+// 模拟用户滚动 + 轮询重绘（同一 overviewMode & 同一 focusStage）：不得跳回 0
+host1.canvas.scrollLeft = 640;
+host1.canvas.scrollTop = 410;
+capturePanScroll(host1);
+const host2 = makeHost("expanded", "execution", 1200, 900);
+bindPanorama(host2);
+assert.equal(host2.canvas.scrollLeft, 640);
+assert.equal(host2.canvas.scrollTop, 410);
+
+// 聚焦阶段变化（execution -> delivery）：触发重新居中聚焦
+capturePanScroll(host2);
+const host3 = makeHost("expanded", "delivery", 2200, 900);
+bindPanorama(host3);
+assert.equal(host3.canvas.scrollLeft, 2000);
+assert.equal(host3.canvas.scrollTop, 780);
+
+// 2. 「⑧ 执行」子图：阻断转人工连线绑定到真实失败节点（优先 waiting_on.object_id，再回退首个 failed）
+let execSub = buildSubgraph("execution", panContext());
+assert.match(execSub.svg, /data-from="exec-T1-t"[^>]*d="M [^"]+"[^>]*\/>(<text[^>]*>阻断转人工<\/text>)/);
+assert.doesNotMatch(execSub.svg, /data-from="exec-T4-t"/);
+
+// 切换 waiting_on 到 T4：从 exec-T4 连出
+S.progress.waiting_on = { gate_type: "task_failed", object_id: "T4", reason: "WEAK_TEST" };
+execSub = buildSubgraph("execution", panContext());
+assert.match(execSub.svg, /data-from="exec-T4"[^>]*\/>(<text[^>]*>阻断转人工<\/text>)/);
+
+// 无 waiting_on 时回退到首个 failed 节点（把 T1T 改为 done、T3 改为 done，仅 T4 失败，T4T 待完成）
+S.progress.waiting_on = null;
+S.progress.tasks.find(t => t.task_id === "T1T").status = "done";
+S.progress.tasks.find(t => t.task_id === "T3").status = "done";
+execSub = buildSubgraph("execution", panContext());
+assert.match(execSub.svg, /data-from="exec-T4"[^>]*\/>(<text[^>]*>阻断转人工<\/text>)/);
+assert.doesNotMatch(execSub.svg, /data-from="exec-T4-t"/);
+
+// scaffold_failed / t_acc_failed 分别从 exec-scaffold / exec-tacc 连出
+S.progress.waiting_on = { gate_type: "scaffold_failed", object_id: "PLAN-R9" };
+execSub = buildSubgraph("execution", panContext());
+assert.match(execSub.svg, /data-from="exec-scaffold"[^>]*\/>(<text[^>]*>装配阻断转人工<\/text>)/);
+
+S.progress.waiting_on = { gate_type: "t_acc_failed", object_id: "T-ACC" };
+execSub = buildSubgraph("execution", panContext());
+assert.match(execSub.svg, /data-from="exec-tacc"[^>]*\/>(<text[^>]*>验收转人工<\/text>)/);
+
+// 3. 装配准备文案不截断 & 失败写代码节点展示报错摘要
+S.progress.waiting_on = { gate_type: "task_failed", object_id: "T4", reason: "WEAK_TEST" };
+S.progress.tasks.find(t => t.task_id === "T3").status = "failed";
+execSub = buildSubgraph("execution", panContext());
+assert.match(execSub.svg, /装配准备 · Scaffold/);
+assert.doesNotMatch(execSub.svg, /Scaffol…/);
+// T4 写代码节点展示 last_error 摘要（WEAK_TEST）
+const t4Match = execSub.svg.match(/<g [^>]*data-node-id="exec-T4"[^>]*>.*?<\/g>/);
+assert.ok(t4Match, "exec-T4 node should exist");
+assert.match(t4Match[0], /pan-node-model[^>]*>WEAK_TEST/);
+// T3 写代码节点无 last_error 时展示 evidence 报错摘要（SyntaxError）
+const t3Match = execSub.svg.match(/<g [^>]*data-node-id="exec-T3"[^>]*>.*?<\/g>/);
+assert.ok(t3Match, "exec-T3 node should exist");
+assert.match(t3Match[0], /pan-node-model[^>]*>SyntaxError/);
+
+// 空任务列表分支下装配准备标题同样不截断
+S.progress.tasks = [];
+const emptyExecSub = buildSubgraph("execution", panContext());
+assert.match(emptyExecSub.svg, /装配准备 · Scaffold/);
+assert.doesNotMatch(emptyExecSub.svg, /Scaffol…/);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
 
 class FixtureContractTest(unittest.TestCase):
@@ -721,6 +1239,682 @@ const getJson = async url => {
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
                                 capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    def test_execution_refreshes_workspace_after_initial_load_and_narrow_topbar(self):
+        js = (ROOT / "modules/visualization/web/app.js").read_text(encoding="utf-8")
+        css = (ROOT / "modules/visualization/web/app.css").read_text(encoding="utf-8")
+        self.assertIn('if (S.mode === "live" && !S.workspaceLoaded) loadWorkspace();', js)
+        self.assertNotIn('if (S.mode === "live" && !S.workspace && !S.workspaceLoaded) loadWorkspace();', js)
+        self.assertIn("S.lastWorkspaceKey = workspaceKey;", js)
+        self.assertIn(".topbar-context { min-width: 200px; }", css)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证入口 1 CLI 模式逻辑")
+    def test_entry1_cli_mode_unblocks_start_and_updates_summary(self):
+        js = (ROOT / "modules/visualization/web/app.js").read_text(encoding="utf-8")
+        health_start = js.index("async function loadHealth()")
+        health_end = js.index("let summaryRequestGeneration", health_start)
+        nr_start = js.index("function serverHasLlmConfig()")
+        nr_end = js.index("async function refreshAfterStart()", nr_start)
+        summary_start = js.index("function boundModel(")
+        summary_end = js.index("async function refreshModels()", summary_start)
+        script = """
+const assert = require("node:assert/strict");
+const S = { health: null, job: null, jobResult: null, runDetail: null, traceReq: "", traceResponse: null };
+const NR = { jobId: "", tab: "idea", busy: false, fileRead: null };
+let specHandoffBusy = false;
+let orchBackend = "cli";
+let models = { profiles: [], bindings: { requirements: {}, orchestrator: {} }, sync: {} };
+const elements = new Map();
+function $(sel) {
+  if (!elements.has(sel)) {
+    elements.set(sel, {
+      value: "", checked: true, hidden: false, disabled: false, textContent: "",
+      classList: { toggle() {} }, focus() {},
+    });
+  }
+  return elements.get(sel);
+}
+const posted = [];
+let healthResponse = { ok: true, orchestrator: { payload: { backend: "cli" } }, requirements: { payload: { llm_configured: false, cli_configured: true } } };
+const getJson = async () => healthResponse;
+const postJson = async (path, payload) => {
+  posted.push({ path, payload });
+  return { job_id: "job-cli-1" };
+};
+const postRawJson = async () => ({});
+const viewState = () => ({ status: "created" });
+const INSTANCE_LABEL = {};
+const render = () => {};
+const saveRunContext = () => {};
+const selectStage = () => {};
+const toast = () => {};
+const loadJob = async () => {};
+const location = { href: "http://127.0.0.1:8765/" };
+const history = { replaceState() {} };
+""" + js[health_start:health_end] + "\n" + js[nr_start:nr_end] + "\n" + js[summary_start:summary_end] + """
+(async () => {
+  // 1. 初始无 health 时，live 且无 API 配置应报错
+  $("#nrIdea").value = "构建一个任务系统";
+  $("#nrConfirmedBy").value = "张三";
+  $("#nrLive").checked = true;
+  await startNewRun();
+  assert.equal($("#nrError").hidden, false);
+  assert.match($("#nrError").textContent, /请在模型配置中心绑定需求模块的默认模型/);
+  assert.equal(posted.length, 0);
+
+  // 2. loadHealth 拉回 requirements.cli_configured=true（即使 orchBackend 未变），应刷新摘要显示 cli
+  await loadHealth();
+  assert.equal(reqHasCliConfig(), true);
+  assert.equal(useReqCliBackend(true), true);
+  assert.equal(useReqCliBackend(false), false);
+  assert.match($("#bindingSummary").textContent, /需求默认：cli/);
+  assert.match($("#bindingSummary").textContent, /编排默认：cli/);
+
+  // 3. 纯 CLI 模式下点击开始应放行，并向 /api/generate 透传 backend: "cli"
+  await startNewRun();
+  assert.equal($("#nrError").hidden, true);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].path, "/api/generate");
+  assert.equal(posted[0].payload.backend, "cli");
+  assert.equal(posted[0].payload.live, true);
+
+  // 4. 若服务端有 llm_configured 但 orchBackend 为 cli 且未绑定模型，仍走 cli；若 orchBackend 为 api 则不走 cli
+  S.health.requirements.payload.llm_configured = true;
+  assert.equal(useReqCliBackend(true), true);
+  orchBackend = "api";
+  assert.equal(useReqCliBackend(true), false);
+
+  // 5. 若绑定了需求模块默认模型，不走 cli 且摘要显示模型名
+  orchBackend = "cli";
+  models.profiles = [{ id: "p1", name: "GPT-Test" }];
+  models.bindings.requirements = { default: "p1" };
+  assert.equal(useReqCliBackend(true), false);
+  updateModelSummary();
+  assert.match($("#bindingSummary").textContent, /需求默认：GPT-Test/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+
+class WorkbenchFixesAndPanoramaRichnessTest(unittest.TestCase):
+    """覆盖规格确认状态同步、过期 job_id 404 静默清理、对比表/三件套入口及全景流程图详实度。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.web = ROOT / "modules" / "visualization" / "web"
+        cls.js = (cls.web / "app.js").read_text(encoding="utf-8")
+        cls.css = (cls.web / "app.css").read_text(encoding="utf-8")
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证规格确认同步与过期 job 404 清理")
+    def test_spec_confirmed_sync_and_stale_job_404_cleanup(self):
+        self.assertRegex(self.css, r"table\.tradeoff-grid\s*\{[^}]*table-layout:\s*fixed")
+        self.assertIn(".gate-banner.confirmed", self.css)
+        self.assertIn(".snapshot-pack-card", self.css)
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {
+  querySelector: key => nodes[key] ||= {
+    dataset: {}, options: [], classList: { toggle() {} }, addEventListener() {}
+  },
+  querySelectorAll: () => [],
+};
+const store = new Map();
+const localStorage = {
+  getItem: k => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: k => store.delete(k),
+};
+const location = { href: "http://127.0.0.1:8765/", search: "" };
+const history = {
+  replaceState(_s, _t, url) {
+    const u = typeof url === "string" ? new URL(url, "http://127.0.0.1:8765/") : url;
+    location.href = u.toString();
+    location.search = u.search;
+  },
+};
+const window = { location, history };
+""" + self.js.rsplit("init();", 1)[0] + r"""
+render = () => {};
+const toasts = [];
+toast = (msg, tone) => toasts.push({ msg, tone });
+
+(async () => {
+  // 1. 规格已确认后：specHumanGate 为 done/ready=false，顶栏 #todoChip 隐藏，左栏不为待人工核对确认，规格页切为只读已确认横幅
+  S.mode = "live";
+  S.progress = {};
+  S.job = { id: "job-c1", state: "done", confirmed_by: "林工" };
+  S.jobResult = {
+    run_id: "run-c1",
+    files: { proposal: true, prd: true },
+    snapshot: {
+      snapshot_id: "REQSET-1",
+      version: 1,
+      confirmed_by: "林工",
+      items: [{ id: "R-1", type: "requirement", text: "支持实时同步", priority: "must" }],
+    },
+    tradeoffs: {
+      items: [{
+        requirement_id: "R-1",
+        requirement: "支持实时同步",
+        a: { choice: "单页轮询", reason: "实现简单", cost_days: 2, satisfies: "full" },
+        b: { choice: "WebSocket 推送", reason: "延迟更低", cost_days: 4, satisfies: "full" },
+        delta_days: 2,
+        summary: "A 方案更稳健",
+      }],
+    },
+    audits: [{ spec_version: 1, passed: true, counts: { blocking: 0, major: 0, minor: 0 } }],
+    spec: {
+      spec_id: "SPEC-C1",
+      version: 1,
+      status: "confirmed",
+      confirmed_by: "林工",
+      confirmed_at: "2026-12-15T08:00:00Z",
+      hash: "sha256:confirmed1",
+      modules: [{ id: "M1", name: "核心引擎", estimate_days: 3, acceptance_items: ["ACC-1"] }],
+    },
+  };
+  S.runDetail = { id: "run-c1", ...S.jobResult };
+
+  const gate = specHumanGate();
+  assert.equal(gate.state, "done");
+  assert.equal(gate.ready, false);
+
+  renderTopbar();
+  assert.equal($("#todoChip").hidden, true);
+
+  const specStage = displayStages()[STAGE_INDEX.spec];
+  assert.equal(specStage.state, "done");
+  assert.doesNotMatch(specStage.meta, /待人工核对确认/);
+
+  const specHtml = pageSpec();
+  assert.doesNotMatch(specHtml, /data-confirm-spec-handoff/);
+  assert.match(specHtml, /data-spec-confirmed="1"/);
+  assert.match(specHtml, /林工/);
+
+  // 顶部 stageHead 不渲染已确认重复横幅
+  assert.equal(specGateBanner(false), "");
+
+  // 2. 方案草案对比表带固定列宽类名；需求快照页包含三件套快捷入口与跳转规格按钮
+  const ttHtml = tradeoffTable(S.jobResult.tradeoffs);
+  assert.match(ttHtml, /class="grid tradeoff-grid"/);
+  assert.match(ttHtml, /class="col-topic"/);
+  const snapHtml = pageSnapshot();
+  assert.match(snapHtml, /需求三件套快捷入口/);
+  assert.match(snapHtml, /proposal\.md/);
+  assert.match(snapHtml, /正式需求 PRD/);
+  assert.match(snapHtml, /需求快照 JSON/);
+  assert.match(snapHtml, /data-stage="spec"/);
+
+  // 3. 干净首页从 localStorage 恢复过期 job_id 时，遇到 404 自动静默清理，不报错也不继续轮询
+  S.job = null;
+  S.jobResult = null;
+  S.runDetail = null;
+  S.errors = {};
+  toasts.length = 0;
+  localStorage.setItem(RUN_CONTEXT_KEY, JSON.stringify({ jobId: "job-expired-404", runId: "", entry: "idea", at: Date.now() }));
+  location.href = "http://127.0.0.1:8765/";
+  location.search = "";
+
+  const restored = restoreRunContext();
+  assert.equal(restored, true);
+  assert.equal(jobIdFromUrl(), "job-expired-404");
+
+  let jobFetchCount = 0;
+  globalThis.fetch = async (url) => {
+    jobFetchCount++;
+    return {
+      ok: false,
+      status: 404,
+      headers: { get: () => "application/json" },
+      text: async () => JSON.stringify({ error: { code: "NOT_FOUND", message: "job not found" } }),
+    };
+  };
+  await loadJob(true);
+  assert.equal(jobFetchCount, 1);
+  assert.equal(jobIdFromUrl(), "");
+  assert.equal(localStorage.getItem(RUN_CONTEXT_KEY), null);
+  assert.equal(S.job, null);
+  assert.equal(S.errors.job, null);
+  assert.equal(toasts.length, 0);
+
+  // 再次轮询 loadJob(false) 不会再触发 404 请求
+  await loadJob(false);
+  assert.equal(jobFetchCount, 1);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证入口 1 全景流程图详实内容与下钻子图")
+    def test_panorama_entry1_rich_cards_guide_and_subgraphs(self):
+        js = self.js
+        pan_start = js.index("const PAN_ROLE_META = [")
+        pan_end = js.index("function portOf(", pan_start)
+        pan_src = js[pan_start:pan_end]
+
+        script = r"""
+const assert = require("node:assert/strict");
+const STAGES = [
+  { key: "discussion", name: "讨论", src: "req" },
+  { key: "snapshot", name: "需求快照", src: "req" },
+  { key: "draft", name: "方案草案", src: "req" },
+  { key: "review", name: "评审整合", src: "req" },
+  { key: "spec", name: "设计规格", src: "req" },
+  { key: "plan", name: "任务计划", src: "orch" },
+  { key: "graph", name: "依赖编排", src: "orch" },
+  { key: "execution", name: "执行", src: "orch" },
+  { key: "delivery", name: "交付确认", src: "orch" },
+];
+const STAGE_INDEX = Object.fromEntries(STAGES.map((s, i) => [s.key, i]));
+const GENERIC_FAILURE = /^(执行失败|任务失败|失败)$/i;
+const PAUSED_TEXT = "已暂停";
+const S = {
+  mode: "live",
+  stage: "spec",
+  view: "panorama",
+  overviewMode: "compact",
+  panZoom: "fit",
+  panOffset: { x: 0, y: 0 },
+  panAutoFocus: false,
+  selected: null,
+  handoffError: "",
+  summary: null,
+  beta: null,
+  workspace: { files: [] },
+  progress: {},
+  events: [],
+};
+const sampleResult = {
+  run_id: "run-e1-rich",
+  files: { proposal: true, prd: true },
+  snapshot: {
+    snapshot_id: "REQSET-001",
+    version: 1,
+    confirmed_by: "林工",
+    hash: "sha256:abcdef1234567890",
+    items: [
+      { id: "R-1", type: "requirement", text: "支持多角色并行讨论并生成共识纪要" },
+      { id: "R-2", type: "requirement", text: "支持单需求反向追溯至代码与证据" },
+      { id: "C-1", type: "constraint", text: "纯静态前端零外部构建依赖" },
+    ],
+  },
+  features: {
+    features: [
+      { id: "F-1", name: "共识黑板", description: "多角色主张与异议记录" },
+      { id: "F-2", name: "追溯视图", description: "需求到验收与任务的映射" },
+    ],
+  },
+  drafts: [
+    {
+      group: "A", group_name: "交付优先", commit_days: 5, attempts: 0,
+      summary: "复用现有静态架构快速闭环",
+      decisions: [{ id: "D-1", choice: "直接扩展现有视图" }, { id: "D-2", choice: "保持零依赖" }],
+    },
+    {
+      group: "B", group_name: "体验优先", commit_days: 8, attempts: 1,
+      summary: "引入独立交互式画布与动画引擎",
+      decisions: [{ id: "D-3", choice: "全新画布引擎" }],
+    },
+  ],
+  tradeoffs: { items: [{ requirement_id: "R-1", delta_days: 3, summary: "A 方案更可控" }] },
+  reviews: {
+    verdict: { base_draft: "DRAFT-A", weighted: 2.94, reason: "A 方案交付风险更低且满足全部约束" },
+    drafts: {
+      A: { weighted: 2.94, disagreements: [{ id: "DG-1" }], criteria: [{ key: "fit" }, { key: "risk" }] },
+      B: { weighted: 2.36, disagreements: [{ id: "DG-2" }, { id: "DG-3" }], criteria: [{ key: "fit" }, { key: "risk" }] },
+    },
+  },
+  audits: [{ spec_version: 1, passed: true, counts: { blocking: 0, major: 0, minor: 0 } }],
+  spec: {
+    spec_id: "SPEC-001",
+    version: 1,
+    status: "confirmed",
+    confirmed_by: "林工",
+    base_draft: "DRAFT-A",
+    commit_days: 5,
+    modules: [
+      { id: "M1", name: "共识引擎", estimate_days: 2, acceptance_items: ["ACC-1", "ACC-2"] },
+      { id: "M2", name: "追溯视图", estimate_days: 3, acceptance_items: ["ACC-3"] },
+    ],
+  },
+};
+const sampleJob = {
+  id: "job-e1-rich",
+  state: "done",
+  confirmed_by: "林工",
+  pending_questions: [],
+  answered_questions: [{ question_id: "Q-1", answer: "优先交付闭环" }],
+  result: sampleResult,
+};
+const sampleDisc = {
+  claims: [
+    { id: "CLM-1", role: "ba", text: "核心路径需要 3 步内完成闭环" },
+    { id: "CLM-2", role: "tech", text: "保持单文件静态托管" },
+    { id: "CLM-3", role: "risk", text: "必须保留硬门人工签核" },
+  ],
+  objections: [{ id: "OBJ-1", role: "skeptic", text: "需防范工期膨胀" }],
+  responses: [{ id: "RSP-1", objection: "OBJ-1" }],
+  options: [{ id: "OPT-1" }, { id: "OPT-2" }],
+  decisions: [{ id: "DEC-1" }],
+  board: {
+    consensus: { label: "已达成共识" },
+    pseudo_check: { note: "无伪共识" },
+  },
+  matrix: {
+    matrix: [{ cells: [{ stance: "agree" }, { stance: "agree" }, { stance: "conditional" }] }],
+  },
+  disc: { stages: [{ key: "clarify", done: true }, { key: "diverge", done: true }, { key: "guard", done: true }] },
+};
+const esc = s => String(s ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+const $ = () => null;
+const viewState = () => S.progress;
+const getResult = () => sampleResult;
+const viewJob = () => sampleJob;
+const viewRunDetail = () => ({ id: "run-e1-rich", ...sampleResult });
+const viewEvents = () => S.events;
+const tasks = () => [];
+const isTestTask = () => false;
+const isReviewTask = () => false;
+const graphTasks = () => [];
+const graphLayers = () => [];
+const graphEdges = () => [];
+const taskById = () => null;
+const testsFor = () => [];
+const reviewsFor = () => [];
+const currentSpecOf = () => sampleResult.spec;
+const delivery = () => null;
+const boundModel = () => ({ model: "gpt-test" });
+const specHumanGate = () => ({ state: "done", ready: false, audit: sampleResult.audits[0], text: "规格已确认" });
+const progressStats = () => ({ pendingGates: 0 });
+const jobRunning = () => false;
+const isPaused = () => false;
+const isPlanReviewHandled = () => false;
+const planReviewText = () => "";
+const escalationOf = () => null;
+const discussionData = () => sampleDisc;
+const discussionStatsText = () => "统计中";
+const inspectAttrs = (type, id) => `data-inspect-type="${esc(type)}" data-inspect-id="${esc(id)}"`;
+const arrangementButtons = () => "";
+const portOf = (_, fb) => fb;
+const gateStage = () => "spec";
+const isGeneratedEvidence = () => false;
+const latestEvidenceText = () => "";
+const failureReasonOf = () => "";
+const computeStages = () => STAGES.map(st => ({
+  ...st,
+  state: ["discussion", "snapshot", "draft", "review", "spec"].includes(st.key) ? "done" : "pending",
+  meta: "ok",
+}));
+""" + pan_src + r"""
+const ctx = panContext();
+
+// 1. 顶部流程引导与状态图例
+const panHtml = panorama();
+assert.match(panHtml, /pan-guide-bar/);
+assert.match(panHtml, /需求产出阶段（1–5）/);
+assert.match(panHtml, /硬门 1 规格确认/);
+assert.match(panHtml, /编排交付阶段（6–9）/);
+assert.match(panHtml, /已完成/);
+assert.match(panHtml, /进行中/);
+assert.match(panHtml, /待人工门/);
+assert.match(panHtml, /未开始/);
+
+// 2. 精简总览节点展示 5 个需求阶段真实数据摘要
+const compact = buildCompactOverview(ctx);
+assert.match(compact.svg, /3主张 · 1异议/);
+assert.match(compact.svg, /REQSET 001 v1 · 2需\/1约/);
+assert.match(compact.svg, /2项功能 · 确认：林工/);
+assert.match(compact.svg, /A 5天 vs B 8天 · 推A/);
+assert.match(compact.svg, /A 2\.94 vs B 2\.36 · 3分歧/);
+assert.match(compact.svg, /v1 · 2模块 · 3验收 · 5天/);
+assert.match(compact.svg, /阻断0 · 重要0 · 轻微0 · 已确认/);
+assert.match(compact.svg, /已确认 · 林工/);
+
+// 3. 全部展开模式分组头展示真实摘要
+const expanded = buildExpandedOverview(ctx);
+assert.match(expanded.svg, /A 2\.94 vs B 2\.36/);
+assert.match(expanded.svg, /v1 · 2模块 · 3验收 · 5天/);
+
+// 4. 5 个需求侧下钻子图内容详实且含检查器联动属性
+for (const key of ["discussion", "snapshot", "draft", "review", "spec"]) {
+  const sub = buildSubgraph(key, ctx);
+  assert.ok(sub.svg.includes("data-inspect-type="), `${key} 子图缺少检查器联动属性`);
+}
+const discSub = buildSubgraph("discussion", ctx);
+assert.match(discSub.svg, /人工澄清门/);
+assert.match(discSub.svg, /2赞同 · 1有条件/);
+
+const snapSub = buildSubgraph("snapshot", ctx);
+assert.match(snapSub.svg, /功能清单 \(2 项\)/);
+assert.match(snapSub.svg, /共识黑板、追溯视图/);
+assert.match(snapSub.svg, /确认人：林工/);
+
+const draftSub = buildSubgraph("draft", ctx);
+assert.match(draftSub.svg, /5天 · 2条决策/);
+assert.match(draftSub.svg, /复用现有静态架构快速闭环/);
+assert.match(draftSub.svg, /1 项权衡 · 3 条决策/);
+
+const revSub = buildSubgraph("review", ctx);
+assert.match(revSub.svg, /A 2\.94 vs B 2\.36/);
+assert.match(revSub.svg, /3 处分歧 · 2 个评审维度/);
+assert.match(revSub.svg, /推荐基线：DRAFT-A/);
+
+const specSub = buildSubgraph("spec", ctx);
+assert.match(specSub.svg, /模块：共识引擎、追溯视图/);
+assert.match(specSub.svg, /阻断 0 · 重要 0 · 轻微 0/);
+assert.match(specSub.svg, /已确认 · 林工/);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证全景收口修复与 ?run= 恢复态")
+    def test_panorama_polish_gate1_inspector_and_run_restore(self):
+        self.assertIn(".pan-node.pan-state-ready", self.css)
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {
+  querySelector: key => nodes[key] ||= {
+    dataset: {}, options: [], innerHTML: "", classList: { toggle() {} }, addEventListener() {}
+  },
+  querySelectorAll: () => [],
+};
+const store = new Map();
+const localStorage = {
+  getItem: k => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: k => store.delete(k),
+};
+const location = { href: "http://127.0.0.1:8765/?run=run-disk-1", search: "?run=run-disk-1" };
+const history = { replaceState() {} };
+const window = { location, history };
+""" + self.js.rsplit("init();", 1)[0] + r"""
+render = () => {};
+
+// 构造 ?run= 磁盘恢复态（无内存 /api/job，仅 S.runDetail）
+S.mode = "live";
+S.job = null;
+S.jobResult = null;
+S.progress = {};
+S.events = [];
+S.runDetail = {
+  id: "run-disk-1",
+  files: { proposal: true, prd: true },
+  snapshot: {
+    snapshot_id: "REQSET-009",
+    version: 1,
+    confirmed_by: "林工",
+    hash: "sha256:snap1234567890abcdef",
+    items: [
+      { id: "R-1", type: "requirement", text: "功能需求 1" },
+      { id: "R-2", type: "requirement", text: "功能需求 2" },
+      { id: "C-1", type: "constraint", text: "约束 1" },
+      { id: "O-1", type: "open", text: "待澄清 1" },
+      { id: "O-2", type: "open", text: "待澄清 2" },
+      { id: "O-3", type: "open", text: "待澄清 3" },
+      { id: "O-4", type: "open", text: "待澄清 4" },
+      { id: "O-5", type: "open", text: "待澄清 5" },
+      { id: "O-6", type: "open", text: "待澄清 6" },
+    ],
+  },
+  features: {
+    features: Array.from({ length: 7 }, (_, i) => ({ id: `F-${i + 1}`, name: `功能${i + 1}` })),
+  },
+  drafts: [
+    {
+      group: "A", group_name: "稳健闭环", commit_days: 5, summary: "快速闭环",
+      decisions: [{ id: "D-1", choice: "原生静态页面" }, { id: "D-2", choice: "最小变更" }],
+    },
+    {
+      group: "B", group_name: "高扩展架构", commit_days: 9, summary: "插件化架构",
+      decisions: [{ id: "D-3", choice: "微前端拆分" }],
+    },
+  ],
+  tradeoffs: {
+    items: [
+      {
+        requirement_id: "R-1", requirement: "状态同步",
+        a: { choice: "轮询", reason: "简单", cost_days: 2, satisfies: "full" },
+        b: { choice: "WebSocket", reason: "低延迟", cost_days: 4, satisfies: "full" },
+        delta_days: 2, summary: "A 方案更稳健",
+      },
+      {
+        requirement_id: "R-2", requirement: "画布渲染",
+        a: { choice: "内联 SVG", reason: "零依赖", cost_days: 3, satisfies: "full" },
+        b: { choice: "独立引擎", reason: "动画丰富", cost_days: 5, satisfies: "full" },
+        delta_days: 2, summary: "SVG 易于维护",
+      },
+    ],
+  },
+  reviews: {
+    verdict: { base_draft: "DRAFT-A", reason: "交付可控" },
+    drafts: {
+      A: { weighted: 2.91, disagreements: [{ id: "DG-1" }], criteria: [{ key: "fit" }] },
+      B: { weighted: 2.40, disagreements: [{ id: "DG-2" }], criteria: [{ key: "fit" }] },
+    },
+  },
+  audits: [{ spec_version: 1, passed: true, counts: { blocking: 0, major: 1, minor: 2 } }],
+  spec: {
+    spec_id: "SPEC-RUN1",
+    version: 1,
+    status: "confirmed",
+    confirmed_by: "林工",
+    confirmed_at: "2026-12-15T08:30:00Z",
+    base_draft: "DRAFT-A",
+    hash: "sha256:abcdef0123456789fedcba9876543210",
+    modules: [{ id: "M1", name: "核心引擎", estimate_days: 3, acceptance_items: ["ACC-1"] }],
+  },
+};
+
+const ctx = panContext();
+const compact = buildCompactOverview(ctx);
+const expanded = buildExpandedOverview(ctx);
+const specSub = buildSubgraph("spec", ctx);
+const planSub = buildSubgraph("plan", ctx);
+const draftSub = buildSubgraph("draft", ctx);
+
+// 1. 精简总览：入口 1 / ② 需求快照 / ④ 评审整合 & PRD 零截断且 sub2 与右下角「详情↗」严格分离
+assert.match(compact.svg, />入口 1 · 一句话需求<\/text>/);
+assert.match(compact.svg, />7项功能 · 6待澄清 · 确认：林工<\/text>/);
+assert.match(compact.svg, />基线 DRAFT-A · PRD 已生成<\/text>/);
+
+const snapNodeMatch = compact.svg.match(/<g[^>]*data-node-id="stage-snapshot"[^>]*>.*?<\/g><\/g>/);
+assert.ok(snapNodeMatch, "应找到 stage-snapshot 节点");
+const snapSub2Y = Number(snapNodeMatch[0].match(/class="pan-node-sub2"[^>]*y="(\d+)"/)[1]);
+const snapActY = Number(snapNodeMatch[0].match(/data-open-stage="snapshot"[^>]*transform="translate\((\d+),(\d+)\)"/)[2]);
+assert.ok(snapSub2Y + 8 <= snapActY, `快照 sub2(y=${snapSub2Y}) 应严格位于详情按钮(y=${snapActY})上方`);
+
+const shortNode = panNode({
+  x: 0, y: 0, w: 178, h: 72, shape: "doc", state: "done",
+  title: "② 需求快照", sub: "REQSET 009 v1", sub2: "7项功能 · 6待澄清 · 确认：林工",
+  openStage: "snapshot", nodeId: "short-snap",
+});
+assert.match(shortNode, /class="pan-node-sub2" x="10"[^>]*text-anchor="start"/);
+
+// 2. 精简总览跨泳道连线（SHA-256 -> 任务计划）与下泳道标题完全分离、零穿字
+const lowerLabelMatch = compact.svg.match(/<text class="pan-lane-label" x="(\d+)" y="(\d+)">编排交付阶段/);
+assert.ok(lowerLabelMatch, "应找到下泳道标题");
+const labelX = Number(lowerLabelMatch[1]);
+const labelY = Number(lowerLabelMatch[2]);
+const bridgePathMatch = compact.svg.match(/data-flow="hash-to-plan"[^>]*\sd="([^"]+)"/);
+assert.ok(bridgePathMatch, "应找到 hash-to-plan 跨泳道连线");
+const dStr = bridgePathMatch[1];
+const horizMatch = dStr.match(/Q \d+ (\d+) \d+ \1 L (\d+) \1 Q (\d+) \1 \3 \d+ L \3 (\d+)/);
+assert.ok(horizMatch, `桥接线应为圆角折线路径: ${dStr}`);
+const turnY = Number(horizMatch[1]);
+const dropX = Number(horizMatch[3]);
+assert.ok(turnY <= labelY - 20, `折线水平段 y=${turnY} 应严格位于下泳道标题 y=${labelY} 上方`);
+assert.ok(dropX + 60 <= labelX, `折线竖直段 x=${dropX} 应严格位于下泳道标题 x=${labelX} 左侧`);
+
+// 3. 硬门 1 签核后（未交接编排器）：SHA-256 门禁文案与状态联动 + 硬门 1 点击检查器专属详情
+assert.match(compact.svg, /data-state="ready" data-node-id="gate-sha256"[^>]*data-inspect-type="substep" data-inspect-id="plan-hash"/);
+assert.match(compact.svg, /已签核 · 待编排交接/);
+assert.doesNotMatch(compact.svg, /待规格签核交接/);
+assert.match(expanded.svg, /data-state="ready" data-node-id="exp-sha256"/);
+assert.match(expanded.svg, /已签核 · 待编排交接/);
+assert.match(planSub.svg, /data-state="ready" data-node-id="plan-hash"/);
+assert.match(planSub.svg, /已签核 · 待编排交接/);
+
+assert.match(compact.svg, /data-node-id="gate-spec"[^>]*data-inspect-type="substep" data-inspect-id="spec-gate"/);
+assert.doesNotMatch(compact.svg, /data-node-id="gate-spec"[^>]*data-jump=/);
+assert.match(specSub.svg, /data-node-id="spec-gate"[^>]*data-inspect-type="substep" data-inspect-id="spec-gate"/);
+assert.doesNotMatch(specSub.svg, /data-node-id="spec-gate"[^>]*data-jump=/);
+
+renderContentInspector({ type: "substep", id: "spec-gate" });
+const gateInsp = $("#inspector").innerHTML;
+assert.match(gateInsp, /硬门 1 · 规格确认/);
+assert.match(gateInsp, /SPEC-RUN1/);
+assert.match(gateInsp, /v1/);
+assert.match(gateInsp, /已确认/);
+assert.match(gateInsp, /林工/);
+assert.match(gateInsp, /2026-12-15 08:30:00/);
+assert.match(gateInsp, /阻断 0 · 重要 1 · 轻微 2/);
+assert.match(gateInsp, /sha256:abcdef0123456789…/);
+assert.match(gateInsp, /已签核 · 待编排交接/);
+
+// 已交接编排器（handedOff = true）：SHA-256 门禁保持 done 态与「需求模块 → 编排器 已通过」
+S.progress = { spec: S.runDetail.spec, total: 3, done: 0, tasks: [] };
+const ctxHanded = panContext();
+const compactHanded = buildCompactOverview(ctxHanded);
+const expandedHanded = buildExpandedOverview(ctxHanded);
+assert.match(compactHanded.svg, /data-state="done" data-node-id="gate-sha256"/);
+assert.match(compactHanded.svg, /需求模块 → 编排器 已通过/);
+assert.match(expandedHanded.svg, /data-state="done" data-node-id="exp-sha256"/);
+assert.match(expandedHanded.svg, /需求模块 → 编排器 已通过/);
+S.progress = {};
+
+// 4. ?run= 磁盘恢复态阶段检查器不误报「本次从规格入口进入，需求分析未参与」
+renderStageInspector("discussion");
+const restoredInsp = $("#inspector").innerHTML;
+assert.match(restoredInsp, /已从运行目录恢复需求产物（\/api\/run）/);
+assert.doesNotMatch(restoredInsp, /本次从规格入口进入，需求分析未参与/);
+
+// 5. ?run= 恢复态草案 tradeoffs 在 pageDraft / 检查器 / 全景图（compact/draft子图/expanded）完整生效
+const draftPageHtml = pageDraft();
+assert.match(draftPageHtml, /A \/ B 权衡对比/);
+assert.match(draftPageHtml, /A 方案更稳健/);
+assert.match(draftPageHtml, /SVG 易于维护/);
+assert.equal(ctx.facts.draft.tradeoffs.length, 2);
+assert.match(compact.svg, /2项权衡/);
+assert.match(draftSub.svg, /2 项权衡 · 3 条决策/);
+assert.match(expanded.svg, /2 项权衡 · 3 条决策/);
+renderContentInspector({ type: "draft", id: "all" });
+assert.match($("#inspector").innerHTML, /A 方案更稳健/);
+
+// 真正从入口 2 规格导入（无 job 且无 runDetail）时，仍保留原提示
+S.runDetail = null;
+S.progress = { spec: { spec_id: "SPEC-IMP", version: 1, status: "confirmed" }, total: 2, tasks: [] };
+renderStageInspector("discussion");
+assert.match($("#inspector").innerHTML, /本次从规格入口进入，需求分析未参与（无 \/api\/job）/);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
 
