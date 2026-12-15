@@ -23,7 +23,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -42,7 +42,9 @@ from .spec import load_spec
 from .spec_edit import edit_spec_item
 from .prd import trace_requirement
 from .resume import resume_final_gate
-from .snapshot import load as load_snapshot
+from .drafts import Draft
+from .snapshot import Snapshot, load as load_snapshot
+from .tradeoffs import build_tradeoffs
 from .specflow import CASE_NAMES, load_case, run as run_spec
 from .storage import content_hash, read_json, write_json
 
@@ -377,6 +379,7 @@ class Job:
             "flow": self.flow,
             "case": self.case,
             "live": self.live,
+            "backend": self.backend,
             "idea": self.idea,
             "constraints": list(self.constraints),
             "state_version": self.state_version,
@@ -860,14 +863,15 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
     if answer_timeout < 0 or answer_timeout > 86400:
         raise ApiError(400, "INVALID_FIELD", "answer_timeout 应在 0—86400 秒之间")
     llm_config = _llm_options(payload)
-    if live and runtime is not None and not payload.get("llm"):
-        if not runtime["default"]:
-            raise ApiError(400, "LLM_NOT_CONFIGURED", "请先分配需求模块的默认模型")
-        llm_config = dict(runtime["default"], role_configs=runtime["roles"])
-    if live and not (llm_config.get("api_key")
-                     or os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY")):
-        raise ApiError(400, "LLM_NOT_CONFIGURED",
-                       "未提供 API Key，且服务端未配置 AI_API_KEY，无法使用真实模型")
+    if live and backend != "cli":
+        if runtime is not None and not payload.get("llm"):
+            if not runtime["default"]:
+                raise ApiError(400, "LLM_NOT_CONFIGURED", "请先分配需求模块的默认模型")
+            llm_config = dict(runtime["default"], role_configs=runtime["roles"])
+        if not (llm_config.get("api_key")
+                or os.getenv("AI_API_KEY") or os.getenv("DASHSCOPE_API_KEY")):
+            raise ApiError(400, "LLM_NOT_CONFIGURED",
+                           "未提供 API Key，且服务端未配置 AI_API_KEY，无法使用真实模型")
 
     flow = payload.get("flow", "proposal")
     if flow not in ("proposal", "spec"):
@@ -1050,6 +1054,21 @@ def _document_artifact(folder: Path, artifact: str) -> Path | None:
     return None
 
 
+def _restore_tradeoffs(snapshot: Any, drafts: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not isinstance(snapshot, dict):
+        return None
+    groups = {row["group"]: row for row in drafts if row.get("group") in ("A", "B")}
+    if len(groups) != 2:
+        return None
+    try:
+        source = Snapshot.from_json(snapshot)
+        plans = {group: Draft.from_json(row) for group, row in groups.items()}
+        return build_tradeoffs(source, plans)
+    except (ContractError, LookupError, TypeError, ValueError, AttributeError, OverflowError):
+        # Legacy or incomplete artifacts must not prevent loading the rest of the run.
+        return None
+
+
 def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
     """把一个运行目录聚合成控制台需要的单份 payload。"""
     folder = _safe_run_dir(base, run_id)
@@ -1098,6 +1117,7 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
                   if (path := _document_artifact(folder, key)) is not None},
         "snapshot": snapshot,
         "drafts": drafts,
+        "tradeoffs": _restore_tradeoffs(snapshot, drafts),
         "reviews": reviews,
         "discussion": discussion,
         "history": history,
@@ -1163,9 +1183,11 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     self._send_json(HTTPStatus.OK, {"runs": scan_runs(base)})
                 elif route.path == "/api/req/replay":
                     self._handle_replay(parse_qs(route.query, keep_blank_values=True))
-                elif route.path == "/api/run":
-                    query = parse_qs(route.query)
-                    run_id = (query.get("id") or [""])[0]
+                elif route.path == "/api/run" or route.path.startswith("/api/run/"):
+                    if route.path == "/api/run":
+                        run_id = (parse_qs(route.query).get("id") or [""])[0]
+                    else:
+                        run_id = unquote(route.path[len("/api/run/"):])
                     payload = load_run(base, run_id)
                     if payload is None:
                         raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")

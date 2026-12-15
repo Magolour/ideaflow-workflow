@@ -19,6 +19,10 @@ INTERNAL = re.compile(r"\`|(?<!\w)--[a-z][\w-]*|\b[\w-]+\([^)]*\)", re.I)
 USER_FACT = re.compile(r"谁|负责人|验收人|预算|期限|截止|联系方式|目标用户|使用者|客户|使用场景")
 BATCH_SIZE = 12
 ROW_RETRIES = 2
+FINAL_REPAIR = ("最终门（final_gate=true）对 OBJ- 和 Q- 均禁止 discuss。"
+                "resolved 须逐字引用同一依据中能完整回答原题的一句或多句原文，用；分隔。"
+                "无法核验时改用 human，给出 1–3 道不含内部术语的业务确认题，fields 与 questions 一一对应。"
+                "仅纯内部实现可用 engineering，须给出相关依据、具体取舍和理由。")
 MULTIPLE_PARTS = re.compile(r"[，,；;？?].+|(?:以及|并且|同时|分别|并).+(?:什么|如何|是否|多少|哪|怎样)")
 SCOPE_MARKERS = re.compile(r"不(?:得|允许|支持|应|能)|禁止|仅|除外|首版|上线后|提前|逾期|失败|成功|离线|在线")
 SUBJECT_END = re.compile(r"是否|应该|应当|需要|如何|怎样|怎么|(?:应|要)?(?:保留|采用|使用|支持|选择)|[，,；;？?]")
@@ -123,10 +127,13 @@ def _equivalent(question, target):
     return shared >= 3 and 2 * shared >= max(len(left_terms), len(right_terms))
 
 
+def _clauses(text):
+    return [part.strip() for part in re.split(r"[。；;！!\n]", text) if part.strip()]
+
+
 def _source_statements(text):
     return {_canonical_decision(re.sub(r"^(?:按(?:明确)?要求|必须)", "", line.strip()))
-            for line in re.split(r"[。；;！!]" + "|" + chr(10), text)
-            if line.strip() and not re.search(r"[？?]", line)}
+            for line in _clauses(text) if not re.search(r"[？?]", line)}
 
 QUESTION_PART = re.compile(r"谁|哪些|是否|还是|怎样|如何|什么|多少|哪[个些种]|怎么|处理|显示|支持|采用|输出|返回|定义|保留|选择|纳入|限制")
 
@@ -155,10 +162,19 @@ def _resolution(row, item, context):
             or any(not isinstance(ref, str) or ref not in evidence for ref in basis)
             or re.search(r"按最小范围继续|采用最小实现|按假设继续|待确认|待定|可考虑|尚未明确", resolution)):
         raise ValueError("裁决须引用已确认依据")
-    statement = _canonical_decision(re.sub(r"^(?:按(?:明确)?要求|必须)", "", resolution.strip()))
+    clauses = _clauses(resolution)
+    statements = _source_statements(resolution)
+    if not statements or "" in statements or re.search(r"[？?]", resolution):
+        raise ValueError("裁决须使用已确认的陈述句")
+    # 多句必须逐句来自同一依据，相关性只看摘录，不能借用未引用的上下文。
+    if len(clauses) > 1:
+        quotes = set(clauses)
+        if (not _relevant(item["text"], resolution)
+                or any(not quotes.issubset(_clauses(evidence[ref])) for ref in basis)):
+            raise ValueError("裁决须使用能回答原问题的已确认原文")
     scope = context.get("evidence_scope", {})
     matched = [ref for ref in basis
-               if statement in _source_statements(evidence[ref])
+               if statements <= _source_statements(evidence[ref])
                and (ref == "IDEA" or ref.startswith(("Q-", "OBJ-"))
                     or _relevant(item["text"], scope.get(ref, "") + " " + evidence[ref]))]
     if len(matched) != len(basis) or any(
@@ -168,22 +184,29 @@ def _resolution(row, item, context):
     # 同一已确认主题出现另一条独立答案时保留阻断。避免引用旧口径覆盖人工裁决。
     for ref, heading in scope.items():
         if ref in evidence and _relevant(item["text"], heading):
-            if statement not in _source_statements(evidence[ref]):
+            if not statements <= _source_statements(evidence[ref]):
                 raise ValueError("裁决与已有人工决定不一致")
-    numbers = re.findall(r"\d+(?:\.\d+)?", statement)
+    # 同一次拼接的分句也要相互检查，不能因为共用依据编号而跳过。
+    alternatives = statements.copy()
     for ref, value in evidence.items():
-        if ref in basis:
-            continue
-        for alternative in _source_statements(value):
-            if _canonical_decision(alternative) == statement or len(_terms(alternative) & _terms(statement)) < 2:
-                continue
-            other_numbers = re.findall(r"\d+(?:\.\d+)?", alternative)
-            if (numbers and other_numbers and numbers != other_numbers
-                    or bool(re.search(r"不(?:得|允许|支持|应|能)|禁止", alternative))
-                    != bool(re.search(r"不(?:得|允许|支持|应|能)|禁止", statement))):
-                if _relevant(item["text"], alternative):
-                    raise ValueError("已确认依据之间可能冲突")
+        if ref not in basis:
+            alternatives.update(_source_statements(value))
+    for statement in statements:
+        _check_conflicts(statement, item, alternatives)
     return resolution.strip()
+
+
+def _check_conflicts(statement, item, alternatives):
+    numbers = re.findall(r"\d+(?:\.\d+)?", statement)
+    for alternative in alternatives:
+        if _canonical_decision(alternative) == statement or len(_terms(alternative) & _terms(statement)) < 2:
+            continue
+        other_numbers = re.findall(r"\d+(?:\.\d+)?", alternative)
+        if (numbers and other_numbers and numbers != other_numbers
+                or bool(re.search(r"不(?:得|允许|支持|应|能)|禁止", alternative))
+                != bool(re.search(r"不(?:得|允许|支持|应|能)|禁止", statement))):
+            if _relevant(item["text"], alternative):
+                raise ValueError("已确认依据之间可能冲突")
 
 
 def _validate_item(row, item, context):
@@ -240,6 +263,8 @@ def _validate_item(row, item, context):
             if options and (not 2 <= len(options) <= 6
                             or len({_question_key(option) for option in options}) != len(options)):
                 raise ValueError("选项必须独立且不重复；填写题使用空选项")
+    elif action == "discuss" and context.get("final_gate"):
+        raise ValueError(FINAL_REPAIR)
     elif action != "discuss":
         raise ValueError("未知整理动作")
 
@@ -353,6 +378,12 @@ def _gate_pending(ledger, item_id):
                for row in ledger.data["requests"].values())
 
 
+def _clear_review_error(row, status):
+    row.pop("review_error", None)
+    if row.get("triage") == "technical_error":
+        row["triage"] = status
+
+
 def gate_cover_from_answers(board, ledger):
     """把人工答复回填到账本；按请求编号对应，重复提交幂等。"""
     if ledger is None:
@@ -370,6 +401,15 @@ def gate_cover_from_answers(board, ledger):
             changed = True
         except (KeyError, ValueError):
             continue
+    for item_id, row in rows.items():
+        entry = ledger.item(item_id) or {}
+        merged = row.get("duplicate_of") or entry.get("status") == "merged"
+        if merged or _settled(row) or ledger.is_covered(item_id):
+            status = "merged" if merged else "covered"
+            _clear_review_error(row, "duplicate" if merged else "resolved")
+            if item_id in ledger.data["failures"] or (entry and entry.get("status") != status):
+                ledger.mark(item_id, status)
+                changed = True
     if changed:
         ledger.save()
 
@@ -421,12 +461,14 @@ def _apply_ledger_state(board, ledger, by_id, events, persist):
     """重试时先恢复账本：待答字段重建卡片，已覆盖条目直接复用决定。"""
     for item_id, entry in list(ledger.data["items"].items()):
         row = by_id.get(item_id)
-        if row is None or _settled(row):
+        if row is None or _settled(row) or entry.get("status") == "merged":
             continue
         pending = [field for field in entry.get("fields", [])
                    if not field.get("coverage")
                    and ledger.data["requests"].get(str(field.get("child_id") or ""), {}).get("status") == "pending"]
         if pending:
+            ledger.mark(item_id, "delegated")
+            _clear_review_error(row, "delegated")
             for field in pending:
                 if str(field.get("child_id") or "") == item_id:
                     row.update(human_ready=True, triage="needs_human")
@@ -434,6 +476,8 @@ def _apply_ledger_state(board, ledger, by_id, events, persist):
                 child = _ensure_gate_child(board, row, field, by_id)
                 _ensure_gate_request(ledger, field, child["id"], item_id)
         elif ledger.is_covered(item_id):
+            ledger.mark(item_id, "covered")
+            _clear_review_error(row, "resolved")
             values = [field["coverage"]["value"] for field in entry["fields"]
                       if field.get("coverage")]
             row.update(resolution="；".join(values), owner="system:gate", triage="resolved")
@@ -533,6 +577,7 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger
             if ledger.item(row["id"]) and ledger.item(row["id"]).get("status") == "merged":
                 continue
             ledger.clear_failure(row["id"])
+            _clear_review_error(row, "needs_discussion")
         text = row["text"]
         if (row["id"].startswith("Q-") and USER_FACT.search(text)
                 and plain_question(text, vocabulary) and not re.search(r"还是|或者|或是|是否", text)
@@ -586,12 +631,8 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger
                     if persist:
                         persist()
                     continue
-                if identifier.startswith("OBJ-"):
-                    failed[identifier] = "异议缺少可核验的裁决依据"
-                    continue
-                if not errors:
-                    failed[identifier] = ("收敛前不能保留 discuss：请合并到已有卡片、"
-                                          "引用依据裁决或整理为人工题")
+                if identifier.startswith("OBJ-") or not errors:
+                    failed[identifier] = FINAL_REPAIR
                     continue
                 row["triage"] = "delegated"
                 fallback = {"action": "human",
@@ -621,6 +662,8 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger
                         persist()
                     continue
                 failed[identifier] = str(error)
+                if final and action == "resolved":
+                    failed[identifier] += "。" + FINAL_REPAIR
                 continue
             try:
                 _commit_review(board, row, result, events, by_id, ledger)
@@ -650,6 +693,7 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger
         ledger.save()
     merge_duplicates(board, events)
     apply_gate_answers(board, {})
+    gate_cover_from_answers(board, ledger)
 
 
 def apply_gate_answers(board, answers):

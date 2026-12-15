@@ -15,8 +15,8 @@ _NUMBER = {
 _DEADLINE = re.compile(r"(\d+|[一二两三四五六七八九十]+)\s*(天|日|周|星期|个月|月)")
 _HEADCOUNT = re.compile(r"(\d+|[一二两三四五六七八九十]+)\s*(?:名|个|位)?\s*(?:开发|工程师|人)")
 _FORBIDDEN = re.compile(
-    r"(?:不(?:默认)?(?:接入|引入|支持|采用|使用|实现|做|接)|禁止|不得)"
-    r"\s*([\w]{2,})"
+    r"(?:不(?:默认)?(?:接入|引入|支持|采用|使用|实现|提供|包含|允许|做|接)|禁止|不得|排除|拒绝|拦截|非目标)"
+    r"[\s:：]*(\w{2,}(?:、\w{2,})*)"
 )
 _GENERIC_TOPIC = re.compile(
     r"未确认前|已确认|未确认|确认前|确认后|不默认|默认采用|自动过期|超期|"
@@ -69,7 +69,8 @@ def headcount(text: str) -> int | None:
 
 def forbidden_subjects(text: str) -> list[str]:
     """抽取被明确排除的东西：不做在线支付 → 在线支付。"""
-    subjects = (_GENERIC_TOPIC.sub("", match).strip() for match in _FORBIDDEN.findall(text))
+    subjects = (_GENERIC_TOPIC.sub("", part).strip() for match in _FORBIDDEN.findall(text)
+                for part in match.split("、"))
     return list(dict.fromkeys(subject for subject in subjects if len(subject) >= 2))
 
 
@@ -94,4 +95,43 @@ def shares_topic(left: str, right: str, *, window: int = 2) -> bool:
             gram = part[index:index + size]
             if gram.isalnum() and any(gram in candidate for candidate in right_parts):
                 return True
+    return False
+
+
+NEGATIONS = ("不做", "不支持", "禁止", "不引入", "不接", "改为线下", "不使用",
+             "无需", "不需", "不需要", "不必", "免于", "不涉及", "不包含", "不允许",
+             "不得", "不实现", "不提供", "不采用", "不默认", "排除", "拒绝", "拦截",
+             "报错", "非目标", "返回错误", "不读取")
+_ACTION = r"支持(?!被|属于|为非目标)|提供|实现|引入|接入|采用|使用|包含|允许|启用|新增|开放|保留|读取"
+_CLAUSE = re.compile(r"[，,。；;！？\n]|但是?|然而|不过|而是|同时|并且|并对|并为|并在|却|反而")
+# 将“不允许使用”“无需支持”等视为一个谓词，避免内部动词重置否定。
+_PREDICATE = re.compile(
+    rf"不(?:拒绝|拦截|排除|禁止|报错)|(?P<negative>(?:{'|'.join(sorted(NEGATIONS, key=len, reverse=True))})"
+    rf"(?:\s*(?:{_ACTION}))*)|{_ACTION}"
+)
+
+
+def introduces_subject(subject: str, choice: str) -> bool:
+    """逐分句检查，保留顿号并列项，让后置的拒绝语义覆盖整组。"""
+    for clause in _CLAUSE.split(choice):
+        if not shares_topic(subject, clause):
+            continue
+        # 先看命中项前的动作，再检查“被拒绝”“时报错”等后置判断。
+        start = 0
+        negative = False
+        for predicate in _PREDICATE.finditer(clause):
+            part = clause[start:predicate.start()]
+            if shares_topic(subject, part):
+                # “支持甲不支持乙”中的第二个动作有自己的宾语，不能回溯否定甲。
+                tail = clause[predicate.end():].strip()
+                postfix = (not tail or tail.startswith(("并", "且", "或", "处理", "提示"))
+                           or part.rstrip().endswith(("被", "均", "一律", "时", "为", "属", "属于")))
+                if not negative and not (predicate["negative"] and postfix):
+                    return True
+                if negative and not predicate["negative"] and part.rstrip().endswith("被"):
+                    return True
+            negative = bool(predicate["negative"])
+            start = predicate.end()
+        if not negative and shares_topic(subject, clause[start:]):
+            return True
     return False

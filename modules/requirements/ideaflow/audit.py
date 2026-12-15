@@ -12,8 +12,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .constraints import deadline_days, forbidden_subjects, headcount, shares_topic
-from .drafts import NEGATIONS
+from .constraints import deadline_days, forbidden_subjects, headcount, introduces_subject
 from .snapshot import Snapshot
 from .spec import Spec
 from .storage import content_hash, write_json
@@ -244,9 +243,7 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
             verified += 1
             hit = next(
                 ((row, subject) for row in spec.decisions if row["satisfies"] != "declined"
-                 for clause in re.split(r"[，。；,;]", row["choice"])
-                 if not any(word in clause for word in NEGATIONS) and not forbidden_subjects(clause)
-                 for subject in subjects if shares_topic(subject, clause)),
+                 for subject in subjects if introduces_subject(subject, row["choice"])),
                 None,
             )
             if hit:

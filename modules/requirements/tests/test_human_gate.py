@@ -22,6 +22,57 @@ class ReviewAgent(MockAgent):
 
 
 class HumanGateTest(unittest.TestCase):
+    def test_resolved_can_quote_multiple_statements_from_one_source(self):
+        context = {"items": [{"id": "Q-001", "text": "订单保留多少天，过期后如何处理？"}],
+                   "evidence": {"IDEA": "订单保留30天。通知发送7次；过期后自动归档。"}}
+        row = {"id": "Q-001", "action": "resolved", "basis_ids": ["IDEA"],
+               "resolution": "订单保留30天；过期后自动归档。"}
+        validate_review({"items": [row]}, context)
+
+    def test_combined_quotes_still_require_verified_consistent_evidence(self):
+        context = {"items": [{"id": "Q-001", "text": "订单保留多少天？"}],
+                   "evidence": {"IDEA": "订单保留30天。通知发送7次；过期后自动归档。待定。",
+                                "C-0": "每天生成报表"}}
+        row = {"id": "Q-001", "action": "resolved", "basis_ids": ["IDEA"]}
+        for quote in ("订单保留30天；过期后自动删除", "订单保留30天；到期自动归档",
+                      "订单保留30天；每天生成报表", "通知发送7次；过期后自动归档",
+                      "订单保留30天；待定", "订单保留30天；过期后自动归档？"):
+            with self.subTest(quote=quote), self.assertRaises(ContractError):
+                validate_review({"items": [dict(row, resolution=quote)]}, context)
+        context["evidence"]["C-1"] = "订单保留60天"
+        with self.assertRaises(ContractError):
+            validate_review({"items": [dict(row, resolution="订单保留30天；过期后自动归档")]}, context)
+        context["evidence"] = {"IDEA": "订单保留30天。订单保留60天"}
+        with self.assertRaises(ContractError):
+            validate_review({"items": [dict(row, resolution="订单保留30天；订单保留60天")]}, context)
+
+    def test_final_discuss_is_invalid_for_questions_and_objections(self):
+        for identifier in ("Q-001", "OBJ-001"):
+            context = {"items": [{"id": identifier}], "final_gate": False}
+            data = {"items": [{"id": identifier, "action": "discuss"}]}
+            validate_review(data, context)
+            context["final_gate"] = True
+            with self.assertRaisesRegex(ContractError, "禁止 discuss"):
+                validate_review(data, context)
+
+    def test_final_discuss_retry_explains_valid_actions(self):
+        class RetryAgent(ReviewAgent):
+            def respond(self, stage, role, context):
+                if "repair_errors" in context:
+                    self.errors = context["repair_errors"]
+                    return super().respond(stage, role, context)
+                return {"items": [{"id": item["id"], "action": "discuss"}
+                                  for item in context["items"]]}
+
+        board = Blackboard("处理库存规则", [])
+        board.objections.append({"id": "OBJ-001", "text": "谁使用这个工具？",
+                                 "status": "open", "severity": "blocking"})
+        agent = RetryAgent()
+        prepare_human_gate(board, agent, EventLog(), final=True)
+        for token in ("最终门", "OBJ-", "禁止", "discuss", "resolved", "engineering", "human"):
+            self.assertIn(token, agent.errors["OBJ-001"])
+        self.assertTrue(_pending_items(board, {}))
+
     def test_technical_blocker_is_deferred_at_the_preliminary_gate(self):
         board = Blackboard('处理库存规则', ['允许从标准输入读取数据'])
         row = board.add_question('argv 和 stdin 的输入优先级是什么？', source='critique', blocking=True)

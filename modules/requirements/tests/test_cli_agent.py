@@ -10,10 +10,29 @@ from unittest.mock import patch
 from ideaflow.cli_agent import CLIAgent, _call, _codex_output, _opencode_output, _parse_profile, _workbuddy_output, cli_settings
 from ideaflow.contracts import ContractError
 from ideaflow.roles import DISCUSSION_ROLES
-from ideaflow.server import _parse_generate, ApiError, JobStore
+from ideaflow.server import _parse_generate, ApiError, Job, JobStore
 
 
 class CliAgentTest(unittest.TestCase):
+    def test_live_cli_spec_without_api_configuration(self):
+        payload = {"idea": "测试需求", "flow": "spec", "live": True, "backend": "cli",
+                   "await_answers": True, "confirmed_by": "tester"}
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "roles.json"
+            config.write_text(json.dumps({"default": {"command": [sys.executable]}}),
+                              encoding="utf-8")
+            with patch.dict(os.environ, {"IDEAFLOW_CLI_CONFIG": str(config),
+                                         "AI_API_KEY": "", "DASHSCOPE_API_KEY": ""}):
+                for runtime in (None, {"default": None, "roles": {}}):
+                    with self.subTest(runtime=runtime):
+                        options = _parse_generate(payload, runtime)
+                        self.assertTrue(options["cli_profiles"])
+                        self.assertEqual(options["llm"], {})
+                        job = Job(id="test", **options)
+                        self.assertIsInstance(JobStore._agent(job), CLIAgent)
+                        self.assertTrue(job.view()["live"])
+                        self.assertEqual(job.view()["backend"], "cli")
+
     def test_all_roles_get_independent_subprocess_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

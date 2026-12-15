@@ -64,6 +64,53 @@ class GateLedgerTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         return Blackboard("命令行四则运算计算器", []), GateLedger(Path(tmp.name) / "gate.json"), tmp
 
+    def test_retry_changed_text_clears_failure(self):
+        _, ledger, tmp = self.make()
+        with tmp:
+            ledger.sync_items([{"id": "Q-1", "text": "old"}])
+            ledger.fail("Q-1", "error")
+            ledger.sync_items([{"id": "Q-1", "text": "new"}])
+            self.assertEqual(ledger.failures(), [])
+            self.assertEqual(ledger.item("Q-1")["status"], "open")
+
+    def test_sync_only_keeps_active_failures(self):
+        _, ledger, tmp = self.make()
+        with tmp:
+            rows = [{"id": "Q-1"}, {"id": "Q-2"}]
+            ledger.sync_items(rows)
+            for row in rows:
+                ledger.fail(row["id"], "error")
+            ledger.sync_items(iter(rows[:1]))
+            self.assertEqual(set(ledger.data["failures"]), {"Q-1"})
+            self.assertIsNone(ledger.item("Q-2")["failure"])
+
+    def test_coverage_and_mark_clear_failure(self):
+        _, ledger, tmp = self.make()
+        with tmp:
+            ledger.sync_items([{"id": "Q-1"}])
+            ledger.set_fields("Q-1", [{"key": "decision", "text": "question"}])
+            ledger.fail("Q-1", "error")
+            ledger.cover("Q-1", "decision", kind="evidence", value="choice")
+            self.assertFalse(ledger.failures())
+            for status in ("merged", "covered", "delegated"):
+                ledger.fail("Q-1", "error")
+                ledger.mark("Q-1", status)
+                self.assertFalse(ledger.failures())
+                self.assertIsNone(ledger.item("Q-1")["failure"])
+
+    def test_direct_answer_clears_stale_error_without_request(self):
+        board, ledger, tmp = self.make()
+        with tmp:
+            row = board.add_question(Q008, source="review", blocking=True)
+            ledger.sync_items([row])
+            ledger.fail(row["id"], "error")
+            row.update(triage="technical_error", review_error="error")
+            board.resolve_question(row["id"], "answer", owner="human")
+            gate_cover_from_answers(board, ledger)
+            self.assertFalse(ledger.failures())
+            self.assertNotEqual(row.get("triage"), "technical_error")
+            self.assertNotIn("review_error", row)
+
     def test_compound_question_keeps_unmapped_fields_until_answered(self) -> None:
         board, ledger, tmp = self.make()
         with tmp:
@@ -74,10 +121,12 @@ class GateLedgerTest(unittest.TestCase):
             self.assertFalse(ledger.is_covered(row["id"]))
             items = _pending_items(board, {})
             self.assertEqual(len(items), len(entry["fields"]))
+            ledger.fail(row["id"], "stale")
             apply_gate_answers(board, {items[0]["id"]: "四位小数",
                                        items[1]["id"]: "错误写 stderr，除零非零退出"})
             gate_cover_from_answers(board, ledger)
             self.assertTrue(ledger.is_covered(row["id"]))
+            self.assertFalse(ledger.failures())
             self.assertEqual(board.open_questions[0]["id"], row["id"])
             require_no_pending = _pending_items(board, {})
             self.assertEqual(require_no_pending, [])

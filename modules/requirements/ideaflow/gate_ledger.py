@@ -118,13 +118,16 @@ class GateLedger:
 
     def sync_items(self, rows: Iterable[dict[str, Any]]) -> None:
         """登记本轮所有阻断条目；题面变化才重置字段，否则沿用已有覆盖。"""
+        active = set()
         for row in rows:
             item_id = str(row.get("id") or "")
             if not item_id:
                 continue
+            active.add(item_id)
             text = str(row.get("text") or "")
             entry = self.data["items"].get(item_id)
             if entry is None or entry.get("text") != text:
+                self.clear_failure(item_id)
                 self.data["items"][item_id] = {
                     "id": item_id,
                     "text": text,
@@ -135,6 +138,8 @@ class GateLedger:
                     "unmapped": [],
                     "failure": None,
                 }
+        for item_id in self.data["failures"].keys() - active:
+            self.clear_failure(item_id)
         self.data["version"] += 1
 
     def item(self, item_id: str) -> dict[str, Any] | None:
@@ -192,6 +197,7 @@ class GateLedger:
                 break
         else:
             raise KeyError(f"{item_id}:{field_key}")
+        self.clear_failure(item_id)
         self.data["version"] += 1
 
     def covered_by_ref(self, item_id: str, ref: str) -> bool:
@@ -269,6 +275,9 @@ class GateLedger:
             raise ValueError("答复不能为空")
         covered = self.covered_by_ref(request["item_id"], request_id)
         if request["status"] == "resolved" and covered:
+            if request["item_id"] in self.data["failures"]:
+                self.clear_failure(request["item_id"])
+                self.save()
             return request
         request.update(status="resolved", answer=text, actor=actor, answered_at=now_iso())
         self.cover(request["item_id"], request["field_key"], kind="human",
@@ -296,14 +305,17 @@ class GateLedger:
     def clear_failure(self, item_id: str) -> None:
         self.data["failures"].pop(item_id, None)
         entry = self.data["items"].get(item_id)
-        if entry is not None and entry.get("status") == "failed":
-            entry["status"] = "open"
+        if entry is not None:
+            if entry.get("status") == "failed":
+                entry["status"] = "open"
             entry["failure"] = None
 
     def failures(self) -> list[dict[str, Any]]:
         return list(self.data["failures"].values())
 
     def mark(self, item_id: str, status: str) -> None:
+        if status != "failed":
+            self.clear_failure(item_id)
         entry = self.data["items"].get(item_id)
         if entry is not None:
             entry["status"] = status

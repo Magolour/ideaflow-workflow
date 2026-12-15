@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from http.client import HTTPConnection
 from pathlib import Path
+from threading import Thread
 
-from ideaflow.server import load_run, scan_runs
+from ideaflow.demo import run_case
+from ideaflow.server import load_run, make_server, scan_runs
 
 
 class ConsoleDataTest(unittest.TestCase):
@@ -53,6 +56,37 @@ class ConsoleDataTest(unittest.TestCase):
         self.assertEqual(payload["features"]["features"][0]["name"], "登录")
         self.assertEqual(payload["board"]["claims"][0]["id"], "CLM-001")
         self.assertEqual(payload["events"][0]["seq"], 1)
+        self.assertIsNone(payload["tradeoffs"])
+
+    def test_disk_tradeoffs_match_live_result(self):
+        folder = self.base / "comparison"
+        result = run_case(out_dir=folder)
+        (folder / "tradeoffs.json").unlink()
+        payload = load_run(self.base, folder.name)
+        self.assertTrue(payload["tradeoffs"]["items"])
+        self.assertEqual(payload["tradeoffs"], result.tradeoffs)
+
+        with make_server("127.0.0.1", 0, self.base, quiet=True) as server:
+            thread = Thread(target=server.serve_forever, args=(0.02,))
+            thread.start()
+            client = HTTPConnection(*server.server_address, timeout=5)
+            try:
+                for path in (f"/api/run/{folder.name}", f"/api/run?id={folder.name}"):
+                    client.request("GET", path)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(json.load(response)["tradeoffs"], result.tradeoffs)
+            finally:
+                client.close()
+                server.shutdown()
+                thread.join()
+
+        draft = next((folder / "drafts").glob("*.json"))
+        group = json.loads(draft.read_text(encoding="utf-8"))["group"]
+        draft.write_text(json.dumps({"group": group}), encoding="utf-8")
+        self.assertIsNone(load_run(self.base, folder.name)["tradeoffs"])
+        draft.unlink()
+        self.assertIsNone(load_run(self.base, folder.name)["tradeoffs"])
 
     def test_unknown_or_unsafe_run_is_rejected(self) -> None:
         self.assertIsNone(load_run(self.base, "missing"))

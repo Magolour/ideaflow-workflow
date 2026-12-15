@@ -14,7 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
-from .constraints import deadline_days, forbidden_subjects, headcount, shares_topic
+from .constraints import NEGATIONS, deadline_days, forbidden_subjects, headcount, introduces_subject
 from .contracts import ContractError
 from .estimate import pert
 from .roles import Role
@@ -23,8 +23,6 @@ from .storage import content_hash, now_iso
 
 SATISFIES = ("full", "partial", "declined")
 SATISFIES_LABEL = {"full": "完全满足", "partial": "部分满足", "declined": "不满足"}
-NEGATIONS = ("不做", "不支持", "禁止", "不引入", "不接", "改为线下", "不使用",
-             "无需", "不需", "不需要", "不必", "免于", "不涉及")
 
 
 @dataclass(frozen=True)
@@ -243,14 +241,11 @@ def _constraint_checks(decisions: list[dict[str, Any]], constraints: list[dict[s
             note = f"{people} 人按串行排期，关键路径不并行"
         subjects = forbidden_subjects(text)
         if subjects:
-            hits = [decision for decision in decisions
-                    if decision["satisfies"] != "declined"
-                    and not any(word in decision["choice"] for word in NEGATIONS)
-                    and any(shares_topic(subject, decision["choice"])
-                            for subject in subjects)]
-            if hits:
+            hit = next((subject for decision in decisions if decision["satisfies"] != "declined"
+                        for subject in subjects if introduces_subject(subject, decision["choice"])), None)
+            if hit:
                 complies = False
-                note = f"方案包含被约束排除的内容：{subjects[0]}"
+                note = f"方案包含被约束排除的内容：{hit}"
         checks.append({"constraint_id": item["id"], "note": note, "complies": complies})
     return checks
 

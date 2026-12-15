@@ -12,9 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .constraints import deadline_days, forbidden_subjects, shares_topic
+from .constraints import deadline_days, forbidden_subjects, introduces_subject, shares_topic
 from .contracts import ContractError
-from .drafts import NEGATIONS, Draft
+from .drafts import Draft
 from .estimate import pert
 from .snapshot import Snapshot
 from .storage import content_hash, now_iso, read_json, write_json
@@ -72,8 +72,32 @@ def _module_name(text: str, index: int) -> str:
     return clean[:12] or f"模块 {index}"
 
 
-def _interfaces(text: str, index: int) -> list[dict[str, str]]:
-    key = feature_of(text)
+_SIGNATURE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?P<name>[A-Za-z_][A-Za-z0-9_]*)\((?P<args>[^()\n。；;]{0,120})\)"
+    r"|(?:CLI\s*(?:命令)?|命令行命令|命令)\s*[:：]?\s*`?"
+    r"(?P<command>[A-Za-z][A-Za-z0-9_-]*)(?![A-Za-z0-9_(-])"
+    r"(?P<options>(?:[ \t]+(?!->)[A-Za-z0-9_./=<>{}\[\]-]+)*)"
+)
+_RETURN = re.compile(r"[ \t`，,]*(?:->|→|返回|输出)\s*[:：]?\s*`?([^\n，,。；;`]+)")
+
+
+def _interfaces(text: str, index: int, *, choice: str = "",
+                legacy: bool = True) -> list[dict[str, str]]:
+    for source, override in ((choice, ""), (text, choice)):
+        for match in _SIGNATURE.finditer(source):
+            name = match["name"] or match["command"]
+            # 单独判断本次签名，避免同名的其他提及覆盖这里的否定。
+            mention = source[:match.start()] + " interfaceToken " + source[match.end():]
+            if not introduces_subject("interfaceToken", mention):
+                continue
+            if shares_topic(name, override) and not introduces_subject(name, override):
+                continue
+            result = _RETURN.match(source, match.end())
+            args = match["args"] if match["name"] else match["options"]
+            return [{"name": name, "caller": "应用层" if match["name"] else "命令行",
+                     "input": args.strip() or "无参数",
+                     "output": (result[1].strip() if result else "") or "result | error"}]
+    key = feature_of(text) if legacy else None
     if key and key in INTERFACES:
         return [dict(row) for row in INTERFACES[key]]
     return [{"name": f"handle{index:02d}", "caller": "应用层",
@@ -83,8 +107,7 @@ def _interfaces(text: str, index: int) -> list[dict[str, str]]:
 def _conflict_constraint(choice: str, snapshot: Snapshot) -> dict[str, Any] | None:
     for item in snapshot.constraints:
         for subject in forbidden_subjects(item["text"]):
-            if (shares_topic(subject, choice)
-                    and not any(word in choice for word in NEGATIONS)):
+            if introduces_subject(subject, choice):
                 return item
     return None
 
@@ -378,7 +401,7 @@ def build_spec(snapshot: Snapshot, drafts: dict[str, Draft],
             "responsibility": decision["choice"],
             "requirement_ids": [item["id"]],
             "decision_ids": [decision["id"]],
-            "interfaces": _interfaces(item["text"], index),
+            "interfaces": _interfaces(item["text"], index, choice=decision["choice"]),
             "estimate_days": decision["cost_days"],
             "deliverable": f"{module_name}交付物",
             "acceptance_items": acceptance_items,
@@ -709,8 +732,7 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
             "responsibility": description,
             "requirement_ids": refs,
             "decision_ids": [decision["id"]],
-            "interfaces": [{"name": f"handle{index:02d}", "caller": "应用层",
-                            "input": "{payload}", "output": "result | error"}],
+            "interfaces": _interfaces(name, index, choice=description, legacy=False),
             "estimate_days": estimate,
             "deliverable": f"{name}交付物",
             "acceptance_items": module_acceptance(decision, criterion),

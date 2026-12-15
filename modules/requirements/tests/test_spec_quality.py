@@ -12,7 +12,7 @@ from ideaflow.drafts import run_groups
 from ideaflow.features import claim_requirements
 from ideaflow.reviews import review_all
 from ideaflow.snapshot import build
-from ideaflow.spec import build_spec
+from ideaflow.spec import _interfaces, build_spec
 from ideaflow.spec_doc import export_spec
 
 IDEA = (
@@ -59,6 +59,27 @@ class FeatureSpecQualityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.snapshot, cls.spec = make_spec()
+
+    def test_decision_overrides_requested_signature(self):
+        rows = _interfaces("提供 old(x)", 1, choice="不提供 old(x)，改用 new() 返回状态")
+        self.assertEqual(rows[0]["name"], "new")
+        self.assertEqual(rows[0]["output"], "状态")
+        self.assertEqual(_interfaces("提供 old(x)", 1, choice="拒绝 old(x)")[0]["name"], "handle01")
+
+    def test_feature_interfaces_use_explicit_signatures_only(self):
+        drafts = run_groups(self.snapshot)
+        features = {"features": [
+            {"name": "转换", "description": "公开接口 transform(x, y) -> Record"},
+            {"name": "校验", "description": "CLI 命令：`verify --file <path>` 输出报告"},
+            {"name": "归档", "description": "不提供 archive(x)"},
+        ]}
+        spec = build_spec(self.snapshot, drafts, review_all(self.snapshot, drafts), features=features)
+        api, cli, fallback = [module["interfaces"][0] for module in spec.modules]
+        self.assertEqual(api, {"name": "transform", "input": "x, y", "output": "Record",
+                               "caller": "应用层"})
+        self.assertEqual(cli, {"name": "verify", "input": "--file <path>", "output": "报告",
+                               "caller": "命令行"})
+        self.assertEqual((fallback["name"], fallback["input"]), ("handle03", "{payload}"))
 
     def test_modules_resolve_claims_to_requirements(self) -> None:
         for module in self.spec.modules:

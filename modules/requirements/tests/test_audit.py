@@ -7,10 +7,10 @@ import unittest
 from pathlib import Path
 
 from ideaflow.audit import audit_spec
-from ideaflow.drafts import run_groups
-from ideaflow.reviews import review_all
+from ideaflow.drafts import _constraint_checks, run_groups
+from ideaflow.reviews import _disagreements, review_all
 from ideaflow.snapshot import build
-from ideaflow.spec import build_spec
+from ideaflow.spec import _conflict_constraint, build_spec
 
 CASE = Path(__file__).resolve().parents[1] / "cases" / "campus-books.md"
 
@@ -73,6 +73,34 @@ class AuditTest(unittest.TestCase):
                         if row["type"] == "CONSTRAINT_CONFLICT")
         self.assertEqual(conflict["severity"], "blocking")
         self.assertEqual(conflict["constraint_ids"], ["C-01"])
+
+    def test_exclusions_across_draft_review_merge_and_audit(self):
+        snapshot = copy.deepcopy(self.snapshot)
+        constraint = snapshot.constraints[0]
+        constraint["text"] = "不做 变量和函数支持"
+        spec = self.clone()
+        decision = spec.decisions[0]
+        draft = copy.deepcopy(next(iter(self.drafts.values())))
+        draft.decisions = [decision]
+        for violation, choices in [
+            (False, ["不支持变量和函数", "变量、函数等输入均被拒绝", "检测到变量时报错",
+                     "排除变量和函数", "禁止使用变量", "函数属于非目标", "不允许函数",
+                     "变量和函数支持被拒绝", "不允许使用变量",
+                     "拦截变量并返回错误", "不包含变量", "不做变量和函数支持"]),
+            (True, ["提供变量和函数支持", "实现函数", "不支持变量但支持函数",
+                    "拒绝函数；提供函数", "支持变量并拒绝函数", "不做缓存并提供变量",
+                    "支持变量不支持函数", "支持变量并在异常时报错",
+                    "变量被拒绝但函数可用", "支持变量，错误时才报错",
+                    "不支持变量却通过扩展提供函数", "不拒绝变量", "提供变量并对无效输入报错"]),
+        ]:
+            for choice in choices:
+                with self.subTest(choice=choice):
+                    decision.update(choice=choice, satisfies="full")
+                    draft.constraints_checked = _constraint_checks([decision], [constraint], {})
+                    self.assertEqual(bool(_disagreements(draft)), violation)
+                    self.assertEqual(bool(_conflict_constraint(choice, snapshot)), violation)
+                    self.assertEqual("CONSTRAINT_VIOLATION" in types(audit_spec(spec, snapshot)),
+                                     violation)
 
     def test_forbidden_content_is_detected(self) -> None:
         spec = self.clone()

@@ -465,7 +465,7 @@ class MockAgent:
 
 STAGE_HINTS: dict[str, str] = {
     "human_review": '{"items":[{"id":"原编号","action":"resolved|engineering|human|merge|discuss","target_id":"已有待答卡编号",'
-                    '"resolution":"具体内部结论","reason":"工程取舍理由","basis_ids":["给定依据编号"],'
+                    '"resolution":"resolved 逐字摘录原文，engineering 写具体内部结论","reason":"工程取舍理由","basis_ids":["给定依据编号"],'
                     '"fields":[{"key":"output.format","question":"一句话业务问题","impact":"影响哪条验收或对外行为","condition":"适用条件"}],'
                     '"questions":[{"text":"一个普通人能判断的业务问题？","options":["具体选择及影响"]}]}]}',
 
@@ -518,7 +518,11 @@ STAGE_RULES = {
                     "纯内部实现且确需工程取舍时可用 engineering，填写具体决定、相关依据编号和理由；"
                     "不得改变对外行为或已确认约束。收敛前应给出可核验的裁决或需要人工答复的问题。"
                     "resolved 必须逐字摘录 IDEA、约束或已确认人工答复中能完整回答问题的原文。"
-                    "证据不足、相互冲突或只回答部分时用 discuss，保留内部未决。"
+                    "允许从同一依据逐字摘录多个完整分句，用；分隔，不得改写、补写或拼入无关内容。"
+                    "仅 final_gate=false 时，证据不足、相互冲突或只回答部分可用 discuss。"
+                    "final_gate=true 时 OBJ- 和 Q- 一律禁止 action=discuss，逐项按 repair_errors 纠正。"
+                    "若 resolved 无法逐字引用充分依据，改用 human 提出 1–3 道不含内部术语的业务确认题，"
+                    "仅纯内部实现可改用 engineering。"
                     "先查 answered_questions；已由人工答复覆盖时用 resolved，原样引用答案和对应编号。"
                     "等价于 pending_cards 中的待答卡时用 merge 并给出 target_id，不重复生成卡片。"
                     "对象、条件或所需决策不同就不能合并。默认只生成一道人工题；"
