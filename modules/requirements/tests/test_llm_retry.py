@@ -9,6 +9,12 @@ from ideaflow.roles import role_card
 
 
 class LlmRetryTest(unittest.TestCase):
+    def test_e1_08_extract_top_level_object(self):
+        for text in ('说明 {"meta":1} {"items":[1]} 注释 }', '{"items":[1]} {"other":2}'):
+            self.assertEqual(LLMAgent._parse_json(text), {'items': [1]})
+        with self.assertRaises(ContractError):
+            LLMAgent._parse_json('{"items":[{"id":1} bad]}')
+
     def test_incomplete_read_is_retried_then_succeeds(self):
         calls = []
 

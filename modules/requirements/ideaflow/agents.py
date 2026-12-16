@@ -713,13 +713,27 @@ class LLMAgent:
         text = re.sub(r"\s*```$", "", text)
         try:
             data = json.loads(text)
-        except json.JSONDecodeError:
-            start, end = text.find("{"), text.rfind("}")
-            if start < 0 or end <= start:
-                raise ContractError("LLM_BAD_JSON", "输出里没有 JSON 对象", "content") from None
-            try:
-                data = json.loads(text[start:end + 1])
-            except json.JSONDecodeError as error:
+        except json.JSONDecodeError as error:
+            decoder = json.JSONDecoder()
+            data = None
+            index = 0
+            while (start := text.find("{", index)) >= 0:
+                try:
+                    candidate, index = decoder.raw_decode(text, start)
+                except json.JSONDecodeError:
+                    index = start + 1
+                    depth = 1
+                    for token in re.finditer(r'"(?:\\.|[^"\\])*"|[{}]', text[index:]):
+                        depth += (token[0] == "{") - (token[0] == "}")
+                        if not depth:
+                            index += token.end()
+                            break
+                    else:
+                        break
+                    continue
+                if data is None or ("items" in candidate and not data.get("items")):
+                    data = candidate
+            if data is None:
                 raise ContractError("LLM_BAD_JSON", f"JSON 解析失败：{error}", "content") from None
         if not isinstance(data, dict):
             raise ContractError("LLM_BAD_JSON", "输出必须是 JSON 对象", "content")

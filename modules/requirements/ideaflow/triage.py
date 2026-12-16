@@ -73,15 +73,23 @@ def link_duplicate(row: dict, canonical: dict, rows: dict[str, dict],
                     object_type=kind, object_id=row["id"], version=board.version)
 
 
+def _card_key(text: str) -> str:
+    value = re.sub(r'^一次(?=计算失败后[, ])', '', _question_key(text))
+    if '错误提示' in value:
+        value = re.sub(r'给出(?=(?:可用的)?输入格式示例)', '提供', value)
+        value = re.sub(r'(?<=输入格式示例)或修正建议(?=吗?$)', '', value)
+    return value
+
+
 def merge_duplicates(board: Blackboard, events: EventLog | None = None) -> None:
     """合并等价待答项，别名在主项得到有效答复前保持未决。"""
     seen: dict[tuple, dict] = {}
     rows = {row["id"]: row for row in board.open_questions + board.objections}
-    for row in rows.values():
+    for row in sorted(rows.values(), key=lambda item: '输入格式示例或修正建议' not in item['text']):
         if row.get("resolution") or row.get("status") == "resolved" or row.get("duplicate_of"):
             continue
         topic = _question_topic(row["text"])
-        fingerprint = _question_key(row["text"])
+        fingerprint = _card_key(row["text"])
         kind = "objection" if row["id"].startswith("OBJ-") else "question"
         options = tuple(sorted(_question_key(option["text"]) for option in row.get("options") or []))
         # 整理后的原子题能跨父项合并，但不能反向归并到自己的父项。

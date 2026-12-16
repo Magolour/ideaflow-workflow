@@ -996,11 +996,18 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     object_type="objection", object_id=objection_id, version=board.version)
 
     # ---------- 收敛前：分诊并交人处理仍未解决的阻断 ----------
-    save_checkpoint(target, board, events, idea=idea, constraints=board.constraints,
-                    answers=answers, options=board.options, max_rounds=max_rounds,
-                    threshold=threshold, created_at=created_at, agent_name=agent.name,
-                    warnings=warnings, resolutions=resolutions)
-    ask_human("收敛前", final=True)
+    def checkpoint_gate():
+        save_checkpoint(target, board, events, idea=idea, constraints=board.constraints,
+                        answers=answers, options=board.options, max_rounds=max_rounds,
+                        threshold=threshold, created_at=created_at, agent_name=agent.name,
+                        warnings=warnings, resolutions=resolutions)
+
+    checkpoint_gate()
+    try:
+        ask_human("收敛前", final=True)
+    except ContractError:
+        checkpoint_gate()
+        raise
 
     apply_gate_answers(board, answers)
     triage_questions(board, out_dir=target, events=events)

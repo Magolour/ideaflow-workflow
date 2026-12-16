@@ -10,26 +10,34 @@ from .contracts import ContractError, normalize_question
 from .gate_ledger import unmapped_clauses
 from .roles import role_card
 from .storage import now_iso
-from .triage import is_blocking, link_duplicate, merge_duplicates
+from .triage import _card_key, is_blocking, link_duplicate, merge_duplicates
 
 
 TECHNICAL = re.compile(r"(?<![A-Za-z0-9_])(?:argv|stdin|stdout|stderr|shell|CI|argparse|API|SDK)(?![A-Za-z0-9_])|"
-                       r"操作数|运算符|一元|数据结构|退出码|命令行|表达式|数据库|线程|协议|\w+\.py\b", re.I)
-INTERNAL = re.compile(r"\`|(?<!\w)--[a-z][\w-]*|\b[\w-]+\([^)]*\)", re.I)
+                       r"操作数|运算符|数据结构|退出码|命令行|表达式|数据库|线程|协议|\w+\.py\b", re.I)
+INTERNAL = re.compile(r"`|(?<!\w)--[a-z][\w-]*|(?a:(?<!\w)[a-z_]\w*\([^)]*\))", re.I)
+OPTION_TEMPLATE = re.compile(r"最小范围|完整范围|待定|终端用户|非技术用户")
 USER_FACT = re.compile(r"谁|负责人|验收人|预算|期限|截止|联系方式|目标用户|使用者|客户|使用场景")
 BATCH_SIZE = 12
 ROW_RETRIES = 2
 FINAL_REPAIR = ("最终门（final_gate=true）对 OBJ- 和 Q- 均禁止 discuss。"
-                "resolved 须逐字引用同一依据中能完整回答原题的一句或多句原文，用；分隔。"
+                "resolved 须逐字引用能完整回答原题的一句或多句原文，用；分隔，每条依据至少摘录一句。"
                 "无法核验时改用 human，给出 1–3 道不含内部术语的业务确认题，fields 与 questions 一一对应。"
-                "仅纯内部实现可用 engineering，须给出相关依据、具体取舍和理由。")
+                "仅纯内部实现可用 engineering，须给出相关依据、具体取舍和理由。"
+                "涉及对外行为、运算符范围或错误提示时不得用 engineering，请改用 resolved 或 human。")
 MULTIPLE_PARTS = re.compile(r"[，,；;？?].+|(?:以及|并且|同时|分别|并).+(?:什么|如何|是否|多少|哪|怎样)")
+ENGINEERING_REPAIR = ('本题涉及对外行为或功能范围，严禁再次使用 action="engineering"；'
+                      '下一轮必须改用 action="resolved"（引用已确认范围答复）或 action="human"（提业务确认题）。')
 SCOPE_MARKERS = re.compile(r"不(?:得|允许|支持|应|能)|禁止|仅|除外|首版|上线后|提前|逾期|失败|成功|离线|在线")
 SUBJECT_END = re.compile(r"是否|应该|应当|需要|如何|怎样|怎么|(?:应|要)?(?:保留|采用|使用|支持|选择)|[，,；;？?]")
 IMPLEMENTATION = re.compile(r"内部实现|数据结构|索引实现|数据库索引|缓存实现|线程模型|模块拆分|代码组织")
 EXTERNAL_BEHAVIOR = re.compile(
     r"业务|用户|输入|输出|格式|提示|退出码|功能范围|验收|时限|延迟|隐私|权限|安全|兼容|运行环境|保留时长"
 )
+
+
+class _ExternalEngineering(ValueError):
+    pass
 
 
 def _internal_implementation(text):
@@ -47,13 +55,19 @@ def plain_question(text, vocabulary=""):
             and not re.search(r"[；;]|[，,].*(?:谁|是否|还是|另外|同时还|多少|什么|如何|为何|哪[个些])", text))
 
 
-def plain_field_question(text, vocabulary=""):
-    """字段题干只拦内部实现词；是否复合由字段拆解和补问处理。"""
+def _field_error(text, vocabulary, *, option=False):
     if not isinstance(text, str) or not 2 <= len(text.strip()) <= 160:
-        return False
+        return '须为 2–160 字的文本'
     allowed = {match.group().casefold() for match in TECHNICAL.finditer(vocabulary)}
-    return (not INTERNAL.search(text)
-            and all(match.group().casefold() in allowed for match in TECHNICAL.finditer(text)))
+    hits = INTERNAL.findall(text)
+    hits.extend(word for word in TECHNICAL.findall(text) if word.casefold() not in allowed)
+    if option:
+        hits.extend(OPTION_TEMPLATE.findall(text))
+    return '禁止出现：' + '、'.join(dict.fromkeys(hits)) if hits else ''
+
+
+def plain_field_question(text, vocabulary=""):
+    return not _field_error(text, vocabulary)
 
 
 def _terms(text):
@@ -80,17 +94,48 @@ OPPOSITE_CONDITIONS = (
 )
 
 
+def _opposite_conditions(left, right):
+    for positive, negative in OPPOSITE_CONDITIONS:
+        if ((positive in left and negative not in left and negative in right and positive not in right)
+                or (negative in left and positive not in left and positive in right and negative not in right)):
+            return True
+    return False
+
+
+def _question_form(text):
+    value = re.sub(r"^(?:请问,?\s*)?(?:(?:你|您)希望)?", "", _question_key(text))
+    return value.replace("是否需要支持", "支持")
+
+
+def _input_modes(text):
+    single = re.search(r"命令行参数|(?:单次|每次|一次)(?:只)?(?:计算|输入|处理)(?:一条|一个)", text)
+    continuous = re.search(r"交互式(?:连续)?输入|连续输入|多轮输入", text)
+    return bool(single and continuous and re.search(r"还是|或者|两者|二者", text))
+
+
 def _merge_compatible(question, target):
     """校验模型提出的 merge 归并：允许长讨论原句归并到精炼主卡片，拦截对立条件与不同实体误合并。"""
+    left, right = _question_form(question), _question_form(target)
+    if re.findall(r"\d+(?:\.\d+)?", left) != re.findall(r"\d+(?:\.\d+)?", right):
+        return False
+    if bool(re.search(r"不得|禁止|不能|仅允许|必须", left)) != bool(re.search(r"不得|禁止|不能|仅允许|必须", right)):
+        return False
+    if _opposite_conditions(left, right):
+        return False
+    left_key, right_key = _card_key(left), _card_key(right)
+    if left_key == right_key:
+        return True
+    counts = r'(?:连续)?[一二两三四五六七八九十百千]+次'
+    if re.findall(counts, left_key) != re.findall(counts, right_key):
+        return False
+    if '输入格式示例' in left and '输入格式示例' in right:
+        if ('修正建议' in left_key) != ('修正建议' in right_key):
+            return False
     if _equivalent(question, target):
         return True
-    left, right = _question_key(question), _question_key(target)
-    for pos, neg in OPPOSITE_CONDITIONS:
-        left_pos, left_neg = pos in left, neg in left
-        right_pos, right_neg = pos in right, neg in right
-        if (left_pos and not left_neg and right_neg and not right_pos) or (
-                left_neg and not left_pos and right_pos and not right_neg):
-            return False
+    if _input_modes(left) and _input_modes(right):
+        subjects = [re.split(r"(?:预期)?支持|命令行参数|单次|每次|一次", text, 1)[0] for text in (left, right)]
+        return subjects[0] == subjects[1] and set(SCOPE_MARKERS.findall(left)) == set(SCOPE_MARKERS.findall(right))
     # 两个短单句且主语完全无交集时（如“归档记录”vs“备份记录”），禁止跨实体合并。
     if not MULTIPLE_PARTS.search(left) and not MULTIPLE_PARTS.search(right):
         left_subject, right_subject = (
@@ -106,7 +151,7 @@ def _merge_compatible(question, target):
 
 
 def _equivalent(question, target):
-    left, right = _question_key(question), _question_key(target)
+    left, right = _question_form(question), _question_form(target)
     if left == right:
         return True
     topic = _question_topic(question)
@@ -153,6 +198,35 @@ def _canonical_decision(text):
     return re.sub(r"[\s，。；;、,.:：()（）\[\]【】!?？]+", "", value)
 
 
+def _related_answer(question, heading, answer):
+    if _opposite_conditions(question, heading):
+        return False
+    if _equivalent(question, heading):
+        return True
+    question = question.replace("除以零", "除零")
+    basis = (heading + " " + answer).replace("除以零", "除零")
+    if ("运算" in heading and re.search(r"仅|只|限于", answer)
+            and re.search(r"\d\s*[-+*/%^]|\b(?:sqrt|pow|sin|cos|log)\(", question)):
+        question = question.replace("表达式", "数学运算")
+        basis = basis.replace("运算", "数学运算")
+    topical = re.sub(r"你希望|您希望|工具|首版|支持|用户|确认|本次|期间", " ", question)
+    return _relevant(question, basis) and bool(_terms(topical) & _terms(basis))
+
+
+REFERENCE_ONLY = re.compile(r'(?:分别)?(?:识别|区分)?上述([一二三四五六七八九])种情况[。.]?')
+
+
+def _confirms_enumeration(heading, answer, resolution):
+    reference = REFERENCE_ONLY.fullmatch(answer.strip())
+    parts = re.split(r'[：:]', heading.rstrip('？?'))
+    if not reference or len(parts) != 2 or not re.match(r'^(?:分别)?(?:区分|识别)', resolution):
+        return False
+    expected = re.split(r'、|或|及', parts[1])
+    quoted = re.sub(r'^(?:分别)?(?:区分|识别)', '', re.split(r'[，,。]', resolution)[0])
+    actual = re.split(r'、|或|及', quoted.replace('语法或格式错误', '输入格式错误'))
+    return len(expected) == '零一二三四五六七八九'.index(reference[1]) and sorted(expected) == sorted(actual)
+
+
 def _resolution(row, item, context):
     resolution = row.get("resolution")
     basis = row.get("basis_ids")
@@ -164,49 +238,100 @@ def _resolution(row, item, context):
         raise ValueError("裁决须引用已确认依据")
     clauses = _clauses(resolution)
     statements = _source_statements(resolution)
-    if not statements or "" in statements or re.search(r"[？?]", resolution):
-        raise ValueError("裁决须使用已确认的陈述句")
-    # 多句必须逐句来自同一依据，相关性只看摘录，不能借用未引用的上下文。
-    if len(clauses) > 1:
-        quotes = set(clauses)
-        if (not _relevant(item["text"], resolution)
-                or any(not quotes.issubset(_clauses(evidence[ref])) for ref in basis)):
-            raise ValueError("裁决须使用能回答原问题的已确认原文")
-    scope = context.get("evidence_scope", {})
-    matched = [ref for ref in basis
-               if statements <= _source_statements(evidence[ref])
-               and (ref == "IDEA" or ref.startswith(("Q-", "OBJ-"))
-                    or _relevant(item["text"], scope.get(ref, "") + " " + evidence[ref]))]
-    if len(matched) != len(basis) or any(
-            ref.startswith(("Q-", "OBJ-")) and not _equivalent(item["text"], scope[ref])
-            for ref in basis if ref in scope):
+    if (not statements or "" in statements or re.search(r"[？?]", resolution)
+            or REFERENCE_ONLY.fullmatch(resolution.strip())):
+        raise ValueError('裁决须使用已确认的陈述句。resolution 禁止包含问号（？或 ?）或原题。'
+                         '引用已答题时只逐字摘录 answered_questions[].answer；若仅有“上述四种情况”等指代，'
+                         '请改引内容完整的答复并更新 basis_ids，否则改用 human')
+    question = item["text"]
+    if len(clauses) > 1 and not _relevant(question, resolution):
         raise ValueError("裁决须使用能回答原问题的已确认原文")
-    # 同一已确认主题出现另一条独立答案时保留阻断。避免引用旧口径覆盖人工裁决。
-    for ref, heading in scope.items():
-        if ref in evidence and _relevant(item["text"], heading):
-            if not statements <= _source_statements(evidence[ref]):
-                raise ValueError("裁决与已有人工决定不一致")
-    # 同一次拼接的分句也要相互检查，不能因为共用依据编号而跳过。
-    alternatives = statements.copy()
+    scope = context.get("evidence_scope", {})
+    quotes = set(clauses)
+    matched = set()
+    targets = [question]
+    if len(basis) > 1 and len(clauses) > 1:
+        targets.extend(re.split(r"[，,；;？?]", question))
+    for ref in basis:
+        contribution = quotes.intersection(_clauses(evidence[ref]))
+        excerpt = '；'.join(contribution)
+        if ref.startswith(("Q-", "OBJ-")):
+            related = (ref in scope and not _opposite_conditions(question, scope[ref])
+                       and any(_related_answer(target, scope[ref], excerpt) for target in targets if target))
+        else:
+            if len(basis) == len(clauses) == 1 and statements <= _source_statements(evidence[ref]):
+                contribution = quotes
+                excerpt = evidence[ref]
+            related = (ref == "IDEA" and len(basis) == 1 or any(
+                _relevant(target, scope.get(ref, "") + " " + excerpt) for target in targets))
+        if not contribution or not related:
+            raise ValueError("裁决须使用能回答原问题的已确认原文")
+        matched.update(contribution)
+    if matched != quotes:
+        raise ValueError("裁决须使用能回答原问题的已确认原文")
+    human_basis = [ref for ref in basis if ref.startswith(("Q-", "OBJ-"))]
+    conflict_statements = {statement for clause in clauses for statement in _conflict_statements(clause, question)}
+    alternatives = list(clauses)
     for ref, value in evidence.items():
-        if ref not in basis:
-            alternatives.update(_source_statements(value))
-    for statement in statements:
+        if ref not in basis and (not human_basis or ref not in scope):
+            alternatives.append(value)
+    for ref, heading in scope.items():
+        if ref not in evidence or ref in basis:
+            continue
+        same_topic = any(other in scope and _equivalent(heading, scope[other]) for other in basis)
+        if not same_topic and not _relevant(item["text"], heading):
+            continue
+        if not human_basis or REFERENCE_ONLY.fullmatch(evidence[ref].strip()):
+            other_statements = _source_statements(evidence[ref])
+            if not statements <= other_statements and not _confirms_enumeration(heading, evidence[ref], resolution):
+                raise ValueError("裁决与已有人工决定不一致")
+        else:
+            for statement in conflict_statements:
+                _check_conflicts(statement, item, [evidence[ref]], same_topic=same_topic)
+    for statement in conflict_statements:
         _check_conflicts(statement, item, alternatives)
     return resolution.strip()
 
 
-def _check_conflicts(statement, item, alternatives):
-    numbers = re.findall(r"\d+(?:\.\d+)?", statement)
-    for alternative in alternatives:
-        if _canonical_decision(alternative) == statement or len(_terms(alternative) & _terms(statement)) < 2:
+def _polarity(text):
+    if re.search(r"不(?:得|允许|受?支持|应|能|纳入)|禁止|拒绝|^否$", text):
+        return -1
+    if re.search(r"允许|支持|纳入|^是$", text):
+        return 1
+    return 0
+
+
+def _conflict_terms(text):
+    return _terms(re.sub(r'是否|首版|不受?支持|支持|不?允许|不?纳入|禁止|拒绝', ' ', text.split('如', 1)[0]))
+
+
+def _conflict_statements(text, question, statement=''):
+    lines = [line for line in _clauses(text) if not re.search(r'[？?]', line)]
+    parts = [_canonical_decision(part) for line in lines for part in re.split(r'[，,]', line)
+             if _polarity(part.strip()) or re.search(r'\d', part)]
+    if len(parts) >= 2:
+        for target in (question, statement):
+            terms = _conflict_terms(target)
+            scores = [len(terms & _conflict_terms(part)) for part in parts]
+            best = max(scores)
+            if best:
+                return {part for part, score in zip(parts, scores) if score == best}
+    return _source_statements(text)
+
+
+def _check_conflicts(statement, item, alternatives, *, same_topic=False):
+    numbers = re.findall(r"\d+(?:\.\d+)?", statement.split("如", 1)[0])
+    candidates = {part for text in alternatives for part in _conflict_statements(text, item['text'], statement)}
+    for alternative in candidates:
+        if alternative == statement:
             continue
-        other_numbers = re.findall(r"\d+(?:\.\d+)?", alternative)
+        if not same_topic and (len(_terms(alternative) & _terms(statement)) < 2
+                               or not _relevant(item["text"], alternative)):
+            continue
+        other_numbers = re.findall(r"\d+(?:\.\d+)?", alternative.split("如", 1)[0])
         if (numbers and other_numbers and numbers != other_numbers
-                or bool(re.search(r"不(?:得|允许|支持|应|能)|禁止", alternative))
-                != bool(re.search(r"不(?:得|允许|支持|应|能)|禁止", statement))):
-            if _relevant(item["text"], alternative):
-                raise ValueError("已确认依据之间可能冲突")
+                or _polarity(alternative) * _polarity(statement) == -1):
+            raise ValueError("已确认依据之间可能冲突")
 
 
 def _validate_item(row, item, context):
@@ -216,8 +341,7 @@ def _validate_item(row, item, context):
     elif action == "engineering":
         basis, choice, reason = row.get("basis_ids"), row.get("resolution"), row.get("reason")
         evidence = context["evidence"]
-        if (not _internal_implementation(item["text"])
-                or not isinstance(choice, str) or not choice.strip() or EXTERNAL_BEHAVIOR.search(choice)
+        if (not isinstance(choice, str) or not choice.strip() or EXTERNAL_BEHAVIOR.search(choice)
                 or not isinstance(reason, str) or not reason.strip()
                 or not isinstance(basis, list) or not basis
                 or any(not isinstance(ref, str) or ref not in evidence for ref in basis)
@@ -232,6 +356,10 @@ def _validate_item(row, item, context):
                            and re.search(r"必须|只能|一律|禁|不得|限定", line)
                            for line in re.split(r"[\n。；;！!]", text))):
                 raise ValueError("已有明确约束或人工答复，须按原文裁决")
+        if not _internal_implementation(item["text"]):
+            if EXTERNAL_BEHAVIOR.search(item["text"]) or '运算符' in item["text"]:
+                raise _ExternalEngineering("工程裁决只处理纯内部实现")
+            raise ValueError("工程裁决只处理纯内部实现")
     elif action == "merge":
         target = next((card for card in context.get("pending_cards", [])
                        if card["id"] == row.get("target_id")), None)
@@ -251,15 +379,17 @@ def _validate_item(row, item, context):
                 text = normalize_question(question, "questions.text")["text"]
             except ContractError as error:
                 raise ValueError(error.message) from error
-            if not plain_field_question(text, vocabulary):
-                raise ValueError("人工题干必须是不含内部实现细节的业务问题")
+            detail = _field_error(text, vocabulary)
+            if detail:
+                raise ValueError(f'人工题干必须是不含内部实现细节的业务问题（{detail}）')
             question["text"] = text
             options = question.get("options", [])
-            if not isinstance(options, list) or any(
-                    not plain_field_question(option, vocabulary)
-                    or re.search(r"最小范围|完整范围|待定|终端用户|非技术用户", option)
-                    for option in options):
-                raise ValueError("选项不得包含内部术语或空泛范围模板")
+            if not isinstance(options, list):
+                raise ValueError('选项须为列表')
+            errors = [f'选项{index}：{error}' for index, option in enumerate(options, 1)
+                      if (error := _field_error(option, vocabulary, option=True))]
+            if errors:
+                raise ValueError('选项不得包含内部术语或空泛范围模板（' + '；'.join(errors) + '）')
             if options and (not 2 <= len(options) <= 6
                             or len({_question_key(option) for option in options}) != len(options)):
                 raise ValueError("选项必须独立且不重复；填写题使用空选项")
@@ -364,7 +494,7 @@ def _clean_question(row):
     except ContractError:
         return f"请补充 {row['id']} 对应的待确认要求。"
     text = value["text"] if isinstance(value, dict) else value
-    return re.sub(r"^\s*(?:[\[【]?\b(?:Q|OBJ|CLM|DEC)-\d+\b[\]】]?\s*[:：、.\-]\s*)+",
+    return re.sub(r"^\s*(?:[\[【]?\b(?:Q|OBJ|CLM|DEC)-\d+\b[\]】]?(?:\s*[:：、.\-]\s*|\s+))+",
                   "", text).strip() or f"请补充 {row['id']} 对应的待确认要求。"
 
 
@@ -403,6 +533,12 @@ def gate_cover_from_answers(board, ledger):
             continue
     for item_id, row in rows.items():
         entry = ledger.item(item_id) or {}
+        for field in entry.get("fields", []):
+            request = ledger.request(field.get("child_id"))
+            if not field.get("coverage") and request and request["status"] == "resolved":
+                ledger.cover(item_id, field["key"], kind="human", value=request["answer"],
+                             ref=request["id"], actor=request["actor"])
+                changed = True
         merged = row.get("duplicate_of") or entry.get("status") == "merged"
         if merged or _settled(row) or ledger.is_covered(item_id):
             status = "merged" if merged else "covered"
@@ -425,6 +561,14 @@ def gate_failure_message(failures):
 def _ensure_gate_child(board, parent, field, by_id):
     """按账本字段建立或用同一个编号重建子问题，保证重试后答复仍能对上。"""
     child = by_id.get(str(field.get("child_id") or ""))
+    if not field.get("child_id"):
+        form = _question_form(field["text"])
+        matches = [row for row in board.open_questions if row.get("source") == "gate"
+                   and row.get("parent_id") and not row.get("duplicate_of") and not row.get("gate_children")
+                   and row is not parent and _question_form(row["text"]) == form]
+        child = next((row for row in matches if row.get("resolution") and row.get("owner") == "human"), None)
+        if child is None:
+            child = next((row for row in matches if row.get("human_ready") and not row.get("resolution")), None)
     if child is None:
         known = {row["id"] for row in board.open_questions}
         forced = str(field.get("child_id") or "")
@@ -463,6 +607,15 @@ def _apply_ledger_state(board, ledger, by_id, events, persist):
         row = by_id.get(item_id)
         if row is None or _settled(row) or entry.get("status") == "merged":
             continue
+        for field in entry.get("fields", []):
+            coverage = field.get("coverage") or {}
+            child_id = field.get("child_id")
+            request = ledger.request(child_id) or {}
+            if (coverage.get("kind") == "human" and child_id and child_id not in by_id
+                    and request.get("status") == "resolved" and request.get("item_id") == item_id
+                    and request.get("field_key") == field["key"] and request.get("answer") == coverage["value"]):
+                child = _ensure_gate_child(board, row, field, by_id)
+                board.resolve_question(child["id"], coverage["value"], owner="human")
         pending = [field for field in entry.get("fields", [])
                    if not field.get("coverage")
                    and ledger.data["requests"].get(str(field.get("child_id") or ""), {}).get("status") == "pending"]
@@ -509,7 +662,7 @@ def _commit_human_fields(ledger, board, row, result, by_id, events):
                "impact": str(item.get("impact") or ""),
                "options": list(item.get("options") or [])}
               for item in questions if isinstance(item, dict) and item.get("text")]
-    gaps = unmapped_clauses(row["text"], [field["text"] for field in fields])
+    gaps = unmapped_clauses(row["text"], [" ".join([field["text"], *field["options"]]) for field in fields])
     for gap in gaps:
         fields.append({"key": "", "text": gap, "impact": "原文片段未被拆解", "fallback": True})
     if not fields:
@@ -549,8 +702,6 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger
         if not row.get("resolution"):
             row["text"] = _clean_question(row)
     merge_duplicates(board, events)
-    evidence, scope = _review_evidence(board)
-    vocabulary = " ".join(evidence.values())
 
     blocking_rows = [row for row in by_id.values() if is_blocking(row) and not _settled(row)]
     if ledger is not None:
@@ -558,6 +709,9 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger
         ledger.save()
         _apply_ledger_state(board, ledger, by_id, events, persist)
         gate_cover_from_answers(board, ledger)
+
+    evidence, scope = _review_evidence(board)
+    vocabulary = " ".join(evidence.values())
 
     def ready_cards():
         return [row for row in by_id.values() if row.get("human_ready") and not (
@@ -592,7 +746,25 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger
         if is_blocking(row):
             candidates.append(row)
 
+    external_rejections = {}
+
+    def delegate_original(row):
+        fallback = {"action": "human", "questions": [{"text": row["text"], "impact": "模型未能拆解为字段"}]}
+        _commit_review(board, row, fallback, events, by_id, ledger)
+        if persist:
+            persist()
+
     def submit(batch, errors=None):
+        def split_batch():
+            middle = len(batch) // 2
+            failed = {}
+            for half in (batch[:middle], batch[middle:]):
+                active = [row for row in half if eligible(row)]
+                if active:
+                    hints = {row["id"]: errors[row["id"]] for row in active} if errors else None
+                    failed.update(submit(active, hints))
+            return failed
+
         context = {"items": [{"id": row["id"], "text": row["text"],
                               "consequence": row.get("consequence", "")} for row in batch],
                    "evidence": evidence, "evidence_scope": scope, "decisions": board.decisions,
@@ -606,12 +778,17 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger
         try:
             raw = agent.respond("human_review", role_card("tech"), deepcopy(context))
         except Exception as error:
+            if isinstance(error, ContractError) and len(batch) > 1:
+                return split_batch()
             reason = f"模型调用失败：{type(error).__name__}: {error}"
             for row in batch:
                 _fail_row(ledger, row, events, reason, persist)
             return {}
         results = _review_rows(raw, {row["id"] for row in batch})
         if not results:
+            bulk_preview = ledger is None and len(candidates) > BATCH_SIZE
+            if len(batch) > 1 and not (bulk_preview and raw == {"items": []}):
+                return split_batch()
             for row in batch:
                 _fail_row(ledger, row, events, "模型未返回任何可识别的评审项", persist)
             return {}
@@ -634,35 +811,20 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger
                 if identifier.startswith("OBJ-") or not errors:
                     failed[identifier] = FINAL_REPAIR
                     continue
-                row["triage"] = "delegated"
-                fallback = {"action": "human",
-                            "questions": [{"text": row["text"],
-                                           "impact": "模型未能拆解为字段"}]}
-                if ledger is not None:
-                    _commit_human_fields(ledger, board, row, fallback, by_id, events)
-                else:
-                    _commit_review(board, row, fallback, events, by_id, None)
-                if persist:
-                    persist()
+                delegate_original(row)
                 continue
             try:
                 _validate_item(result, item, context)
             except ValueError as error:
                 if action == "merge" and "内容等价" in str(error):
-                    # 合并建议无把握：两个候选都保留，交给用户分别确认。
-                    row["triage"] = "delegated"
-                    fallback = {"action": "human",
-                                "questions": [{"text": row["text"],
-                                               "impact": "无法确认与已有卡片等价"}]}
-                    if ledger is not None:
-                        _commit_human_fields(ledger, board, row, fallback, by_id, events)
-                    else:
-                        _commit_review(board, row, fallback, events, by_id, None)
-                    if persist:
-                        persist()
+                    failed[identifier] = f"{error}。请改用 human，为原问题提供独立题干和 2–6 个合适选项。"
                     continue
                 failed[identifier] = str(error)
-                if final and action == "resolved":
+                if action == "engineering":
+                    failed[identifier] = ENGINEERING_REPAIR + str(error)
+                    if isinstance(error, _ExternalEngineering):
+                        external_rejections[identifier] = external_rejections.get(identifier, 0) + 1
+                if final and action in ("resolved", "engineering"):
                     failed[identifier] += "。" + FINAL_REPAIR
                 continue
             try:
@@ -686,6 +848,10 @@ def prepare_human_gate(board, agent, events, *, persist=None, final=True, ledger
             errors = submit(retry, errors)
         for row in batch:
             if row["id"] in errors and eligible(row):
+                if (final and row["id"].startswith("Q-")
+                        and external_rejections.get(row["id"]) == ROW_RETRIES + 1):
+                    delegate_original(row)
+                    continue
                 _fail_row(ledger, row, events, errors[row["id"]], persist)
 
     if ledger is not None:

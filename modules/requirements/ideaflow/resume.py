@@ -15,7 +15,8 @@ from .contracts import ContractError
 from .gate_ledger import GateLedger
 from .human_gate import (apply_gate_answers, gate_cover_from_answers,
                          gate_failure_message, prepare_human_gate)
-from .pipeline import RunResult, _technical_errors, require_resolved_blockers
+from .pipeline import (AnswerGate, RunResult, _pending_items, _technical_errors,
+                       require_resolved_blockers, save_checkpoint)
 from .proposal import render_proposal
 from .triage import triage_questions
 
@@ -34,6 +35,8 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
 def resume_final_gate(path: str | Path, *, agent: Agent | None = None,
                       answers: dict[str, str] | None = None,
                       await_answers: bool = False,
+                      answer_gate: AnswerGate | None = None,
+                      gate_ledger_path: str | Path | None = None,
                       progress: Callable[[str], None] | None = None) -> RunResult:
     """加载最终门检查点，只重跑分诊、人工门、收敛和 Proposal。"""
     source = Path(path)
@@ -52,10 +55,24 @@ def resume_final_gate(path: str | Path, *, agent: Agent | None = None,
     for objection_id, decision in (data.get("resolutions") or {}).items():
         board.resolve_objection(objection_id, decision)
 
-    gate = GateLedger.load(target / "gate_ledger.json")
-    prepare_human_gate(board, agent, events, final=True, ledger=gate)
+    gate = GateLedger.load(gate_ledger_path or target / "gate_ledger.json")
     apply_gate_answers(board, merged_answers)
     gate_cover_from_answers(board, gate)
+    prepare_human_gate(board, agent, events, final=True, ledger=gate)
+    apply_gate_answers(board, merged_answers)
+    if await_answers and answer_gate:
+        pending = _pending_items(board, merged_answers)
+        if pending:
+            received = answer_gate(pending) or {}
+            merged_answers.update({item["id"]: received[item["id"]] for item in pending
+                                   if received.get(item["id"])})
+            apply_gate_answers(board, merged_answers)
+    gate_cover_from_answers(board, gate)
+    save_checkpoint(target, board, events, idea=board.idea, constraints=board.constraints,
+                    answers=merged_answers, options=board.options, max_rounds=data.get("max_rounds"),
+                    threshold=data.get("threshold"), created_at=data.get("created_at", ""),
+                    agent_name=agent.name, warnings=data.get("warnings") or [],
+                    resolutions=data.get("resolutions"))
     failures = gate.failures()
     if failures:
         raise ContractError("TECHNICAL_ERROR", gate_failure_message(failures), "discussion")

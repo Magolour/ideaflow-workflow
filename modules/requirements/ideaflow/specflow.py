@@ -22,6 +22,7 @@ from .proposal import render_proposal
 from .prd import prd_ref, save_prd
 from .pipeline import slugify
 from .race import run_race, save_race
+from .resume import resume_final_gate
 from .reviews import review_all
 from .replay import append as append_replay, record_spec
 from .roles import DISCUSSION_ROLES
@@ -84,6 +85,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         on_run_dir: Callable[[Path], None] | None = None,
         cache_path: str | Path | None = None,
         target_dir: str | Path | None = None,
+        checkpoint: Path | None = None,
         gate_ledger_path: str | Path | None = None) -> SpecFlowResult:
     say = progress or (lambda message: None)
     def emit_progress(event):
@@ -136,19 +138,25 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     proposal_markdown: str | None = None
     if discuss:
         emit_progress({"type": "spec_step_start", "phase": "discussion", "spec_step": "discussion"})
-        say("先跑讨论：澄清 → 六角色发散 → 批判/回应 → 整合 → 签署")
         # 离线模板保留原有演示习惯；真实规格必须裁决所有阻断后才能收敛。
         needs_resolution = await_answers or (agent is not None and not isinstance(agent, MockAgent))
-        discussion = run_discussion(raw_text, constraints=constraints,
-                                    out_dir=target / "discussion", agent=agent,
-                                    max_rounds=discuss_rounds, progress=progress,
-                                    answers=answers, on_progress_event=on_progress_event,
-                                    wait_if_paused=wait_if_paused,
-                                    await_answers=needs_resolution,
-                                    answer_gate=answer_gate if await_answers else None,
-                                    replay_root=target,
-                                    cache_path=cache_path,
-                                    gate_ledger_path=gate_ledger_path)
+        if checkpoint is not None:
+            say("从最终门检查点恢复，复用已完成的讨论和答复")
+            discussion = resume_final_gate(checkpoint, agent=agent, progress=progress,
+                                           answers=answers, await_answers=needs_resolution,
+                                           answer_gate=answer_gate if await_answers else None,
+                                           gate_ledger_path=gate_ledger_path)
+        else:
+            say("先跑讨论：澄清 → 六角色发散 → 批判/回应 → 整合 → 签署")
+            discussion = run_discussion(raw_text, constraints=constraints,
+                                        out_dir=target / "discussion", agent=agent,
+                                        max_rounds=discuss_rounds, progress=progress,
+                                        answers=answers, on_progress_event=on_progress_event,
+                                        wait_if_paused=wait_if_paused,
+                                        await_answers=needs_resolution,
+                                        answer_gate=answer_gate if await_answers else None,
+                                        replay_root=target, cache_path=cache_path,
+                                        gate_ledger_path=gate_ledger_path)
         board = discussion.board
         require_resolved_blockers(board)
         _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")

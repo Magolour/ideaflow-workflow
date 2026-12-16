@@ -608,16 +608,20 @@ class JobStore:
         job.log(f"失败：{code} {message}", self)
         job.error = {"code": code, "message": message, "path": path}
         checkpoint = job.run_dir / "checkpoint.json" if job.run_dir else None
+        if job.flow == "spec" and job.run_dir:
+            latest = max((job.run_dir / "discussion").glob("*/checkpoint.json"),
+                         key=lambda entry: entry.stat().st_mtime_ns, default=None)
+            if latest and (path == "discussion" or not latest.with_name("run.json").exists()):
+                checkpoint = latest
         job.checkpoint = checkpoint if checkpoint and checkpoint.is_file() else None
         job.finished_at = time.time()
         job.state = "error"
 
     def retry(self, job: Job) -> None:
-        """失败任务重跑：有最终门检查点只跑最终门；规格任务用模型输出缓存复用已完成部分。"""
+        """优先从最终门恢复；没有检查点的规格任务才重放模型缓存。"""
         if job.state != "error":
             raise ContractError("NOT_FAILED", "该任务当前不在失败状态", "job_id")
-        recoverable = (self._retry_cache(job) is not None if job.flow == "spec"
-                       else job.checkpoint is not None)
+        recoverable = job.checkpoint is not None or (job.flow == "spec" and self._retry_cache(job) is not None)
         if not recoverable:
             raise ContractError("NO_CHECKPOINT", "该任务没有可恢复的检查点或模型输出缓存", "job_id")
         with self.lock:
@@ -664,7 +668,7 @@ class JobStore:
         job.state = "done"
 
     def _retry_spec(self, job: Job, agent: Any) -> None:
-        """写回同一运行目录：已完成的模型输出从缓存重放，只重跑失败及之后的步骤。"""
+        """在原规格目录继续，检查点和账本分别位于讨论子目录和规格根目录。"""
         cache = self._retry_cache(job)
         try:
             raw = load_case(job.case) if job.case else job.idea
@@ -674,7 +678,9 @@ class JobStore:
                               await_answers=job.await_answers,
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path),
-                              target_dir=job.run_dir, cache_path=cache)
+                              on_progress_event=lambda event: job.apply_progress_event(event, self),
+                              wait_if_paused=job.pause_event.wait,
+                              target_dir=job.run_dir, cache_path=cache, checkpoint=job.checkpoint)
             payload = result.payload
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)

@@ -26,7 +26,7 @@ from .storage import now_iso, replace_with_retry
 FIELD_KEY = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 COVER_KINDS = {"evidence", "engineering", "human", "default"}
 DECISION_WORDS = re.compile(
-    r"是否|什么|如何|怎样|怎么|多少|哪[个些种]|谁|何时|多久|输出|输入|格式|通道|退出码|"
+    r"是否|什么|如何|怎样|怎么|多少|哪[个些种]|谁|何时|多久|还是|能否|输出|输入|格式|通道|退出码|"
     r"精度|范围|保留|支持|采用|处理|显示|返回|定义|限制|方式|流程|权限|时限|验收")
 
 
@@ -46,7 +46,7 @@ def _auto_key(text: str, used: set[str]) -> str:
 
 
 def _clauses(text: str) -> list[str]:
-    return [part.strip() for part in re.split(r"[，,；;、？?]", str(text or "")) if part.strip()]
+    return [part.strip() for part in re.split(r"[。；;？?！!\n]|[，,](?!\s*还是)", str(text or "")) if part.strip()]
 
 
 def _bigrams(text: str) -> set[str]:
@@ -68,11 +68,22 @@ def unmapped_clauses(item_text: str, field_texts: Iterable[str]) -> list[str]:
     """模型拆解后仍未映射到的原文片段；只保留带决策词的片段。"""
     fields = [text for text in field_texts if text]
     gaps = []
-    for clause in _clauses(item_text):
+    clauses = _clauses(item_text)
+    for index, clause in enumerate(clauses):
         if len(clause) < 4 or not DECISION_WORDS.search(clause):
             continue
-        if not any(_covers(clause, field) for field in fields):
-            gaps.append(clause)
+        if (re.search(r"用.+验证|(?:应|需|请|建议|必须)(?:验证|测试|确保|核验|检查)|^(?:验证|测试|确保|核验|检查)", clause)
+                and not re.search(r"是否|什么|如何|怎样|怎么|多少|哪|谁|何时|多久|还是|能否|吗|或者", clause)
+                and not re.search(re.escape(clause) + r"\s*[？?]", item_text)):
+            continue
+        dimensions = set(re.findall(r"输出通道|退出码|输出格式|保留时长|权限", clause))
+        missing = len(dimensions) > 1 and any(term not in " ".join(fields) for term in dimensions)
+        if not missing and any(_covers(clause, field) for field in fields):
+            continue
+        if index and (len(clause) <= 14 or re.search(
+                r'这一预期|该预期|此项|上述|^(?:最多|最少|需要|能否|是否|哪些|哪个|怎么|如何|怎样|采用|谁负责|这一|该|此|还是)', clause)):
+            clause = f"关于「{clauses[0]}」：{clause}"
+        gaps.append(clause + "？")
     return gaps
 
 
