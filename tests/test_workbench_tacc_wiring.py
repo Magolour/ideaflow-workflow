@@ -26,6 +26,40 @@ class WiringTest(unittest.TestCase):
         self.a.provider = TranscriptProvider(SPECS / "wordcount.transcript.json")
         self.raw = (SPECS / "wordcount.spec.json").read_bytes()
 
+    def test_utf8_command_output(self):
+        self.out.mkdir(parents=True, exist_ok=True)
+        (self.out / 'echo.py').write_text("import sys; print('错误：请输入非空表达式', file=sys.stderr)", encoding='utf8')
+        with patch.dict('os.environ', PYTHONIOENCODING='ascii', PYTHONUTF8='0'):
+            evidence = self.a._execute_command({'kind': 'code'}, 'python echo.py')
+        self.assertIn('错误：请输入非空表达式', evidence['stdout_tail'])
+
+    def test_proposal_retry_realigns_without_accepting_failure(self):
+        base = self.a.provider
+        calls = []
+
+        def provider(system, user, request_id=None):
+            calls.append(request_id)
+            if request_id == 'repair:MOD-M-01:1':
+                return {'proposal': {'reason': '签名有误', 'changes': '增加参数'}}
+            if request_id == 'codegen:MOD-M-01':
+                reply = base(system, user, request_id=request_id)
+                return {'code': reply['code'] + "\nraise ValueError('broken')\n"}
+            if request_id.startswith('realign:'):
+                self.assertIn('增加参数', user)
+                return base(system, user, request_id='codegen:MOD-M-01')
+            return base(system, user, request_id=request_id)
+
+        self.a.provider = provider
+        self.run_plan()
+        task = self.a.tasks['T1T']
+        self.assertEqual(task['status'], 'failed')
+        with self.a.lock, patch.object(self.a, '_start_auto_executor'):
+            self.a.process({'type': 'human_op', 'action': 'approve', 'task_id': 'T1T'})
+            self.assertEqual(self.a._latest_evidence(task)['exit_code'], 0)
+        self.assertEqual(task['status'], 'done')
+        self.assertEqual(calls.count('repair:MOD-M-01:1'), 1)
+        self.assertTrue(any(key.startswith('realign:') for key in calls))
+
     def test_module_command_isolates_real_subprocess(self):
         folder = self.out / "unit tests"
         folder.mkdir(parents=True)

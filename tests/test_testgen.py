@@ -31,6 +31,37 @@ def build_pair(name: str = "calculator"):
 
 
 class PlanUnitTestsTest(unittest.TestCase):
+    def test_reserved_legacy_exports_and_expression_contract(self):
+        for name in ('__import__', 'print', 'type', 'class', 'x__', '__x'):
+            exports = sc._module_exports({'id': 'M-07', 'name': '表达式解析',
+                                          'interfaces': [f"{name}('os')"]})
+            self.assertEqual(exports[0]['signature'], 'handle07(payload: str) -> str')
+
+    def test_exception_import_and_unbound_globals(self):
+        spec, profile, contract = build_pair()
+        module = contract['modules'][0]
+        plan = testgen.plan_unit_tests(spec, contract, profile)[module['module_id']]
+        case = next(row for row in plan['cases'] if 'raises' in row)
+        case['raises'] = 'ExpressionError'
+        with self.assertRaises(testgen.TestgenError):
+            testgen.build_unit_test_source(module, plan)
+        module['exports'].append({'name': 'ExpressionError', 'kind': 'exception'})
+        source = testgen.build_unit_test_source(module, plan)
+        self.assertIn('ExpressionError', next(line for line in source.splitlines()
+                                              if line.startswith('from ' + module['import_path'])))
+        self.assertEqual(testgen.validate_unit_test_source(source, module, plan), [])
+        self.assertIn('missing', str(testgen.validate_unit_test_source(source + 'missing()\n', module, plan)))
+
+    def test_contract_rejects_arity_ast_and_padded_result(self):
+        spec, profile, contract = build_pair()
+        module = contract['modules'][0]
+        module['exports'][0].update(signature='tokenize(payload: str) -> str', description='不额外添加首尾空白')
+        for call, expected in [("tokenize('1', '2')", '1'), ("tokenize(['binary'])", '1'),
+                               ("tokenize('0')", ' 0 '), ("tokenize('1')", [1])]:
+            with self.subTest(call=call), self.assertRaises(testgen.TestgenError):
+                profile['modules']['M-01']['unit_tests'][0].update(call=call, expect=expected)
+                testgen.plan_unit_tests(spec, contract, profile)
+
     def test_nested_json_sequences_keep_scalar_types(self):
         from unittest.mock import Mock, patch
         spec, profile, contract = build_pair("wordcount")

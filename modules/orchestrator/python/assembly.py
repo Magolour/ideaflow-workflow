@@ -21,6 +21,7 @@ import ast
 import hashlib
 import json
 import re
+import os
 import subprocess
 import sys
 import time
@@ -358,6 +359,7 @@ def generate_integration_test_source(scaffold: dict, profile: dict, manifest: di
         "import ast",
         "import contextlib",
         "import io",
+        "import os",
         "import subprocess",
         "import sys",
         "import unittest",
@@ -423,6 +425,8 @@ def generate_integration_test_source(scaffold: dict, profile: dict, manifest: di
         "        proc = subprocess.run(",
         "            [sys.executable, \"main.py\", *example[\"argv\"]],",
         "            cwd=str(PROJECT_ROOT), capture_output=True, text=True, timeout=60,",
+        '            env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),',
+        '            encoding="utf-8", errors="replace",',
         "        )",
         "        self.assertEqual(example[\"exit_code\"], proc.returncode, proc.stderr)",
         "        if example[\"stdout\"]:",
@@ -513,6 +517,7 @@ def _run(command: list[str], cwd: Path, timeout: float = 180.0) -> dict:
     started = time.perf_counter()
     try:
         proc = subprocess.run(command, cwd=str(cwd), capture_output=True, text=True,
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
                               encoding="utf-8", errors="replace", timeout=timeout)
         return {
             "command": command,

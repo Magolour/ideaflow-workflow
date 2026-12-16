@@ -19,7 +19,9 @@
 
 from __future__ import annotations
 
+import builtins
 import copy
+import keyword
 import json
 import posixpath
 import re
@@ -207,6 +209,12 @@ def _parse_interface(interface, module_label: str) -> dict:
         signature = text
     if not name:
         raise ScaffoldError("BAD_INTERFACE", f"模块 {module_label} 的接口缺少名称")
+    if (keyword.iskeyword(name) or name in vars(builtins)
+            or name.startswith("__") or name.endswith("__")):
+        suffix = re.search(r"\d+$", module_label)
+        name = "handle" + (suffix.group().zfill(2) if suffix else _slug(module_label))
+        signature = f"{name}(payload)"
+        description = "单个业务输入，返回模块职责规定的结果"
     if re.search(r"Error$|Exception$", name):
         kind = "exception"
     elif name[0].isupper():
@@ -230,6 +238,18 @@ def _module_exports(module: dict) -> list[dict]:
     seen: set[str] = set()
     for interface in interfaces:
         export = _parse_interface(interface, str(module.get("id") or ""))
+        name = export["name"]
+        if export["signature"] in (f"{name}({{payload}})", f"{name}(payload)"):
+            context = str(module.get("responsibility") or "") + str(module.get("name") or "")
+            if "表达式" in context:
+                export["signature"] = f"{name}(payload: str) -> str"
+                export["description"] = "输入表达式原文，返回显示文本，不额外添加首尾空白"
+            else:
+                export["signature"] = f"{name}(payload)"
+        elif export["signature"] == f"{name}(无参数)":
+            export["signature"] = f"{name}()"
+        elif export["signature"] == f"{name}(payload: str)" and export.get("description", "").startswith("str："):
+            export["signature"] += " -> str"
         if export["name"] in seen:
             continue
         seen.add(export["name"])

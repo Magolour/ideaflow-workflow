@@ -172,7 +172,7 @@ def _clean_env(python=None):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(
         ("PYTHON", "PIP_", "CONDA", "VIRTUAL_ENV")) and not any(
             word in k.upper() for word in ("API_KEY", "TOKEN", "SECRET", "PASSWORD"))}
-    env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
+    env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONUNBUFFERED="1",
                PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1",
                PIP_CONFIG_FILE=os.devnull, PIP_DISABLE_PIP_VERSION_CHECK="1")
     if python:

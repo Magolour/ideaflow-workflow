@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -278,6 +279,7 @@ def rerun_tacc(*, workspace: Path, spec: Path, cases: Path | None,
     if baseline is not None:
         command += ["--baseline", str(baseline)]
     proc = subprocess.run(command, cwd=str(REPO_ROOT), capture_output=True, text=True,
+                          env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
                           encoding="utf-8", errors="replace", timeout=1800)
     summary = {
         "command": command,

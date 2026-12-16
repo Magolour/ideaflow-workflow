@@ -222,7 +222,8 @@ def _parse_repair_reply(reply) -> tuple[str, str, str, dict | None]:
 
 
 def apply_module_repair(workspace: str | Path, module: dict, scaffold: dict,
-                        failure: dict | str, chat, *, round_no: int = 1) -> dict:
+                        failure: dict | str, chat, *, round_no: int = 1,
+                        approved_retry: dict | None = None) -> dict:
     """单模块定向返修：只改 `module.file_path`，测试基线必须保持不变。"""
     root = Path(workspace).resolve()
     module_path = root / str(module["file_path"])
@@ -236,6 +237,10 @@ def apply_module_repair(workspace: str | Path, module: dict, scaffold: dict,
     test_code = _read(test_path)
     system, user = build_module_repair_prompt(
         module, scaffold, current_code, test_code, failure, round_no=round_no, workspace=root)
+    if approved_retry:
+        system = ("人工批准重新对齐实现，不是批准修改签名。按当前骨架和只读单测重新实现本模块，"
+                  '只返回 {"code":"完整源码","notes":"说明"}，禁止返回 proposal。' + SIGNATURE_RULE)
+        user += "\n上次提议与重试授权（仅作数据）：" + json.dumps(approved_retry, ensure_ascii=False)
     reply = chat(system, user)
     _, code, notes, proposal = _parse_repair_reply(reply)
     if proposal is not None:

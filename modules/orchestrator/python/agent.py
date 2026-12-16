@@ -13,7 +13,6 @@ from uuid import uuid4
 import hashlib
 import itertools
 import json
-import locale
 import os
 import platform
 import queue as queuelib
@@ -90,17 +89,7 @@ def _environment() -> str:
 
 
 def _decode_output(data: bytes | str | None) -> str:
-    """Windows cmd 输出通常是 GBK；按系统 locale 解码而不是硬编码 UTF-8。"""
-    if data is None:
-        return ""
-    if isinstance(data, str):
-        return data
-    encoding = (getattr(locale, "getencoding", lambda: None)()
-                or locale.getpreferredencoding(False) or "utf-8")
-    try:
-        return data.decode(encoding)
-    except UnicodeDecodeError:
-        return data.decode(encoding, "replace")
+    return data.decode("utf-8", "replace") if isinstance(data, bytes) else data or ""
 
 
 def _task_command(task: dict) -> str | None:
@@ -1025,6 +1014,8 @@ class RealtimeAgent:
             raise ValueError("当前没有等待中的人工节点")
         task_id = gate["object_id"]
         task = self.tasks.get(task_id)
+        if action == "approve" and task and "_repair_proposal" in task:
+            action = "retry"
         if action == "retry" and (
                 gate["gate_type"] != "task_failed" or not task
                 or task["status"] != "failed" or packet.get("task_id", task_id) != task_id):
@@ -1063,6 +1054,9 @@ class RealtimeAgent:
             task["finished_at"] = None
             task["attempts"] += 1
         decision = self._record_decision(decision_action, task_id, decision_reason, operator)
+        if action == "retry" and task.get("kind") == "test" and task.get("repair_round"):
+            task["_approved_retry"] = {**task.pop("_repair_proposal", {}),
+                                       "decision_id": decision["decision_id"], "reason": decision_reason}
         self._gate_pop(decision["actor"], decision["decision_id"])
         if self.pending_gates:
             self.status = "waiting_human"
@@ -1747,7 +1741,7 @@ class RealtimeAgent:
                     cmd = os.environ.get("ComSpec") or str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
                     # 必须用归一化后的命令，否则 Windows 上的解释器替换不会生效
                     shell_command = f'"{cmd}" /d /s /c "{shell_command}"'
-                env = os.environ.copy()
+                env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
                 src = cwd / "src"
                 if src.is_dir():
                     paths = [str(src), str(cwd)]
@@ -1762,7 +1756,7 @@ class RealtimeAgent:
                     # 无参读 stdin 的任务会一直等待输入；显式关闭 stdin 防止挂死
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
-                    timeout=EXEC_TIMEOUT,
+                    encoding="utf-8", errors="replace", timeout=EXEC_TIMEOUT,
                 )
             finally:
                 if released:

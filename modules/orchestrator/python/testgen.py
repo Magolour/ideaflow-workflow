@@ -12,11 +12,17 @@ from __future__ import annotations
 
 import ast
 import builtins
+import inspect
 import json
 import re
 import symtable
 from pathlib import Path
 
+CONTRACT_RULE = (
+    "严格按 exports.signature 的参数个数、名称、类型及返回类型生成实现与测试。"
+    "payload 是单个参数；表达式文本直接传 str，不得自行构造 AST 或拆成多个参数。"
+    "按 description 和验收约定断言，不添加额外空白；raises 只填已导出异常或内置异常名。"
+)
 REQUIRED_CATEGORIES = ("normal", "boundary", "error")
 _ACCEPTANCE_ID = re.compile(r"^ACC-[A-Za-z0-9_-]+$")
 _IDENTIFIER = re.compile(r"^[A-Za-z_]\w*$")
@@ -91,6 +97,93 @@ def _check_call(call: str, module_id: str, index: int, exports: set[str]) -> Non
         raise TestgenError(
             "UNDEFINED_SYMBOL", f"{module_id} unit_tests[{index}] 的 call 引用了未定义符号 "
             f"{', '.join(sorted(unknown))}，只能使用本模块导出或 Python 内置名称")
+
+
+def signature_of(export):
+    text = export.get("signature", "").removeprefix("def ").replace("{payload}", "payload")
+    if export.get("kind", "function") != "function" or not text.startswith(export["name"] + "("):
+        return None
+    try:
+        function = ast.parse(f"def {text}: pass").body[0]
+    except SyntaxError:
+        return None
+    args = function.args
+    parameter = inspect.Parameter
+    params = []
+    positional = args.posonlyargs + args.args
+    for index, arg in enumerate(positional):
+        kind = parameter.POSITIONAL_ONLY if index < len(args.posonlyargs) else parameter.POSITIONAL_OR_KEYWORD
+        default = None if index >= len(positional) - len(args.defaults) else parameter.empty
+        params.append(parameter(arg.arg, kind, default=default, annotation=arg.annotation))
+    if args.vararg:
+        params.append(parameter(args.vararg.arg, parameter.VAR_POSITIONAL))
+    for arg, value in zip(args.kwonlyargs, args.kw_defaults):
+        params.append(parameter(arg.arg, parameter.KEYWORD_ONLY, annotation=arg.annotation,
+                                default=None if value else parameter.empty))
+    if args.kwarg:
+        params.append(parameter(args.kwarg.arg, parameter.VAR_KEYWORD))
+    return inspect.Signature(params, return_annotation=function.returns)
+
+
+def _literal_problem(node, annotation):
+    if not isinstance(annotation, ast.Name) or annotation.id not in {"str", "int", "float", "bool", "list", "dict"}:
+        return False
+    try:
+        value = ast.literal_eval(node)
+    except (ValueError, TypeError):
+        return False
+    return type(value).__name__ != annotation.id and not (annotation.id == "float" and type(value) is int)
+
+
+def _call_problems(tree, module):
+    exports = {row["name"]: row for row in module.get("exports", [])}
+    signatures = {name: signature_of(row) for name, row in exports.items()}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("assertEqual", "assertAlmostEqual"):
+            if len(node.args) >= 2:
+                actual, expected = node.args[:2]
+                if isinstance(actual, ast.Call) and isinstance(actual.func, ast.Name):
+                    name = actual.func.id
+                    signature = signatures.get(name)
+                    if signature and _literal_problem(expected, signature.return_annotation):
+                        yield f"{name} 断言返回类型不符合骨架"
+                    if ("不额外添加首尾空白" in exports.get(name, {}).get("description", "")
+                            and isinstance(expected, ast.Constant) and isinstance(expected.value, str)
+                            and expected.value.strip() != expected.value):
+                        yield f"{name} 断言包含额外首尾空白"
+        name = node.func.id if isinstance(node.func, ast.Name) else None
+        signature = signatures.get(name)
+        if not signature:
+            continue
+        if any(isinstance(arg, ast.Starred) for arg in node.args) or any(not kw.arg for kw in node.keywords):
+            yield f"{name} 不允许无法静态核对的参数展开"
+            continue
+        try:
+            bound = signature.bind(*node.args, **{kw.arg: kw.value for kw in node.keywords})
+        except TypeError as error:
+            yield f"{exports[name]['signature']} 调用参数不符：{error}"
+            continue
+        for key, value in bound.arguments.items():
+            if _literal_problem(value, signature.parameters[key].annotation):
+                yield f"{name} 参数 {key} 类型不符合骨架"
+
+
+def source_problems(source, tree, module):
+    table = symtable.symtable(source, "<unit_test>", "exec")
+    known = set(vars(builtins)) | {"__file__", "__name__"}
+    known.update(symbol.get_name() for symbol in table.get_symbols()
+                 if symbol.is_assigned() or symbol.is_imported())
+    scopes = [table]
+    missing = set()
+    while scopes:
+        scope = scopes.pop()
+        scopes.extend(scope.get_children())
+        missing.update(symbol.get_name() for symbol in scope.get_symbols()
+                       if symbol.is_global() and symbol.is_referenced() and symbol.get_name() not in known)
+    problems = ["单测未定义名称：" + ", ".join(sorted(missing))] if missing else []
+    return problems + list(_call_problems(tree, module))
 
 
 def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | None,
@@ -189,6 +282,11 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
             method = test_method_name(case)
         seen_names.add(method)
         case["method"] = method
+        expected = repr(case.get("expect", case.get("expect_almost")))
+        check = call if "raises" in case else f"self.assertEqual({call}, {expected})"
+        problems = list(_call_problems(ast.parse(check, mode="eval"), scaffold_module))
+        if problems:
+            raise TestgenError("BAD_CASE", f"{spec_module_id} unit_tests[{index}]：{problems[0]}")
         cases.append(case)
 
     coverage = {name: {category: 0 for category in REQUIRED_CATEGORIES} for name in exports}
@@ -275,6 +373,14 @@ def build_unit_test_source(module: dict, plan: dict) -> str:
     referenced = {case["export"] for case in plan["cases"]}
     for index, case in enumerate(plan["cases"]):
         referenced.update(_call_names(case["call"], module["module_id"], index))
+        if "raises" in case:
+            name = case["raises"]
+            if exports.get(name, {}).get("kind") == "exception":
+                referenced.add(name)
+            else:
+                exception = vars(builtins).get(name)
+                if not isinstance(exception, type) or not issubclass(exception, BaseException):
+                    raise TestgenError("UNDEFINED_SYMBOL", f"{module['module_id']} 未声明异常 {name}")
     used = [name for name in exports if name in referenced]
     class_name = test_class_name(module)
     lines = [
@@ -358,6 +464,7 @@ def validate_unit_test_source(source: str, module: dict, plan: dict) -> list[str
         tree = ast.parse(source)
     except SyntaxError as error:
         return [f"单测语法错误：第 {error.lineno} 行 {error.msg}"]
+    problems.extend(source_problems(source, tree, module))
     methods: list[ast.FunctionDef] = []
     skipped = 0
     for node in ast.walk(tree):

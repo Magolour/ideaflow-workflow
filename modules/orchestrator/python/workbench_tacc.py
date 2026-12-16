@@ -19,7 +19,7 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-_PROFILE_RULES = (
+_PROFILE_RULES = testgen.CONTRACT_RULE + (
     'cli.steps、cli.render 与 cli.exceptions 合计须直接调用全部模块的每个导出。'
     'cli.exceptions 数组项用 {exception,module,function} 调用错误处理导出，传入异常对象，'
     '返回 (stderr,退出码) 或字符串（exit_code 默认 1）；静态映射用 {exception,stderr,exit_code}。'
@@ -103,7 +103,8 @@ def product_profile(spec, provider, *, use_paired=True):
             return paired
     return provider(
         _PROFILE_SYSTEM_PROMPT,
-        json.dumps(spec, ensure_ascii=False), request_id="profile")
+        json.dumps({**spec, "scaffold_modules": scaffold_contract.build_scaffold_contract(spec)["modules"]},
+                   ensure_ascii=False), request_id="profile")
 
 
 def _validate_profile_and_plan(spec, profile, policy):
@@ -143,6 +144,7 @@ def prepare(root, spec, provider, *, use_paired=True):
             raise
         repair_user = json.dumps({
             "spec": spec,
+            "scaffold_modules": scaffold_contract.build_scaffold_contract(spec)["modules"],
             "previous_profile": profile,
             "validation_error": f"{type(exc).__name__}: {exc}",
             "requirement": (
@@ -167,7 +169,8 @@ def generate(root, spec, build, task, provider):
     key = module["module_id"]
     result = codegen.generate_scaffolded(
         task, root, lambda system, user: provider(system, user, request_id=f"codegen:{key}"),
-        module=module, scaffold=scaffold, require_test=False, write_test=False)
+        module={**module, "approved_cases": build["plan"][key]["cases"]},
+        scaffold=scaffold, require_test=False, write_test=False)
     # Publish only tests whose imports are available. Tests can precede later code in the DAG.
     if key not in build["done"]:
         plan = build["plan"][key]
@@ -206,13 +209,29 @@ def repair_module(root, build, task, provider, evidence):
     if not module:
         raise ValueError("失败测试未绑定骨架模块")
     round_no = task["repair_round"]
-    rid = f"repair:{module['module_id']}:{round_no}"
+    approval = task.pop("_approved_retry", None)
+    plan = build["plan"][module["module_id"]]
+    path = root / module["test_file"]
+    source = path.read_text(encoding="utf-8")
+    problems = testgen.validate_unit_test_source(source, module, plan)
+    if problems:
+        restored = testgen.build_unit_test_source(module, plan)
+        testgen.require_unit_test_quality(restored, module, plan)
+        path.write_text(restored, encoding="utf-8", newline="\n")
+        module_repair.purge_bytecode(root)
+        return {"changed": False, "test_restored": True, "round": round_no}
+    rid = (f"realign:{module['module_id']}:{approval['decision_id']}" if approval
+           else f"repair:{module['module_id']}:{round_no}")
     result = module_repair.apply_module_repair(
         root, module, scaffold,
         module_repair.parse_failure(str((evidence or {}).get("stdout_tail") or "")),
-        lambda system, user: provider(system, user, request_id=rid), round_no=round_no)
-    if result.get("proposal"):
-        raise ValueError("需人工批准修改骨架契约")
+        lambda system, user: provider(system, user, request_id=rid), round_no=round_no,
+        approved_retry=approval)
+    if result.get("proposal") is not None:
+        if approval:
+            raise ValueError("重新对齐失败：未返回实现，请人工核对规格与骨架差异")
+        task["_repair_proposal"] = {"proposal": result["proposal"], "failure": evidence.get("stdout_tail", "")}
+        raise ValueError(f"需人工批准重新对齐骨架契约：{result['proposal'].get('reason', '')}")
     return result
 
 

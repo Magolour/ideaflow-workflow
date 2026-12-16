@@ -22,7 +22,7 @@ def _run(argv: list[str], cwd: Path, timeout: int, expected: list[int]) -> dict:
     started = time.perf_counter()
     try:
         completed = subprocess.run(
-            argv, cwd=str(cwd), capture_output=True, stdin=subprocess.DEVNULL,
+            argv, cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
             timeout=timeout, env={**os.environ,
                                   "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
         code = int(completed.returncode)
@@ -30,8 +30,8 @@ def _run(argv: list[str], cwd: Path, timeout: int, expected: list[int]) -> dict:
             "status": "passed" if code in expected else "failed",
             "command": " ".join(argv),
             "exit_code": code,
-            "stdout_tail": completed.stdout.decode("utf-8", "replace")[-1000:],
-            "stderr_tail": completed.stderr.decode("utf-8", "replace")[-1000:],
+            "stdout_tail": completed.stdout[-1000:],
+            "stderr_tail": completed.stderr[-1000:],
             "duration_ms": max(0, int((time.perf_counter() - started) * 1000)),
         }
     except subprocess.TimeoutExpired:

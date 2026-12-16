@@ -109,11 +109,11 @@ def probe_manifest(out_dir, timeout: int = 30) -> dict:
     try:
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
         completed = subprocess.run(
-            argv, cwd=str(sandbox), capture_output=True,
+            argv, cwd=str(sandbox), capture_output=True, encoding="utf-8", errors="replace",
             stdin=subprocess.DEVNULL, timeout=timeout, env=env)
         exit_code = int(completed.returncode)
-        stdout = completed.stdout.decode("utf-8", "replace")
-        stderr = completed.stderr.decode("utf-8", "replace")
+        stdout = completed.stdout
+        stderr = completed.stderr
     except subprocess.TimeoutExpired:
         stderr = f"TIMEOUT after {timeout}s"
     except (OSError, ValueError) as exc:

@@ -78,15 +78,15 @@ def _run_command(command: list[str], cwd: Path, timeout: int) -> tuple[int, str,
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     try:
         completed = subprocess.run(
-            command, cwd=str(cwd), capture_output=True, stdin=subprocess.DEVNULL,
+            command, cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
             timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return EXIT_INTERNAL, "", f"TIMEOUT after {timeout}s"
     except OSError as exc:
         return EXIT_INTERNAL, "", f"START_FAILED: {exc}"
     return (int(completed.returncode),
-            completed.stdout.decode("utf-8", "replace")[-2000:],
-            completed.stderr.decode("utf-8", "replace")[-2000:])
+            completed.stdout[-2000:],
+            completed.stderr[-2000:])
 
 
 def _sha256_file(path: Path) -> str:
