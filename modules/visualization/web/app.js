@@ -3121,30 +3121,40 @@ function renderOverlay() {
   const hasRun = !!(viewState() && viewState().total);
   const job = viewJob() || null;
   const jobRunning = !!(job && ["running", "queued", "pending", "starting", "awaiting_human"].includes(job.state));
-  let show = false, title = "", text = "", retry = false;
+  let show = false, title = "", text = "", retry = false, kind = "";
   if (S.mode === "live" && S.errors.progress && !S.progress) {
     show = true;
+    kind = "error";
     title = "编排器不可用";
-    text = `${S.errors.progress.message}。请确认编排器已启动（python modules/orchestrator/python/agent.py serve）。`;
+    const errMsg = String((S.errors.progress && S.errors.progress.message) || "连接编排器失败").trim();
+    const suffix = /[。！？.!?]$/.test(errMsg) ? "" : "。";
+    text = `${errMsg}${suffix}请确认编排器已启动（python modules/orchestrator/python/agent.py serve）。`;
     retry = true;
   } else if (job && job.state === "error") {
     show = true;
+    kind = "error";
     title = "需求分析失败";
-    const reason = (job.error && job.error.message) || "需求模块报错";
+    const rawReason = typeof job.error === "string"
+      ? job.error
+      : (job.error && (job.error.message || job.error.detail)) || "需求模块报错";
+    const reason = String(rawReason).trim() || "需求模块报错";
+    const suffix = /[。！？.!?]$/.test(reason) ? "" : "。";
     text = reason.includes("重试")
       ? reason
-      : `${reason}。可以点重试重新跑；也可以取消勾选「走真实模型」用离线模板。`;
+      : `${reason}${suffix}可以点重试重新跑；也可以取消勾选「走真实模型」用离线模板。`;
     retry = true;
   } else if (jobRunning || (job && job.state === "done" && !hasRun) || Boolean(getResult())) {
     /* 需求分析进行中/刚完成待提交/已读档历史需求运行：空态会盖住进度，别显示 */
     show = false;
   } else if (!hasRun && S.mode === "live") {
     show = true;
+    kind = "empty";
     title = "从一句话或规格开始";
     text = "还没有运行实例：点「新建运行」写需求，或粘贴一份已审定的规格。";
     retry = true;
   }
   overlay.hidden = !show;
+  if (overlay.dataset) overlay.dataset.kind = show ? kind : "";
   if (show) {
     $("#overlayTitle").textContent = title;
     $("#overlayText").textContent = text;
@@ -3514,9 +3524,9 @@ function summaryBlock() {
       <div class="sect summary-gates"><h4>人工门审批留痕</h4>${gateWaitTable(s.gate_waits)}</div>
       <div class="sect" style="margin-top:16px"><div class="st">覆盖</div><p style="margin:4px 0 0">${coverageText}</p></div>
       <div class="sect" style="margin-top:12px"><div class="st">失败</div>
-        ${failures.length ? `<table class="grid"><thead><tr><th>任务</th><th>code</th><th>说明</th></tr></thead><tbody>
+        ${failures.length ? `<div class="stage-table-scroll"><table class="grid"><thead><tr><th>任务</th><th>code</th><th>说明</th></tr></thead><tbody>
           ${failures.map((f) => `<tr><td class="mono">${esc(f.task_id)}</td><td class="mono">${esc(f.code || "—")}</td><td>${esc(f.detail || "")}</td></tr>`).join("")}
-        </tbody></table>` : `<p class="insp-empty">${Array.isArray(s.failures) ? "无失败记录" : "未提供"}</p>`}</div>
+        </tbody></table></div>` : `<p class="insp-empty">${Array.isArray(s.failures) ? "无失败记录" : "未提供"}</p>`}</div>
       <div class="sect" style="margin-top:12px"><div class="st">未决项</div>
         ${openItems.length ? `<ul class="insp-list">${openItems.map((o) => `<li><span class="mono">${esc(o.id || "—")}</span>
           ${esc(o.question || textOf(o))}${o.blocking ? ' <span class="badge sev-blocking">阻断</span>' : ""}</li>`).join("")}</ul>`

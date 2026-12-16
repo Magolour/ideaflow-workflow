@@ -1917,6 +1917,106 @@ assert.match($("#inspector").innerHTML, /本次从规格入口进入，需求分
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证错误遮罩与宽表滚动保护")
+    def test_overlay_and_narrow_viewport_anti_clipping(self):
+        """BUG-E1-06 及窄屏响应加固：错误遮罩卡片防裁切/换行，顶栏 CTA 不静默裁切，三栏与宽表窄屏受控。"""
+        css = self.css
+        # 1. .overlay / .overlay-card / .overlay-actions 防裁切与折行规则
+        self.assertRegex(css, r"\.overlay\s*\{[^}]*padding:\s*12px[^}]*overflow:\s*auto[^}]*box-sizing:\s*border-box")
+        self.assertRegex(
+            css,
+            r"\.overlay-card\s*\{[^}]*max-width:\s*min\(460px,\s*calc\(100%\s*-\s*24px\)\)[^}]*min-width:\s*0",
+        )
+        self.assertRegex(
+            css,
+            r"\.overlay-card\s*\{[^}]*max-height:\s*100%[^}]*overflow-y:\s*auto",
+        )
+        self.assertRegex(
+            css,
+            r"\.overlay-card\s*\{[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word",
+        )
+        self.assertRegex(css, r"\.overlay-actions\s*\{[^}]*flex-wrap:\s*wrap")
+        self.assertRegex(css, r"\.overlay-actions\s+\.btn\s*\{[^}]*white-space:\s*normal")
+
+        # 2. 窄屏断点下缩小 --rail / --inspector，顶栏允许换行且右侧 CTA 不被静默裁切
+        self.assertRegex(css, r"\.topbar-cta\s*\{[^}]*position:\s*sticky[^}]*right:\s*0")
+        self.assertRegex(css, r"@media\s*\(max-width:\s*1080px\)\s*\{[\s\S]*--rail:\s*164px;\s*--inspector:\s*248px;")
+        self.assertRegex(css, r"@media\s*\(max-width:\s*1080px\)\s*\{[\s\S]*\.topbar\s*\{[^}]*flex-wrap:\s*wrap")
+        self.assertRegex(css, r"@media\s*\(max-width:\s*960px\)\s*\{[\s\S]*--rail:\s*148px;\s*--inspector:\s*216px;")
+        self.assertRegex(css, r"@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*\.workbench\s*\{")
+
+        # 2b. BUG-E1-11 极窄屏（<= 760px / <= 560px，含 390x844）：全视口固定遮罩、状态栏防横向溢出、运行下拉框防截断
+        self.assertRegex(
+            css,
+            r"@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*\.overlay\s*\{[^}]*position:\s*fixed[^}]*inset:\s*0[^}]*z-index:\s*60",
+        )
+        self.assertRegex(css, r"\.modal\s*\{[^}]*z-index:\s*70")
+        self.assertRegex(
+            css,
+            r"grid-template-rows:\s*minmax\(var\(--topbar\),\s*auto\)\s+minmax\(0,\s*1fr\)\s+minmax\(var\(--statusbar\),\s*auto\)",
+        )
+        self.assertRegex(
+            css,
+            r"@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*\.statusbar\s*\{[^}]*flex-wrap:\s*wrap[^}]*overflow-x:\s*hidden",
+        )
+        self.assertRegex(
+            css,
+            r"@media\s*\(max-width:\s*560px\)\s*\{[\s\S]*\.pickers\s*\{[^}]*flex-wrap:\s*wrap[\s\S]*\.picker\s+select\s*\{[^}]*max-width:\s*none",
+        )
+
+        # 3. 宽表滚动容器保护（.table-scroll / .stage-table-scroll）
+        self.assertRegex(
+            css,
+            r"\.table-scroll,\s*\.stage-table-scroll\s*\{[^}]*max-width:\s*100%[^}]*min-width:\s*0[^}]*overflow-x:\s*auto",
+        )
+
+        # 4. Node 运行态断言：renderOverlay 长错误文案与宽表滚动容器包裹
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {
+  querySelector: key => nodes[key] ||= {
+    dataset: {}, options: [], innerHTML: "", textContent: "", hidden: false,
+    classList: { toggle() {} }, addEventListener() {},
+  },
+  querySelectorAll: () => [],
+};
+const location = { href: "http://127.0.0.1:8765/", search: "" };
+const window = { location };
+""" + self.js.rsplit("init();", 1)[0] + r"""
+S.mode = "live";
+S.progress = {};
+S.errors = {};
+S.runDetail = null;
+S.jobResult = null;
+S.job = {
+  id: "job-err-e1-06",
+  state: "error",
+  error: { message: "内部整理未完成：4 项（Q-013、Q-015、Q-018、Q-021）未收敛。" },
+};
+renderOverlay();
+assert.equal($("#overlay").hidden, false);
+assert.equal($("#overlay").dataset.kind, "error");
+assert.equal($("#overlayTitle").textContent, "需求分析失败");
+assert.match($("#overlayText").textContent, /内部整理未完成：4 项（Q-013、Q-015、Q-018、Q-021）未收敛。可以点重试/);
+assert.doesNotMatch($("#overlayText").textContent, /。。/);
+assert.equal($("#overlayRetry").hidden, false);
+assert.equal($("#overlayNewRun").hidden, false);
+
+// 宽表均具备 .stage-table-scroll 横向滚动保护
+const tradeoffHtml = tradeoffTable({
+  items: [{ requirement_id: "R-1", requirement: "宽表测试", a: { choice: "A" }, b: { choice: "B" }, delta_days: 1, summary: "权衡" }],
+});
+assert.match(tradeoffHtml, /^<div class="stage-table-scroll"><table class="grid tradeoff-grid">/);
+const gateWaitHtml = gateWaitTable([
+  { gate_type: "plan_approval", object_id: "PLAN-1", actor: "human:tester", entered_at: "2026-12-15T00:00:00Z", exited_at: "2026-12-15T00:01:00Z", seconds: 60 },
+]);
+assert.match(gateWaitHtml, /^<div class="stage-table-scroll"><table class="grid gate-waits-table">/);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()
