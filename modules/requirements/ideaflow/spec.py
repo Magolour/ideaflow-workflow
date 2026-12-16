@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import builtins
+import keyword
 import re
 
 from dataclasses import dataclass, field
@@ -86,6 +88,9 @@ def _interfaces(text: str, index: int, *, choice: str = "",
     for source, override in ((choice, ""), (text, choice)):
         for match in _SIGNATURE.finditer(source):
             name = match["name"] or match["command"]
+            if (keyword.iskeyword(name) or name in vars(builtins)
+                    or name.startswith("__") or name.endswith("__")):
+                continue
             # 单独判断本次签名，避免同名的其他提及覆盖这里的否定。
             mention = source[:match.start()] + " interfaceToken " + source[match.end():]
             if not introduces_subject("interfaceToken", mention):
@@ -96,12 +101,15 @@ def _interfaces(text: str, index: int, *, choice: str = "",
             args = match["args"] if match["name"] else match["options"]
             return [{"name": name, "caller": "应用层" if match["name"] else "命令行",
                      "input": args.strip() or "无参数",
-                     "output": (result[1].strip() if result else "") or "result | error"}]
+                     "output": (result[1].strip() if result else "") or f"{text[:60]}的处理结果；失败时报告错误"}]
     key = feature_of(text) if legacy else None
     if key and key in INTERFACES:
         return [dict(row) for row in INTERFACES[key]]
+    expression = "表达式" in text + choice
     return [{"name": f"handle{index:02d}", "caller": "应用层",
-             "input": "{payload}", "output": "result | error"}]
+             "input": "payload: str" if expression else "{payload}",
+             "output": ("str：表达式原文输入对应的显示文本，不额外添加首尾空白" if expression
+                        else f"{text[:60]}的处理结果；payload 为单个业务输入，失败时报告错误")}]
 
 
 def _conflict_constraint(choice: str, snapshot: Snapshot) -> dict[str, Any] | None:

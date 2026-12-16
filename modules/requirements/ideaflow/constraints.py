@@ -101,7 +101,7 @@ def shares_topic(left: str, right: str, *, window: int = 2) -> bool:
 NEGATIONS = ("不做", "不支持", "禁止", "不引入", "不接", "改为线下", "不使用",
              "无需", "不需", "不需要", "不必", "免于", "不涉及", "不包含", "不允许",
              "不得", "不实现", "不提供", "不采用", "不默认", "排除", "拒绝", "拦截",
-             "报错", "非目标", "返回错误", "不读取")
+             "报错", "非目标", "返回错误", "不读取", "不依赖", "不持久化", "无额外", "没有", "无")
 _ACTION = r"支持(?!被|属于|为非目标)|提供|实现|引入|接入|采用|使用|包含|允许|启用|新增|开放|保留|读取"
 _CLAUSE = re.compile(r"[，,。；;！？\n]|但是?|然而|不过|而是|同时|并且|并对|并为|并在|却|反而")
 # 将“不允许使用”“无需支持”等视为一个谓词，避免内部动词重置否定。
@@ -113,6 +113,19 @@ _PREDICATE = re.compile(
 
 def introduces_subject(subject: str, choice: str) -> bool:
     """逐分句检查，保留顿号并列项，让后置的拒绝语义覆盖整组。"""
+    if subject in {"第三方依赖", "第三方库"}:
+        subject = "thirdPartyDependency"
+        choice = re.sub(r"第三方(?:软件包|依赖|库|包|模块)", f" {subject} ", choice)
+    if subject.startswith(("跨运行", "跨会话", "持久化")):
+        for alternative in subject.split("或"):
+            pattern = re.escape(alternative).replace("跨运行", "跨(?:运行|会话)(?:保存|保留|存储)?")
+            if alternative.startswith("持久化"):
+                target = re.escape(alternative[3:])
+                pattern = rf"(?:持久化(?:保存|存储)?(?:的)?{target}|{target}持久化|跨(?:运行|会话)(?:保存|保留|存储){target})"
+            marked = re.sub(r"(?<!不)" + pattern, " restrictedToken ", choice)
+            if marked != choice and introduces_subject("restrictedToken", marked):
+                return True
+        return False
     for clause in _CLAUSE.split(choice):
         if not shares_topic(subject, clause):
             continue

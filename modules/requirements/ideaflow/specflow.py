@@ -27,7 +27,7 @@ from .reviews import review_all
 from .replay import append as append_replay, record_spec
 from .roles import DISCUSSION_ROLES
 from .revisions import save_revisions, scope_revision
-from .snapshot import build, save
+from .snapshot import build, load, save
 from .spec import build_spec, save_spec
 from .spec_doc import export_spec
 from .spec_review import finalize_review, save_reviewed_spec
@@ -174,6 +174,15 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     snapshot = build(raw_text, constraints=constraints, board=board)
     if confirm is not None and confirm.strip():
         snapshot = snapshot.confirm(confirm)
+        previous = target / f"snapshot.v{snapshot.version}.json"
+        if previous.is_file() and (target / f"prd.v{snapshot.version}.md").is_file():
+            signed = load(previous)
+            if (signed.status == "confirmed" and signed.confirmed_by == snapshot.confirmed_by
+                    and signed.snapshot_id == snapshot.snapshot_id and signed.version == snapshot.version
+                    and signed.hash == snapshot.hash):
+                snapshot.confirmed_at = signed.confirmed_at
+                snapshot.history = signed.history
+                snapshot.created_at = signed.created_at
         save_prd(snapshot, target)
     save(snapshot, target)
     counts = snapshot.counts()
