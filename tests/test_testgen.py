@@ -31,6 +31,40 @@ def build_pair(name: str = "calculator"):
 
 
 class PlanUnitTestsTest(unittest.TestCase):
+    def test_session_conflicts_and_isolated_setup(self):
+        from unittest.mock import patch
+
+        spec, profile, contract = build_pair('wordcount')
+        module = contract['modules'][0]
+        module.update(import_path='session_example', exports=[dict(
+            name='handle04', signature='handle04(payload: str) -> str')])
+        cases = profile['modules']['M-01']['unit_tests'] = [
+            dict(name='reuse', category='normal', call="handle04('ans*2')", expect='10', acc=['ACC-01']),
+            dict(name='zero', category='boundary', call="handle04('0')", expect='0', acc=['ACC-01']),
+            dict(name='fresh', category='error', call='handle04(payload="ans*2")', raises='NameError', acc=['ACC-01'])]
+        for outcome in (dict(raises='NameError'), dict(expect='0')):
+            cases[-1].pop('raises', None)
+            cases[-1].pop('expect', None)
+            cases[-1].update(outcome)
+            with self.assertRaisesRegex(testgen.TestgenError, r'reuse.*fresh.*ans\*2'):
+                testgen.plan_unit_tests(spec, contract, profile)
+        cases[-1].pop('expect')
+        cases[-1]['raises'] = 'NameError'
+        cases[0]['setup_calls'] = ["handle04('5')"]
+        plan = testgen.plan_unit_tests(spec, contract, profile)['MOD-M-01']
+        source = testgen.build_unit_test_source(module, plan)
+        self.assertEqual(testgen.validate_unit_test_source(source, module, plan), [])
+        broken = source.replace("        handle04('5')\n", '')
+        self.assertIn('ans*2', str(testgen.validate_unit_test_source(broken, module, plan)))
+        with tempfile.TemporaryDirectory() as temp, patch.dict(sys.modules), patch.object(sys, 'path', [temp] + sys.path):
+            Path(temp, 'session_example.py').write_text(
+                'def handle04(payload):\n    global ans\n    if payload == "ans*2": return str(ans * 2)\n'
+                '    ans = int(payload)\n    return payload\n', encoding='utf8')
+            scope = {'__file__': __file__}
+            exec(source, scope)
+            for case in plan['cases']:
+                scope[testgen.test_class_name(module)](case['method']).debug()
+
     def test_reserved_legacy_exports_and_expression_contract(self):
         for name in ('__import__', 'print', 'type', 'class', 'x__', '__x'):
             exports = sc._module_exports({'id': 'M-07', 'name': '表达式解析',

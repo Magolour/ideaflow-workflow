@@ -19,6 +19,8 @@ import symtable
 from pathlib import Path
 
 CONTRACT_RULE = (
+    "会话或有状态模块的每个单测必须自包含，使用契约允许的完整输入或 setup_calls 建立前置状态，"
+    "不得依赖测试顺序；相同前置（含无前置）和相同入参禁止断言不同返回值或同时要求返回与抛异常。"
     "严格按 exports.signature 的参数个数、名称、类型及返回类型生成实现与测试。"
     "payload 是单个参数；表达式文本直接传 str，不得自行构造 AST 或拆成多个参数。"
     "按 description 和验收约定断言，不添加额外空白；raises 只填已导出异常或内置异常名。"
@@ -170,6 +172,72 @@ def _call_problems(tree, module):
                 yield f"{name} 参数 {key} 类型不符合骨架"
 
 
+def _call_key(node, signatures):
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id not in signatures:
+        return None
+    if any(keyword.arg is None for keyword in node.keywords):
+        return None
+    try:
+        args = [ast.literal_eval(arg) for arg in node.args]
+        kwargs = {keyword.arg: ast.literal_eval(keyword.value) for keyword in node.keywords}
+        signature = signatures[node.func.id]
+        inputs = signature.bind(*args, **kwargs).arguments if signature else [args, kwargs]
+        return node.func.id, json.dumps(inputs, sort_keys=True, ensure_ascii=False)
+    except (ValueError, TypeError):
+        return None
+
+
+def _conflicts(module, assertions):
+    signatures = {row['name']: signature_of(row) for row in module['exports']}
+    seen = {}
+    for name, setup, call, kind, value in assertions:
+        sequence = tuple(_call_key(step, signatures) for step in [*setup, call])
+        if None in sequence:
+            continue
+        previous = seen.setdefault(sequence, (name, kind, value))
+        old_name, old_kind, old_value = previous
+        if kind != old_kind or (kind == 'expect' and value != old_value):
+            yield (f"{module['module_id']} 用例 {old_name} 与 {name} 冲突：相同前置下重复入参 "
+                   f"{ast.unparse(call)}，却要求 {old_kind}={old_value!r} 和 {kind}={value!r}；"
+                   "请按规格修正预期或用 setup_calls 建立不同会话状态")
+
+
+def _source_assertions(tree):
+    for method in ast.walk(tree):
+        if not isinstance(method, ast.FunctionDef) or not method.name.startswith('test'):
+            continue
+        setup = []
+        for statement in method.body:
+            if isinstance(statement, (ast.ImportFrom, ast.Import)):
+                continue
+            if isinstance(statement, ast.With):
+                context = statement.items[0].context_expr
+                if (isinstance(context, ast.Call) and isinstance(context.func, ast.Attribute)
+                        and context.func.attr in ('assertRaises', 'assertRaisesRegex') and context.args
+                        and isinstance(statement.body[0], ast.Expr)):
+                    yield method.name, setup, statement.body[0].value, 'raises', ast.unparse(context.args[0])
+                break
+            if not isinstance(statement, ast.Expr):
+                break
+            node = statement.value
+            if isinstance(node, ast.Constant):
+                continue
+            if not isinstance(node, ast.Call):
+                break
+            if isinstance(node.func, ast.Attribute) and node.func.attr == 'assertEqual' and len(node.args) >= 2:
+                actual, expected = node.args[:2]
+                if all(isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name)
+                       and arg.func.id == '_norm' and len(arg.args) == 1 for arg in (actual, expected)):
+                    actual, expected = actual.args[0], expected.args[0]
+                try:
+                    value = ast.literal_eval(expected)
+                except (ValueError, TypeError):
+                    break
+                yield method.name, setup, actual, 'expect', value
+                break
+            setup.append(node)
+
+
 def source_problems(source, tree, module):
     table = symtable.symtable(source, "<unit_test>", "exec")
     known = set(vars(builtins)) | {"__file__", "__name__"}
@@ -183,7 +251,7 @@ def source_problems(source, tree, module):
         missing.update(symbol.get_name() for symbol in scope.get_symbols()
                        if symbol.is_global() and symbol.is_referenced() and symbol.get_name() not in known)
     problems = ["单测未定义名称：" + ", ".join(sorted(missing))] if missing else []
-    return problems + list(_call_problems(tree, module))
+    return problems + list(_call_problems(tree, module)) + list(_conflicts(module, _source_assertions(tree)))
 
 
 def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | None,
@@ -235,6 +303,20 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
         if not call or "\n" in call:
             raise TestgenError("BAD_CASE", f"{spec_module_id} unit_tests[{index}] 缺少单行 call")
         _check_call(call, scaffold_module["module_id"], index, set(exports))
+        setup = raw.get('setup_calls', [])
+        if not isinstance(setup, list):
+            raise TestgenError('BAD_CASE', f'{spec_module_id} unit_tests[{index}] setup_calls 必须是数组')
+        for step in setup:
+            label = f'{spec_module_id} unit_tests[{index}] setup_calls'
+            if not isinstance(step, str) or not step.strip() or '\n' in step:
+                raise TestgenError('BAD_CASE', f'{label} 必须是单行调用')
+            _check_call(step.strip(), spec_module_id, index, set(exports))
+            node = ast.parse(step.strip(), mode='eval').body
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id not in exports:
+                raise TestgenError('BAD_CASE', f'{label} 必须调用本模块导出')
+            problems = list(_call_problems(node, scaffold_module))
+            if problems:
+                raise TestgenError('BAD_CASE', f'{label}：{problems[0]}')
         kinds = [key for key in ("expect", "expect_almost", "raises") if key in raw]
         if len(kinds) != 1:
             raise TestgenError(
@@ -260,6 +342,8 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
             "name": str(raw.get("name") or f"{category}_{export_name}_{index + 1}"),
             "timeout_seconds": raw.get("timeout_seconds", 30),
         }
+        if setup:
+            case['setup_calls'] = [ast.unparse(ast.parse(step.strip(), mode='eval').body) for step in setup]
         if "expect" in raw:
             case["expect"] = raw["expect"]
         elif "expect_almost" in raw:
@@ -289,6 +373,12 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
             raise TestgenError("BAD_CASE", f"{spec_module_id} unit_tests[{index}]：{problems[0]}")
         cases.append(case)
 
+    assertions = ((case['name'], [ast.parse(step, mode='eval').body for step in case.get('setup_calls', [])],
+                   ast.parse(case['call'], mode='eval').body, kind, case[kind])
+                  for case in cases for kind in ('expect', 'raises') if kind in case)
+    conflict = next(_conflicts(scaffold_module, assertions), None)
+    if conflict:
+        raise TestgenError('BAD_CASE', conflict)
     coverage = {name: {category: 0 for category in REQUIRED_CATEGORIES} for name in exports}
     for case in cases:
         coverage[case["export"]][case["category"]] += 1
@@ -371,7 +461,10 @@ def build_unit_test_source(module: dict, plan: dict) -> str:
     """把一个模块的用例渲染成 `tests/test_<module>.py` 源码。"""
     exports = {export["name"]: export for export in module["exports"]}
     referenced = {case["export"] for case in plan["cases"]}
+    isolated = any(case.get('setup_calls') for case in plan['cases'])
     for index, case in enumerate(plan["cases"]):
+        for step in case.get('setup_calls', []):
+            referenced.update(_call_names(step, module['module_id'], index))
         referenced.update(_call_names(case["call"], module["module_id"], index))
         if "raises" in case:
             name = case["raises"]
@@ -400,7 +493,11 @@ def build_unit_test_source(module: dict, plan: dict) -> str:
     for root in sys_path_roots([module]):
         target = "PROJECT_ROOT" if root == "." else f'PROJECT_ROOT / "{root}"'
         lines.append(f"sys.path.insert(0, str({target}))")
-    lines.extend(["", f"from {module['import_path']} import {', '.join(used)}  # noqa: E402", "", ""])
+    import_line = f"from {module['import_path']} import {', '.join(used)}  # noqa: E402"
+    if isolated:
+        lines.extend(['', 'import importlib.util', 'from unittest.mock import patch', '', ''])
+    else:
+        lines.extend(['', import_line, '', ''])
     if any(_contains_array(case.get("expect")) for case in plan["cases"]):
         lines.extend([
             "def _norm(v):",
@@ -415,8 +512,22 @@ def build_unit_test_source(module: dict, plan: dict) -> str:
     lines.append(f"class {class_name}(unittest.TestCase):")
     lines.append(f'    """{module["module_id"]}：{module["responsibility"]}"""')
     lines.append("")
+    if isolated:
+        lines.extend([
+            '    def setUp(self):',
+            f"        spec = importlib.util.find_spec({module['import_path']!r})",
+            '        session = importlib.util.module_from_spec(spec)',
+            '        modules = patch.dict(sys.modules, {spec.name: session})',
+            '        modules.start()',
+            '        self.addCleanup(modules.stop)',
+            '        spec.loader.exec_module(session)',
+            '',
+        ])
     for case in plan["cases"]:
         lines.append(f"    def {case['method']}(self):")
+        if isolated:
+            lines.append('        ' + import_line)
+            lines.extend('        ' + step for step in case.get('setup_calls', []))
         if "expect" in case:
             actual, expected = case["call"], _repr(case["expect"])
             if _contains_array(case["expect"]):

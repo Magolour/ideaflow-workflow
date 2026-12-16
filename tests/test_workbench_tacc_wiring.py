@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPECS = ROOT / "cases/specs"
 sys.path.insert(0, str(ROOT / "modules/orchestrator/python"))
 import agent
+import cli_provider
 from build_project import TranscriptProvider
 from t_acc_pipeline import control_root
 
@@ -44,7 +45,7 @@ class WiringTest(unittest.TestCase):
             if request_id == 'codegen:MOD-M-01':
                 reply = base(system, user, request_id=request_id)
                 return {'code': reply['code'] + "\nraise ValueError('broken')\n"}
-            if request_id.startswith('realign:'):
+            if request_id.startswith('repair:MOD-M-01:approved-'):
                 self.assertIn('增加参数', user)
                 return base(system, user, request_id='codegen:MOD-M-01')
             return base(system, user, request_id=request_id)
@@ -58,7 +59,30 @@ class WiringTest(unittest.TestCase):
             self.assertEqual(self.a._latest_evidence(task)['exit_code'], 0)
         self.assertEqual(task['status'], 'done')
         self.assertEqual(calls.count('repair:MOD-M-01:1'), 1)
-        self.assertTrue(any(key.startswith('realign:') for key in calls))
+        self.assertEqual(cli_provider.request_role(calls[-1]), 'repair')
+        self.assertRegex(calls[-1], r'^repair:MOD-M-01:approved-.+')
+
+    def test_prepare_retries_conflicting_calls_before_writing(self):
+        import workbench_tacc
+
+        profile = workbench_tacc.read(SPECS / 'wordcount.app.json')
+        cases = profile['modules']['M-01']['unit_tests']
+        cases.append(dict(cases[0], name='conflicting_words', expect=[]))
+        seen = []
+
+        def provider(system, user, request_id):
+            seen.append(request_id)
+            if request_id == 'profile:retry':
+                error = json.loads(user)['validation_error']
+                for text in ('words_are_lowercased', 'conflicting_words', 'Hello, world!'):
+                    self.assertIn(text, error)
+                self.assertIn('setup_calls', system)
+                self.assertFalse((self.out / 'app_manifest.json').exists())
+                cases.pop()
+            return profile
+
+        workbench_tacc.prepare(self.out, json.loads(self.raw), provider, use_paired=False)
+        self.assertEqual(seen, ['profile', 'profile:retry'])
 
     def test_module_command_isolates_real_subprocess(self):
         folder = self.out / "unit tests"

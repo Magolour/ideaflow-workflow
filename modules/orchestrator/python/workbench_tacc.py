@@ -20,6 +20,8 @@ def read(path):
 
 
 _PROFILE_RULES = testgen.CONTRACT_RULE + (
+    '有状态用例可提供 setup_calls（本模块导出调用的字符串数组，按顺序执行且必须成功），'
+    '例如先用 setup_calls=["handle04(\'2+3\')"] 再断言 handle04(\'ans*2\')，新会话则不写前置。'
     'cli.steps、cli.render 与 cli.exceptions 合计须直接调用全部模块的每个导出。'
     'cli.exceptions 数组项用 {exception,module,function} 调用错误处理导出，传入异常对象，'
     '返回 (stderr,退出码) 或字符串（exit_code 默认 1）；静态映射用 {exception,stderr,exit_code}。'
@@ -220,7 +222,7 @@ def repair_module(root, build, task, provider, evidence):
         path.write_text(restored, encoding="utf-8", newline="\n")
         module_repair.purge_bytecode(root)
         return {"changed": False, "test_restored": True, "round": round_no}
-    rid = (f"realign:{module['module_id']}:{approval['decision_id']}" if approval
+    rid = (f"repair:{module['module_id']}:approved-{approval['decision_id']}" if approval
            else f"repair:{module['module_id']}:{round_no}")
     result = module_repair.apply_module_repair(
         root, module, scaffold,
