@@ -872,6 +872,56 @@ function confirmSpecAndSubmit() {
   });
 }
 
+async function submitConfirmedSpecToOrchestrator() {
+  const gate = specHumanGate();
+  if (S.mode !== "live" || specHandoffBusy || !gate.canSubmit) return;
+  const runId = runIdOf();
+  if (!runId) return;
+  const generation = workspaceGeneration;
+  specHandoffBusy = true;
+  S.handoffError = "";
+  handoffTrack = {
+    startedAt: Date.now(), stage: "start", done: false, error: "",
+    baseInstance: (S.progress && S.progress.instance_id) || "",
+    basePlanId: (S.progress && S.progress.plan_id) || "",
+  };
+  render(true);
+  toast("规格已确认，正在提交编排器并生成任务计划…", "ok");
+  const ticker = setInterval(() => {
+    if (!handoffTrack) return;
+    const el = $("#handoffElapsed");
+    if (el && handoffTrack.stage !== "error" && handoffTrack.stage !== "ready") {
+      const sec = Math.max(0, Math.round((Date.now() - handoffTrack.startedAt) / 1000));
+      el.textContent = `${sec}s${sec > 90 ? " · 较慢，请稍候" : ""}`;
+    }
+    render(true);
+  }, 1000);
+  try {
+    const useLiveModel = orchBackend === "cli" ||
+      (S.job ? Boolean(S.job.live) : Number(S.runDetail?.flow?.ai_calls || 0) > 0);
+    await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`);
+    if (generation !== workspaceGeneration || runId !== runIdOf()) return;
+    await pollProgress();
+    handoffTrack.stage = "ready";
+    render(true);
+    selectStage("plan");
+    toast("已提交编排器，任务计划等待审批", "ok");
+    const track = handoffTrack;
+    setTimeout(() => { if (handoffTrack === track) { handoffTrack = null; render(true); } }, 6000);
+  } catch (error) {
+    S.handoffError = typeof error.code === "string" ? error.code : error.code?.code;
+    if (handoffTrack) {
+      handoffTrack.error = handoffErrorText(error);
+      handoffTrack.stage = "error";
+    }
+    toast(handoffErrorText(error), "error");
+    render(true);
+  } finally {
+    clearInterval(ticker);
+    specHandoffBusy = false;
+  }
+}
+
 /* 分步进度：规格已确认 → 计划生成 → 依赖分析 → 等待审批（文档「规格确认后的状态滞后」验收口径） */
 function handoffSteps() {
   const p = viewState() || {};
@@ -1895,8 +1945,10 @@ function stageActions(key) {
   const instanceDone = ["completed", "blocked", "aborted"].includes(p.status || "");
   const hasRun = !!(p && p.total);
   const buttons = [];
-  if (key === "spec" && S.mode === "live" && specHumanGate().ready) {
-    buttons.push(specHandoffButton());
+  if (key === "spec" && S.mode === "live") {
+    const gate = specHumanGate();
+    if (gate.ready) buttons.push(specHandoffButton());
+    else if (gate.canSubmit) buttons.push(specSubmitOnlyButton());
   }
   if (["plan", "graph"].includes(key) && S.mode === "live" && waiting?.gate_type === "plan_approval") {
     buttons.push(`<button class="btn primary" data-plan-op="approve">批准并开始执行</button>`,
@@ -2190,7 +2242,8 @@ function currentAudits() {
   return entries.slice(-1);
 }
 
-function auditIssueBody(row) {
+function auditIssueBody(row, { subtleEdit = false } = {}) {
+  const editCls = subtleEdit ? "btn ghost small audit-edit-subtle" : "btn ghost small";
   return detailFields([
     ...(row.id ? [["编号", row.id]] : []),
     ["类型", row.label ? `${row.label}（${row.type || "—"}）` : row.type],
@@ -2202,15 +2255,20 @@ function auditIssueBody(row) {
     ...(row.constraint_ids?.length ? [["关联约束", row.constraint_ids]] : []),
     ...((row.requirement_ids?.length || row.constraint_ids?.length)
       ? [["处理", htmlVal([...(row.requirement_ids || []), ...(row.constraint_ids || [])]
-          .map((id) => `<button class="btn ghost small" data-edit-item="${esc(id)}">编辑 ${esc(id)}</button>`).join(""))]]
+          .map((id) => `<button class="${editCls}" data-edit-item="${esc(id)}">编辑 ${esc(id)}</button>`).join(""))]]
       : []),
   ]);
 }
 
-function auditDetails({ collapsible = true } = {}) {
+function auditDetails({ collapsible = true, hasEscalation = (typeof escalationOf === "function" && Boolean(escalationOf())) } = {}) {
   const audits = currentAudits();
   if (!audits.length) return '<p class="muted">未提供</p>';
-  return audits.map(([version, audit]) => {
+  const escalationHint = hasEscalation
+    ? '<p class="muted audit-escalation-hint">当前存在待人工决策项，建议优先使用上方「待人工决策」一键方案；如需手动调整原文，可使用下方次级编辑入口。</p>'
+    : "";
+  const editCls = hasEscalation ? "btn ghost small audit-edit-subtle" : "btn ghost small";
+  const bodyRenderer = (row) => auditIssueBody(row, { subtleEdit: hasEscalation });
+  return escalationHint + audits.map(([version, audit]) => {
     const passBadge = audit.passed === true
       ? `<span class="badge tone-green">审查通过</span>`
       : (audit.passed === false ? `<span class="badge sev-blocking">审查未通过</span>` : `<span class="badge tone-slate">未提供</span>`);
@@ -2231,12 +2289,12 @@ function auditDetails({ collapsible = true } = {}) {
             + `<span class="acc-preview">${esc(panClip(row.message || "", 52))}</span>`
             + (row.status ? `<span class="acc-tail">${enumBadge(row.status)}</span>` : "")
             + [...(row.requirement_ids || []), ...(row.constraint_ids || [])]
-              .map((id) => `<button class="btn ghost small" data-edit-item="${esc(id)}">编辑 ${esc(id)}</button>`).join(""),
-          auditIssueBody,
+              .map((id) => `<button class="${editCls}" data-edit-item="${esc(id)}">编辑 ${esc(id)}</button>`).join(""),
+          bodyRenderer,
           "无审查问题",
           { embedded: true }
         )
-      : detailList("审查问题", audit.issues, auditIssueBody, "无审查问题");
+      : detailList("审查问题", audit.issues, bodyRenderer, "无审查问题");
     return `<div class="audit-version">
       <div class="audit-version-head">
         <h5>${version === "unknown" ? "版本未提供" : `规格 v${esc(version)}`}</h5>
@@ -2400,7 +2458,7 @@ function specHumanGate() {
   const spec = currentSpecOf();
   const audit = (currentAudits().slice(-1)[0] || [])[1] || viewRunDetail()?.audit || null;
   if (fullReplay() && viewRunDetail()?.human_confirmed) {
-    return {state: "done", ready: false, audit, text: "规格已人工确认"};
+    return {state: "done", ready: false, submitted: false, canSubmit: false, audit, text: "规格已人工确认"};
   }
   const handoffSubmitted = Boolean(handoffTrack && ["start", "ready"].includes(handoffTrack.stage));
   const specConfirmed = Boolean(
@@ -2412,24 +2470,39 @@ function specHumanGate() {
   );
   if (specConfirmed) {
     const submitted = Boolean(handoffSubmitted || (p.spec && (p.total || p.plan_id)));
-    return {state: "done", ready: false, audit, text: submitted ? "已确认并提交" : "规格已确认"};
+    const auditBlocked = Boolean(audit && (audit.passed === false || audit.counts?.blocking > 0));
+    const canSubmit = Boolean(!submitted && runIdOf() && !auditBlocked && (!viewJob() || viewJob().state === "done"));
+    return {
+      state: "done",
+      ready: false,
+      submitted,
+      canSubmit,
+      audit,
+      text: submitted ? "已确认并提交" : (canSubmit ? "规格已确认，尚未提交编排器" : "规格已确认"),
+    };
   }
-  if (!spec || !runIdOf() || (viewJob() && viewJob().state !== "done")) return {state: "pending", ready: false, audit, text: "待审查"};
+  if (!spec || !runIdOf() || (viewJob() && viewJob().state !== "done")) return {state: "pending", ready: false, submitted: false, canSubmit: false, audit, text: "待审查"};
   if (audit?.passed === true)
-    return {state: "waiting", ready: true, audit, text: "自审查已通过，等待人工核对后提交"};
+    return {state: "waiting", ready: true, submitted: false, canSubmit: false, audit, text: "自审查已通过，等待人工核对后提交"};
   if (audit?.counts?.blocking > 0 || audit?.passed === false)
-    return {state: "failed", ready: false, audit, text: "自审查仍有阻断，请先修订需求"};
-  if (escalationOf()) return {state: "waiting", ready: false, audit, text: "请先处理冲突或修订需求"};
-  return {state: "pending", ready: false, audit, text: "等待自审查"};
+    return {state: "failed", ready: false, submitted: false, canSubmit: false, audit, text: "自审查仍有阻断，请先修订需求"};
+  if (escalationOf()) return {state: "waiting", ready: false, submitted: false, canSubmit: false, audit, text: "请先处理冲突或修订需求"};
+  return {state: "pending", ready: false, submitted: false, canSubmit: false, audit, text: "等待自审查"};
 }
 
 function specHandoffButton() {
   return '<button class="btn primary small" data-confirm-spec-handoff>确认规格并提交编排器</button>';
 }
 
+function specSubmitOnlyButton() {
+  return '<button class="btn primary small" data-submit-confirmed-spec>提交编排器 · 生成任务计划</button>';
+}
+
 function specGateBanner(withButton = false, opts = {}) {
   const gate = specHumanGate();
-  if (gate.state === "done" && opts.showConfirmed) {
+  if (gate.state === "done") {
+    const showSubmit = S.mode === "live" && gate.canSubmit && withButton;
+    if (!opts.showConfirmed && !showSubmit) return "";
     const spec = currentSpecOf() || (viewState() || {}).spec || {};
     const runId = (viewJobResult() && viewJobResult().run_id) || (viewRunDetail() && viewRunDetail().id) || "";
     const sig = typeof signatureOf === "function" ? signatureOf(runId) : null;
@@ -2441,7 +2514,9 @@ function specGateBanner(withButton = false, opts = {}) {
       ver != null ? `v${ver}` : "",
       at ? String(at).slice(0, 19).replace("T", " ") : "",
     ].filter(Boolean).join(" · ");
-    return `<div class="gate-banner confirmed" data-spec-confirmed="1">${icon("check")}<span><b>✓ ${SPEC_HUMAN_GATE} · 已确认</b>${meta ? ` · ${esc(meta)}` : ` · ${esc(gate.text)}`}</span></div>`;
+    const statusTail = gate.submitted ? "已确认并提交" : (gate.canSubmit ? "尚未提交编排器" : gate.text);
+    const metaText = meta ? `${meta} · ${statusTail}` : statusTail;
+    return `<div class="gate-banner confirmed" data-spec-confirmed="1">${icon("check")}<span><b>✓ ${SPEC_HUMAN_GATE} · 已确认</b> · ${esc(metaText)}</span>${showSubmit ? specSubmitOnlyButton() : ""}</div>`;
   }
   if (S.mode !== "live" || !["waiting", "failed"].includes(gate.state)) return "";
   return `<div class="gate-banner">${icon("alert")}<span><b>${SPEC_HUMAN_GATE}</b> · ${gate.text}</span>
@@ -2967,20 +3042,21 @@ function pageSpec() {
         ]),
     "无未采纳记录"
   );
-  return `<div class="page">
-    ${pageHero("设计规格", `${spec.spec_id || spec.id || ""} v${spec.version || ""} · ${modules.length} 个模块 · ${specStatusText}${versionsText}`, exports)}
-    ${specGateBanner(true, { showConfirmed: true })}
-    ${stageDataCard("整体架构", `<p class="stage-prose">${esc(detailText(spec.architecture))}</p>`)}
-    ${stageDataCard("自审查明细", auditDetails({ collapsible: true }))}
-    ${demandPack}
-    ${signatureLine}
-    ${traceCard}
-    ${escalation ? `<div class="card prd-card"><h4>${icon("alert")}待人工决策 · ${esc(escalation.id)}（${esc(escalation.type || "")}）</h4>
+  const escalationCard = escalation ? `<div class="card prd-card escalation-card" data-escalation-card="1"><h4>${icon("alert")}待人工决策 · ${esc(escalation.id)}（${esc(escalation.type || "")}）</h4>
       <p>${esc(escalation.question || "")}</p>
       ${Array.isArray(escalation.background) && escalation.background.length ? `<ul class="claim-list">${escalation.background.map((b) => `<li><span>${esc(b)}</span></li>`).join("")}</ul>` : ""}
       <div class="row-actions">${scheduleConflict ? (escalation.options || []).map((row) => `<button class="btn ${row.key === escalation.recommended ? "primary" : "ghost"}" data-answer="${esc(row.key)}">${esc(row.key)} · ${esc(row.label || row.text || "")}</button>`).join("") : ""}
       ${affectedReqs.map((rid) => `<button class="btn primary" data-edit-item="${esc(rid)}">自定义修订需求 ${esc(rid)}</button>`).join("")}</div>
-      ${!scheduleConflict ? `<p class="muted">这是范围/价值冲突：A/B/C 选项不能直接提交，请点「自定义修订需求 ${esc(affectedReqs[0] || "")}」修改需求原文，保存后系统会升版并重新审查。</p>` : ""}</div>` : ""}
+      ${!scheduleConflict ? `<p class="muted">这是范围/价值冲突：A/B/C 选项不能直接提交，请点「自定义修订需求 ${esc(affectedReqs[0] || "")}」修改需求原文，保存后系统会升版并重新审查。</p>` : ""}</div>` : "";
+  return `<div class="page">
+    ${pageHero("设计规格", `${spec.spec_id || spec.id || ""} v${spec.version || ""} · ${modules.length} 个模块 · ${specStatusText}${versionsText}`, exports)}
+    ${specGateBanner(true, { showConfirmed: true })}
+    ${escalationCard}
+    ${stageDataCard("整体架构", `<p class="stage-prose">${esc(detailText(spec.architecture))}</p>`)}
+    ${stageDataCard("自审查明细", auditDetails({ collapsible: true, hasEscalation: Boolean(escalation) }))}
+    ${demandPack}
+    ${signatureLine}
+    ${traceCard}
     <div class="card"><h4>${icon("box")}模块清单<span class="count">${modules.length} 个</span></h4><div class="stage-table-scroll"><table class="grid"><thead><tr><th>模块</th><th>名称</th><th>接口</th><th>估时</th><th>写路径</th><th>验收</th></tr></thead><tbody>${rows}</tbody></table></div></div>
     ${decisionsCard}
     ${notAdoptedCard}
@@ -3796,7 +3872,7 @@ function specBlock() {
   return `<section class="section"><header><h3>设计规格与审查</h3><span class="grow"></span>
       <span class="muted">${esc(spec.id)} v${esc(spec.version)} · ${esc(spec.status)}</span>
       ${auditRows}
-      ${S.mode === "live" && specHumanGate().ready ? specHandoffButton() : ""}</header>
+      ${S.mode === "live" ? (specHumanGate().ready ? specHandoffButton() : (specHumanGate().canSubmit ? specSubmitOnlyButton() : "")) : ""}</header>
     <div class="body${moduleRows ? " flush" : ""}">
       ${moduleRows ? `<table class="grid"><thead><tr><th>模块</th><th>名称</th><th>职责</th><th>验收</th></tr></thead><tbody>${moduleRows}</tbody></table>`
         : `<p class="insp-empty">未提供：spec.modules 为空。</p>`}
@@ -5431,6 +5507,8 @@ function bindStaticEvents() {
     if (changeBtn) { requestChange(); return; }
     const submitBtn = ev.target.closest("[data-confirm-spec-handoff]");
     if (submitBtn) { confirmSpecAndSubmit(); return; }
+    const submitConfirmedBtn = ev.target.closest("[data-submit-confirmed-spec]");
+    if (submitConfirmedBtn) { submitConfirmedSpecToOrchestrator(); return; }
     const retryJobBtn = ev.target.closest("[data-retry-job]");
     if (retryJobBtn) { retryFailedJob(); return; }
     const nrBtn = ev.target.closest("[data-nr]");

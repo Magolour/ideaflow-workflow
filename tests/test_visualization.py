@@ -2017,6 +2017,179 @@ assert.match(gateWaitHtml, /^<div class="stage-table-scroll"><table class="grid 
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证规格已确认未提交与待人工决策置顶")
+    def test_confirmed_spec_unsubmitted_handoff_and_escalation_priority(self):
+        """P0 #4 & P2 #9：规格 confirmed 但未提交编排器可一键提交；存在 escalation 时待人工决策置顶且自审查编辑按钮弱化。"""
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {
+  querySelector: key => nodes[key] ||= {
+    dataset: {}, options: [], innerHTML: "", textContent: "", hidden: false,
+    classList: { toggle() {} }, addEventListener() {},
+  },
+  querySelectorAll: () => [],
+};
+const location = { href: "http://127.0.0.1:8765/", search: "" };
+const window = { location };
+const store = new Map();
+const localStorage = {
+  getItem: key => (store.has(key) ? store.get(key) : null),
+  setItem: (key, val) => store.set(key, String(val)),
+  removeItem: key => store.delete(key),
+};
+const fetchedUrls = [];
+const fetch = async url => {
+  fetchedUrls.push(url);
+  return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+};
+""" + self.js.rsplit("init();", 1)[0] + r"""
+render = () => {};
+const toasts = [];
+toast = (msg, tone) => toasts.push({ msg, tone });
+const selectedStages = [];
+selectStage = stage => selectedStages.push(stage);
+pollProgress = async () => {
+  S.progress = {
+    instance_id: "INST-NEW-1",
+    plan_id: "PLAN-NEW-1",
+    plan_version: 1,
+    total: 3,
+    spec: S.jobResult.spec,
+    waiting_on: { gate_type: "plan_approval", object_id: "PLAN-NEW-1" },
+  };
+};
+
+(async () => {
+  // 1. [P0 #4] 规格已 confirmed（例如点完 A/B/C 自动复审后产出 v3），但编排器尚未启动（submitted=false）
+  S.mode = "live";
+  S.progress = {};
+  S.job = { id: "job-v3", state: "done", live: false };
+  S.jobResult = {
+    run_id: "run-v3",
+    audits: [{ spec_version: 3, passed: true, counts: { blocking: 0, major: 0, minor: 0 }, issues: [] }],
+    spec: {
+      spec_id: "SPEC-V3",
+      version: 3,
+      status: "confirmed",
+      confirmed_by: "human:web",
+      confirmed_at: "2026-12-16T10:00:00Z",
+      hash: "sha256:v3hash",
+      architecture: "模块化分层架构",
+      modules: [{ id: "M1", name: "核心模块", estimate_days: 2, acceptance_items: ["ACC-1"] }],
+    },
+  };
+  S.runDetail = { id: "run-v3", ...S.jobResult };
+
+  const gateBefore = specHumanGate();
+  assert.equal(gateBefore.state, "done");
+  assert.equal(gateBefore.ready, false);
+  assert.equal(gateBefore.submitted, false);
+  assert.equal(gateBefore.canSubmit, true);
+
+  const specHtmlBefore = pageSpec();
+  assert.match(specHtmlBefore, /data-spec-confirmed="1"/);
+  assert.match(specHtmlBefore, /data-submit-confirmed-spec/);
+  assert.match(specHtmlBefore, /提交编排器 · 生成任务计划/);
+  assert.match(stageActions("spec"), /data-submit-confirmed-spec/);
+  assert.match(specGateBanner(true), /data-submit-confirmed-spec/);
+
+  // 一键触发提交编排器：直连 /api/start-from-run，无需弹窗签字，完成后切至 plan 页
+  await submitConfirmedSpecToOrchestrator();
+  assert.equal(fetchedUrls.length, 1);
+  assert.match(fetchedUrls[0], /^\/api\/start-from-run\?run_id=run-v3&codegen=off$/);
+  assert.deepEqual(selectedStages, ["plan"]);
+
+  // 已提交编排器后，收起按钮并显示「已确认并提交」
+  handoffTrack = null;
+  const gateAfter = specHumanGate();
+  assert.equal(gateAfter.state, "done");
+  assert.equal(gateAfter.submitted, true);
+  assert.equal(gateAfter.canSubmit, false);
+  const specHtmlAfter = pageSpec();
+  assert.doesNotMatch(specHtmlAfter, /data-submit-confirmed-spec/);
+  assert.match(specHtmlAfter, /已确认并提交/);
+  assert.doesNotMatch(stageActions("spec"), /data-submit-confirmed-spec/);
+
+  // 2. [P2 #9] 存在 escalation 时：待人工决策置顶于自审查明细上方，明细含提示且编辑按钮弱化
+  S.progress = {};
+  S.jobResult = {
+    run_id: "run-esc",
+    audits: [{
+      spec_version: 2,
+      passed: false,
+      counts: { blocking: 1, major: 0, minor: 0 },
+      issues: [{
+        id: "ISS-1",
+        type: "SCHEDULE_CONFLICT",
+        label: "工期冲突",
+        severity: "blocking",
+        message: "工期超出约束 C-03",
+        constraint_ids: ["C-03"],
+      }],
+    }],
+    spec: {
+      spec_id: "SPEC-ESC",
+      version: 2,
+      status: "awaiting_human",
+      architecture: "分层架构",
+      modules: [{ id: "M1", name: "模块 A", estimate_days: 5, acceptance_items: ["ACC-1"] }],
+      escalation: {
+        id: "HUMAN-Q-1",
+        type: "SCHEDULE_CONFLICT",
+        question: "预计工期超出上限，请选择方案",
+        recommended: "A",
+        options: [
+          { key: "A", label: "按期交付 MVP" },
+          { key: "B", label: "延期交付全量" },
+        ],
+      },
+    },
+  };
+  S.runDetail = { id: "run-esc", ...S.jobResult };
+
+  const escSpecHtml = pageSpec();
+  const escIdx = escSpecHtml.indexOf("待人工决策");
+  const auditIdx = escSpecHtml.indexOf("自审查明细");
+  assert.ok(escIdx > 0 && auditIdx > 0, "页面应同时包含待人工决策与自审查明细");
+  assert.ok(escIdx < auditIdx, `待人工决策(${escIdx})应置顶于自审查明细(${auditIdx})上方`);
+  assert.match(escSpecHtml, /建议优先使用上方「待人工决策」一键方案/);
+  assert.match(escSpecHtml, /class="btn ghost small audit-edit-subtle" data-edit-item="C-03"/);
+
+  // 无 escalation 时不显示该提示且不添加弱化类
+  S.jobResult.spec.escalation = null;
+  S.runDetail.spec.escalation = null;
+  const noEscAuditHtml = auditDetails({ collapsible: true });
+  assert.doesNotMatch(noEscAuditHtml, /建议优先使用上方「待人工决策」一键方案/);
+  assert.doesNotMatch(noEscAuditHtml, /audit-edit-subtle/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    def test_desktop_1280_overflow_and_narrow_390_space_css(self):
+        """P2 #10：1280×900 状态栏与检查器防溢出，390×844 窄屏为规格正文保留充足可视滚动高度。"""
+        css = self.css
+        # 1. 底部 .statusbar 支持折行与省略，防止最右侧 #sbSync 被裁切
+        self.assertRegex(css, r"\.statusbar\s*\{[^}]*flex-wrap:\s*wrap[^}]*overflow-x:\s*hidden")
+        self.assertRegex(css, r"\.statusbar\s*>\s*span\s*\{[^}]*min-width:\s*0[^}]*text-overflow:\s*ellipsis")
+        self.assertRegex(css, r"\.statusbar\s*>\s*#sbSync\s*\{[^}]*flex:\s*0\s+0\s+auto")
+        # 2. 右侧 .inspector 长无空格字符串强制折行且禁用横向滚动条
+        self.assertRegex(
+            css,
+            r"\.inspector\s*\{[^}]*overflow-x:\s*hidden[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word",
+        )
+        self.assertRegex(css, r"\.insp-kv\s*\{[^}]*minmax\(0,\s*1fr\)")
+        self.assertRegex(css, r"\.insp-sub\s*\{[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word")
+        self.assertRegex(css, r"\.inspect-fields\s+dd\s*\{[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word")
+        # 3. <= 760px / <= 560px（含 390×844）收紧固定区并保留中间可视滚动高度
+        self.assertRegex(css, r"@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*\.viewport\s*\{[^}]*min-height:\s*280px")
+        self.assertRegex(css, r"@media\s*\(max-width:\s*560px\)\s*\{[\s\S]*\.viewport\s*\{[^}]*min-height:\s*300px")
+        # 4. P2 #9 弱化编辑按钮与提示样式存在
+        self.assertIn(".audit-escalation-hint", css)
+        self.assertIn(".btn.audit-edit-subtle", css)
+
 
 if __name__ == "__main__":
     unittest.main()
