@@ -185,6 +185,7 @@ class CliAgentTest(unittest.TestCase):
             worker = root / "workbuddy.py"
             worker.write_text(
                 "import json, sys\n"
+                "sys.stdin.reconfigure(encoding='utf-8')\n"
                 "prompt = sys.stdin.read()\n"
                 "assert 'system:' in prompt and '用户需求' in prompt\n"
                 "print(json.dumps({'type':'system','subtype':'init','session_id':'s1'}))\n"

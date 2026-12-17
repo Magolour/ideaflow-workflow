@@ -35,10 +35,10 @@
 
 | 问题 | 影响 | 归属 | 状态 |
 | --- | --- | --- | --- |
-| Windows 下“命令不存在”识别失败：`cmd` 输出 GBK 中文，执行器按 UTF-8 解码成乱码，`missing_command` 匹配不到，`exit_code` 保留 1 而不是 -1 | `tests/test_observability.py::test_missing_command_records_minus_one` 在本机红、Linux CI 绿；“未能执行”与“执行失败”混用 | 成员 3 | 待修（P0） |
-| `manual` 成功证据写 `exit_code=0`，但判定为 `unverified`、覆盖率不计 | 磁盘文件与判定矛盾，第三方读 `evidence.json` 会误判为真跑成功 | 成员 3 | 待修（P1），建议 manual 一律 -1 |
-| 超时路径没有测试：`EXEC_TIMEOUT` 硬编码 30s，无法在测试里缩短 | 超时分支（记 -1 与 TIMEOUT）没被验证过 | 成员 3 | 待修（P2），建议支持注入 |
-| 命令输出的中文在 Windows 上乱码：执行器按 UTF-8 解码 `cmd` 的 GBK 输出，`stdout_tail` 里的中文变成替换字符 | 证据可读性差，演示时输出摘要看不懂；与“命令不存在识别失败”同源 | 成员 3 | 待修（P1），建议按 `locale.getpreferredencoding` 解码 |
-| 超时只杀 shell，子进程继续跑：`EXEC_TIMEOUT=30s`，但 `shell=True` 下只结束 cmd，子进程跑满 40s 才结束，实测 `duration_ms=40178` | 超时后仍可能继续写文件、占用资源，证据里的耗时与阈值不一致 | 成员 3 | 待修（P1），建议用进程组或 `creationflags` 结束整棵树 |
+| Windows 下“命令不存在”识别失败：`cmd` 输出 GBK 中文，执行器按 UTF-8 解码成乱码，`missing_command` 匹配不到，`exit_code` 保留 1 而不是 -1 | `tests/test_observability.py::test_missing_command_records_minus_one` 在本机红、Linux CI 绿；“未能执行”与“执行失败”混用 | 成员 3 | **已修（2026-12-17）**：`_decode_output` 按 UTF-8 → 本地编码（GBK）回退解码 |
+| `manual` 成功证据写 `exit_code=0`，但判定为 `unverified`、覆盖率不计 | 磁盘文件与判定矛盾，第三方读 `evidence.json` 会误判为真跑成功 | 成员 3 | **已修**：`_manual_evidence` 固定 `exit_code=-1`，`test_manual_evidence_is_unverified` 覆盖 |
+| 超时路径没有测试：`EXEC_TIMEOUT` 硬编码 30s，无法在测试里缩短 | 超时分支（记 -1 与 TIMEOUT）没被验证过 | 成员 3 | **部分修复（2026-12-17）**：`_run_command_capture` 支持传入 timeout；测试可直接调 `agent._run_command_capture(..., timeout=0.8)` 验证超时分支；`EXEC_TIMEOUT` 仍由环境变量覆盖 |
+| 命令输出的中文在 Windows 上乱码：执行器按 UTF-8 解码 `cmd` 的 GBK 输出，`stdout_tail` 里的中文变成替换字符 | 证据可读性差，演示时输出摘要看不懂；与“命令不存在识别失败”同源 | 成员 3 | **已修（2026-12-17）**：捕获字节流后先 UTF-8、失败回退本地编码，`test_gbk_command_output_decoded` 覆盖 |
+| 超时只杀 shell，子进程继续跑：`EXEC_TIMEOUT=30s`，但 `shell=True` 下只结束 cmd，子进程跑满 40s 才结束，实测 `duration_ms=40178` | 超时后仍可能继续写文件、占用资源，证据里的耗时与阈值不一致 | 成员 3 | **已修（2026-12-17）**：POSIX 用独立会话杀进程组，Windows 用 `taskkill /T /F` 结束进程树，`test_command_timeout_kills_child_tree` 覆盖 |
 | 命令任务失败后没有重试入口：`human_op` 只接受 approve / reject / skip，自动重试只对 AI 回报失败生效（`MAX_RETRY=2`） | 失败的命令任务只能人工放行或跳过，想重跑只能走 change reopen | 成员 3 | 记录（P2），需产品确认是否需要 retry |
 | 回放非整数 `seq` 返回 `SEQ_OUT_OF_RANGE` | 语义应为参数非法，不影响功能 | 成员 3 | 记录（P2） |

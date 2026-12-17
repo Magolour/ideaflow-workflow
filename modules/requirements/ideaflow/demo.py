@@ -32,6 +32,10 @@ class CaseResult:
 def run_case(case_file: str | Path = DEFAULT_CASE, out_dir: str | Path = DEFAULT_OUT,
              *, confirm: str = "案例演示", agent: Any | None = None) -> CaseResult:
     path = Path(case_file)
+    if not path.is_absolute() and not path.exists():
+        packaged = Path(__file__).resolve().parent.parent / path
+        if packaged.exists():
+            path = packaged
     if not path.exists():
         raise ContractError("CASE_NOT_FOUND", f"找不到案例文件 {path}", "case_file")
     snapshot = build(path.read_text(encoding="utf-8")).confirm(confirm)

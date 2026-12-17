@@ -34,6 +34,23 @@ class WiringTest(unittest.TestCase):
             evidence = self.a._execute_command({'kind': 'code'}, 'python echo.py')
         self.assertIn('错误：请输入非空表达式', evidence['stdout_tail'])
 
+    def test_gbk_command_output_decoded(self):
+        raw = "不是内部或外部命令".encode("gbk")
+        self.assertEqual(agent._decode_output(raw), "不是内部或外部命令")
+
+    def test_command_timeout_kills_child_tree(self):
+        import subprocess
+        import time
+        self.out.mkdir(parents=True, exist_ok=True)
+        script = ("import subprocess, sys, time; "
+                  "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)']); "
+                  "time.sleep(5)")
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            agent._run_command_capture([sys.executable, "-c", script],
+                                       env=dict(agent.os.environ), cwd=self.out, timeout=0.8)
+        self.assertLess(time.monotonic() - started, 4)
+
     def test_proposal_retry_realigns_without_accepting_failure(self):
         base = self.a.provider
         calls = []

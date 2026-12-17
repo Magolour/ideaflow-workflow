@@ -13,6 +13,7 @@ import codegen  # noqa: E402
 import entry  # noqa: E402
 import scaffold_contract as sc  # noqa: E402
 import spec_gate  # noqa: E402
+import workbench_tacc  # noqa: E402
 
 SPECS = ROOT / "cases" / "specs"
 
@@ -62,6 +63,21 @@ class WorkbenchEntryTest(unittest.TestCase):
                 broken["architecture"] = broken["architecture"] + "（改动正文）"
                 with self.assertRaises(spec_gate.SpecGateError):
                     spec_gate.validate_spec_review(broken)
+
+    def test_standard_spec_paired_profile_validates_without_model(self):
+        spec = load_spec("calculator.standard")
+
+        def fail_provider(*_args, **_kwargs):
+            raise AssertionError("标准规格有配对 app profile，不应调用模型生成画像")
+
+        profile = workbench_tacc.product_profile(spec, fail_provider, use_paired=True)
+        self.assertEqual(profile["package"], "calccore")
+        scaffold, plan, cases = workbench_tacc._validate_profile_and_plan(spec, profile, None)
+        self.assertEqual([module["module_id"] for module in scaffold["modules"]],
+                         ["MOD-M-01", "MOD-M-02", "MOD-M-03", "MOD-M-04"])
+        self.assertTrue(all(module_id in plan for module_id in (
+            "MOD-M-01", "MOD-M-02", "MOD-M-03", "MOD-M-04")))
+        self.assertTrue(cases["cases"])
 
     def test_standard_calculator_spec_preserves_full_traceability_without_legacy_cmd(self):
         spec = load_spec("calculator.standard")

@@ -6,12 +6,12 @@
 
 | 路径 | 职责 | 状态 |
 | --- | --- | --- |
-| modules/requirements | 需求澄清、规格整理与输出 | 离线讨论闭环可跑；待换真实模型 |
-| modules/orchestrator | 任务拆解、依赖分析、调度与事件 API | 原型可跑；接口缺口见下方清单 |
-| modules/visualization | 独立可视化界面 | 未建；原型 UI 在 orchestrator/web |
+| modules/requirements | 需求澄清、规格整理与输出 | 离线讨论闭环可跑；已支持 API 与 CLI Bot 接真实模型 |
+| modules/orchestrator | 任务拆解、依赖分析、调度、事件 API、装配与 T-ACC 验收 | 已接 CLI Bot；入口 1/2 联调中，已知限制见 `docs/KNOWN_ISSUES.md` |
+| modules/visualization | 独立可视化工作台 | 已建，入口 1/2 运行与结果查看可用 |
 | contracts/v2 | 公共契约（9 份 schema + openapi）与样例 | **已生效**，字段变更需先改 schema/样例/断言 |
-| eval | 多 Agent 与单 Agent 的评测骨架 | 可跑通；真实对比待模型接入 |
-| docs | 架构、协作和问题清单 | 已初始化 |
+| eval | 多 Agent 与单 Agent 的评测骨架 | 可跑通；真实对比待补更多非计算器案例 |
+| docs | 架构、协作和问题清单 | 已初始化；测试考纲见 `docs/testing_policy.md` |
 
 主链路（唯一一条）：一句话想法 → 讨论 → 设计规格 → 任务分解 → 依赖编排 → 执行 → 交付确认。
 编排器的 `pm_breakdown`（一句话直接拆任务）已废弃。

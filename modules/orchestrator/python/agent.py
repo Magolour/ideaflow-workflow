@@ -13,12 +13,14 @@ from uuid import uuid4
 import hashlib
 import itertools
 import json
+import locale
 import os
 import platform
 import queue as queuelib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -89,7 +91,60 @@ def _environment() -> str:
 
 
 def _decode_output(data: bytes | str | None) -> str:
-    return data.decode("utf-8", "replace") if isinstance(data, bytes) else data or ""
+    if not isinstance(data, bytes):
+        return data or ""
+    encodings = ["utf-8", locale.getpreferredencoding(False), "mbcs", "gbk"]
+    for encoding in dict.fromkeys(encodings):
+        try:
+            return data.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("utf-8", "replace")
+
+
+def _terminate_process_tree(process: subprocess.Popen) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            process.kill()
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
+def _run_command_capture(command, *, env, cwd, timeout):
+    """运行命令并带超时；超时时结束整棵进程树，避免子进程继续写文件或占用管道。"""
+    win = os.name == "nt"
+    process = subprocess.Popen(
+        command, env=env, cwd=str(cwd), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        shell=isinstance(command, str) and not win,
+        start_new_session=not win,
+        creationflags=(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                       | getattr(subprocess, "CREATE_NO_WINDOW", 0)) if win else 0,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_tree(process)
+        try:
+            stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate()
+        raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from None
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def _task_command(task: dict) -> str | None:
@@ -1748,16 +1803,9 @@ class RealtimeAgent:
                     if env.get("PYTHONPATH"):
                         paths.append(env["PYTHONPATH"])
                     env["PYTHONPATH"] = os.pathsep.join(paths)
-                completed = subprocess.run(
-                    shell_command,
-                    env=env,
-                    shell=isinstance(shell_command, str) and os.name != "nt",
-                    cwd=str(cwd),
-                    # 无参读 stdin 的任务会一直等待输入；显式关闭 stdin 防止挂死
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    encoding="utf-8", errors="replace", timeout=EXEC_TIMEOUT,
-                )
+                # 无参读 stdin 的任务会一直等待输入；_run_command_capture 内部显式关闭 stdin。
+                completed = _run_command_capture(
+                    shell_command, env=env, cwd=cwd, timeout=EXEC_TIMEOUT)
             finally:
                 if released:
                     self.lock.acquire()

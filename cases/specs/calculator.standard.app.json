@@ -1,0 +1,653 @@
+{
+  "package": "calccore",
+  "app_name": "IdeaFlow Calculator",
+  "app_type": "cli",
+  "summary": "纯标准库单步二元四则运算命令行计算器：支持整数、小数、负数和 + - * /，不支持括号与多运算符优先级，除零与非法表达式有明确错误语义。",
+  "dependencies": {
+    "runtime": "python>=3.11",
+    "packages": []
+  },
+  "cli": {
+    "arguments": [
+      {
+        "name": "expression",
+        "count": 1
+      }
+    ],
+    "missing_args": {
+      "stderr": "error: invalid expression",
+      "exit_code": 1
+    },
+    "steps": [
+      {
+        "var": "parsed",
+        "module": "M-01",
+        "function": "parse_expression",
+        "args": [
+          "expression"
+        ]
+      },
+      {
+        "var": "result",
+        "module": "M-02",
+        "function": "compute",
+        "args": [
+          "parsed"
+        ]
+      },
+      {
+        "var": "value",
+        "module": "M-04",
+        "function": "evaluate",
+        "args": [
+          "expression"
+        ]
+      }
+    ],
+    "render": {
+      "module": "M-03",
+      "function": "format_result",
+      "arg": "value"
+    },
+    "exceptions": [
+      {
+        "exception": "ZeroDivisionError",
+        "module": "M-03",
+        "function": "format_error"
+      },
+      {
+        "exception": "ValueError",
+        "module": "M-03",
+        "function": "format_error"
+      }
+    ]
+  },
+  "health_check": {
+    "mode": "cli_smoke",
+    "command": [
+      "python",
+      "main.py",
+      "3 + 4"
+    ],
+    "expected_exit_codes": [
+      0
+    ],
+    "expected_stdout_contains": "7",
+    "timeout_seconds": 15
+  },
+  "usage_examples": [
+    {
+      "argv": [
+        "3 + 4"
+      ],
+      "stdout": "7",
+      "exit_code": 0
+    },
+    {
+      "argv": [
+        "-2.5 * 4"
+      ],
+      "stdout": "-10",
+      "exit_code": 0
+    },
+    {
+      "argv": [
+        "7 / 2"
+      ],
+      "stdout": "3.5000",
+      "exit_code": 0
+    },
+    {
+      "argv": [
+        "1 / 3"
+      ],
+      "stdout": "0.3333",
+      "exit_code": 0
+    },
+    {
+      "argv": [
+        "1 / 0"
+      ],
+      "stderr": "error: division by zero",
+      "exit_code": 1
+    },
+    {
+      "argv": [
+        "2 +"
+      ],
+      "stderr": "error: invalid expression",
+      "exit_code": 1
+    },
+    {
+      "argv": [
+        "1 + 2 * 3"
+      ],
+      "stderr": "error: invalid expression",
+      "exit_code": 1
+    },
+    {
+      "argv": [
+        "(1 + 2) * 3"
+      ],
+      "stderr": "error: invalid expression",
+      "exit_code": 1
+    }
+  ],
+  "user_journeys": [
+    {
+      "journey_id": "UJ-01",
+      "title": "单步四则运算输出与退出码",
+      "steps": [
+        "执行 python main.py \"3 + 4\"",
+        "执行 python main.py \"-2.5 * 4\"",
+        "执行 python main.py \"7 / 2\"",
+        "执行 python main.py \"1 / 3\""
+      ],
+      "expected_outcome": "依次输出 7、-10、3.5000、0.3333，退出码均为 0"
+    },
+    {
+      "journey_id": "UJ-02",
+      "title": "错误输入与超范围语法拒绝",
+      "steps": [
+        "执行 python main.py \"1 / 0\"",
+        "执行 python main.py \"2 +\"",
+        "执行 python main.py \"1 + 2 * 3\"",
+        "执行 python main.py \"(1 + 2) * 3\""
+      ],
+      "expected_outcome": "stderr 分别为 error: division by zero 与 error: invalid expression，退出码均为 1"
+    }
+  ],
+  "modules": {
+    "M-01": {
+      "unit_tests": [
+        {
+          "category": "normal",
+          "name": "parse_integer_addition",
+          "export": "parse_expression",
+          "call": "parse_expression('3 + 4')",
+          "expect": [
+            3,
+            "+",
+            4
+          ],
+          "acc": [
+            "ACC-01",
+            "ACC-05"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "negative_decimal_and_spaces",
+          "export": "parse_expression",
+          "call": "parse_expression('  -2.5 * 4  ')",
+          "expect": [
+            -2.5,
+            "*",
+            4
+          ],
+          "acc": [
+            "ACC-01"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "empty_expression_rejected",
+          "export": "parse_expression",
+          "call": "parse_expression('')",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-05"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "trailing_operator_rejected",
+          "export": "parse_expression",
+          "call": "parse_expression('2 +')",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-05"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "unsupported_operator_rejected",
+          "export": "parse_expression",
+          "call": "parse_expression('3 % 2')",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-01",
+            "ACC-05"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "parentheses_rejected",
+          "export": "parse_expression",
+          "call": "parse_expression('(1 + 2) * 3')",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-05"
+          ]
+        }
+      ]
+    },
+    "M-02": {
+      "unit_tests": [
+        {
+          "category": "normal",
+          "name": "integer_addition",
+          "export": "compute",
+          "call": "compute((3, '+', 4))",
+          "expect": 7,
+          "acc": [
+            "ACC-01"
+          ]
+        },
+        {
+          "category": "normal",
+          "name": "division_result",
+          "export": "compute",
+          "call": "compute((7, '/', 2))",
+          "expect": 3.5,
+          "acc": [
+            "ACC-01",
+            "ACC-04"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "tiny_decimal_precision",
+          "export": "compute",
+          "call": "compute((0.000001, '+', 0.000002))",
+          "expect_almost": 3e-06,
+          "places": 9,
+          "acc": [
+            "ACC-01"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "zero_numerator",
+          "export": "compute",
+          "call": "compute((0, '/', 5))",
+          "expect": 0,
+          "acc": [
+            "ACC-04"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "division_by_zero",
+          "export": "compute",
+          "call": "compute((1, '/', 0))",
+          "raises": "ZeroDivisionError",
+          "acc": [
+            "ACC-01",
+            "ACC-04"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "non_finite_rejected",
+          "export": "compute",
+          "call": "compute((float('inf'), '+', 1))",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-02",
+            "ACC-05"
+          ]
+        }
+      ]
+    },
+    "M-03": {
+      "unit_tests": [
+        {
+          "category": "normal",
+          "name": "half_keeps_four_decimals",
+          "export": "format_result",
+          "call": "format_result(3.5)",
+          "expect": "3.5000",
+          "acc": [
+            "ACC-03"
+          ]
+        },
+        {
+          "category": "normal",
+          "name": "third_keeps_four_decimals",
+          "export": "format_result",
+          "call": "format_result(0.3333333333333333)",
+          "expect": "0.3333",
+          "acc": [
+            "ACC-03"
+          ]
+        },
+        {
+          "category": "normal",
+          "name": "float_noise_formats_cleanly",
+          "export": "format_result",
+          "call": "format_result(0.1 + 0.2)",
+          "expect": "0.3000",
+          "acc": [
+            "ACC-03",
+            "ACC-06"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "integer_drops_decimal_point",
+          "export": "format_result",
+          "call": "format_result(7.0)",
+          "expect": "7",
+          "acc": [
+            "ACC-03",
+            "ACC-06"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "negative_integer_format",
+          "export": "format_result",
+          "call": "format_result(-10.0)",
+          "expect": "-10",
+          "acc": [
+            "ACC-03"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "non_finite_rejected",
+          "export": "format_result",
+          "call": "format_result(float('inf'))",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-03",
+            "ACC-05",
+            "ACC-06"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "nan_rejected",
+          "export": "format_result",
+          "call": "format_result(float('nan'))",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-03",
+            "ACC-05"
+          ]
+        },
+        {
+          "category": "normal",
+          "name": "format_division_by_zero",
+          "export": "format_error",
+          "call": "format_error(ZeroDivisionError('division by zero'))",
+          "expect": [
+            "error: division by zero",
+            1
+          ],
+          "acc": [
+            "ACC-04"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "format_invalid_expression",
+          "export": "format_error",
+          "call": "format_error(ValueError('invalid expression'))",
+          "expect": [
+            "error: invalid expression",
+            1
+          ],
+          "acc": [
+            "ACC-05"
+          ]
+        }
+      ],
+      "waivers": [
+        {
+          "export": "format_error",
+          "category": "error",
+          "reason": "规格只定义了 ZeroDivisionError 与 ValueError 两类异常的格式化映射，未定义其他异常类型的对外文案"
+        }
+      ]
+    },
+    "M-04": {
+      "unit_tests": [
+        {
+          "category": "normal",
+          "name": "integer_addition",
+          "export": "evaluate",
+          "call": "evaluate('3 + 4')",
+          "expect": 7,
+          "acc": [
+            "ACC-02",
+            "ACC-05"
+          ]
+        },
+        {
+          "category": "normal",
+          "name": "division_result",
+          "export": "evaluate",
+          "call": "evaluate('7 / 2')",
+          "expect": 3.5,
+          "acc": [
+            "ACC-02",
+            "ACC-04"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "negative_decimal",
+          "export": "evaluate",
+          "call": "evaluate('-2.5 * 4')",
+          "expect": -10,
+          "acc": [
+            "ACC-02"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "tiny_decimal_precision",
+          "export": "evaluate",
+          "call": "evaluate('0.000001 + 0.000002')",
+          "expect_almost": 3e-06,
+          "places": 9,
+          "acc": [
+            "ACC-02"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "empty_expression",
+          "export": "evaluate",
+          "call": "evaluate('')",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-05"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "division_by_zero",
+          "export": "evaluate",
+          "call": "evaluate('1 / 0')",
+          "raises": "ZeroDivisionError",
+          "acc": [
+            "ACC-02",
+            "ACC-04"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "trailing_operator",
+          "export": "evaluate",
+          "call": "evaluate('2 +')",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-02",
+            "ACC-05"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "parentheses_rejected",
+          "export": "evaluate",
+          "call": "evaluate('(1 + 2) * 3')",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-05"
+          ]
+        },
+        {
+          "category": "error",
+          "name": "multi_operator_rejected",
+          "export": "evaluate",
+          "call": "evaluate('1 + 2 * 3')",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-05"
+          ]
+        }
+      ]
+    }
+  },
+  "external_cases": [
+    {
+      "acc": "ACC-01",
+      "category": "normal",
+      "test_ref": "cli:int-add",
+      "execution": {
+        "command": [
+          "python",
+          "main.py",
+          "3 + 4"
+        ]
+      },
+      "expected": {
+        "stdout": "7\n",
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-01"
+    },
+    {
+      "acc": "ACC-01",
+      "category": "boundary",
+      "test_ref": "cli:negative-decimal",
+      "execution": {
+        "command": [
+          "python",
+          "main.py",
+          "-2.5 * 4"
+        ]
+      },
+      "expected": {
+        "stdout": "-10\n",
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-01"
+    },
+    {
+      "acc": "ACC-03",
+      "category": "normal",
+      "test_ref": "cli:division-half",
+      "execution": {
+        "command": [
+          "python",
+          "main.py",
+          "7 / 2"
+        ]
+      },
+      "expected": {
+        "stdout": "3.5000\n",
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-03"
+    },
+    {
+      "acc": "ACC-03",
+      "category": "boundary",
+      "test_ref": "cli:division-third",
+      "execution": {
+        "command": [
+          "python",
+          "main.py",
+          "1 / 3"
+        ]
+      },
+      "expected": {
+        "stdout": "0.3333\n",
+        "exit_code": 0
+      },
+      "oracle_ref": "spec.json#ACC-03"
+    },
+    {
+      "acc": "ACC-04",
+      "category": "error",
+      "test_ref": "cli:division-zero",
+      "execution": {
+        "command": [
+          "python",
+          "main.py",
+          "1 / 0"
+        ]
+      },
+      "expected": {
+        "stderr": "error: division by zero\n",
+        "exit_code": 1
+      },
+      "oracle_ref": "spec.json#ACC-04"
+    },
+    {
+      "acc": "ACC-05",
+      "category": "error",
+      "test_ref": "cli:invalid-expression",
+      "execution": {
+        "command": [
+          "python",
+          "main.py",
+          "2 +"
+        ]
+      },
+      "expected": {
+        "stderr": "error: invalid expression\n",
+        "exit_code": 1
+      },
+      "oracle_ref": "spec.json#ACC-05"
+    },
+    {
+      "acc": "ACC-05",
+      "category": "error",
+      "test_ref": "cli:multi-operator-rejected",
+      "execution": {
+        "command": [
+          "python",
+          "main.py",
+          "1 + 2 * 3"
+        ]
+      },
+      "expected": {
+        "stderr": "error: invalid expression\n",
+        "exit_code": 1
+      },
+      "oracle_ref": "spec.json#ACC-05"
+    },
+    {
+      "acc": "ACC-05",
+      "category": "error",
+      "test_ref": "cli:parentheses-rejected",
+      "execution": {
+        "command": [
+          "python",
+          "main.py",
+          "(1 + 2) * 3"
+        ]
+      },
+      "expected": {
+        "stderr": "error: invalid expression\n",
+        "exit_code": 1
+      },
+      "oracle_ref": "spec.json#ACC-05"
+    }
+  ]
+}
