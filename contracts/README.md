@@ -2,6 +2,7 @@
 
 - 状态：生效（v2.0）。字段变更需先改 schema、样例与断言，再改代码。
 - v2.1 增补（2026-11-26）：任务 `kind`、`evidence` / `summary` 两个 schema、交付三态 `unverified`、`Progress` 的 `mode/phase/plan_review/spec`，以及四个新接口。
+- v2.2 增补（2026-12-17）：执行尝试身份与 input_pin、`delivery_gate` / `change_previews` / `model_usage` Progress 字段、`/api/project`、`/api/change/preview`、`/api/change/confirm`、`/api/delivery/check`、`/api/delivery/confirm`。
 - 原则：贴当前代码，先能产出、能消费；新字段先可选，适配后再转必填。
 
 ## 文件与映射
@@ -18,7 +19,8 @@
 | `artifact.schema.json` | 执行侧产出 | 任务产物：文件、结构化记录或外链 |
 | `delivery.schema.json` | 全部任务终态后生成 | 交付记录：每任务的产物与验收结论，人工确认后实例完成 |
 | `features.schema.json` | 讨论收敛后归纳 | 功能清单（F-xx），模块划分的输入 |
-| `evidence.schema.json` | 执行侧写入 `artifacts/ART-xxxx/evidence.json` | 任务执行证据：命令、退出码、输出摘要、耗时、环境、哈希 |
+| `evidence.schema.json` | 执行侧写入 `artifacts/ART-xxxx/evidence.json` | 任务执行证据：命令、退出码、输出摘要、耗时、环境、哈希、dispatch_id、check_kind、input_pin |
+| `execution.schema.json` | `agent.py`、`change_control.py`、`execution_contract.py` | 执行尝试（dispatch/process_state/input_pin）、交付门禁状态、变更预览与分级 |
 | `summary.schema.json` | 终态写 `summary.json`，`GET /api/summary` 读取 | 运行总结：周期、门禁等待、返工、失败、覆盖、未决 |
 | `enums.schema.json` | 全组 | 状态、动作、角色、优先级、任务类型、运行模式 |
 
