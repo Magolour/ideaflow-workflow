@@ -93,11 +93,14 @@ class OrchestratorCLIProvider:
 
     def json(self, system, user, *, request_id=None, role=None):
         role = role or request_role(request_id)
-        text = self(system, user, role=role, request_id=request_id).strip()
-        try:
-            return self._extract_json_object(text)
-        except (ValueError, RecursionError):
-            raise CLIError("CLI_BAD_JSON", role, "模型答复必须是 JSON 对象") from None
+        for attempt in range(self.profiles[role].retries + 1):
+            text = self(system, user, role=role, request_id=request_id).strip()
+            try:
+                return self._extract_json_object(text)
+            except (ValueError, RecursionError):
+                if attempt >= self.profiles[role].retries:
+                    break
+        raise CLIError("CLI_BAD_JSON", role, "模型答复必须是 JSON 对象") from None
 
 
 def json_provider(config_path=None):

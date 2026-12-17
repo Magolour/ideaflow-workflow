@@ -19,6 +19,7 @@ from pathlib import Path
 from codegen import (SIGNATURE_RULE, CodegenError, parse_reply, sibling_context,
                      validate_module_source)
 from scaffold_contract import revise_scaffold
+import style_gate
 
 SYSTEM_PROMPT = (
     "你是定向返修执行器，只修当前这一个文件，不重构整个工程。"
@@ -31,7 +32,11 @@ SYSTEM_PROMPT = (
     "2. 不得为了让测试变绿而改测试导入或测试配置；"
     "3. 只允许 import 标准库与图纸 allowed_imports 里的兄弟模块；"
     "4. 必须保留图纸 exports 里的全部公开函数/类及签名；"
-    "5. 输出完整文件，不得用省略号或 TODO 占位。"
+    "5. 输出完整文件，不得用省略号或 TODO 占位；"
+    "6. 边界与异常：按规格将非法输入、除零、溢出、非有限值等统一映射为规格声明的异常或错误输出，"
+    "不得泄漏未处理 traceback；"
+    "7. 模块职责：编排/高层模块必须调用 allowed_imports 声明的上游模块，不得重复实现上游已经提供的解析、计算、格式化等能力；"
+    + style_gate.STYLE_RULES_TEXT
 )
 
 
@@ -248,6 +253,23 @@ def apply_module_repair(workspace: str | Path, module: dict, scaffold: dict,
     problems = validate_module_source(code, module, scaffold)
     if problems:
         raise RepairError("CONTRACT_VIOLATION", "；".join(problems))
+    relative = module_path.relative_to(root).as_posix()
+    style_issues = style_gate.check_source(code, relative)
+    if style_issues:
+        style_system = system + "\n上一轮返修代码违反编码规范，请只修复规范问题并保持功能与签名不变。"
+        style_user = (user + "\n\n上一轮返修源码：\n```python\n" + code + "\n```\n"
+                      + "规范问题（逐条修复）：\n" + style_gate.format_issues(style_issues)
+                      + "\n请重新输出完整 JSON。")
+        reply = chat(style_system, style_user)
+        _, code, notes, proposal = _parse_repair_reply(reply)
+        if proposal is not None:
+            return {"proposal": proposal, "round": round_no, "changed": False}
+        problems = validate_module_source(code, module, scaffold)
+        if problems:
+            raise RepairError("CONTRACT_VIOLATION", "；".join(problems))
+        style_issues = style_gate.check_source(code, relative)
+        if style_issues:
+            raise RepairError("STYLE_VIOLATION", style_gate.format_issues(style_issues))
     _write(module_path, code)
     purge_bytecode(root)
     changed_tests = verify_tests_unchanged(root, scaffold, baseline)
@@ -299,16 +321,35 @@ def apply_integration_repair(workspace: str | Path, scaffold: dict, failure: dic
     relative = targets[target]
     if relative not in {entry_file, *[item["file_path"] for item in module_by_id.values()]}:
         raise RepairError("BAD_TARGET", f"返修目标越界：{relative}")
-    if target == "entry":
-        from assembly import check_entry_calls
+    def validate_target_code(value):
+        if target == "entry":
+            from assembly import check_entry_calls
 
-        problems = check_entry_calls(code, scaffold)
-        if problems:
-            raise RepairError("SHELL_ENTRY", "；".join(problems))
-    else:
-        problems = validate_module_source(code, module_by_id[target], scaffold)
-        if problems:
-            raise RepairError("CONTRACT_VIOLATION", "；".join(problems))
+            problems = check_entry_calls(value, scaffold)
+            if problems:
+                raise RepairError("SHELL_ENTRY", "；".join(problems))
+        else:
+            problems = validate_module_source(value, module_by_id[target], scaffold)
+            if problems:
+                raise RepairError("CONTRACT_VIOLATION", "；".join(problems))
+
+    validate_target_code(code)
+    style_issues = style_gate.check_source(code, relative)
+    if style_issues:
+        style_system = system + "\n上一轮返修代码违反编码规范，请只修复规范问题并保持功能与签名不变。"
+        style_user = (user + "\n\n上一轮返修源码：\n```python\n" + code + "\n```\n"
+                      + "规范问题（逐条修复）：\n" + style_gate.format_issues(style_issues)
+                      + "\n请重新输出完整 JSON。")
+        reply = chat(style_system, style_user)
+        target2, code, notes, proposal = _parse_repair_reply(reply)
+        if proposal is not None:
+            return {"proposal": proposal, "round": round_no, "changed": False}
+        if target2 != target:
+            raise RepairError("BAD_TARGET", f"返修目标变更：{target2!r}")
+        validate_target_code(code)
+        style_issues = style_gate.check_source(code, relative)
+        if style_issues:
+            raise RepairError("STYLE_VIOLATION", style_gate.format_issues(style_issues))
     _write(root / relative, code)
     purge_bytecode(root)
     changed_tests = verify_tests_unchanged(root, scaffold, baseline)

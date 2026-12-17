@@ -4,7 +4,8 @@ from pathlib import Path
 CACHE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__",
               ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 ROOT_RUNTIME = {"events.jsonl", "event_stream_example.json", "runtime_state.json",
-                "decisions.jsonl", "delivery.json", "replay", "artifacts"}
+                "decisions.jsonl", "delivery.json", "replay", "artifacts", "attempts",
+                "changes", "change-packets", "reviews", "saves", "archive", "requirements"}
 
 
 def excluded(relative: Path) -> bool:

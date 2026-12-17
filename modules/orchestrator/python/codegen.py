@@ -18,6 +18,7 @@ import textwrap
 import time
 from pathlib import Path
 
+import style_gate
 import testgen
 
 CODEGEN_MAX_CHARS = 40000
@@ -30,6 +31,9 @@ SYSTEM_PROMPT = (
     '输出格式：{"code":"完整文件内容","notes":"一句话说明实现要点"}。'
     "要求：只允许一个文件；不得省略为占位符或 TODO；不得引用任务里没有的第三方库；"
     "验收项里出现的函数名、参数名必须原样实现；文件末尾需要 `if __name__ == \"__main__\":` 时自行补全。"
+    "边界与异常：按规格将非法输入、除零、溢出、非有限值等统一映射为规格声明的异常或错误输出，"
+    "不得泄漏未处理的 traceback。"
+    + style_gate.STYLE_RULES_TEXT
 )
 
 PAIR_SYSTEM_PROMPT = (
@@ -42,7 +46,11 @@ PAIR_SYSTEM_PROMPT = (
     "3. 单测必须是零依赖标准库 unittest，包含真实预期输出断言（正常/边界/异常各至少一条），"
     "禁止空断言、恒真断言、只断言 exit 0，禁止 skip；"
     "4. 单测只 import 本模块（以及标准库），不得 import 其他业务模块；"
-    "5. 不得输出占位符、TODO 或省略号。"
+    "5. 不得输出占位符、TODO 或省略号；"
+    "6. 边界与异常：按规格将非法输入、除零、溢出、非有限值等统一映射为规格声明的异常或错误输出，"
+    "不得泄漏未处理 traceback；"
+    "7. 模块职责：编排/高层模块必须调用 allowed_imports 声明的上游模块，不得重复实现上游已经提供的解析、计算、格式化等能力；"
+    + style_gate.STYLE_RULES_TEXT
 )
 
 
@@ -64,6 +72,7 @@ def _task_brief(task: dict) -> dict:
         "write_paths": [str(item) for item in task.get("write_paths") or []],
         "requirement_refs": list(task.get("requirement_refs") or []),
         "design_refs": list(task.get("design_refs") or []),
+        "confirmed_change": task.get('change_context'),
     }
 
 
@@ -196,6 +205,17 @@ def generate(task: dict, out_dir: Path, chat, model: str | None = None) -> dict:
     reply = chat(system, user)
     code, notes = parse_reply(reply)
     relative = target_path(task)
+    style_issues = style_gate.check_source(code, relative)
+    if style_issues:
+        repair_system = system + "\n上一轮代码违反编码规范，请只修复规范问题并保持功能不变。"
+        repair_user = (user + "\n\n上一轮源码：\n```python\n" + code + "\n```\n"
+                       + "规范问题（逐条修复）：\n" + style_gate.format_issues(style_issues)
+                       + "\n请重新输出完整 JSON。")
+        reply = chat(repair_system, repair_user)
+        code, notes = parse_reply(reply)
+        style_issues = style_gate.check_source(code, relative)
+        if style_issues:
+            raise CodegenError("STYLE_VIOLATION", style_gate.format_issues(style_issues))
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     target = _resolve_in_root(out_dir, relative)
@@ -300,6 +320,8 @@ def build_pair_prompt(task: dict, module: dict, scaffold: dict, *,
         "testing": scaffold.get("testing"),
         "sibling_modules": sibling_context(scaffold, module, workspace),
         "shared_exceptions": scaffold.get("shared_exceptions") or [],
+        "existing_source": (_resolve_in_root(workspace, module['file_path']).read_text(encoding='utf-8')[:40000]
+                            if workspace and _resolve_in_root(workspace, module['file_path']).is_file() else None),
     }
     user = (
         "工程骨架契约（JSON）：\n"
@@ -417,19 +439,36 @@ def generate_scaffolded(task: dict, out_dir: str | Path, chat, module: dict,
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     system, user = build_pair_prompt(task, module, scaffold, workspace=out_dir)
-    reply = chat(system, user)
-    code, test_code, notes = parse_pair_reply(reply, include_test=require_test or write_test)
-    problems = validate_module_source(code, module, scaffold)
-    if problems:
-        raise CodegenError("CONTRACT_VIOLATION", "；".join(problems))
-    if require_test and not test_code:
-        raise CodegenError("MISSING_TEST", f"{module['module_id']} 没有配对单测")
-    if test_code:
-        test_problems = validate_test_source_quality(test_code, module)
-        if not test_problems:
-            test_problems.extend(testgen.source_problems(test_code, ast.parse(test_code), module))
-        if test_problems:
-            raise CodegenError("WEAK_TEST", "；".join(test_problems))
+    for style_attempt in range(2):
+        reply = chat(system, user)
+        code, test_code, notes = parse_pair_reply(reply, include_test=require_test or write_test)
+        problems = validate_module_source(code, module, scaffold)
+        if problems:
+            raise CodegenError("CONTRACT_VIOLATION", "；".join(problems))
+        if require_test and not test_code:
+            raise CodegenError("MISSING_TEST", f"{module['module_id']} 没有配对单测")
+        if test_code:
+            test_problems = validate_test_source_quality(test_code, module)
+            if not test_problems:
+                test_problems.extend(testgen.source_problems(test_code, ast.parse(test_code), module))
+            if test_problems:
+                raise CodegenError("WEAK_TEST", "；".join(test_problems))
+        style_issues = style_gate.check_source(code, str(module["file_path"]))
+        if test_code and (require_test or write_test):
+            style_issues.extend(style_gate.check_source(test_code, str(module["test_file"])))
+        if not style_issues:
+            break
+        if style_attempt == 0:
+            system = (PAIR_SYSTEM_PROMPT + SIGNATURE_RULE + "\n"
+                      + style_gate.STYLE_RULES_TEXT
+                      + "\n上一轮输出违反编码规范。只修正下面列出的规范问题，"
+                        "接口、功能和测试断言保持不变，重新输出完整 JSON。")
+            user = (user + "\n\n上一轮模块源码：\n```python\n" + code + "\n```\n"
+                    + ("上一轮单测源码：\n```python\n" + test_code + "\n```\n" if test_code else "")
+                    + "规范检查问题（必须逐条修复）：\n" + style_gate.format_issues(style_issues)
+                    + "\n请重新输出完整 JSON。")
+            continue
+        raise CodegenError("STYLE_VIOLATION", style_gate.format_issues(style_issues))
     target = _write_source(out_dir, str(module["file_path"]), code)
     result = {
         "path": target.relative_to(out_dir.resolve()).as_posix(),
