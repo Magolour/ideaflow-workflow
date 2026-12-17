@@ -31,6 +31,18 @@ def build_pair(name: str = "calculator"):
 
 
 class PlanUnitTestsTest(unittest.TestCase):
+    def test_literal_types_in_exception_contexts(self):
+        module = {"exports": [{"name": "handle05", "signature": "handle05(payload: str) -> str"}]}
+        for context in ("self.assertRaises(TypeError)", "self.assertRaisesRegex(TypeError, 'str')",
+                        "pytest.raises(TypeError)"):
+            with self.subTest(context=context):
+                tree = ast.parse(f"with {context}:\n    handle05(None)")
+                self.assertEqual(list(testgen._call_problems(tree, module)), [])
+                invalid = ast.parse(f"with {context}:\n    handle05()")
+                self.assertIn("调用参数不符", " ".join(testgen._call_problems(invalid, module)))
+        self.assertEqual(list(testgen._call_problems(ast.parse("handle05(123)"), module)),
+                         ["handle05 参数 payload 类型不符合骨架"])
+
     def test_session_conflicts_and_isolated_setup(self):
         from unittest.mock import patch
 

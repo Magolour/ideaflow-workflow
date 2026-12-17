@@ -3257,8 +3257,10 @@ function deliveryQuickRunCommand(manifest, rootDir, entryPath) {
   const fallbackCmd = entryPath && /\.py$/i.test(entryPath) ? `python ${entryPath}` : "python main.py";
   const baseCmd = (firstExample ? firstExample.trim() : "") || startCmd || fallbackCmd;
   if (!rootDir) return baseCmd;
-  const safeRoot = rootDir.replace(/"/g, '\\"');
-  return `cd "${safeRoot}" && ${baseCmd}`;
+  const rootText = String(rootDir);
+  const safeRoot = rootText.replace(/"/g, '\\"');
+  const isWindowsPath = /^[A-Za-z]:[\\/]/.test(rootText) || rootText.includes("\\");
+  return isWindowsPath ? `cd "${safeRoot}"; ${baseCmd}` : `cd "${safeRoot}" && ${baseCmd}`;
 }
 
 function deliveryGuideCard() {
@@ -5500,29 +5502,75 @@ function newRunError(message) {
   box.hidden = false;
 }
 
+function createEmptyProgress() {
+  return {
+    status: "created",
+    phase: "",
+    done: 0,
+    total: 0,
+    failed: 0,
+    blocked: 0,
+    running: 0,
+    pending: 0,
+    skipped: 0,
+    tasks: [],
+    edges: [],
+    layers: [],
+    decisions: [],
+    delivery: null,
+    waiting_on: null,
+    plan_id: null,
+    plan_version: null,
+    plan_review: null,
+    graph_id: null,
+    spec: null,
+    event_log: [],
+    next_since: 0,
+  };
+}
+
+function isCleanOrchestratorState() {
+  const raw = S.progress || (typeof viewState === "function" ? viewState() : null);
+  if (!raw || raw.status !== "created") return false;
+  if (Number(raw.total) > 0) return false;
+  if (Array.isArray(raw.tasks) && raw.tasks.length > 0) return false;
+  if (raw.plan_id || raw.spec || raw.delivery) return false;
+  if (Array.isArray(S.events) && S.events.length > 0) return false;
+  return true;
+}
+
 async function resetPreviousRun(status) {
-  const st = viewState() || {};
-  if (!st.status || st.status === "created") return;
-  status.textContent = `重置上一轮（${INSTANCE_LABEL[st.status] || st.status}）…`;
-  await postJson("/api/reset", {});
+  if (isCleanOrchestratorState()) return;
+  const raw = S.progress || (typeof viewState === "function" ? viewState() : null) || {};
+  const label = raw.status ? (INSTANCE_LABEL[raw.status] || raw.status) : "检查残留状态";
+  if (status) status.textContent = `重置上一轮（${label}）…`;
+  const resetRes = await postJson("/api/reset", {});
   workspaceGeneration++;
   jobLoading = false;
+  S.mode = "live";
   S.betaLoaded = false;
+  S.betaLoading = false;
   S.beta = null;
-  S.progress = null;
+  S.progress = (resetRes && typeof resetRes.progress === "object" && resetRes.progress)
+    ? resetRes.progress
+    : createEmptyProgress();
   S.events = [];
   S.cursor = 0;
+  S.cursorForReplay = 0;
   S.replay = null;
   S.job = null;
   S.jobResult = null;
   S.runDetail = null;
-  S.workspace = null;
+  S.workspace = [];
   S.workspaceRoot = "";
   S.workspaceLoaded = false;
   S.lastDoneCount = 0;
+  S.lastWorkspaceKey = "";
   S.summary = null;
   S.summaryState = "";
   S.handoffError = "";
+  S.planVersion = null;
+  S.selected = null;
   const url = new URL(location.href);
   url.searchParams.delete("job");
   url.searchParams.delete("run");

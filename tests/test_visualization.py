@@ -2820,7 +2820,7 @@ render = () => {};
   assert.match(fullHtml, /下载成品压缩包 \(\.zip\)/);
   assert.match(fullHtml, /C:\\Projects\\IdeaFlow\\demo_calc/);
   assert.match(fullHtml, /data-copy="C:\\Projects\\IdeaFlow\\demo_calc"/);
-  assert.match(fullHtml, /cd &quot;C:\\Projects\\IdeaFlow\\demo_calc&quot; &amp;&amp; python src\/cli\.py 1\.5\+2/);
+  assert.match(fullHtml, /cd &quot;C:\\Projects\\IdeaFlow\\demo_calc&quot;; python src\/cli\.py 1\.5\+2/);
   assert.match(fullHtml, /复制路径/);
   assert.match(fullHtml, /复制运行命令/);
   assert.match(fullHtml, /data-file="README\.md"[^>]*>.*查看 README\.md/);
@@ -2987,6 +2987,181 @@ const fetch = async () => mockResponse;
   await assert.rejects(
     () => api("/api/generate"),
     (err) => err.message === "HTTP 500" && err.code === "" && !err.message.includes("[object Object]")
+  );
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证入口 1 新建运行清空旧绿灯状态与快速运行命令兼容性")
+    def test_entry1_new_run_resets_completed_orchestrator_and_quick_run_shell_compat(self):
+        """入口 1 新建运行应先 /api/reset 清空上轮 completed(17/17) 残留绿灯；快速运行命令按平台区分 ; 与 &&。"""
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+function makeNode(key) {
+  return {
+    key,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    options: [],
+    classList: { toggle() {}, add() {}, remove() {} },
+    addEventListener() {},
+    setAttribute() {},
+    focus() {},
+    remove() {},
+    before() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+}
+const document = {
+  querySelector: (key) => (nodes[key] ||= makeNode(key)),
+  querySelectorAll: () => [],
+  createElement: (tag) => makeNode(tag),
+  addEventListener() {},
+};
+const location = { search: "", href: "http://127.0.0.1:8765/", hash: "" };
+const history = {
+  replaceState(_s, _t, url) {
+    const resolved = new URL(String(url), location.href);
+    location.href = resolved.href;
+    location.search = resolved.search;
+    location.hash = resolved.hash;
+  },
+};
+const window = { location, history };
+const storage = new Map();
+const localStorage = {
+  getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+  setItem: (k, v) => storage.set(k, String(v)),
+  removeItem: (k) => storage.delete(k),
+};
+const posted = [];
+const fetch = async (url, options = {}) => {
+  const method = (options && options.method) || "GET";
+  const body = options && options.body ? JSON.parse(options.body) : null;
+  if (method === "POST") posted.push({ url, body });
+  if (url === "/api/reset") {
+    return {
+      ok: true, status: 200,
+      text: async () => JSON.stringify({ reset: true, status: "created" }),
+    };
+  }
+  if (url === "/api/generate") {
+    return {
+      ok: true, status: 200,
+      text: async () => JSON.stringify({ job_id: "job-fresh-2" }),
+    };
+  }
+  return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+};
+""" + self.js.rsplit("init();", 1)[0] + r"""
+render = () => {};
+loadJob = async () => {};
+toast = () => {};
+
+(async () => {
+  // 1. 构造编排器处于上一轮 completed (17/17) 绿灯完成态
+  const oldTasks = Array.from({ length: 17 }, (_, i) => ({
+    task_id: `T${i + 1}`,
+    name: `旧任务 ${i + 1}`,
+    status: "done",
+    depends_on: i > 0 ? [`T${i}`] : [],
+  }));
+  S.mode = "live";
+  S.progress = {
+    status: "completed",
+    phase: "delivery",
+    done: 17,
+    total: 17,
+    plan_id: "PLAN-OLD-1",
+    plan_version: 1,
+    graph_id: "G-OLD-1",
+    tasks: oldTasks,
+    edges: [{ from: "T1", to: "T2" }],
+    layers: [["T1"], ["T2"]],
+    delivery: { delivery_id: "DLV-OLD", status: "confirmed", items: [] },
+    spec: { status: "confirmed", version: 1 },
+  };
+  S.events = [
+    { seq: 1, action: "plan_validated", ts: "2026-01-01T00:00:00Z" },
+    { seq: 2, action: "graph_built", ts: "2026-01-01T00:01:00Z" },
+    { seq: 3, action: "task_dispatched", ts: "2026-01-01T00:02:00Z" },
+    { seq: 4, action: "delivery_created", ts: "2026-01-01T00:03:00Z" },
+  ];
+  S.cursor = 4;
+  S.summary = { status: "completed", total: 17, done: 17 };
+  S.beta = { manifest: { app_name: "OldApp" } };
+  S.betaLoaded = true;
+  S.workspace = { root_dir: "C:\\Old\\App", files: [{ path: "main.py", size: 10 }] };
+  S.workspaceRoot = "C:\\Old\\App";
+  S.workspaceLoaded = true;
+
+  const beforeMap = Object.fromEntries(displayStages().map((st) => [st.key, st.state]));
+  assert.equal(beforeMap.plan, "done");
+  assert.equal(beforeMap.graph, "done");
+  assert.equal(beforeMap.execution, "done");
+  assert.equal(beforeMap.delivery, "done");
+
+  // 2. 通过入口 1 发起新运行：应先 POST /api/reset，再 POST /api/generate，且清空旧状态与阶段条绿灯
+  NR.tab = "idea";
+  NR.busy = false;
+  $("#nrIdea").value = "构建一个全新的日程助手";
+  $("#nrConfirmedBy").value = "测试员";
+  $("#nrLive").checked = false;
+  await startNewRun();
+
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0].url, "/api/reset");
+  assert.equal(posted[1].url, "/api/generate");
+  assert.equal(S.progress.status, "created");
+  assert.equal(S.progress.done, 0);
+  assert.equal(S.progress.total, 0);
+  assert.deepEqual(S.progress.tasks, []);
+  assert.equal(S.progress.delivery, null);
+  assert.deepEqual(S.events, []);
+  assert.equal(S.summary, null);
+  assert.equal(S.beta, null);
+  assert.deepEqual(S.workspace, []);
+  assert.equal(S.workspaceRoot, "");
+
+  const afterMap = Object.fromEntries(displayStages().map((st) => [st.key, st.state]));
+  assert.equal(S.stage, "discussion");
+  assert.notEqual(afterMap.discussion, "done");
+  assert.equal(afterMap.plan, "pending");
+  assert.equal(afterMap.graph, "pending");
+  assert.equal(afterMap.execution, "pending");
+  assert.equal(afterMap.delivery, "pending");
+
+  // 3. S.progress 尚未拉取（null）时也应可靠调用 /api/reset 并设为干净初态
+  S.progress = null;
+  await resetPreviousRun($("#nrStatus"));
+  assert.equal(posted.length, 3);
+  assert.equal(posted[2].url, "/api/reset");
+  assert.equal(S.progress.status, "created");
+  assert.equal(S.progress.done, 0);
+  assert.equal(S.progress.total, 0);
+
+  // 4. deliveryQuickRunCommand 对 Windows 盘符路径使用 "; "，对 POSIX 路径使用 "&&"
+  const manifest = { entrypoint: { usage_examples: ["python src/cli.py --help"] } };
+  assert.equal(
+    deliveryQuickRunCommand(manifest, "C:\\Projects\\IdeaFlow\\demo_calc", "src/cli.py"),
+    'cd "C:\\Projects\\IdeaFlow\\demo_calc"; python src/cli.py --help'
+  );
+  assert.equal(
+    deliveryQuickRunCommand(manifest, "D:/Projects/demo_calc", "src/cli.py"),
+    'cd "D:/Projects/demo_calc"; python src/cli.py --help'
+  );
+  assert.equal(
+    deliveryQuickRunCommand(manifest, "/home/dev/demo_calc", "src/cli.py"),
+    'cd "/home/dev/demo_calc" && python src/cli.py --help'
   );
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """

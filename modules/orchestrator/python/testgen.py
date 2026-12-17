@@ -140,7 +140,16 @@ def _literal_problem(node, annotation):
 def _call_problems(tree, module):
     exports = {row["name"]: row for row in module.get("exports", [])}
     signatures = {name: signature_of(row) for name, row in exports.items()}
+    exception_calls = set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.With):
+            for item in node.items:
+                context = item.context_expr
+                if isinstance(context, ast.Call) and ast.unparse(context.func) in (
+                        "self.assertRaises", "self.assertRaisesRegex", "pytest.raises"):
+                    exception_calls.update(child for stmt in node.body for child in ast.walk(stmt)
+                                           if isinstance(child, ast.Call))
+                    break
         if not isinstance(node, ast.Call):
             continue
         if isinstance(node.func, ast.Attribute) and node.func.attr in ("assertEqual", "assertAlmostEqual"):
@@ -166,6 +175,8 @@ def _call_problems(tree, module):
             bound = signature.bind(*node.args, **{kw.arg: kw.value for kw in node.keywords})
         except TypeError as error:
             yield f"{exports[name]['signature']} 调用参数不符：{error}"
+            continue
+        if node in exception_calls:
             continue
         for key, value in bound.arguments.items():
             if _literal_problem(value, signature.parameters[key].annotation):
