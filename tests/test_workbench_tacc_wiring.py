@@ -36,7 +36,8 @@ class WiringTest(unittest.TestCase):
 
     def test_gbk_command_output_decoded(self):
         raw = "不是内部或外部命令".encode("gbk")
-        self.assertEqual(agent._decode_output(raw), "不是内部或外部命令")
+        with patch.object(agent.locale, "getpreferredencoding", return_value="gbk"):
+            self.assertEqual(agent._decode_output(raw), "不是内部或外部命令")
 
     def test_command_timeout_kills_child_tree(self):
         import subprocess
