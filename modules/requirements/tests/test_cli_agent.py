@@ -211,3 +211,38 @@ class CliAgentTest(unittest.TestCase):
         self.assertEqual(_codex_output(output),
                          ('{"questions":[]}', {"prompt_tokens": 10, "cached_prompt_tokens": 6,
                                                 "completion_tokens": 3}))
+
+    def test_agy_jsonl_protocol_and_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            worker = root / "fake_agy.py"
+            worker.write_text(
+                "import json, sys\n"
+                "assert '--input-format' in sys.argv and 'stream-json' in sys.argv\n"
+                "assert '--output-format' in sys.argv and '--disable-slash-commands' in sys.argv\n"
+                "req = json.loads(sys.stdin.read().strip())\n"
+                "assert req['event'] == 'user' and '用户需求' in req['message']['content']\n"
+                "print(json.dumps({'event':'init','conversation_id':'conv-agy-1'}))\n"
+                "print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','text_delta':'{\"questions\":[]}'}}))\n"
+                "print(json.dumps({'event':'result','result':{'conversation_id':'conv-agy-1','status':'SUCCESS',"
+                "'response':'{\"questions\":[]}\\n','usage':{'input_tokens':12,'output_tokens':4,'cache_read_tokens':2,'total_tokens':16}}}))\n",
+                encoding="utf-8",
+            )
+            profile = _parse_profile({
+                "command": [sys.executable, str(worker)],
+                "protocol": "agy-jsonl",
+                "model": "gemini-4-hydrogen-low",
+                "timeout": 30,
+                "retries": 0,
+            })
+            session = {}
+            message, usage = _call(profile, [
+                {"role": "system", "content": "只返回 JSON"},
+                {"role": "user", "content": "用户需求"},
+            ], stage="clarify", role="ba", temperature=0, session=session)
+            self.assertEqual(message, '{"questions":[]}')
+            self.assertEqual(session.get("id"), "conv-agy-1")
+            self.assertEqual(usage["prompt_tokens"], 12)
+            self.assertEqual(usage["completion_tokens"], 4)
+            self.assertEqual(usage["total_tokens"], 16)
+

@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 import sys
 import tempfile
 import time
@@ -130,6 +132,42 @@ class LifecycleTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.out = Path(self.tmp.name)
+
+    def test_recheck_gate_accepts_retry_and_approve(self):
+        for gate in ("t_acc_input_error", "scaffold_failed"):
+            for action in ("retry", "approve"):
+                agent = RealtimeAgent(out_dir=self.out, upload_path=self.out / "uploaded.json")
+                with self.subTest(gate=gate, action=action), \
+                        patch.object(agent, "_prepare_project") as prepare, \
+                        patch.object(agent, "_dispatch_ready") as dispatch:
+                    agent._open_gate(gate, "T1", "check failed")
+                    agent._human_op({"action": action})
+                    self.assertFalse(agent.pending_gates)
+                    self.assertEqual(agent.status, "running")
+                    self.assertEqual(prepare.call_count, int(gate == "scaffold_failed"))
+                    dispatch.assert_called_once_with()
+
+    def test_load_and_delete_save_with_readonly_entries(self):
+        agent = RealtimeAgent(out_dir=self.out, upload_path=self.out / "uploaded.json")
+        marker = self.out / "marker.txt"
+        marker.write_bytes(b"saved")
+        save_id = agent.create_save({"name": "readonly", "req_job_id": "job"})["save_id"]
+        saved = self.out / "saves" / save_id
+        (saved / "files" / marker.name).chmod(stat.S_IREAD)
+        marker.write_bytes(b"changed")
+        copy_run = agent._copy_run
+
+        def readonly_stage(source, target):
+            copy_run(source, target)
+            if os.name == "nt":
+                target.chmod(stat.S_IREAD)
+
+        with patch.object(agent, "_copy_run", side_effect=readonly_stage):
+            agent.load_save(save_id)
+        self.assertEqual(marker.read_bytes(), b"saved")
+        self.assertFalse(list(saved.parent.glob(".restore-*")))
+        agent.delete_save(save_id)
+        self.assertFalse(saved.exists())
 
     def test_tasks_carry_ordered_timestamps(self):
         # Mock 不生成源码，给默认语法检查提供真实文件。

@@ -19,6 +19,7 @@ import queue as queuelib
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -1016,12 +1017,15 @@ class RealtimeAgent:
         task = self.tasks.get(task_id)
         if action == "approve" and task and "_repair_proposal" in task:
             action = "retry"
+        recheck = gate["gate_type"].startswith("t_acc_") or gate["gate_type"] == "scaffold_failed"
+        if recheck and action == "retry":
+            action = "approve"
         if action == "retry" and (
                 gate["gate_type"] != "task_failed" or not task
                 or task["status"] != "failed" or packet.get("task_id", task_id) != task_id):
             raise ValueError("只能重试队首失败人工门对应的任务")
 
-        if gate["gate_type"].startswith("t_acc_") or gate["gate_type"] == "scaffold_failed":
+        if recheck:
             target_type = "plan" if gate["gate_type"] == "scaffold_failed" else "task"
             decision = self._record_decision(action, task_id, reason, operator, target_type)
             self._gate_pop(decision["actor"], decision["decision_id"])
@@ -2954,6 +2958,17 @@ class RealtimeAgent:
 
         shutil.copytree(source, target, ignore=ignore, dirs_exist_ok=True)
 
+    @staticmethod
+    def _remove_save_tree(path):
+        def retry_readonly(func, failed_path, exc_info):
+            error = exc_info[1]
+            if not isinstance(error, PermissionError) or func not in (os.unlink, os.remove, os.rmdir):
+                raise error
+            os.chmod(failed_path, os.stat(failed_path).st_mode | stat.S_IWRITE)
+            func(failed_path)
+
+        shutil.rmtree(path, onerror=retry_readonly)
+
     def create_save(self, request):
         name = request.get("name")
         if not isinstance(name, str) or not 0 < len(name.strip()) <= 160:
@@ -2993,7 +3008,7 @@ class RealtimeAgent:
                 staged.rename(path)
             finally:
                 if staged.exists():
-                    shutil.rmtree(staged)
+                    self._remove_save_tree(staged)
             return meta
 
     def list_saves(self):
@@ -3017,7 +3032,7 @@ class RealtimeAgent:
             path = self._save_path(save_id)
             if not (path / "meta.json").is_file():
                 raise FileNotFoundError("存档不存在")
-            shutil.rmtree(path)
+            self._remove_save_tree(path)
 
     def load_save(self, save_id):
         with self._checkpoint_boundary():
@@ -3058,7 +3073,7 @@ class RealtimeAgent:
                 raise
             finally:
                 if stage.exists():
-                    shutil.rmtree(stage)
+                    self._remove_save_tree(stage)
                 if archive.is_dir() and not any(archive.iterdir()):
                     archive.rmdir()
 
@@ -3278,6 +3293,12 @@ class AgentHandler(BaseHTTPRequestHandler):
                     self._send(200, {"ok": True, "backend": self.agent.backend})
                 else:
                     configure_models(data)
+                    if self.agent.backend == "cli":
+                        try:
+                            with self.agent.lock:
+                                self.agent._cli = json_provider()
+                        except Exception:
+                            pass
                     self._send(200, {"ok": True})
             elif parsed.path == "/api/validate-spec":
                 spec = validate_imported_spec(data)

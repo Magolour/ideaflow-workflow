@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import threading
 import time
 import mimetypes
@@ -51,24 +52,69 @@ import llm_profiles
 
 CONFIG_PATH = ROOT.parents[1] / "output" / ".llm_config.json"
 SEED_PATH = ROOT.parent / "orchestrator/python/.env"
+CLI_CONFIG_PATH = ROOT.parents[1] / "cli-config.local.json"
 CONFIG_LOCK = threading.RLock()
 SYNC = {}
 
 
+def _active_cli_config_path() -> Path:
+    env_path = os.environ.get("IDEAFLOW_CLI_CONFIG", "").strip()
+    return Path(env_path) if env_path else CLI_CONFIG_PATH
+
+
+def _seed_cli_into_data(data: dict) -> dict:
+    """若工作台尚未存任何 CLI 配置，则从本机 cli-config.local.json 导入供前端编辑。"""
+    if any(p.get("mode") == "cli" for p in data.get("profiles", [])):
+        return data
+    path = _active_cli_config_path()
+    if not path.is_file():
+        return data
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        cli_profiles, cli_bindings = llm_profiles.import_cli_config_data(raw)
+    except (OSError, ValueError):
+        return data
+    if not cli_profiles:
+        return data
+    merged_profiles = [*data["profiles"], *cli_profiles]
+    merged_bindings = {m: dict(data["bindings"].get(m, {})) for m in llm_profiles.ROLES}
+    for m, group in cli_bindings.items():
+        if m not in merged_bindings:
+            continue
+        for role, pid in group.items():
+            if not merged_bindings[m].get(role):
+                merged_bindings[m][role] = pid
+    return llm_profiles.normalize({"profiles": merged_profiles, "bindings": merged_bindings}, [])
+
+
 def model_config(update=None):
     with CONFIG_LOCK:
+        existed = CONFIG_PATH.exists()
         data = llm_profiles.load(CONFIG_PATH, SEED_PATH)
+        if update is None and not existed and not data["profiles"]:
+            data = _seed_cli_into_data(data)
         if update is not None:
             data = llm_profiles.normalize(update, data["profiles"])
             llm_profiles.persist(CONFIG_PATH, data)
+            exported_cli = llm_profiles.export_cli_config(data)
             SYNC.clear()
+            if exported_cli is not None:
+                cli_target = _active_cli_config_path()
+                llm_profiles.persist(cli_target, exported_cli)
+                os.environ.setdefault("IDEAFLOW_CLI_CONFIG", str(cli_target))
+                SYNC["cli"] = True
         for module in llm_profiles.ROLES:
             if SYNC.get(module) is True:
                 continue
             status, _ = _http_json("POST", Config.upstream(module) + "/api/llm/config",
                                    llm_profiles.resolve(data, module, api_only=True))
             SYNC[module] = status == 200
-        return dict(llm_profiles.public(data), sync=dict(SYNC))
+        return dict(
+            llm_profiles.public(data),
+            sync=dict(SYNC),
+            cli_protocols=list(llm_profiles.CLI_PROTOCOLS),
+            cli_efforts=list(llm_profiles.CLI_REASONING_EFFORTS),
+        )
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -76,15 +122,92 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_CLI_MODEL_SUGGESTIONS: dict[str, list[str]] = {
+    "agy-jsonl": [
+        "gemini-4-neon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-low",
+        "gemini-4-neon-xhigh",
+        "gemini-4-carbon-high",
+        "gemini-4-carbon-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
+    ],
+    "codex-jsonl": ["gpt-6.3-astra", "gpt-5.4", "gpt-5.3-codex", "o3"],
+    "claude-jsonl": ["claude-sonnet-4-5", "claude-opus-4-5"],
+    "gemini-jsonl": ["gemini-2.5-pro", "gemini-2.5-flash"],
+    "workbuddy-jsonl": ["glm-4.7", "deepseek-v4"],
+    "qwen-jsonl": ["qwen3-coder-plus", "qwen3-max"],
+}
+
+
+def _list_cli_models(raw_cfg: dict) -> dict:
+    import re
+    import shutil
+    import subprocess
+    cfg = llm_profiles.cli_config(raw_cfg)
+    protocol = cfg.get("protocol", "json")
+    cmd = list(cfg["command"])
+    exe = shutil.which(cmd[0])
+    started = time.monotonic()
+    if not exe:
+        return dict(
+            ok=False,
+            models=[],
+            latency_ms=round((time.monotonic() - started) * 1000),
+            error=f"找不到本地 CLI 可执行文件：{cmd[0]}",
+        )
+    if protocol == "agy-jsonl":
+        try:
+            proc = subprocess.run(
+                [exe, "models"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12,
+                stdin=subprocess.DEVNULL,
+            )
+            found: list[str] = []
+            for line in (proc.stdout or "").splitlines():
+                line = line.strip()
+                if not line or line.startswith(("Fetching", "Available", "Usage", "Error")):
+                    continue
+                token = line.split("\t", 1)[0].split()[0].strip()
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{2,80}", token) and token not in found:
+                    found.append(token)
+            if found:
+                return dict(
+                    ok=True,
+                    models=found,
+                    latency_ms=round((time.monotonic() - started) * 1000),
+                    error="",
+                )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    fallback = list(_CLI_MODEL_SUGGESTIONS.get(protocol, []))
+    return dict(
+        ok=True,
+        models=fallback,
+        latency_ms=round((time.monotonic() - started) * 1000),
+        error="",
+    )
+
+
 def list_remote_models(payload):
     if not isinstance(payload, dict):
         raise ValueError("探测参数必须为对象")
+    if payload.get("mode") == "cli" or "cli_config" in payload:
+        return _list_cli_models(payload.get("cli_config", payload))
     if payload.get("profile_id") and not payload.get("api_key"):
         with CONFIG_LOCK:
             data = llm_profiles.load(CONFIG_PATH, SEED_PATH)
         saved = next((p for p in data["profiles"] if p["id"] == payload["profile_id"]), None)
         if not saved:
             raise ValueError("配置不存在")
+        if saved.get("mode") == "cli":
+            return _list_cli_models(saved["cli_config"])
         if str(payload.get("base_url", saved["base_url"])).rstrip("/") != saved["base_url"]:
             raise ValueError("更换地址后请重新输入 Key")
         raw = dict(saved, timeout=payload.get("timeout", saved["timeout"]), model="__probe__")
@@ -139,15 +262,61 @@ def list_remote_models(payload):
     )
 
 
+def _probe_cli(raw_cfg: dict) -> dict:
+    import re
+    import shutil
+    import subprocess
+    cfg = llm_profiles.cli_config(raw_cfg)
+    cmd = list(cfg["command"])
+    exe = shutil.which(cmd[0])
+    started = time.monotonic()
+    if not exe:
+        return dict(
+            ok=False,
+            latency_ms=round((time.monotonic() - started) * 1000),
+            model=cfg.get("model", ""),
+            reply="",
+            error=f"找不到本地 CLI 可执行文件：{cmd[0]}",
+        )
+    version = ""
+    try:
+        proc = subprocess.run(
+            [exe, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            stdin=subprocess.DEVNULL,
+        )
+        out = (proc.stdout or proc.stderr or "").strip()
+        match = re.search(r"\d+\.\d+(?:\.\d+)?", out)
+        version = match.group(0) if match else (out.splitlines()[0][:40] if out else "")
+    except (OSError, subprocess.TimeoutExpired):
+        version = ""
+    detail = f"已就绪 · {Path(exe).name}" + (f" ({version})" if version else "")
+    return dict(
+        ok=True,
+        latency_ms=round((time.monotonic() - started) * 1000),
+        model=cfg.get("model", "") or cfg.get("protocol", "json"),
+        reply=detail,
+        error="",
+    )
+
+
 def probe(payload):
     if not isinstance(payload, dict):
         raise ValueError("探针参数必须为对象")
+    if payload.get("mode") == "cli" or "cli_config" in payload:
+        return _probe_cli(payload.get("cli_config", payload))
     if payload.get("profile_id"):
         with CONFIG_LOCK:
             data = llm_profiles.load(CONFIG_PATH, SEED_PATH)
         profile = next((p for p in data["profiles"] if p["id"] == payload["profile_id"]), None)
         if not profile:
             raise ValueError("配置不存在")
+        if profile.get("mode") == "cli":
+            return _probe_cli(profile["cli_config"])
         if str(payload.get("base_url", profile["base_url"])).rstrip("/") != profile["base_url"]:
             raise ValueError("更换地址后请重新输入 Key")
         profile = llm_profiles.connection(dict(profile, **{k: payload[k] for k in
