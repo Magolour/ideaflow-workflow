@@ -2190,6 +2190,522 @@ pollProgress = async () => {
         self.assertIn(".audit-escalation-hint", css)
         self.assertIn(".btn.audit-edit-subtle", css)
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证 CLI Bot 模型配置中心")
+    def test_cli_bot_model_center_presets_probe_bindings_and_sync(self):
+        """模型配置中心：支持 CLI Bot 卡片渲染、快捷预设新增、角色自由绑定、CLI 探针参数与同步反馈。"""
+        html = (self.web / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-model-step="1">第一步 · 管理 API 与 CLI Bot</button>', html)
+        self.assertIn(".profile-kind-badge.kind-cli", self.css)
+        self.assertIn(".profile-row-cli", self.css)
+
+        js = self.js
+        start = js.index("const modelRoles = {")
+        end = js.index("/* =====================================================================\n   精细全景流程图", start)
+        if end < 0:
+            end = js.index("const PAN_ROLE_META", start)
+        snippet = js[start:end]
+
+        script = r"""
+const assert = require("node:assert/strict");
+const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const S = { mode: "live" };
+const reqHasCliConfig = () => false;
+const errorMessage = (e) => e.message;
+const render = () => {};
+const toasts = [];
+const toast = (msg, tone) => toasts.push({ msg, tone });
+const posted = [];
+let nextTestResp = { ok: true, latency_ms: 42, model: "gemini-4-hydrogen-medium", reply: "已就绪 · agy (1.2.3)", error: "" };
+let nextSaveResp = null;
+
+function makeNode(extra = {}) {
+  return {
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    classes: new Set(),
+    classList: {
+      toggle(cls, force) {
+        if (force === undefined) {
+          if (this._set.has(cls)) this._set.delete(cls);
+          else this._set.add(cls);
+        } else if (force) this._set.add(cls);
+        else this._set.delete(cls);
+      },
+      contains(cls) { return this._set.has(cls); },
+    },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    replaceChildren() { this.innerHTML = ""; },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    setCustomValidity() {},
+    ...extra,
+  };
+}
+function initNode(extra = {}) { const n = makeNode(extra); n.classList._set = n.classes; return n; }
+
+const dom = new Map();
+function $(sel) {
+  if (!dom.has(sel)) dom.set(sel, initNode());
+  return dom.get(sel);
+}
+
+// 轻量模拟 #modelsPanel，在 renderModelPanel() 写入 innerHTML 后解析卡片与控件句柄
+let panelState = { rows: [], presets: [], selects: [] };
+function buildPanelSim(panel) {
+  const html = panel.innerHTML;
+  panelState = { rows: [], presets: [], selects: [] };
+
+  // 解析 preset 按钮
+  for (const m of html.matchAll(/data-cli-preset="([^"]+)"/g)) {
+    panelState.presets.push(initNode({ dataset: { cliPreset: m[1] } }));
+  }
+  // 解析 Step 1 profile 行
+  for (const m of html.matchAll(/<section class="([^"]*profile-row[^"]*)" data-profile="(\d+)" data-profile-mode="(cli|api)">([\s\S]*?)<\/section>/g)) {
+    const [, cls, idx, mode, body] = m;
+    const out = initNode({ textContent: "" });
+    const probeBtn = initNode();
+    const removeBtn = initNode();
+    const discoverBtn = initNode();
+    const cliDiscoverBtn = initNode();
+    const picker = initNode({ hidden: true });
+    const inputs = [];
+    for (const im of body.matchAll(/data-field="([^"]+)"/g)) {
+      inputs.push(initNode({ dataset: { field: im[1] } }));
+    }
+    const cliFields = [];
+    for (const cm of body.matchAll(/data-cli-field="([^"]+)"/g)) {
+      cliFields.push(initNode({ dataset: { cliField: cm[1] } }));
+    }
+    const row = initNode({
+      className: cls,
+      dataset: { profile: idx, profileMode: mode },
+      innerHTML: body,
+      _out: out,
+      _probe: probeBtn,
+      _remove: removeBtn,
+      _discover: discoverBtn,
+      _cliDiscover: cliDiscoverBtn,
+      _picker: picker,
+      _inputs: inputs,
+      _cliFields: cliFields,
+      querySelector(sel) {
+        if (sel === ".probe-result") return out;
+        if (sel === ".probe") return probeBtn;
+        if (sel === ".remove") return removeBtn;
+        if (sel === ".discover") return discoverBtn;
+        if (sel === ".cli-discover") return cliDiscoverBtn;
+        if (sel === ".model-picker") return picker;
+        if (sel === 'input[data-field="model"]') return inputs.find(x => x.dataset.field === "model") || initNode();
+        if (sel === 'input[data-cli-field="model"]') return cliFields.find(x => x.dataset.cliField === "model") || initNode();
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "input[data-field]") return inputs;
+        if (sel === "input") return inputs;
+        if (sel === "[data-cli-field]") return cliFields;
+        return [];
+      },
+    });
+    panelState.rows.push(row);
+  }
+  // 解析 Step 2 角色下拉
+  for (const m of html.matchAll(/<select data-module="([^"]+)" data-role="([^"]+)">([\s\S]*?)<\/select>/g)) {
+    panelState.selects.push(initNode({ dataset: { module: m[1], role: m[2] }, innerHTML: m[3] }));
+  }
+  // 注入动态按钮到 dom
+  if (html.includes('id="addProfile"')) dom.set("#addProfile", initNode());
+  if (html.includes('id="addCliProfile"')) dom.set("#addCliProfile", initNode());
+  if (html.includes('id="orchBackend"')) dom.set("#orchBackend", initNode());
+  if (html.includes('id="bulkProfile"')) dom.set("#bulkProfile", initNode());
+  if (html.includes('id="applyBulk"')) dom.set("#applyBulk", initNode());
+}
+
+const modelsPanel = initNode();
+Object.defineProperty(modelsPanel, "innerHTML", {
+  get() { return this._html || ""; },
+  set(v) { this._html = v; buildPanelSim(this); },
+});
+modelsPanel.querySelectorAll = (sel) => {
+  if (sel === "[data-profile]") return panelState.rows;
+  if (sel === "[data-cli-preset]") return panelState.presets;
+  if (sel === "[data-module]") return panelState.selects;
+  return [];
+};
+dom.set("#modelsPanel", modelsPanel);
+
+const step1Btn = initNode({ dataset: { modelStep: "1" } });
+const step2Btn = initNode({ dataset: { modelStep: "2" } });
+const modelsDialog = initNode({
+  querySelectorAll(sel) { return sel === "[data-model-step]" ? [step1Btn, step2Btn] : []; },
+  querySelector() { return null; },
+});
+dom.set("#modelsDialog", modelsDialog);
+
+const getJson = async (url) => {
+  if (url === "/api/llm/config") {
+    return {
+      profiles: [
+        { id: "p-api-1", name: "DeepSeek", model: "deepseek-chat", base_url: "https://api.deepseek.com/v1", timeout: 120, extra_body: {}, has_key: true, api_key_masked: "sk-***" },
+        {
+          id: "cli-agy",
+          name: "Antigravity (agy)",
+          mode: "cli",
+          cli_config: {
+            command: ["agy", "--fast"],
+            protocol: "agy-jsonl",
+            model: "gemini-4-hydrogen-medium",
+            timeout_seconds: 180,
+            max_retries: 1,
+            reuse_session: false,
+            isolated_workspace: true,
+            env_allowlist: [],
+          },
+          has_key: false,
+          api_key_masked: "",
+        },
+      ],
+      bindings: {
+        requirements: { default: "cli-agy", feature: "p-api-1" },
+        orchestrator: { default: "cli-agy", repair: "cli-agy" },
+      },
+      sync: { requirements: true, orchestrator: true, cli: true },
+      cli_protocols: ["agy-jsonl", "codex-jsonl", "claude-jsonl", "gemini-jsonl", "workbuddy-jsonl", "qwen-jsonl", "opencode-jsonl", "json"],
+      cli_efforts: ["", "low", "medium", "high", "xhigh"],
+    };
+  }
+  if (url === "/api/health") return { backend: "cli" };
+  return {};
+};
+const postJson = async (url, payload) => {
+  posted.push({ url, payload: JSON.parse(JSON.stringify(payload)) });
+  if (url === "/api/llm/test") return nextTestResp;
+  if (url === "/api/llm/config") return nextSaveResp || { ...payload, sync: { requirements: true, orchestrator: true, cli: true } };
+  if (url === "/api/llm/models") {
+    if (payload && payload.mode === "cli") {
+      return { ok: true, models: ["gemini-4-neon-high", "gemini-4-hydrogen-medium"], latency_ms: 35, error: "" };
+    }
+    return { ok: true, models: ["deepseek-chat"], latency_ms: 20 };
+  }
+  return {};
+};
+const history = { replaceState() {} };
+""" + snippet + r"""
+(async () => {
+  // 1. 验证 modelRoles 完整覆盖新增角色
+  for (const r of ["default", "ba", "user", "tech", "innovation", "risk", "skeptic", "synthesizer", "feature", "group-A", "group-B"]) {
+    assert.ok(modelRoles.requirements[r], "requirements 缺少角色 " + r);
+  }
+  for (const r of ["default", "codegen", "deps", "spec_parse", "plan_review", "impact", "product_profile", "repair"]) {
+    assert.ok(modelRoles.orchestrator[r], "orchestrator 缺少角色 " + r);
+  }
+
+  // 2. 初始化并打开配置弹窗 -> Step 1 渲染 API 与 CLI 卡片
+  bindModelControls();
+  await $("#btnModels").onclick();
+  assert.equal(modelStep, 1);
+  assert.equal(panelState.rows.length, 2);
+  assert.equal(panelState.rows[0].dataset.profileMode, "api");
+  assert.equal(panelState.rows[1].dataset.profileMode, "cli");
+  assert.match(panelState.rows[1].innerHTML, /CLI Bot/);
+  assert.match(panelState.rows[1].innerHTML, /value="agy --fast"/);
+  assert.match(panelState.rows[1].innerHTML, /agy-jsonl（推荐）/);
+  assert.match(panelState.rows[1].innerHTML, /codex-jsonl（推荐）/);
+  assert.match(panelState.rows[1].innerHTML, /gemini-4-hydrogen-medium/);
+  assert.match(panelState.rows[1].innerHTML, /填程序名（如 agy）或完整 \.exe 路径，支持空格附带固定参数/);
+  assert.match(panelState.rows[1].innerHTML, /data-cli-field="reasoning_effort"/);
+  assert.match(panelState.rows[1].innerHTML, /默认（由模型决定）/);
+  assert.match(panelState.rows[1].innerHTML, /低（low）/);
+  assert.match(panelState.rows[1].innerHTML, /中（medium）/);
+  assert.match(panelState.rows[1].innerHTML, /高（high）/);
+  assert.match(panelState.rows[1].innerHTML, /极高（xhigh）/);
+  assert.match(panelState.rows[1].innerHTML, /class="btn cli-discover"/);
+  assert.match(panelState.rows[1].innerHTML, /class="model-picker"/);
+
+  // 3. 验证顶部模型摘要包含 CLI Bot 计数与名称
+  assert.match($("#btnModels").textContent, /2 配置 \/ 1 CLI/);
+  assert.equal($("#btnModels").classList.contains("model-ready"), true);
+  assert.match($("#bindingSummary").textContent, /需求默认：\[CLI\] Antigravity \(agy\)/);
+  assert.match($("#bindingSummary").textContent, /编排默认：\[CLI\] Antigravity \(agy\)/);
+  assert.match($("#specBindingSummary").textContent, /编排后端：CLI · 模型：\[CLI\] Antigravity \(agy\)/);
+
+  // 4. 点击 CLI 卡片「测试连通」，校验探针参数与 reply/error 展示
+  const cliRow = panelState.rows[1];
+  await cliRow._probe.onclick();
+  const cliProbeCall = posted.find(x => x.url === "/api/llm/test");
+  assert.ok(cliProbeCall, "应调用 /api/llm/test");
+  assert.equal(cliProbeCall.payload.mode, "cli");
+  assert.deepEqual(cliProbeCall.payload.cli_config.command, ["agy", "--fast"]);
+  assert.equal(cliProbeCall.payload.cli_config.protocol, "agy-jsonl");
+  assert.match(cliRow._out.textContent, /已就绪 · agy \(1\.2\.3\).*42 ms/);
+
+  nextTestResp = { ok: false, latency_ms: 5, model: "", reply: "", error: "找不到本地 CLI 可执行文件：agy" };
+  await cliRow._probe.onclick();
+  assert.equal(cliRow._out.textContent, "找不到本地 CLI 可执行文件：agy");
+
+  // 4.5 CLI 探测模型 -> 展开下拉框 -> 点选回填到模型输入框；修改命令清空旧探测缓存
+  await cliRow._cliDiscover.onclick();
+  const cliModelsCall = posted.find(x => x.url === "/api/llm/models" && x.payload.mode === "cli");
+  assert.ok(cliModelsCall, "应调用 /api/llm/models 且携带 mode: cli");
+  assert.equal(cliModelsCall.payload.cli_config.protocol, "agy-jsonl");
+  assert.equal(cliRow._picker.hidden, false);
+  assert.match(cliRow._picker.innerHTML, /gemini-4-neon-high/);
+  assert.match(cliRow._out.textContent, /已探测 2 个可用模型 · 35 ms/);
+  assert.equal(discoveredModels.get("cli-agy").list.length, 2);
+
+  cliRow._picker.value = "gemini-4-neon-high";
+  cliRow._picker.onchange();
+  assert.equal(draftModels.profiles[1].cli_config.model, "gemini-4-neon-high");
+  assert.equal(cliRow.querySelector('input[data-cli-field="model"]').value, "gemini-4-neon-high");
+  assert.match(cliRow._out.textContent, /已选择模型：gemini-4-neon-high/);
+
+  // 4.6 思考强度下拉 -> 更新 cli_config.reasoning_effort
+  const effortField = cliRow._cliFields.find(x => x.dataset.cliField === "reasoning_effort");
+  effortField.value = "high";
+  effortField.onchange();
+  assert.equal(draftModels.profiles[1].cli_config.reasoning_effort, "high");
+
+  // 5. 修改 CLI 命令文本 -> 解析为数组并清空旧的模型探测缓存
+  const cmdField = cliRow._cliFields.find(x => x.dataset.cliField === "command");
+  cmdField.value = "agy --model fast";
+  cmdField.oninput();
+  assert.deepEqual(draftModels.profiles[1].cli_config.command, ["agy", "--model", "fast"]);
+  assert.equal(discoveredModels.has("cli-agy"), false);
+  assert.equal(cliRow._picker.hidden, true);
+
+  // 6. 点击快捷预设新增 Codex / Antigravity / Claude / Gemini
+  assert.equal(panelState.presets.length, 4);
+  const codexPresetBtn = panelState.presets.find(b => b.dataset.cliPreset === "codex");
+  codexPresetBtn.onclick();
+  assert.equal(draftModels.profiles.length, 3);
+  const addedCodex = draftModels.profiles[2];
+  assert.equal(addedCodex.mode, "cli");
+  assert.equal(addedCodex.name, "Codex");
+  assert.equal(addedCodex.cli_config.protocol, "codex-jsonl");
+  assert.deepEqual(addedCodex.cli_config.command, ["codex"]);
+  assert.equal(addedCodex.cli_config.isolated_workspace, true);
+
+  // 点击「+ 新增 CLI Bot」按钮
+  $("#addCliProfile").onclick();
+  assert.equal(draftModels.profiles.length, 4);
+  assert.equal(draftModels.profiles[3].mode, "cli");
+
+  // 7. 切到第二步 · 分配角色，验证 [CLI]/[API] 前缀、说明文案与全部角色下拉
+  step2Btn.onclick();
+  assert.equal(modelStep, 2);
+  assert.match(modelsPanel.innerHTML, /支持在下方为每个需求\/编排角色自由绑定任意 API 模型或本地 CLI Bot/);
+  assert.match(modelsPanel.innerHTML, /\[API\] DeepSeek/);
+  assert.match(modelsPanel.innerHTML, /\[CLI\] Antigravity \(agy\)/);
+  assert.match(modelsPanel.innerHTML, /\[CLI\] Codex/);
+  assert.equal(panelState.selects.length, Object.keys(modelRoles.requirements).length + Object.keys(modelRoles.orchestrator).length);
+
+  // 一键全部设为新增的 Codex CLI Bot
+  $("#bulkProfile").value = addedCodex.id;
+  $("#applyBulk").onclick();
+  assert.equal(draftModels.bindings.requirements.default, addedCodex.id);
+  assert.equal(draftModels.bindings.orchestrator.default, addedCodex.id);
+  assert.equal(draftModels.bindings.requirements.feature, "");
+  assert.equal(draftModels.bindings.orchestrator.repair, "");
+
+  // 8. 切回第一步删除 Codex 配置 -> 同步清理 bindings 中的引用
+  step1Btn.onclick();
+  const codexRow = panelState.rows[2];
+  codexRow._remove.onclick();
+  assert.equal(draftModels.profiles.some(p => p.id === addedCodex.id), false);
+  assert.equal(draftModels.bindings.requirements.default, "");
+  assert.equal(draftModels.bindings.orchestrator.default, "");
+
+  // 9. 保存配置 -> 校验 reasoning_effort 随 cli_config 提交，且 Toast 包含「本机 CLI 配置已同步」
+  await $("#saveModels").onclick();
+  const saveCall = posted.filter(x => x.url === "/api/llm/config").at(-1);
+  assert.ok(saveCall, "应调用 POST /api/llm/config");
+  const savedAgy = saveCall.payload.profiles.find(p => p.id === "cli-agy");
+  assert.equal(savedAgy.cli_config.reasoning_effort, "high");
+  assert.ok(toasts.length >= 1);
+  assert.match(toasts[toasts.length - 1].msg, /本机 CLI 配置已同步/);
+  assert.equal(toasts[toasts.length - 1].tone, "ok");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证 t_acc_* / scaffold_failed 人工门动作与事件")
+    def test_tacc_and_scaffold_recheck_gate_buttons_and_approve_events(self):
+        """t_acc_* 与 scaffold_failed 人工门必须渲染可触发 approve 的重新验收/重新检查按钮，且不发送 retry。"""
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+function makeNode(key) {
+  return {
+    key,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    options: [],
+    classList: { toggle() {}, add() {}, remove() {} },
+    addEventListener() {},
+    focus() {},
+    remove() {},
+    before() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+}
+const document = {
+  querySelector: (key) => (key === "#modalText" || key === "#modalTextField" ? null : (nodes[key] ||= makeNode(key))),
+  querySelectorAll: () => [],
+  createElement: (tag) => makeNode(tag),
+  addEventListener() {},
+};
+const location = { search: "", href: "http://localhost/", hash: "" };
+const window = { location };
+const posted = [];
+const fetch = async (url, options = {}) => {
+  if (options && options.method === "POST") {
+    posted.push({ url, payload: JSON.parse(options.body || "{}") });
+  }
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => "application/json" },
+    text: async () => JSON.stringify({ ok: true }),
+    json: async () => ({ ok: true }),
+  };
+};
+""" + self.js.rsplit("init();", 1)[0] + r"""
+const toasts = [];
+pollProgress = async () => {};
+toast = (msg, tone) => { toasts.push({ msg, tone }); };
+
+(async () => {
+  S.mode = "live";
+  S.stage = "execution";
+  S.view = "process";
+  S.workspaceLoaded = true;
+  S.workspace = { files: [] };
+  S.events = [];
+
+  for (const [gateType, objectId, expectedLabel] of [
+    ["t_acc_input_error", "T-ACC", "重新验收"],
+    ["t_acc_failed", "T-ACC", "重新验收"],
+    ["t_acc_internal_error", "T-ACC", "重新验收"],
+    ["scaffold_failed", "PLAN-1", "重新检查"],
+  ]) {
+    S.progress = {
+      instance_id: "INST-1",
+      plan_id: "PLAN-1",
+      plan_version: 1,
+      phase: "execution",
+      status: "waiting_human",
+      total: 1,
+      done: 0,
+      waiting_on: { gate_type: gateType, object_id: objectId, reason: "gate blocked" },
+      tasks: [
+        { task_id: "T1", name: "实现模块", status: "done", evidence: [] },
+      ],
+    };
+
+    // 1. 阶段动作栏、横幅、运行概览、阶段检查器均渲染可触发 approve 的按钮且不含 retry
+    const actionsHtml = stageActions("execution");
+    assert.match(actionsHtml, new RegExp(`data-gate-op="approve"[^>]*>${expectedLabel}<`));
+    assert.match(actionsHtml, /data-gate-op="reject"/);
+    assert.doesNotMatch(actionsHtml, /data-task-op="retry"/);
+
+    const bannerHtml = gateBanner(S.progress.waiting_on);
+    assert.match(bannerHtml, new RegExp(`data-gate-op="approve"[^>]*>${expectedLabel}<`));
+    assert.match(bannerHtml, /data-gate-op="reject"/);
+    assert.doesNotMatch(bannerHtml, /data-task-op="retry"/);
+
+    renderRunOverview();
+    assert.match($("#inspector").innerHTML, new RegExp(`data-gate-op="approve"[^>]*>${expectedLabel}<`));
+
+    renderStageInspector("execution");
+    assert.match($("#inspector").innerHTML, new RegExp(`data-gate-op="approve"[^>]*>${expectedLabel}<`));
+
+    // 2. 点击重新验收 / 重新检查 -> 发送 human_op + action:"approve"（不得带 plan_id/plan_version 或 retry）
+    const before = posted.length;
+    await onRecheckGateOp("approve", S.progress.waiting_on);
+    assert.equal(posted.length, before + 1);
+    assert.deepEqual(posted[before], {
+      url: "/api/events",
+      payload: {
+        type: "human_op",
+        action: "approve",
+        operator: "web",
+        reason: "人工确认重新检查",
+      },
+    });
+  }
+
+  // 3. 若 object_id 同时出现在 tasks 列表中且状态为 failed：执行页和任务检查器也必须渲染重新验收而非重试
+  S.progress = {
+    instance_id: "INST-2",
+    plan_id: "PLAN-2",
+    plan_version: 2,
+    phase: "execution",
+    status: "waiting_human",
+    total: 1,
+    done: 0,
+    waiting_on: { gate_type: "t_acc_failed", object_id: "T-ACC", reason: "acceptance failed" },
+    tasks: [
+      { task_id: "T-ACC", name: "整体验收", status: "failed", evidence: [] },
+    ],
+  };
+  const execHtml = pageExecution();
+  assert.match(execHtml, /data-gate-op="approve"[^>]*>重新验收</);
+  assert.doesNotMatch(execHtml, /data-task-op="retry"/);
+
+  renderTaskInspector("T-ACC");
+  const taskInspHtml = $("#inspector").innerHTML;
+  assert.match(taskInspHtml, /data-gate-op="approve"[^>]*>重新验收</);
+  assert.match(taskInspHtml, /data-gate-op="reject"/);
+  assert.doesNotMatch(taskInspHtml, /data-op="retry"/);
+
+  // 防御性拦截：即使直接调用 onTaskOp("retry", task) 也不得发送 action:"retry"
+  const beforeGuard = posted.length;
+  onTaskOp("retry", S.progress.tasks[0]);
+  assert.equal(posted.length, beforeGuard);
+
+  // 4. 驳回/中止操作（action:"reject"）必须要求填写理由，填完后发送 human_op + action:"reject"
+  await onRecheckGateOp("reject", S.progress.waiting_on);
+  assert.equal($("#modal").hidden, false);
+  $("#modalReason").value = "";
+  await modalHandler();
+  assert.equal(posted.length, beforeGuard, "空理由不得提交 reject");
+  assert.equal($("#modalError").hidden, false);
+
+  $("#modalReason").value = "确认中止验收";
+  await modalHandler();
+  assert.equal(posted.length, beforeGuard + 1);
+  assert.deepEqual(posted[beforeGuard], {
+    url: "/api/events",
+    payload: {
+      type: "human_op",
+      action: "reject",
+      operator: "web",
+      reason: "确认中止验收",
+    },
+  });
+
+  // 5. 回放模式下不渲染可写按钮
+  S.mode = "replay";
+  assert.equal(recheckGateButtons(S.progress.waiting_on), "");
+  assert.doesNotMatch(stageActions("execution"), /data-gate-op="approve"/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

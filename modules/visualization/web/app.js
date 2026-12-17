@@ -132,6 +132,10 @@ const STAGE_DONE_ACTION = {
 const GATE_LABEL = {
   plan_approval: "计划审批", spec_approval: "规格审批", delivery_confirm: "交付确认",
   task_execution: "人工任务", task_failed: "任务失败接管", plan_review: "计划评审",
+  scaffold_failed: "装配失败接管",
+  t_acc_failed: "T-ACC 验收失败",
+  t_acc_input_error: "T-ACC 输入错误",
+  t_acc_internal_error: "T-ACC 内部错误",
 };
 const EDGE_STYLE = {
   force: { label: "force 前置", dash: "", color: "#9AA4B2" },
@@ -1409,7 +1413,7 @@ function computeStages() {
       ? `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成`
       : (started ? `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成` : "未开始"),
     at: firstAt("task_dispatched"),
-    blocked: waiting && ["task_execution", "task_failed"].includes(waiting.gate_type)
+    blocked: waiting && (["task_execution", "task_failed"].includes(waiting.gate_type) || isRecheckGateType(waiting.gate_type))
       ? `${GATE_LABEL[waiting.gate_type] || waiting.gate_type}：${waiting.object_id}` : null,
   });
   const dlv = delivery();
@@ -1846,12 +1850,33 @@ function gateStage(type) {
     || (String(type || "").startsWith("t_acc_") ? "execution" : "plan");
 }
 
+/* scaffold_failed（重试检查）与 t_acc_*（重新验收）人工门：后端要求发 human_op + action:"approve" 触发重检，禁止发 retry */
+function isRecheckGateType(gateType) {
+  const gt = String(gateType || "");
+  return gt === "scaffold_failed" || gt.startsWith("t_acc_");
+}
+
+function recheckGateButtons(wait, small = false) {
+  if (!wait || S.mode !== "live" || !isRecheckGateType(wait.gate_type)) return "";
+  const gt = String(wait.gate_type || "");
+  const isTacc = gt.startsWith("t_acc_");
+  const approveLabel = isTacc ? "重新验收" : "重新检查";
+  const cls = small ? " small" : "";
+  const id = esc(wait.object_id || "");
+  const gateAttr = esc(gt);
+  return `<button class="btn primary${cls}" data-gate-op="approve" data-gate-type="${gateAttr}" data-gate-object="${id}">${approveLabel}</button>`
+    + `<button class="btn ghost${cls}" data-gate-op="reject" data-gate-type="${gateAttr}" data-gate-object="${id}">驳回 / 中止</button>`;
+}
+
 function gateBanner(wait) {
   if (!wait) return "";
   const waitStage = gateStage(wait.gate_type);
   const waitName = STAGES[STAGE_INDEX[waitStage]].name;
   const gotoBtn = waitStage !== S.stage || S.view === "panorama"
     ? `<button class="btn primary small" data-goto-wait="${waitStage}">去「${esc(waitName)}」处理</button>` : "";
+  const gateActions = recheckGateButtons(wait, true);
+  const actionWrap = (gateActions || gotoBtn)
+    ? `<div class="gate-banner-actions">${gateActions}${gotoBtn}</div>` : "";
   const reasons = new Set([wait.detail, wait.reason].map(value => String(value || "").trim()).filter(Boolean));
   if (wait.gate_type === "task_failed" && (!reasons.size || [...reasons].every(text => GENERIC_FAILURE.test(text)))) {
     reasons.add(failureReasonOf(wait, taskById(wait.object_id)));
@@ -1859,7 +1884,7 @@ function gateBanner(wait) {
   return `<div class="gate-banner">${icon("alert")}
     <span>流程停在人工门：<b>${esc(humanGateTitle(wait.gate_type))}</b>（${esc(wait.object_id || "")}），系统不会自己继续。
       ${reasons.size ? `<span class="fail-reason">具体原因：${esc([...reasons].join("\n"))}</span>` : ""}</span>
-    ${gotoBtn}</div>`;
+    ${actionWrap}</div>`;
 }
 
 function renderStageHead() {
@@ -1967,11 +1992,8 @@ function stageActions(key) {
       `<button class="btn ghost" data-task-op="retry" data-task-id="${id}">重试</button>`,
       `<button class="btn ghost" data-task-op="skip" data-task-id="${id}">跳过</button>`);
   }
-  if (key === "execution" && waiting && (waiting.gate_type === "scaffold_failed"
-      || String(waiting.gate_type || "").startsWith("t_acc_"))) {
-    const id = esc(waiting.object_id);
-    buttons.push(`<button class="btn primary" data-task-op="approve" data-task-id="${id}">重试检查</button>`,
-      `<button class="btn ghost" data-task-op="reject" data-task-id="${id}">终止</button>`);
+  if (key === "execution" && S.mode === "live" && waiting && isRecheckGateType(waiting.gate_type)) {
+    buttons.push(recheckGateButtons(waiting, false));
   }
   if ((key === "plan" || key === "execution") && hasRun && !instanceDone && S.mode === "live") {
     buttons.push(`<button class="btn ghost" data-change="1">变更</button>`);
@@ -3127,7 +3149,11 @@ function pageExecution() {
       const paused = (viewState()?.paused_tasks || []).includes(t.task_id);
       ops.push(`<button class="btn ghost small" data-task-op="${paused ? "resume" : "pause"}" data-task-id="${esc(t.task_id)}">${paused ? "恢复" : "暂停"}</button>`);
     }
-    if (t.status === "failed") {
+    const waiting = (viewState() || {}).waiting_on || null;
+    const isTaskRecheckGate = Boolean(waiting && isRecheckGateType(waiting.gate_type) && waiting.object_id === t.task_id);
+    if (isTaskRecheckGate) {
+      if (S.mode === "live") ops.push(recheckGateButtons(waiting, true));
+    } else if (t.status === "failed") {
       ops.push(S.retryingTask === t.task_id
         ? `<span class="badge blocked" data-retrying="${esc(t.task_id)}">正在返修…</span>`
         : `<button class="btn ghost small" data-task-op="retry" data-task-id="${esc(t.task_id)}">重试</button>`);
@@ -4467,6 +4493,8 @@ function renderRunOverview() {
         <dt>进度</dt><dd>${esc(p.done ?? 0)}/${esc(p.total ?? 0)} · ${esc(p.percent ?? 0)}%</dd>
         <dt>人工门</dt><dd>${p.waiting_on ? esc(GATE_LABEL[p.waiting_on.gate_type] || p.waiting_on.gate_type) + "：" + esc(p.waiting_on.object_id) : "无"}</dd>
       </dl>
+      ${p.waiting_on && isRecheckGateType(p.waiting_on.gate_type) && S.mode === "live"
+        ? `<div class="insp-actions">${recheckGateButtons(p.waiting_on, true)}</div>` : ""}
     </div>
     <div class="insp-section"><h4>质量门禁</h4>
       <ul class="insp-list">${gates.map((g) => `<li>${esc(g.label)}：${g.state === "ok" ? "通过" : g.state === "warn" ? "待处理" : "未提供"}
@@ -4515,6 +4543,9 @@ function renderStageInspector(stageKey) {
   const stage = computeStages()[STAGE_INDEX[stageKey]];
   const cond = STAGE_COND[stageKey] || {};
   const related = eventsForStage(viewEvents(), stageKey).slice(-8).reverse();
+  const waiting = (viewState() || {}).waiting_on || null;
+  const showRecheckActions = stageKey === "execution" && S.mode === "live"
+    && waiting && isRecheckGateType(waiting.gate_type);
   const host = $("#inspector");
   const sourceNote = stage.src === "req"
     ? (viewJob() ? "数据来自 /api/job（需求模块）"
@@ -4539,7 +4570,8 @@ function renderStageInspector(stageKey) {
     </div>
 
     <div class="insp-section"><h4>本阶段可用操作</h4>
-      <p class="insp-hint">${stageOps(stageKey)}</p></div>
+      <p class="insp-hint">${stageOps(stageKey)}</p>
+      ${showRecheckActions ? `<div class="insp-actions">${recheckGateButtons(waiting, true)}</div>` : ""}</div>
 
     <div class="insp-section"><h4>本阶段事件</h4>
       ${related.length
@@ -4580,6 +4612,7 @@ function renderTaskInspector(taskId) {
   const liveState = viewState() || {};
   const isGateObject = liveState.waiting_on
     && liveState.waiting_on.object_id === task.task_id;
+  const isRecheckGate = Boolean(isGateObject && isRecheckGateType(liveState.waiting_on.gate_type));
   const paused = (liveState.paused_tasks || []).includes(task.task_id);
   const canPause = !paused && ["pending", "running"].includes(task.status) && S.mode === "live";
   const canResume = paused && S.mode === "live";
@@ -4640,7 +4673,11 @@ function renderTaskInspector(taskId) {
 
     <div class="insp-section"><h4>操作</h4>
       <div class="insp-actions">
-        ${["approve", "return", "retry", "skip"].map((op) => {
+        ${isRecheckGate
+          ? (S.mode === "live"
+            ? recheckGateButtons(liveState.waiting_on, false)
+            : `<button class="btn primary" disabled title="回放只读">${String(liveState.waiting_on.gate_type || "").startsWith("t_acc_") ? "重新验收" : "重新检查"}</button>`)
+          : `${["approve", "return", "retry", "skip"].map((op) => {
           const allowed = ops.includes(op);
           return `<button class="btn ${op === "approve" ? "primary" : (op === "return" ? "ghost" : "ghost")}"
             data-op="${op}" ${allowed && S.mode === "live" ? "" : "disabled"}
@@ -4649,10 +4686,12 @@ function renderTaskInspector(taskId) {
         ${canPause ? `<button class="btn ghost" data-op="pause">暂停</button>` : ""}
         ${canResume ? `<button class="btn ghost" data-op="resume">恢复</button>` : ""}
         <button class="btn danger" data-op="terminate" ${ops.includes("terminate") && S.mode === "live" ? "" : "disabled"}
-          title="${ops.includes("terminate") ? "" : opReason(task, "terminate")}">终止</button>
+          title="${ops.includes("terminate") ? "" : opReason(task, "terminate")}">终止</button>`}
       </div>
       <p class="insp-hint">${S.mode === "replay" ? "回放只读：所有写操作已禁用。"
-        : (isGateObject ? `当前人工门对象：${esc((liveState.waiting_on.gate_type))}` : "按钮可用性由对象状态决定（文档表 9）；禁用时有原因提示。")}</p>
+        : (isRecheckGate
+          ? `当前人工门对象：${esc(humanGateTitle(liveState.waiting_on.gate_type))}（点击「${String(liveState.waiting_on.gate_type || "").startsWith("t_acc_") ? "重新验收" : "重新检查"}」触发重新检查；不支持任务级 retry）。`
+          : (isGateObject ? `当前人工门对象：${esc((liveState.waiting_on.gate_type))}` : "按钮可用性由对象状态决定（文档表 9）；禁用时有原因提示。"))}</p>
     </div>`;
 
   $$("#inspector [data-op]").forEach((btn) => {
@@ -4954,9 +4993,61 @@ async function planOp(kind) {
   });
 }
 
+/* t_acc_* / scaffold_failed 人工门操作：approve 触发重新验收/重新检查，reject 需理由中止 */
+async function onRecheckGateOp(op, gate) {
+  if (S.mode === "replay") { toast("回放只读", "error"); return; }
+  const waiting = (viewState() || {}).waiting_on || null;
+  const activeGate = (waiting && isRecheckGateType(waiting.gate_type)) ? waiting : gate;
+  if (!activeGate || !isRecheckGateType(activeGate.gate_type)) {
+    toast("当前没有待处理的验收/装配人工门", "error");
+    return;
+  }
+  const gt = String(activeGate.gate_type || "");
+  const isTacc = gt.startsWith("t_acc_");
+  const objectId = activeGate.object_id || gt;
+  if (op === "approve") {
+    const label = isTacc ? "重新验收" : "重新检查";
+    await sendEvent({
+      type: "human_op",
+      action: "approve",
+      operator: "web",
+      reason: "人工确认重新检查",
+    }, label);
+    return;
+  }
+  if (op === "reject") {
+    openModal({
+      title: `${isTacc ? "驳回 / 中止验收" : "驳回 / 中止装配"}：${objectId}`,
+      hint: "驳回并中止后，当前实例将进入 blocked 状态；必须填写理由。",
+      needReason: true,
+      requireText: true,
+      reasonLabel: "理由（必填）",
+      onOk: async (reason) => {
+        await sendEvent({
+          type: "human_op",
+          action: "reject",
+          operator: "web",
+          reason,
+        }, isTacc ? "驳回验收" : "驳回装配");
+      },
+    });
+  }
+}
+
 /* 人工操作：审批 / 退回 / 重试 / 跳过 / 暂停 / 恢复 / 终止 */
 function onTaskOp(op, task) {
   if (S.mode === "replay") { toast("回放只读", "error"); return; }
+  const waiting = (viewState() || {}).waiting_on || null;
+  if (waiting && isRecheckGateType(waiting.gate_type) && waiting.object_id === task.task_id) {
+    if (op === "retry") {
+      toast("当前处于验收/装配人工门，请点击「重新验收 / 重新检查」触发重检", "error");
+      return;
+    }
+    if (["approve", "reject", "return", "terminate"].includes(op)) {
+      onRecheckGateOp(op === "approve" ? "approve" : "reject", waiting);
+      return;
+    }
+  }
   const label = OP_LABEL[op] || op;
   /* 任务级「退回」在编排器里是 reject（plan 级退回才带 return_to） */
   const action = op === "return" ? "reject" : op;
@@ -5464,6 +5555,14 @@ function bindStaticEvents() {
     if (planBtn) { planOp(planBtn.dataset.planOp); return; }
     const deliverBtn = ev.target.closest("[data-deliver]");
     if (deliverBtn) { confirmDelivery(deliverBtn.dataset.deliver === "ok"); return; }
+    const gateBtn = ev.target.closest("[data-gate-op]");
+    if (gateBtn) {
+      onRecheckGateOp(gateBtn.dataset.gateOp, {
+        gate_type: gateBtn.dataset.gateType,
+        object_id: gateBtn.dataset.gateObject,
+      });
+      return;
+    }
     const taskBtn = ev.target.closest("[data-task-op]");
     if (taskBtn) {
       const task = taskById(taskBtn.dataset.taskId);
@@ -5662,19 +5761,198 @@ async function init() {
   }, 1000);
 }
 const modelRoles = {
-  requirements: { default: "模块默认", ba: "业务分析", user: "用户代表", tech: "技术架构", innovation: "创新视角", risk: "风险控制", skeptic: "质疑者", synthesizer: "综合评审" },
-  orchestrator: { default: "模块默认", codegen: "代码生成", deps: "依赖分析", spec_parse: "规格解析" }
+  requirements: {
+    default: "模块默认",
+    ba: "业务分析",
+    user: "用户代表",
+    tech: "技术架构",
+    innovation: "创新视角",
+    risk: "风险控制",
+    skeptic: "质疑者",
+    synthesizer: "综合评审",
+    feature: "功能归纳",
+    "group-A": "草案 A",
+    "group-B": "草案 B",
+  },
+  orchestrator: {
+    default: "模块默认",
+    codegen: "代码生成",
+    deps: "依赖分析",
+    spec_parse: "规格解析",
+    plan_review: "计划评审",
+    impact: "变更影响",
+    product_profile: "产品画像",
+    repair: "工程返修",
+  },
+};
+const DEFAULT_CLI_PROTOCOLS = [
+  "agy-jsonl", "codex-jsonl", "claude-jsonl", "gemini-jsonl",
+  "workbuddy-jsonl", "qwen-jsonl", "opencode-jsonl", "json",
+];
+const DEFAULT_CLI_EFFORTS = ["", "low", "medium", "high", "xhigh"];
+const CLI_EFFORT_LABELS = {
+  "": "默认（由模型决定）",
+  low: "低（low）",
+  medium: "中（medium）",
+  high: "高（high）",
+  xhigh: "极高（xhigh）",
+};
+const CLI_COMMAND_HINT = "填程序名（如 agy）或完整 .exe 路径，支持空格附带固定参数";
+const CLI_BOT_PRESETS = {
+  agy: {
+    label: "Antigravity (agy)",
+    name: "Antigravity (agy)",
+    cli_config: {
+      command: ["agy"],
+      protocol: "agy-jsonl",
+      model: "gemini-4-hydrogen-medium",
+      reasoning_effort: "",
+      timeout_seconds: 180,
+      max_retries: 1,
+      reuse_session: false,
+      isolated_workspace: true,
+      env_allowlist: [],
+    },
+  },
+  codex: {
+    label: "Codex",
+    name: "Codex",
+    cli_config: {
+      command: ["codex"],
+      protocol: "codex-jsonl",
+      model: "",
+      reasoning_effort: "",
+      timeout_seconds: 180,
+      max_retries: 1,
+      reuse_session: false,
+      isolated_workspace: true,
+      env_allowlist: [],
+    },
+  },
+  claude: {
+    label: "Claude Code",
+    name: "Claude Code",
+    cli_config: {
+      command: ["claude"],
+      protocol: "claude-jsonl",
+      model: "",
+      reasoning_effort: "",
+      timeout_seconds: 180,
+      max_retries: 1,
+      reuse_session: false,
+      isolated_workspace: true,
+      env_allowlist: [],
+    },
+  },
+  gemini: {
+    label: "Gemini CLI",
+    name: "Gemini CLI",
+    cli_config: {
+      command: ["gemini"],
+      protocol: "gemini-jsonl",
+      model: "",
+      reasoning_effort: "",
+      timeout_seconds: 180,
+      max_retries: 1,
+      reuse_session: false,
+      isolated_workspace: true,
+      env_allowlist: [],
+    },
+  },
 };
 let orchBackend = "";
 let models = { profiles: [], bindings: {}, sync: {} };
 let draftModels, modelStep = 1;
 const probeResults = new Map();
 const discoveredModels = new Map();
+function isCliProfile(p) {
+  return Boolean(p && p.mode === "cli");
+}
+function availableCliProtocols() {
+  if (Array.isArray(draftModels?.cli_protocols) && draftModels.cli_protocols.length) return draftModels.cli_protocols;
+  if (Array.isArray(models?.cli_protocols) && models.cli_protocols.length) return models.cli_protocols;
+  return DEFAULT_CLI_PROTOCOLS;
+}
+function availableCliEfforts() {
+  if (Array.isArray(draftModels?.cli_efforts) && draftModels.cli_efforts.length) return draftModels.cli_efforts;
+  if (Array.isArray(models?.cli_efforts) && models.cli_efforts.length) return models.cli_efforts;
+  return DEFAULT_CLI_EFFORTS;
+}
+function cliDiscoverSig(cfg) {
+  return `${String(cfg?.protocol || "")}|${formatCliCommand(cfg?.command)}`;
+}
+function formatCliCommand(cmd) {
+  return Array.isArray(cmd) ? cmd.join(" ") : String(cmd || "");
+}
+function parseCliCommand(raw) {
+  return String(raw || "").trim().split(/\s+/).filter(Boolean);
+}
+function ensureCliConfig(p) {
+  const raw = (p && typeof p.cli_config === "object" && p.cli_config) ? p.cli_config : {};
+  const cmd = Array.isArray(raw.command) ? raw.command.slice() : parseCliCommand(raw.command);
+  const cfg = {
+    command: cmd,
+    protocol: String(raw.protocol || "agy-jsonl"),
+    model: String(raw.model || ""),
+    reasoning_effort: String(raw.reasoning_effort || ""),
+    timeout_seconds: Number.isFinite(Number(raw.timeout_seconds)) && Number(raw.timeout_seconds) > 0 ? Number(raw.timeout_seconds) : 180,
+    max_retries: Number.isFinite(Number(raw.max_retries)) && Number(raw.max_retries) >= 0 ? Number(raw.max_retries) : 1,
+    reuse_session: Boolean(raw.reuse_session),
+    isolated_workspace: raw.isolated_workspace !== false,
+    env_allowlist: Array.isArray(raw.env_allowlist) ? raw.env_allowlist.slice() : [],
+  };
+  if (p) p.cli_config = cfg;
+  return cfg;
+}
+function createCliProfile(presetKey) {
+  const preset = presetKey && CLI_BOT_PRESETS[presetKey];
+  const uid = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  if (preset) {
+    return {
+      id: `cli-${presetKey}-${uid.slice(0, 8)}`,
+      name: preset.name,
+      mode: "cli",
+      cli_config: {
+        ...preset.cli_config,
+        command: preset.cli_config.command.slice(),
+        env_allowlist: preset.cli_config.env_allowlist.slice(),
+      },
+      has_key: false,
+      api_key_masked: "",
+    };
+  }
+  return {
+    id: `cli-${uid}`,
+    name: "",
+    mode: "cli",
+    cli_config: {
+      command: ["agy"],
+      protocol: "agy-jsonl",
+      model: "",
+      reasoning_effort: "",
+      timeout_seconds: 180,
+      max_retries: 1,
+      reuse_session: false,
+      isolated_workspace: true,
+      env_allowlist: [],
+    },
+    has_key: false,
+    api_key_masked: "",
+  };
+}
+function profileDisplayName(p) {
+  if (!p) return "";
+  const isCli = isCliProfile(p);
+  const tag = isCli ? "[CLI]" : "[API]";
+  return `${tag} ${p.name || (isCli ? "新 CLI Bot" : "新模型")}`;
+}
 function modelDiscoverSig(p) {
   return `${(p.base_url || "").trim()}|${p.api_key ? "new:" + p.api_key.length : (p.has_key ? "saved:" + p.id : "")}`;
 }
 function canDiscoverModels(p) {
-  return /^https?:\/\/[^/\s]+/i.test((p.base_url || "").trim()) && Boolean(p.api_key || p.has_key);
+  return !isCliProfile(p) && /^https?:\/\/[^/\s]+/i.test((p.base_url || "").trim()) && Boolean(p.api_key || p.has_key);
 }
 function renderModelPicker(select, currentModel, list) {
   if (!select) return;
@@ -5693,15 +5971,25 @@ function boundModel(module, role="default") {
 }
 function updateModelSummary() {
   const button = $("#btnModels");
-  button.textContent = "模型配置 · 编排 " + (orchBackend || "未知").toUpperCase();
-  button.classList.toggle("model-ready", !!boundModel("requirements") && !!boundModel("orchestrator") && Object.values(models.sync).every(Boolean));
-  const model = orchBackend === "cli" ? "由 CLI 配置决定"
-    : orchBackend === "api" ? boundModel("orchestrator")?.name || "未分配"
+  const reqBound = boundModel("requirements");
+  const orchBound = boundModel("orchestrator");
+  const profileCount = Array.isArray(models.profiles) ? models.profiles.length : 0;
+  const cliCount = Array.isArray(models.profiles) ? models.profiles.filter(p => p && p.mode === "cli").length : 0;
+  const countSuffix = profileCount ? (cliCount ? `（${profileCount} 配置 / ${cliCount} CLI）` : `（${profileCount} 配置）`) : "";
+  button.textContent = "模型配置 · 编排 " + (orchBackend || "未知").toUpperCase() + countSuffix;
+  button.classList.toggle(
+    "model-ready",
+    Boolean(reqBound || reqHasCliConfig()) && Boolean(orchBound || orchBackend === "cli") && Object.values(models.sync || {}).every(Boolean)
+  );
+  const labelOf = (p) => !p ? "" : (p.mode === "cli" ? `[CLI] ${p.name || "CLI Bot"}` : (p.name || ""));
+  const orchLabel = labelOf(orchBound);
+  const model = orchBackend === "cli" ? (orchLabel || "由 CLI 配置决定")
+    : orchBackend === "api" ? (orchLabel || "未分配")
       : orchBackend === "mock" ? "离线模拟" : "未知";
   $("#specBindingSummary").textContent = `编排后端：${(orchBackend || "未知").toUpperCase()} · 模型：${model}`;
-  const reqDefault = boundModel("requirements")?.name || (reqHasCliConfig() ? "cli" : "未分配");
-  $("#bindingSummary").textContent = ["需求默认：" + reqDefault,
-    "编排默认：" + (orchBackend === "api" ? boundModel("orchestrator")?.name || "未分配" : orchBackend || "未知")].join(" · ");
+  const reqDefault = labelOf(reqBound) || (reqHasCliConfig() ? "cli" : "未分配");
+  const orchDefault = orchLabel || (orchBackend === "api" ? "未分配" : (orchBackend || "未知"));
+  $("#bindingSummary").textContent = ["需求默认：" + reqDefault, "编排默认：" + orchDefault].join(" · ");
 }
 async function refreshModels() {
   try {
@@ -5713,7 +6001,7 @@ async function refreshModels() {
 }
 function profileOptions(current, empty) {
   return '<option value="">' + empty + '</option>' + draftModels.profiles.map(p =>
-    `<option value="${esc(p.id)}" ${p.id===current?"selected":""}>${esc(p.name || "新模型")}</option>`).join("");
+    `<option value="${esc(p.id)}" ${p.id===current?"selected":""}>${esc(profileDisplayName(p))}</option>`).join("");
 }
 function renderModelPanel() {
   const panel = $("#modelsPanel");
@@ -5723,7 +6011,7 @@ function renderModelPanel() {
       <select id="orchBackend" ${orchBackend === "mock" || S.mode === "replay" ? "disabled" : ""}>
         <option value="api">API</option><option value="cli">CLI Bot</option>
         ${orchBackend === "mock" ? '<option value="mock">Mock</option>' : ""}
-      </select></label><span class="muted">重置运行后切换，立即生效。CLI 角色使用本机配置，下方绑定仅用于 API。</span></div>
+      </select></label><span class="muted">支持在下方为每个需求/编排角色自由绑定任意 API 模型或本地 CLI Bot；编排后端选 CLI Bot 时保存会自动同步本机 CLI 配置并热生效。</span></div>
       <div class="model-bulk"><label>一键全部设为 <select id="bulkProfile">${profileOptions("", "选择配置")}</select></label> <button id="applyBulk" class="btn">应用</button></div><div class="binding-grid">` +
       Object.entries(modelRoles).map(([m, roles])=>`<section><h3>${m==="requirements"?"需求模块（产品与架构部）":"编排器（研发与测试部）"}</h3>`+
       Object.entries(roles).map(([r,label])=>`<label>${label}<select data-module="${m}" data-role="${r}">${profileOptions(draftModels.bindings[m]?.[r],r==="default"?"未分配":"跟随模块默认")}</select></label>`).join("")+"</section>").join("")+"</div>";
@@ -5750,21 +6038,142 @@ function renderModelPanel() {
     };
     return;
   }
+  const protocols = availableCliProtocols();
+  const efforts = availableCliEfforts();
   panel.innerHTML = draftModels.profiles.map((p,i)=>{
+    if (isCliProfile(p)) {
+      const cfg = ensureCliConfig(p);
+      const disc = discoveredModels.get(p.id);
+      const list = disc?.list || [];
+      const statusText = probeResults.get(p.id) || disc?.status || "未测试";
+      const protoList = protocols.includes(cfg.protocol) ? protocols : [cfg.protocol, ...protocols];
+      const protoOptions = protoList.map(proto => {
+        const label = (proto === "agy-jsonl" || proto === "codex-jsonl") ? `${proto}（推荐）` : proto;
+        return `<option value="${esc(proto)}" ${proto === cfg.protocol ? "selected" : ""}>${esc(label)}</option>`;
+      }).join("");
+      const effortList = efforts.includes(cfg.reasoning_effort) ? efforts : [...efforts, cfg.reasoning_effort];
+      const effortOptions = effortList.map(eff => {
+        const label = CLI_EFFORT_LABELS[eff] || eff;
+        return `<option value="${esc(eff)}" ${eff === cfg.reasoning_effort ? "selected" : ""}>${esc(label)}</option>`;
+      }).join("");
+      return `<section class="profile-row profile-row-cli" data-profile="${i}" data-profile-mode="cli">`+
+        `<div class="profile-row-head"><span class="profile-kind-badge kind-cli">CLI Bot</span><span class="muted">本地命令行代理 · 自动同步本机配置</span></div>`+
+        `<div class="profile-fields">`+
+        `<label>配置名称<input data-field="name" type="text" autocomplete="off" placeholder="如 Antigravity (agy)" value="${esc(p.name ?? "")}"></label>`+
+        `<label>通信协议<select data-cli-field="protocol">${protoOptions}</select></label>`+
+        `<label title="${esc(CLI_COMMAND_HINT)}">可执行命令<input data-cli-field="command" type="text" autocomplete="off" title="${esc(CLI_COMMAND_HINT)}" placeholder="如 agy 或完整 .exe 路径（可附固定参数）" value="${esc(formatCliCommand(cfg.command))}"><small class="field-hint">${esc(CLI_COMMAND_HINT)}</small></label>`+
+        `<label>模型名（可选）<input data-cli-field="model" type="text" autocomplete="off" placeholder="如 gemini-4-hydrogen-medium 或点击探测模型" value="${esc(cfg.model ?? "")}"><select class="model-picker" aria-label="可用模型下拉" ${list.length?"":"hidden"}></select></label>`+
+        `<label>思考强度<select data-cli-field="reasoning_effort">${effortOptions}</select></label>`+
+        `<label>超时（秒）<input data-cli-field="timeout_seconds" type="number" min="1" value="${esc(cfg.timeout_seconds)}"></label>`+
+        `<label>重试次数<input data-cli-field="max_retries" type="number" min="0" value="${esc(cfg.max_retries)}"></label>`+
+        `</div><div class="profile-card-actions"><button class="btn cli-discover" type="button">探测模型</button> <button class="btn probe" type="button">测试连通</button> <span class="probe-result">${esc(statusText)}</span> <button class="btn remove" type="button">删除</button></div></section>`;
+    }
     const disc = discoveredModels.get(p.id);
     const list = disc?.list || [];
     const statusText = probeResults.get(p.id) || disc?.status || "未测试";
-    return `<section class="profile-row" data-profile="${i}"><div class="profile-fields">`+
+    return `<section class="profile-row profile-row-api" data-profile="${i}" data-profile-mode="api">`+
+    `<div class="profile-row-head"><span class="profile-kind-badge kind-api">API 模型</span><span class="muted">OpenAI 兼容接口</span></div>`+
+    `<div class="profile-fields">`+
     [["name","配置名称"],["base_url","Base URL"],["api_key","API Key"],["model","模型"],["timeout","超时（秒）"],["extra_body","额外请求参数（JSON）"]].map(([key,label])=>
     key==="model"
       ? `<label>${label}<input data-field="model" type="text" autocomplete="off" placeholder="输入模型 ID 或从下方下拉选取" value="${esc(p.model??"")}"><select class="model-picker" aria-label="可用模型下拉" ${list.length?"":"hidden"}></select></label>`
       : `<label>${label}<input data-field="${key}" type="${key==="api_key"?"password":key==="timeout"?"number":"text"}" autocomplete="off" placeholder="${key==="api_key"?esc(p.api_key_masked||"输入 Key"):""}" value="${esc(key==="extra_body"?JSON.stringify(p.extra_body||{}):p[key]??"")}"></label>`
     ).join("")+
-    `</div><button class="btn discover" type="button">探测可用模型</button> <button class="btn probe" type="button">测试连通</button> <span class="probe-result">${esc(statusText)}</span> <button class="btn remove" type="button">删除</button></section>`;
-  }).join("")+'<button id="addProfile" class="btn" type="button">新增配置</button>';
+    `</div><div class="profile-card-actions"><button class="btn discover" type="button">探测可用模型</button> <button class="btn probe" type="button">测试连通</button> <span class="probe-result">${esc(statusText)}</span> <button class="btn remove" type="button">删除</button></div></section>`;
+  }).join("")+`<div class="profile-actions-bar">`+
+    `<button id="addProfile" class="btn" type="button">+ 新增 API 模型</button>`+
+    `<button id="addCliProfile" class="btn" type="button">+ 新增 CLI Bot</button>`+
+    `<div class="cli-preset-group"><span class="muted">快捷预设：</span>`+
+    Object.entries(CLI_BOT_PRESETS).map(([key, preset]) =>
+      `<button class="btn ghost small" type="button" data-cli-preset="${esc(key)}">${esc(preset.label)}</button>`
+    ).join("")+`</div></div>`;
   panel.querySelectorAll("[data-profile]").forEach(row=>{
     const p=draftModels.profiles[Number(row.dataset.profile)];
     const out=row.querySelector(".probe-result");
+    if (isCliProfile(p)) {
+      const cfg = ensureCliConfig(p);
+      const picker=row.querySelector(".model-picker");
+      const modelInput=row.querySelector('input[data-cli-field="model"]');
+      renderModelPicker(picker, cfg.model, discoveredModels.get(p.id)?.list || []);
+      const runCliDiscover=async()=>{
+        if (!cfg.command || !cfg.command.length) {
+          out.textContent="请先填写可执行命令";
+          return;
+        }
+        const sig=cliDiscoverSig(cfg);
+        out.textContent="正在探测可用模型…";
+        try {
+          const data=await postJson("/api/llm/models",{mode:"cli",cli_config:cfg});
+          if (data.ok && Array.isArray(data.models) && data.models.length) {
+            const msg=`已探测 ${data.models.length} 个可用模型 · ${data.latency_ms} ms`;
+            discoveredModels.set(p.id,{list:data.models,status:msg,sig});
+            renderModelPicker(picker, cfg.model, data.models);
+            out.textContent=msg;
+          } else {
+            const msg=data.ok?"未探测到模型列表（可手动填写）":(data.error||"探测失败");
+            discoveredModels.set(p.id,{list:[],status:msg,sig});
+            renderModelPicker(picker, cfg.model, []);
+            out.textContent=msg;
+          }
+        } catch(e) {
+          const msg="探测失败："+e.message;
+          discoveredModels.set(p.id,{list:[],status:msg,sig});
+          out.textContent=msg;
+        }
+      };
+      if (picker) {
+        picker.onchange=()=>{
+          if (!picker.value) return;
+          cfg.model=picker.value;
+          if (modelInput) modelInput.value=picker.value;
+          probeResults.delete(p.id);
+          out.textContent="已选择模型："+picker.value+"（可点击测试连通）";
+        };
+      }
+      row.querySelectorAll("input[data-field]").forEach(el=>{
+        el.oninput=()=>{
+          p[el.dataset.field]=el.value;
+          probeResults.delete(p.id);out.textContent="未测试";
+        };
+      });
+      row.querySelectorAll("[data-cli-field]").forEach(el=>{
+        const updateCliField=()=>{
+          const k=el.dataset.cliField;
+          if (k==="command") cfg.command=parseCliCommand(el.value);
+          else if (k==="timeout_seconds") cfg.timeout_seconds=Number(el.value);
+          else if (k==="max_retries") cfg.max_retries=Number(el.value);
+          else cfg[k]=el.value;
+          if (k==="protocol" || k==="command") {
+            discoveredModels.delete(p.id);
+            renderModelPicker(picker, cfg.model, []);
+          }
+          if (k==="model" && picker && !picker.hidden) picker.value=cfg.model;
+          probeResults.delete(p.id);out.textContent="未测试";
+        };
+        el.oninput=updateCliField;
+        el.onchange=updateCliField;
+      });
+      const discoverBtn=row.querySelector(".cli-discover");
+      if (discoverBtn) discoverBtn.onclick=()=>runCliDiscover();
+      row.querySelector(".remove").onclick=()=>{
+        draftModels.profiles=draftModels.profiles.filter(x=>x.id!==p.id);
+        probeResults.delete(p.id);
+        discoveredModels.delete(p.id);
+        for(const group of Object.values(draftModels.bindings)) for(const r in group) if(group[r]===p.id)group[r]="";
+        renderModelPanel();
+      };
+      row.querySelector(".probe").onclick=async()=>{
+        out.textContent="测试中…";
+        try {
+          const data=await postJson("/api/llm/test",{mode:"cli",cli_config:cfg});
+          out.textContent=data.ok
+            ?(data.reply?(data.latency_ms!=null?`${data.reply} · ${data.latency_ms} ms`:data.reply):`已连通 · ${data.latency_ms} ms`)
+            :(data.error||"连通测试失败");
+        } catch(e){out.textContent=e.message;}
+        probeResults.set(p.id,out.textContent);
+      };
+      return;
+    }
     const picker=row.querySelector(".model-picker");
     const modelInput=row.querySelector('input[data-field="model"]');
     renderModelPicker(picker, p.model, discoveredModels.get(p.id)?.list || []);
@@ -5820,6 +6229,7 @@ function renderModelPanel() {
     row.querySelector(".discover").onclick=()=>runDiscover(false);
     row.querySelector(".remove").onclick=()=>{
       draftModels.profiles=draftModels.profiles.filter(x=>x.id!==p.id);
+      probeResults.delete(p.id);
       discoveredModels.delete(p.id);
       for(const group of Object.values(draftModels.bindings)) for(const r in group) if(group[r]===p.id)group[r]="";
       renderModelPanel();
@@ -5837,6 +6247,13 @@ function renderModelPanel() {
     }
   });
   $("#addProfile").onclick=()=>{draftModels.profiles.push({id:"p-"+crypto.randomUUID(),name:"",model:"",base_url:"",timeout:120,extra_body:{}});renderModelPanel();};
+  $("#addCliProfile").onclick=()=>{draftModels.profiles.push(createCliProfile());renderModelPanel();};
+  panel.querySelectorAll("[data-cli-preset]").forEach(btn=>{
+    btn.onclick=()=>{
+      draftModels.profiles.push(createCliProfile(btn.dataset.cliPreset));
+      renderModelPanel();
+    };
+  });
 }
 function bindModelControls(){
   const dialog=$("#modelsDialog");
@@ -5854,8 +6271,10 @@ function bindModelControls(){
     const button=$("#saveModels");button.disabled=true;
     try {
       models=await postJson("/api/llm/config",draftModels);
-      const msg=["需求模块"+(models.sync.requirements?"已同步":"同步失败"),"编排器"+(models.sync.orchestrator?"已同步":"同步失败")].join(" · ");
-      updateModelSummary();dialog.close();toast(msg,Object.values(models.sync).every(Boolean)?"ok":"error");render(true);
+      const syncParts=["需求模块"+(models.sync?.requirements?"已同步":"同步失败"),"编排器"+(models.sync?.orchestrator?"已同步":"同步失败")];
+      if (models.sync?.cli) syncParts.push("本机 CLI 配置已同步");
+      const msg=syncParts.join(" · ");
+      updateModelSummary();dialog.close();toast(msg,Object.values(models.sync || {}).every(Boolean)?"ok":"error");render(true);
     } catch(e){$("#modelFeedback").textContent=e.message;}finally{button.disabled=false;}
   };
   $("#btnPanorama").onclick = () => {

@@ -48,6 +48,7 @@ class CliProfile:
     instructions: str
     profile_id: str = "default"
     reuse_session: bool = False
+    reasoning_effort: str = ""
 
 
 class UnavailableCli(ValueError):
@@ -110,7 +111,7 @@ def _parse_profile(data: dict[str, Any]) -> CliProfile:
         raise ValueError("CLI command 必须是非空的可执行程序参数数组")
     resolved = _resolve_executable(command[0])
     protocol = data.get("protocol", "json")
-    if protocol not in ("json", "codex-jsonl", "workbuddy-jsonl",
+    if protocol not in ("json", "codex-jsonl", "agy-jsonl", "workbuddy-jsonl",
                         "claude-jsonl", "gemini-jsonl", "qwen-jsonl", "opencode-jsonl"):
         raise ValueError("CLI protocol 不受支持")
     return _apply_settings(CliProfile((*resolved, *command[1:]), protocol, "", 120, 1, ""), data)
@@ -129,8 +130,11 @@ def _apply_settings(base: CliProfile, data: dict[str, Any]) -> CliProfile:
     reuse = data.get("reuse_session", base.reuse_session)
     if type(reuse) is not bool:
         raise ValueError("CLI reuse_session 必须为布尔值")
+    effort = data.get("reasoning_effort", base.reasoning_effort)
+    if not isinstance(effort, str) or effort not in ("", "none", "low", "medium", "high", "xhigh", "max"):
+        raise ValueError("CLI reasoning_effort 仅支持空、none、low、medium、high、xhigh、max")
     return replace(base, model=model, timeout=timeout, retries=retries,
-                   instructions=instructions, reuse_session=reuse)
+                   instructions=instructions, reuse_session=reuse, reasoning_effort=effort)
 
 
 @lru_cache(maxsize=64)
@@ -193,7 +197,7 @@ def _resolve(data, overrides, *, probe=False, orchestrator=False):
             converted[rid] = {**row, "profile": pid}
         roles = converted
     elif set(roles) - CLI_ROLES.keys() - ORCHESTRATOR_ROLES.keys() or any(
-            r.keys() - {"profile", "model", "instructions", "timeout", "retries", "reuse_session"} for r in roles.values()):
+            r.keys() - {"profile", "model", "instructions", "timeout", "retries", "reuse_session", "reasoning_effort"} for r in roles.values()):
         raise ValueError("CLI roles 存在未知角色或字段，命令请放在 profiles 中")
     if not isinstance(profiles, dict) or not isinstance(default, str) or default not in profiles:
         raise ValueError("CLI 配置需要有效的 default_profile 和 profiles")
@@ -204,7 +208,9 @@ def _resolve(data, overrides, *, probe=False, orchestrator=False):
         if not pid.strip() or not isinstance(raw, dict):
             raise ValueError("CLI profiles 需要有效的编号和配置对象")
         raw = _with_codebuddy_fallback(raw)
-        label = raw.get("label", "Codex" if pid == "default" and raw.get("protocol") == "codex-jsonl" else pid)
+        default_label = ("Codex" if pid == "default" and raw.get("protocol") == "codex-jsonl"
+                         else "Antigravity" if raw.get("protocol") == "agy-jsonl" else pid)
+        label = raw.get("label", default_label)
         models = raw.get("models", [])
         if not isinstance(label, str) or not isinstance(models, list) or any(
                 not isinstance(m, str) or not m.strip() or "\0" in m for m in models):
@@ -283,6 +289,60 @@ def _codex_output(stdout: str) -> tuple[str, dict[str, Any]]:
     if not message:
         raise ValueError("CLI 没有返回模型答复")
     return message, usage
+
+
+def _agy_output(stdout: str) -> tuple[str, dict[str, Any], str | None]:
+    """解析 Antigravity CLI (`agy`) 的 stream-json NDJSON 输出。"""
+    chunks: list[str] = []
+    result_text = ""
+    usage: dict[str, Any] = {}
+    session_id: str | None = None
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        cid = event.get("conversation_id")
+        if isinstance(cid, str) and cid:
+            session_id = cid
+        kind = str(event.get("event") or "")
+        if kind == "step_update":
+            step = event.get("step_update")
+            if isinstance(step, dict):
+                scid = step.get("conversation_id")
+                if isinstance(scid, str) and scid:
+                    session_id = scid
+                if step.get("step_type") == "agent_response" and isinstance(step.get("text_delta"), str):
+                    chunks.append(step["text_delta"])
+        elif kind == "result":
+            res = event.get("result")
+            if isinstance(res, dict):
+                rcid = res.get("conversation_id")
+                if isinstance(rcid, str) and rcid:
+                    session_id = rcid
+                status = str(res.get("status") or "").upper()
+                if status == "ERROR":
+                    err = str(res.get("error") or "agy CLI 返回错误").strip()
+                    raise ContractError("CLI_TURN_FAILED", f"agy CLI 回合失败：{err[:200]}", "transport")
+                if isinstance(res.get("response"), str) and res["response"].strip():
+                    result_text = res["response"]
+                tokens = res.get("usage")
+                if isinstance(tokens, dict):
+                    usage = {
+                        "prompt_tokens": tokens.get("input_tokens"),
+                        "completion_tokens": tokens.get("output_tokens"),
+                        "cached_prompt_tokens": tokens.get("cache_read_tokens"),
+                        "total_tokens": tokens.get("total_tokens"),
+                    }
+    message = (result_text or "".join(chunks)).strip()
+    if not message:
+        raise ValueError("agy CLI 没有返回模型答复")
+    return message, usage, session_id
 
 
 def _workbuddy_output(stdout: str) -> tuple[str, dict[str, Any], str | None]:
@@ -395,14 +455,30 @@ def call_cli(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
     if profile.protocol == "workbuddy-jsonl":
         # 需求讨论只做结构化文本生成：关闭工具、MCP 和多余 agent 回合，
         # 否则 WorkBuddy 会按通用编码 Agent 的路径运行，单轮可能耗时数分钟。
+        wb_effort = profile.reasoning_effort or "low"
         command += ["-p", "--output-format", "stream-json", "--verbose",
-                    "--tools", "", "--effort", "low", "--max-turns", "1",
+                    "--tools", "", "--effort", wb_effort, "--max-turns", "1",
                     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
         if profile.model:
             command += ["--model", profile.model]
         if resume:
             command += ["--resume", resume]
         request = _text_prompt(messages)
+    elif profile.protocol == "agy-jsonl":
+        timeout_sec = max(1, int(math.ceil(profile.timeout)))
+        command += ["--input-format", "stream-json", "--output-format", "stream-json",
+                    "--disable-slash-commands", "--print-timeout", f"{timeout_sec}s"]
+        if profile.model:
+            command += ["--model", profile.model]
+        if profile.reasoning_effort:
+            command += ["--effort", profile.reasoning_effort]
+        if resume:
+            command += ["--resume", resume]
+        command += ["-p", ""]
+        prompt_text = ("完成下面的生成任务。只基于给出的上下文，不要调用工具、不要读写文件、不要执行命令。\n"
+                       + _text_prompt(messages))
+        request = json.dumps({"event": "user", "message": {"content": prompt_text}},
+                             ensure_ascii=False) + "\n"
     elif profile.protocol in ("claude-jsonl", "gemini-jsonl", "qwen-jsonl"):
         command += ["-p", "--output-format", "stream-json", "--verbose"]
         if profile.model:
@@ -422,6 +498,8 @@ def call_cli(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
                     "read-only", "--skip-git-repo-check", "--color", "never"]
         if profile.model:
             command += ["--model", profile.model]
+        if profile.reasoning_effort:
+            command += ["-c", f'model_reasoning_effort="{profile.reasoning_effort}"']
         if session is not None:
             command.remove("--ephemeral")
         if resume:
@@ -453,7 +531,7 @@ def call_cli(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
             result.stdout, re.I):
         raise ContractError("CLI_SESSION_EXPIRED", "原会话不可用", stage)
     if resume and result.returncode and profile.protocol in (
-            "workbuddy-jsonl", "claude-jsonl", "gemini-jsonl", "qwen-jsonl",
+            "agy-jsonl", "workbuddy-jsonl", "claude-jsonl", "gemini-jsonl", "qwen-jsonl",
             "opencode-jsonl") and re.search(
             r"session|resume|not found|does not exist|expired",
             (result.stdout or "") + (result.stderr or ""), re.I):
@@ -473,6 +551,11 @@ def call_cli(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
                     if isinstance(event, dict) and event.get("type") == "thread.started":
                         session["id"] = event.get("thread_id")
             return parsed
+        if profile.protocol == "agy-jsonl":
+            message, usage, sid = _agy_output(result.stdout)
+            if session is not None and sid:
+                session["id"] = sid
+            return message, usage
         if profile.protocol in ("workbuddy-jsonl", "claude-jsonl",
                                 "gemini-jsonl", "qwen-jsonl"):
             message, usage, sid = _workbuddy_output(result.stdout)

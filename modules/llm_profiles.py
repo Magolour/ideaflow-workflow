@@ -9,9 +9,34 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROLES = {
-    "requirements": ("ba", "user", "tech", "innovation", "risk", "skeptic", "synthesizer"),
-    "orchestrator": ("codegen", "deps", "spec_parse"),
+    "requirements": (
+        "ba", "user", "tech", "innovation", "risk", "skeptic", "synthesizer",
+        "feature", "group-A", "group-B",
+    ),
+    "orchestrator": (
+        "codegen", "deps", "spec_parse",
+        "plan_review", "impact", "product_profile", "repair",
+    ),
 }
+
+CLI_PROTOCOLS = (
+    "agy-jsonl",
+    "codex-jsonl",
+    "claude-jsonl",
+    "gemini-jsonl",
+    "workbuddy-jsonl",
+    "qwen-jsonl",
+    "opencode-jsonl",
+    "json",
+)
+
+CLI_REASONING_EFFORTS = ("", "low", "medium", "high", "xhigh")
+
+_REQ_CLI_ROLE_MAP = {
+    "synthesizer": "synth",
+}
+_REQ_CLI_ROLES = ("ba", "user", "tech", "innovation", "risk", "skeptic", "synth", "feature", "group-A", "group-B")
+_ORCH_CLI_ROLES = ("spec_parse", "plan_review", "impact", "product_profile", "codegen", "repair")
 
 
 def connection(value):
@@ -38,17 +63,36 @@ def connection(value):
 
 
 def cli_config(value):
-    """Validate and normalize the portable argv and isolation options."""
-    fields = {"command", "timeout_seconds", "max_retries", "isolated_workspace", "env_allowlist"}
+    """Validate and normalize the portable argv, protocol, and isolation options."""
+    fields = {
+        "command", "protocol", "model", "reasoning_effort", "instructions", "reuse_session",
+        "timeout_seconds", "max_retries", "isolated_workspace", "env_allowlist",
+    }
     if not isinstance(value, dict) or set(value) - fields:
         raise ValueError("cli_config 必须为对象，且只能包含已声明字段")
     command = value.get("command")
     if isinstance(command, str):
-        command = shlex.split(command)
+        command = shlex.split(command, posix=False)
+        command = [arg.strip('"').strip("'") for arg in command if arg.strip()]
     if (not isinstance(command, list) or not command
             or any(not isinstance(arg, str) or "\x00" in arg for arg in command)
             or not command[0].strip()):
         raise ValueError("cli_config.command 必须指定可执行命令")
+    protocol = value.get("protocol", "json")
+    if not isinstance(protocol, str) or protocol not in CLI_PROTOCOLS:
+        raise ValueError("cli_config.protocol 不受支持")
+    model = value.get("model", "")
+    reasoning_effort = value.get("reasoning_effort", "")
+    instructions = value.get("instructions", "")
+    reuse_session = value.get("reuse_session", False)
+    if not isinstance(model, str) or "\x00" in model:
+        raise ValueError("cli_config.model 必须为字符串")
+    if not isinstance(reasoning_effort, str) or reasoning_effort not in ("", "none", "low", "medium", "high", "xhigh", "max"):
+        raise ValueError("cli_config.reasoning_effort 不受支持")
+    if not isinstance(instructions, str) or "\x00" in instructions:
+        raise ValueError("cli_config.instructions 必须为字符串")
+    if type(reuse_session) is not bool:
+        raise ValueError("cli_config.reuse_session 必须为布尔值")
     timeout = value.get("timeout_seconds", 180)
     retries = value.get("max_retries", 2)
     isolated = value.get("isolated_workspace", True)
@@ -64,8 +108,19 @@ def cli_config(value):
                    for name in allowlist)
             or len(set(allowlist)) != len(allowlist)):
         raise ValueError("cli_config.env_allowlist 必须为不重复的环境变量名列表")
-    return dict(command=list(command), timeout_seconds=timeout, max_retries=retries,
-                isolated_workspace=isolated, env_allowlist=list(allowlist))
+    result = dict(command=list(command), timeout_seconds=timeout, max_retries=retries,
+                  isolated_workspace=isolated, env_allowlist=list(allowlist))
+    if "protocol" in value or protocol != "json":
+        result["protocol"] = protocol
+    if "model" in value or model:
+        result["model"] = model.strip()
+    if "reasoning_effort" in value or reasoning_effort:
+        result["reasoning_effort"] = reasoning_effort
+    if "instructions" in value or instructions:
+        result["instructions"] = instructions
+    if "reuse_session" in value or reuse_session:
+        result["reuse_session"] = reuse_session
+    return result
 
 
 def role_runtime(value):
@@ -176,4 +231,133 @@ def resolve(data, module, *, api_only=False):
     resolved = {role: role_runtime(profiles[group[role]])
                 for role in ("default", *ROLES[module]) if group.get(role) in profiles}
     return {"default": resolved.pop("default", {}), "roles": resolved}
+
+
+def export_cli_config(data, existing=None):
+    """Export mode='cli' profiles and role bindings into cli_agent's native JSON format."""
+    cli_profiles = {p["id"]: p for p in data.get("profiles", []) if p.get("mode") == "cli"}
+    if not cli_profiles:
+        return None
+    exported_profiles = {}
+    for pid, p in cli_profiles.items():
+        cfg = p["cli_config"]
+        entry = {
+            "label": p["name"],
+            "command": list(cfg["command"]),
+            "protocol": cfg.get("protocol", "json"),
+            "timeout": float(cfg.get("timeout_seconds", 180)),
+            "retries": min(3, max(0, int(cfg.get("max_retries", 1)))),
+            "reuse_session": bool(cfg.get("reuse_session", False)),
+        }
+        if cfg.get("model"):
+            entry["model"] = cfg["model"]
+        if cfg.get("reasoning_effort"):
+            entry["reasoning_effort"] = cfg["reasoning_effort"]
+        if cfg.get("instructions"):
+            entry["instructions"] = cfg["instructions"]
+        exported_profiles[pid] = entry
+
+    bindings = data.get("bindings", {})
+    req_bind = bindings.get("requirements", {})
+    orch_bind = bindings.get("orchestrator", {})
+
+    # 选择默认 CLI profile：优先编排默认、再需求默认、否则第一个 CLI profile。
+    default_pid = None
+    for cand in (orch_bind.get("default"), req_bind.get("default"), *exported_profiles.keys()):
+        if cand and cand in exported_profiles:
+            default_pid = cand
+            break
+
+    roles_out = {}
+    req_default = req_bind.get("default") if req_bind.get("default") in exported_profiles else None
+    for role in ROLES["requirements"]:
+        target = _REQ_CLI_ROLE_MAP.get(role, role)
+        if target not in _REQ_CLI_ROLES:
+            continue
+        pid = req_bind.get(role)
+        if pid in exported_profiles:
+            roles_out[target] = {"profile": pid}
+        elif req_default and req_default != default_pid:
+            roles_out[target] = {"profile": req_default}
+
+    orch_default = orch_bind.get("default") if orch_bind.get("default") in exported_profiles else None
+    deps_pid = orch_bind.get("deps") if orch_bind.get("deps") in exported_profiles else None
+    for role in _ORCH_CLI_ROLES:
+        pid = orch_bind.get(role)
+        if pid in exported_profiles:
+            roles_out[role] = {"profile": pid}
+        elif role == "spec_parse" and deps_pid:
+            roles_out[role] = {"profile": deps_pid}
+        elif orch_default and orch_default != default_pid:
+            roles_out[role] = {"profile": orch_default}
+
+    return {
+        "default_profile": default_pid,
+        "profiles": exported_profiles,
+        "roles": roles_out,
+    }
+
+
+def import_cli_config_data(raw):
+    """Convert an existing cli-config.local.json dict into (profiles, bindings) for seeding UI."""
+    if not isinstance(raw, dict):
+        return [], {}
+    raw_profiles = raw.get("profiles")
+    default_pid = raw.get("default_profile")
+    if raw_profiles is None and isinstance(raw.get("default"), dict):
+        default_pid = "default"
+        raw_profiles = {"default": raw["default"]}
+    if not isinstance(raw_profiles, dict) or not raw_profiles:
+        return [], {}
+    profiles = []
+    id_map = {}
+    for pid, item in raw_profiles.items():
+        if not isinstance(pid, str) or not pid.strip() or not isinstance(item, dict):
+            continue
+        cmd = item.get("command")
+        if not isinstance(cmd, list) or not cmd:
+            continue
+        proto = item.get("protocol", "json")
+        if proto not in CLI_PROTOCOLS:
+            continue
+        uid = pid if pid.startswith("cli-") else f"cli-{pid}"
+        id_map[pid] = uid
+        label = item.get("label") or pid
+        cfg = {
+            "command": list(cmd),
+            "protocol": proto,
+            "model": str(item.get("model") or ""),
+            "reasoning_effort": str(item.get("reasoning_effort") or ""),
+            "timeout_seconds": float(item.get("timeout", 180)),
+            "max_retries": int(item.get("retries", 1)),
+            "reuse_session": bool(item.get("reuse_session", False)),
+        }
+        if item.get("instructions"):
+            cfg["instructions"] = str(item["instructions"])
+        profiles.append({
+            "id": uid,
+            "name": str(label).strip() or uid,
+            "mode": "cli",
+            "cli_config": cli_config(cfg),
+        })
+    if not profiles:
+        return [], {}
+    bindings = {"requirements": {}, "orchestrator": {}}
+    mapped_default = id_map.get(default_pid, profiles[0]["id"])
+    bindings["requirements"]["default"] = mapped_default
+    bindings["orchestrator"]["default"] = mapped_default
+    raw_roles = raw.get("roles") if isinstance(raw.get("roles"), dict) else {}
+    rev_req = {v: k for k, v in _REQ_CLI_ROLE_MAP.items()}
+    for rname, rcfg in raw_roles.items():
+        if not isinstance(rcfg, dict):
+            continue
+        rpid = id_map.get(rcfg.get("profile"))
+        if not rpid:
+            continue
+        req_role = rev_req.get(rname, rname)
+        if req_role in ROLES["requirements"]:
+            bindings["requirements"][req_role] = rpid
+        elif rname in ROLES["orchestrator"]:
+            bindings["orchestrator"][rname] = rpid
+    return profiles, bindings
 

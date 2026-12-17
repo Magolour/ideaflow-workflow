@@ -94,4 +94,88 @@ class ModelProfilesTest(unittest.TestCase):
                     http.server_close()
                     thread.join()
 
+    def test_cli_profiles_export_sync_and_probe(self):
+        import os
+        import sys
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / ".llm_config.json"
+            seed = Path(folder) / ".env"
+            cli_out = Path(folder) / "cli-config.local.json"
+            with (
+                patch.object(viz, "CONFIG_PATH", path),
+                patch.object(viz, "SEED_PATH", seed),
+                patch.object(viz, "CLI_CONFIG_PATH", cli_out),
+                patch.object(viz, "SYNC", {}),
+                patch.object(viz, "_http_json", return_value=(200, {})),
+                patch.dict(os.environ, {"IDEAFLOW_CLI_CONFIG": str(cli_out)}),
+            ):
+                http = ThreadingHTTPServer(("127.0.0.1", 0), viz.Handler)
+                thread = threading.Thread(target=http.serve_forever)
+                thread.start()
+                try:
+                    base = f"http://127.0.0.1:{http.server_port}"
+                    payload = {
+                        "profiles": [
+                            {
+                                "id": "cli-agy",
+                                "name": "Antigravity (agy)",
+                                "mode": "cli",
+                                "cli_config": {
+                                    "command": [sys.executable],
+                                    "protocol": "agy-jsonl",
+                                    "model": "gemini-4-hydrogen-medium",
+                                    "reasoning_effort": "high",
+                                    "timeout_seconds": 180,
+                                    "max_retries": 1,
+                                    "reuse_session": False,
+                                },
+                            },
+                            {
+                                "id": "cli-codex",
+                                "name": "Codex Astra",
+                                "mode": "cli",
+                                "cli_config": {
+                                    "command": [sys.executable],
+                                    "protocol": "codex-jsonl",
+                                    "model": "gpt-6.3-astra",
+                                    "timeout_seconds": 240,
+                                    "max_retries": 1,
+                                },
+                            },
+                        ],
+                        "bindings": {
+                            "requirements": {"default": "cli-agy", "synthesizer": "cli-codex"},
+                            "orchestrator": {"default": "cli-agy", "codegen": "cli-codex", "repair": "cli-codex"},
+                        },
+                    }
+                    saved = post_json(base + "/api/llm/config", payload)
+                    self.assertTrue(saved["sync"].get("cli"))
+                    self.assertIn("agy-jsonl", saved["cli_protocols"])
+                    exported = json.loads(cli_out.read_text(encoding="utf-8"))
+                    self.assertEqual(exported["default_profile"], "cli-agy")
+                    self.assertEqual(exported["profiles"]["cli-agy"]["protocol"], "agy-jsonl")
+                    self.assertEqual(exported["profiles"]["cli-agy"]["reasoning_effort"], "high")
+                    self.assertEqual(exported["roles"]["synth"]["profile"], "cli-codex")
+                    self.assertEqual(exported["roles"]["codegen"]["profile"], "cli-codex")
+                    self.assertEqual(exported["roles"]["repair"]["profile"], "cli-codex")
+
+                    probe_res = post_json(base + "/api/llm/test", {
+                        "mode": "cli",
+                        "cli_config": payload["profiles"][0]["cli_config"],
+                    })
+                    self.assertTrue(probe_res["ok"])
+                    self.assertIn("已就绪", probe_res["reply"])
+
+                    models_res = post_json(base + "/api/llm/models", {
+                        "mode": "cli",
+                        "cli_config": payload["profiles"][1]["cli_config"],
+                    })
+                    self.assertTrue(models_res["ok"])
+                    self.assertIn("gpt-6.3-astra", models_res["models"])
+                finally:
+                    http.shutdown()
+                    http.server_close()
+                    thread.join()
+
+
 
