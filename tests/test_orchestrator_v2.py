@@ -1,4 +1,10 @@
+import io
 import json
+import threading
+import urllib.error
+import urllib.request
+import zipfile
+from http.server import ThreadingHTTPServer
 import os
 import stat
 import sys
@@ -13,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_api_gaps import ROOT, get_json, post_json, running_server, wait_for_progress  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "modules" / "orchestrator" / "python"))
+sys.path.insert(0, str(ROOT))
 
 from agent import RealtimeAgent  # noqa: E402
 from scripts import run_audit  # noqa: E402
@@ -25,6 +32,62 @@ SPEC = json.loads((ROOT / "contracts" / "examples" / "spec.normal.json")
 
 def codes(review: dict) -> set[str]:
     return {row["code"] for row in review["issues"]}
+
+
+class WorkspaceDownloadTest(unittest.TestCase):
+    def test_download_and_proxy(self):
+        from modules.visualization import server as viz
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with tempfile.TemporaryDirectory() as tmp, running_server(Path(tmp)) as (base, agent), \
+                patch.object(viz.Config, "orchestrator", base), \
+                ThreadingHTTPServer(("127.0.0.1", 0), viz.Handler) as proxy:
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            try:
+                root = Path(tmp).resolve()
+                self.assertEqual(get_json(base + "/api/workspace")["root_dir"], str(root))
+                urls = [host + "/api/workspace/download" for host in
+                        (base, f"http://127.0.0.1:{proxy.server_port}")]
+                for name in (".env", ".llm_config.json", "events.jsonl", "runtime_state.json",
+                             "saves/x", "replay/x", "artifacts/x", "archive/x", "requirements/x",
+                             "src/__pycache__/x", ".git/config", "src/.env", "plan-test.json"):
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"private")
+                for link, target in (("alias", ".env"), ("linked_dir", "saves")):
+                    try:
+                        (root / link).symlink_to(root / target, target_is_directory=target == "saves")
+                    except OSError:
+                        # Windows 可能未授予创建符号链接的权限。
+                        break
+                for url in urls:
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        opener.open(url, timeout=5)
+                    with caught.exception as error:
+                        self.assertEqual(error.code, 404)
+                        self.assertEqual(json.load(error), {"error": "NO_DELIVERY_FILES",
+                                                           "message": "当前工作区暂无可下载的成品文件"})
+                agent.run_files_from = time.time()
+                files = {"main.py": b"pass", "src/util.py": b"# util", "README.md": b"# Demo",
+                         "app_manifest.json": b'{"app_name":"../Demo_1!"}'}
+                for name, data in files.items():
+                    (root / name).write_bytes(data)
+                self.assertEqual(get_json(base + "/api/workspace")["root_dir"], str(root))
+                for url in urls:
+                    with opener.open(url, timeout=5) as response:
+                        body = response.read()
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.headers["Content-Type"], "application/zip")
+                        self.assertEqual(int(response.headers["Content-Length"]), len(body))
+                        self.assertEqual(response.headers["Content-Disposition"],
+                                         'attachment; filename="ideaflow-Demo_1-delivery.zip"')
+                        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                            self.assertEqual({n: archive.read(n) for n in archive.namelist()}, files)
+                (root / "app_manifest.json").unlink()
+                self.assertEqual(agent.export_workspace_zip()[0],
+                                 f"ideaflow-{agent.instance_id}-delivery.zip")
+            finally:
+                proxy.shutdown()
 
 
 class PlanGenerationTest(unittest.TestCase):

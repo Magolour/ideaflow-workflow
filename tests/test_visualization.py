@@ -2706,6 +2706,181 @@ toast = (msg, tone) => { toasts.push({ msg, tone }); };
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证交付页获取与运行成品卡片")
+    def test_delivery_guide_card_full_and_degraded_states(self):
+        """交付页顶部需渲染获取与运行成品卡片，并在回放或无成品文件时优雅降级。"""
+        self.assertIn(".delivery-guide-card", self.css)
+        self.assertIn(".delivery-code-box", self.css)
+        self.assertIn("overflow-wrap: anywhere", self.css)
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+function makeNode(key) {
+  return {
+    key,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    options: [],
+    classList: { toggle() {}, add() {}, remove() {} },
+    addEventListener() {},
+    focus() {},
+    remove() {},
+    before() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+}
+const document = {
+  querySelector: (key) => (nodes[key] ||= makeNode(key)),
+  querySelectorAll: () => [],
+  createElement: (tag) => makeNode(tag),
+  addEventListener() {},
+};
+const location = { search: "", href: "http://localhost/", hash: "" };
+const window = { location };
+let mockWorkspace = {
+  root_dir: "C:\\Projects\\IdeaFlow\\demo_calc",
+  files: [
+    { path: "README.md", size: 256 },
+    { path: "src/cli.py", size: 1024 },
+    { path: "app_manifest.json", size: 512 },
+  ],
+};
+const fetch = async (url) => {
+  if (url === "/api/workspace") {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      text: async () => JSON.stringify(mockWorkspace),
+      json: async () => mockWorkspace,
+    };
+  }
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => "application/json" },
+    text: async () => JSON.stringify({}),
+    json: async () => ({}),
+  };
+};
+""" + self.js.rsplit("init();", 1)[0] + r"""
+render = () => {};
+
+(async () => {
+  // 1. loadWorkspace 保存 root_dir 到 S.workspaceRoot
+  S.mode = "live";
+  S.stage = "delivery";
+  S.view = "process";
+  await loadWorkspace();
+  assert.equal(S.workspaceRoot, "C:\\Projects\\IdeaFlow\\demo_calc");
+
+  // 2. 存在 dlv + root_dir + workspace files + app_manifest.json
+  S.betaLoaded = true;
+  S.beta = {
+    manifest: {
+      app_name: "计算器 CLI",
+      app_type: "cli",
+      stage: "verified",
+      entrypoint: {
+        path: "src/cli.py",
+        readme_path: "README.md",
+        start_command: "python src/cli.py",
+        usage_examples: ["python src/cli.py 1.5+2"],
+      },
+    },
+    report: { status: "passed", checks: [] },
+    files: mockWorkspace.files,
+    rootDir: mockWorkspace.root_dir,
+    error: "",
+  };
+  S.progress = {
+    status: "delivery_pending",
+    phase: "delivery",
+    total: 1,
+    done: 1,
+    generated_file_count: 2,
+    unverified_count: 0,
+    manual_placeholder_count: 0,
+    tasks: [{ task_id: "T1", name: "实现计算器", status: "done", evidence: [] }],
+    delivery: {
+      delivery_id: "DLV-001",
+      status: "draft",
+      items: [{ task_id: "T1", acceptance: "passed", artifact_ids: ["A1"] }],
+    },
+  };
+
+  const fullHtml = pageDelivery();
+  assert.match(fullHtml, /获取与运行成品/);
+  assert.match(fullHtml, /<a class="btn primary delivery-download-btn" href="\/api\/workspace\/download" download>/);
+  assert.match(fullHtml, /下载成品压缩包 \(\.zip\)/);
+  assert.match(fullHtml, /C:\\Projects\\IdeaFlow\\demo_calc/);
+  assert.match(fullHtml, /data-copy="C:\\Projects\\IdeaFlow\\demo_calc"/);
+  assert.match(fullHtml, /cd &quot;C:\\Projects\\IdeaFlow\\demo_calc&quot; &amp;&amp; python src\/cli\.py 1\.5\+2/);
+  assert.match(fullHtml, /复制路径/);
+  assert.match(fullHtml, /复制运行命令/);
+  assert.match(fullHtml, /data-file="README\.md"[^>]*>.*查看 README\.md/);
+  assert.match(fullHtml, /data-file="src\/cli\.py"[^>]*>.*查看入口代码/);
+  // 卡片位于统计 chips 下方、任务结论表上方
+  assert.ok(fullHtml.indexOf("stat-strip") < fullHtml.indexOf("data-delivery-guide"));
+  assert.ok(fullHtml.indexOf("data-delivery-guide") < fullHtml.indexOf("stage-table-scroll"));
+
+  // 3. 无 manifest 时兜底 main.py 与 python main.py，且无 root_dir 时降级为相对命令
+  mockWorkspace = {
+    files: [{ path: "README.md", size: 120 }, { path: "main.py", size: 300 }],
+  };
+  await loadWorkspace();
+  assert.equal(S.workspaceRoot, "");
+  S.beta = { manifest: null, report: null, files: mockWorkspace.files, rootDir: "", error: "" };
+  const legacyHtml = pageDelivery();
+  assert.match(legacyHtml, /href="\/api\/workspace\/download"/);
+  assert.match(legacyHtml, /data-file="README\.md"/);
+  assert.match(legacyHtml, /data-file="main\.py"/);
+  assert.doesNotMatch(legacyHtml, /本地成品路径/);
+  assert.match(legacyHtml, /data-copy="python main\.py"/);
+
+  // 4. 无交付记录（dlv=null）但存在成品文件时仍展示引导卡片
+  S.progress.delivery = null;
+  const noDlvHtml = pageDelivery();
+  assert.match(noDlvHtml, /还没有交付记录/);
+  assert.match(noDlvHtml, /获取与运行成品/);
+  assert.match(noDlvHtml, /href="\/api\/workspace\/download"/);
+
+  // 5. 无工作区文件时下载按钮禁用置灰并提示原因，不报错
+  S.progress.delivery = {
+    delivery_id: "DLV-002",
+    status: "draft",
+    items: [],
+  };
+  S.workspace = { files: [] };
+  S.workspaceRoot = "";
+  S.beta = { manifest: null, report: null, files: [], rootDir: "", error: "" };
+  const emptyWsHtml = pageDelivery();
+  assert.match(emptyWsHtml, /获取与运行成品/);
+  assert.doesNotMatch(emptyWsHtml, /href="\/api\/workspace\/download"/);
+  assert.match(emptyWsHtml, /disabled/);
+  assert.match(emptyWsHtml, /暂无可下载的成品文件/);
+
+  // 6. 回放模式下优雅降级，下载禁用并提示回放只读
+  S.workspace = { root_dir: "C:\\Projects\\IdeaFlow\\demo_calc", files: [{ path: "main.py", size: 100 }] };
+  S.workspaceRoot = "C:\\Projects\\IdeaFlow\\demo_calc";
+  S.mode = "replay";
+  S.replay = { state: S.progress, edges: [], seq: 1 };
+  const replayHtml = pageDelivery();
+  assert.match(replayHtml, /获取与运行成品/);
+  assert.doesNotMatch(replayHtml, /href="\/api\/workspace\/download"/);
+  assert.match(replayHtml, /回放模式下只读/);
+  assert.match(replayHtml, /disabled/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

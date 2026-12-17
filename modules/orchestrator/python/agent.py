@@ -11,6 +11,8 @@ import argparse
 from contextlib import contextmanager, nullcontext
 from uuid import uuid4
 import hashlib
+import io
+import zipfile
 import itertools
 import json
 import locale
@@ -773,7 +775,7 @@ class RealtimeAgent:
         root = self.out_dir.resolve()
         rows = []
         if not self.run_files_from:
-            return {"root": str(root), "files": [], "total": 0}  # 还没有运行，没有产物
+            return {"root": str(root), "root_dir": str(root), "files": [], "total": 0}
         if root.is_dir():
             for path in sorted(root.rglob("*")):
                 if not path.is_file():
@@ -793,7 +795,44 @@ class RealtimeAgent:
                     continue  # 运行开始前就存在的文件不是本次产物（例如预置的校验脚本）
                 rows.append({"path": relative.as_posix(), "size": stat.st_size})
         rows.sort(key=lambda row: row["path"])
-        return {"root": str(root), "files": rows[:limit], "total": len(rows)}
+        return {"root": str(root), "root_dir": str(root), "files": rows[:limit], "total": len(rows)}
+
+    def export_workspace_zip(self) -> tuple[str, bytes]:
+        root = self.out_dir.resolve()
+        excluded = self.WORKSPACE_SKIP_DIRS | self.WORKSPACE_SKIP_FILES | {".env", ".llm_config.json"}
+
+        def allowed(path: Path) -> bool:
+            name = path.name.lower()
+            return (name not in excluded and not name.startswith("plan-")
+                    and not name.endswith(".pyc") and "\\" not in name
+                    and not path.is_symlink() and path.resolve().is_relative_to(root)
+                    and not (getattr(path.lstat(), "st_file_attributes", 0)
+                             & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+        buffer = io.BytesIO()
+        name = ""
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for directory, dirs, files in os.walk(root):
+                folder = Path(directory)
+                dirs[:] = sorted(d for d in dirs if allowed(folder / d))
+                for filename in sorted(files):
+                    path = folder / filename
+                    if not allowed(path) or not path.is_file():
+                        continue
+                    relative = path.relative_to(root).as_posix()
+                    archive.write(path, relative)
+                    if relative == "app_manifest.json":
+                        try:
+                            manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+                        except (ValueError, OSError):
+                            continue
+                        app = manifest.get("app_name") if isinstance(manifest, dict) else None
+                        if isinstance(app, str):
+                            name = re.sub(r"[^A-Za-z0-9_-]", "", app)
+            if not archive.namelist():
+                raise FileNotFoundError("当前工作区暂无可下载的成品文件")
+        name = name or re.sub(r"[^A-Za-z0-9_-]", "", self.instance_id)
+        return f"ideaflow-{name}-delivery.zip", buffer.getvalue()
 
     def read_workspace_file(self, relative: str, limit: int = 200_000) -> dict:
         """读取工作区内的文本文件；越界或不存在都拒绝。"""
@@ -3295,6 +3334,19 @@ class AgentHandler(BaseHTTPRequestHandler):
                 self._send_error(400, exc.code, exc.message, exc.details)
                 return
             self._send(200, result)
+        elif parsed.path == "/api/workspace/download":
+            try:
+                with self.agent.lock:
+                    filename, body = self.agent.export_workspace_zip()
+            except FileNotFoundError:
+                self._send(404, {"error": "NO_DELIVERY_FILES", "message": "当前工作区暂无可下载的成品文件"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif parsed.path == "/api/workspace":
             with self.agent.lock:
                 payload = self.agent.workspace_files()

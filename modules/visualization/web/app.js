@@ -256,6 +256,7 @@ const S = {
   errors: {},              // 各接口错误：{progress: {...}, job: {...}}
   editing: null,           // 图编辑：{mode:'add'|'del'|'type', from, type}
   workspace: null,         // /api/workspace 产物列表
+  workspaceRoot: "",       // /api/workspace 返回的成品目录本地绝对路径
   workspaceLoaded: false,
   zoom: "fit",             // "fit" 或数字
   overviewMode: "compact", // "compact" | "expanded" | "drill:<stage>"
@@ -469,6 +470,12 @@ async function loadBetaArtifacts(force = false) {
     try { control = await getJson("/api/tacc/report"); } catch { /* legacy server */ }
     const workspace = await getJson("/api/workspace");
     const files = (workspace && workspace.files) || [];
+    const rootDir = typeof workspace?.root_dir === "string" ? workspace.root_dir.trim() : "";
+    if (workspace && typeof workspace === "object") {
+      S.workspace = workspace;
+      S.workspaceRoot = rootDir;
+      S.workspaceLoaded = true;
+    }
     const has = (name) => files.some((row) => (row.path || "") === name || (row.path || "").split("/").pop() === name);
     let manifest = null;
     if (has("app_manifest.json")) {
@@ -482,7 +489,7 @@ async function loadBetaArtifacts(force = false) {
       const body = await getJson("/api/file?path=" + encodeURIComponent(reportPath));
       try { report = JSON.parse(body.content); } catch { report = null; }
     }
-    S.beta = { manifest, report, pipeline: control?.pipeline, reportPath, files, error: "" };
+    S.beta = { manifest, report, pipeline: control?.pipeline, reportPath, files, rootDir, error: "" };
   } catch (error) {
     S.beta = { manifest: null, report: control?.report, pipeline: control?.pipeline, reportPath: "", files: [], error: errorMessage(error) };
   } finally {
@@ -1761,7 +1768,7 @@ function renderSignature() {
     Array.isArray(obj.events) ? obj.events.length : "",
   ].join(":") : "";
   const resSig = `${sigOf(viewJobResult())}/${sigOf(viewRunDetail())}`;
-  const wsSig = S.workspace && Array.isArray(S.workspace.files) ? S.workspace.files.length : "";
+  const wsSig = `${S.workspace && Array.isArray(S.workspace.files) ? S.workspace.files.length : ""}:${S.workspaceRoot || (S.workspace && S.workspace.root_dir) || ""}:${S.beta && S.beta.manifest ? 1 : 0}`;
   const errSig = `${S.errors.progress ? S.errors.progress.message : ""}:${S.errors.job ? S.errors.job.message : ""}`;
   const healthSig = `${S.health && S.health.orchestrator ? (S.health.orchestrator.ok ? 1 : 0) : ""}:${S.health && S.health.requirements ? (S.health.requirements.ok ? 1 : 0) : ""}`;
   return [S.stage, S.view, p.paused, p.paused_tasks?.join(","), viewJob()?.paused, S.overviewMode, S.panZoom, S.handoffError,
@@ -3192,10 +3199,117 @@ function pageExecution() {
   </div>`;
 }
 
+function isDeliveryReplay() {
+  return S.mode === "replay" || Boolean(fullReplay());
+}
+
+function deliveryWorkspaceFiles() {
+  if (isDeliveryReplay()) return [];
+  if (S.workspace && Array.isArray(S.workspace.files)) return S.workspace.files;
+  if (S.beta && Array.isArray(S.beta.files)) return S.beta.files;
+  return [];
+}
+
+function deliveryWorkspaceRoot() {
+  if (isDeliveryReplay()) return "";
+  const raw = S.workspaceRoot || S.workspace?.root_dir || S.beta?.rootDir || "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function findWorkspaceFile(files, candidates) {
+  const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  for (const cand of candidates) {
+    const target = norm(cand);
+    if (!target) continue;
+    const exact = files.find((row) => norm(row?.path) === target);
+    if (exact) return exact.path;
+    const lower = target.toLowerCase();
+    const insensitive = files.find((row) => norm(row?.path).toLowerCase() === lower);
+    if (insensitive) return insensitive.path;
+  }
+  return "";
+}
+
+function deliveryQuickRunCommand(manifest, rootDir, entryPath) {
+  const examples = Array.isArray(manifest?.entrypoint?.usage_examples)
+    ? manifest.entrypoint.usage_examples : [];
+  const firstExample = examples.find((row) => typeof row === "string" && row.trim());
+  const rawStart = manifest?.entrypoint?.start_command;
+  const startCmd = Array.isArray(rawStart)
+    ? rawStart.filter(Boolean).join(" ").trim()
+    : (typeof rawStart === "string" ? rawStart.trim() : "");
+  const fallbackCmd = entryPath && /\.py$/i.test(entryPath) ? `python ${entryPath}` : "python main.py";
+  const baseCmd = (firstExample ? firstExample.trim() : "") || startCmd || fallbackCmd;
+  if (!rootDir) return baseCmd;
+  const safeRoot = rootDir.replace(/"/g, '\\"');
+  return `cd "${safeRoot}" && ${baseCmd}`;
+}
+
+function deliveryGuideCard() {
+  const replay = isDeliveryReplay();
+  if (!replay && !S.workspaceLoaded) loadWorkspace();
+  const files = deliveryWorkspaceFiles();
+  const rootDir = deliveryWorkspaceRoot();
+  const manifest = replay ? null : (S.beta?.manifest || null);
+  const readmePath = findWorkspaceFile(files, [manifest?.entrypoint?.readme_path, "README.md"]);
+  const entryPath = findWorkspaceFile(files, [manifest?.entrypoint?.path, "main.py"]);
+  const canDownload = !replay && files.length > 0;
+  const disabledReason = replay
+    ? "回放模式下只读，无法下载当前成品压缩包"
+    : "当前工作区暂无可下载的成品文件";
+  const downloadAction = canDownload
+    ? `<a class="btn primary delivery-download-btn" href="/api/workspace/download" download>${icon("download")}下载成品压缩包 (.zip)</a>`
+    : `<button type="button" class="btn primary delivery-download-btn" disabled title="${esc(disabledReason)}">${icon("download")}下载成品压缩包 (.zip)</button>`;
+  const previewButtons = [
+    readmePath ? `<button type="button" class="btn subtle" data-file="${esc(readmePath)}">${icon("file")}查看 README.md</button>` : "",
+    entryPath ? `<button type="button" class="btn subtle" data-file="${esc(entryPath)}">${icon("code")}查看入口代码</button>` : "",
+  ].filter(Boolean).join("");
+  const showQuickRun = !replay && (files.length > 0 || !!manifest || !!rootDir);
+  const quickRunCmd = showQuickRun ? deliveryQuickRunCommand(manifest, rootDir, entryPath) : "";
+  const fileCountBadge = !replay && files.length
+    ? `<span class="badge done">${files.length} 个文件</span>`
+    : (replay ? '<span class="badge unverified">回放只读</span>' : '<span class="badge unverified">暂无成品文件</span>');
+  return `<section class="card delivery-guide-card" data-delivery-guide>
+    <div class="delivery-guide-head">
+      <div class="delivery-guide-title">
+        <h4>${icon("box")}获取与运行成品</h4>
+        <p class="muted">下载干净的成品工程压缩包，或直接在本地终端进入成品目录运行验证。</p>
+      </div>
+      ${fileCountBadge}
+    </div>
+    <div class="delivery-guide-actions">
+      ${downloadAction}
+      ${previewButtons}
+    </div>
+    ${!canDownload ? `<p class="delivery-guide-hint muted">${esc(disabledReason)}</p>` : ""}
+    ${(rootDir || quickRunCmd) ? `<div class="delivery-guide-details">
+      ${rootDir ? `<div class="delivery-guide-block">
+        <div class="delivery-guide-label">本地成品路径</div>
+        <div class="copy-row delivery-copy-row">
+          <code class="mono delivery-code-box" data-copy-source>${esc(rootDir)}</code>
+          <button type="button" class="btn ghost small" data-copy="${esc(rootDir)}">复制路径</button>
+        </div>
+      </div>` : ""}
+      ${quickRunCmd ? `<div class="delivery-guide-block">
+        <div class="delivery-guide-label">快速运行命令</div>
+        <div class="copy-row delivery-copy-row">
+          <code class="mono delivery-code-box" data-copy-source>${esc(quickRunCmd)}</code>
+          <button type="button" class="btn ghost small" data-copy="${esc(quickRunCmd)}">复制运行命令</button>
+        </div>
+      </div>` : ""}
+    </div>` : ""}
+  </section>`;
+}
+
 function pageDelivery() {
+  if (!isDeliveryReplay() && !S.workspaceLoaded) loadWorkspace();
   const dlv = delivery();
-  if (!dlv) return stageEmpty("还没有交付记录", "计划批准、全部任务终态后才会生成交付清单。", "")
-    + betaCard() + (S.summary && !fullReplay() ? summaryBlock() : "");
+  if (!dlv) {
+    const showGuide = !isDeliveryReplay() && (deliveryWorkspaceFiles().length > 0 || !!S.beta?.manifest || !!deliveryWorkspaceRoot());
+    return stageEmpty("还没有交付记录", "计划批准、全部任务终态后才会生成交付清单。", "")
+      + (showGuide ? `<div class="page delivery-guide-standalone">${deliveryGuideCard()}</div>` : "")
+      + betaCard() + (S.summary && !fullReplay() ? summaryBlock() : "");
+  }
   const rows = (dlv.items || []).map((item) => {
     const task = taskById(item.task_id);
     const ev = task?.evidence;
@@ -3212,6 +3326,7 @@ function pageDelivery() {
         {passed: "通过", unverified: "未验证", failed: "失败"}[value])).join(""))}
     ${statsChips()}
     ${riskText ? `<div class="gate-banner risk-banner">${icon("alert")}<span>交付风险：${esc(riskText)}。确认交付需二次确认。</span></div>` : ""}
+    ${deliveryGuideCard()}
     <div class="card"><div class="stage-table-scroll"><table class="grid"><thead><tr><th>任务</th><th>名称</th><th>结论</th><th>产物</th><th>证据</th></tr></thead><tbody>${rows}</tbody></table></div></div>
     ${betaCard()}
     ${summaryBlock()}</div>`;
@@ -3302,9 +3417,11 @@ async function loadWorkspace() {
     const workspace = await getJson("/api/workspace");
     if (generation !== workspaceGeneration) return;
     S.workspace = workspace;
+    S.workspaceRoot = typeof workspace?.root_dir === "string" ? workspace.root_dir.trim() : "";
   } catch (error) {
     if (generation !== workspaceGeneration) return;
     S.workspace = null;
+    S.workspaceRoot = "";
   }
   render();
 }
@@ -5376,6 +5493,7 @@ async function resetPreviousRun(status) {
   S.jobResult = null;
   S.runDetail = null;
   S.workspace = null;
+  S.workspaceRoot = "";
   S.workspaceLoaded = false;
   S.lastDoneCount = 0;
   S.summary = null;
@@ -8144,7 +8262,7 @@ async function loadSavedWorkspace(id) {
     history.replaceState(null, "", url);
     exitReplay();
     Object.assign(S, {progress, job: meta.req_job ? {...meta.req_job, restored_snapshot: true} : null, jobResult: null, runDetail: null,
-      events: [], cursor: 0, workspace: null, workspaceLoaded: false, lastDoneCount: 0,
+      events: [], cursor: 0, workspace: null, workspaceRoot: "", workspaceLoaded: false, lastDoneCount: 0,
       summary: null, summaryState: "", editing: null, statusFilter: "", onlyCritical: false,
       errors: {}, handoffError: "", overviewMode: "compact", panOffset: {x: 0, y: 0}, panAutoFocus: false, panScroll: null});
     $("#fileModal").hidden = true;

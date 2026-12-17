@@ -1719,3 +1719,117 @@ table.tradeoff-grid .inspect-fields {
 .pan-state-pill.is-waiting i { background: #FEF3C7; border-color: #D97706; }
 .pan-state-pill.is-pending i { background: #F0F6FF; border-color: #93C5FD; }
 .pan-state-pill.is-failed i { background: #FEF2F2; border-color: #EF4444; }
+
+/* ---- 交付页：获取与运行成品引导卡片 ---- */
+a.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-decoration: none;
+}
+.delivery-guide-standalone {
+  padding-top: 0;
+  padding-bottom: 12px;
+}
+.delivery-guide-card {
+  display: grid;
+  gap: 12px;
+  border-color: #C7D7F4;
+  border-left: 3px solid var(--blue);
+  background: linear-gradient(180deg, #F8FBFF 0%, var(--panel) 54px);
+  min-width: 0;
+}
+.delivery-guide-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.delivery-guide-title {
+  min-width: 0;
+}
+.delivery-guide-title h4 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14.5px;
+  color: var(--ink);
+  margin: 0 0 3px;
+}
+.delivery-guide-title h4 .icon {
+  color: var(--blue);
+}
+.delivery-guide-title p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.delivery-guide-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.delivery-guide-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.delivery-guide-hint {
+  margin: -4px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.delivery-guide-details {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.delivery-guide-block {
+  min-width: 0;
+}
+.delivery-guide-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  margin-bottom: 4px;
+}
+.delivery-copy-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: nowrap;
+  margin-top: 0;
+  min-width: 0;
+}
+.delivery-code-box {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 10px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  background: var(--panel-2);
+}
+.delivery-copy-row .btn {
+  flex: 0 0 auto;
+}
+@media (max-width: 560px) {
+  .delivery-copy-row {
+    flex-wrap: wrap;
+  }
+  .delivery-code-box {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .delivery-guide-actions .btn {
+    max-width: 100%;
+    white-space: normal;
+  }
+}

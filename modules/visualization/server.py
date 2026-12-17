@@ -509,9 +509,12 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "IdeaFlowViz/1.0"
 
     # ---------------------------------------------------------------- 工具
-    def _send(self, status: int, body: bytes, content_type: str) -> None:
+    def _send(self, status: int, body: bytes, content_type: str,
+              disposition: str | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if disposition:
+            self.send_header("Content-Disposition", disposition)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         if not self.path.startswith("/api/llm/"):
@@ -576,7 +579,8 @@ class Handler(BaseHTTPRequestHandler):
                 raw = response.read()
                 content_type = (response.headers.get("Content-Type")
                                 or "application/json; charset=utf-8")
-                self._send(response.status, raw, content_type)
+                self._send(response.status, raw, content_type,
+                           response.headers.get("Content-Disposition"))
         except urllib.error.HTTPError as error:
             raw = error.read() or b""
             # 上游的错误体原样透传（文档 6.10 #3：{error, message, details}），
