@@ -15,8 +15,8 @@
     <span class="topbar-sep" aria-hidden="true"></span>
     <div class="pickers">
       <label class="picker">
-        <span>项目</span>
-        <select id="projectSel" aria-label="项目"><option>未命名项目</option></select>
+        <span>工程</span>
+        <select id="projectSel" aria-label="工程"><option>未命名工程</option></select>
       </label>
       <label class="picker">
         <span>运行</span>
@@ -39,7 +39,7 @@
     <div class="topbar-btn-cluster">
       <button class="btn ghost" id="btnExport" title="导出当前运行摘要（JSON）">导出报告</button>
       <button class="btn subtle" id="btnGlobalPause" disabled>全局暂停</button>
-      <button class="btn subtle" id="btnSaves">存档 / 读档</button>
+      <button class="btn subtle" id="btnSaves" title="管理隔离工程、检查点与时光回退">工程 / 检查点</button>
       <button class="btn subtle" id="btnModels">模型配置 · 0</button>
     </div>
   </div>
@@ -177,6 +177,19 @@
         <button class="chip" role="tab" data-nr-tab="spec" id="nrTabSpec">入口 2 · 导入规格</button>
       </div>
       <p class="muted" id="nrInstance"></p>
+      <div class="nr-project-box">
+        <label class="field field-inline">
+          <input type="checkbox" id="nrNewProject" checked />
+          <span class="field-inline-text">
+            <strong>新建完全隔离的 Flow 工程（推荐）</strong>
+            <small>自动保存并挂起当前工程，为本次运行创建独立工作区，避免与旧项目串台</small>
+          </span>
+        </label>
+        <label class="field" id="nrProjectNameField">
+          <span>新工程名称（可选，留空按需求自动命名）</span>
+          <input id="nrProjectName" type="text" maxlength="160" placeholder="例如：学校教务管理系统" />
+        </label>
+      </div>
 
       <div id="nrPaneIdea">
         <label class="field">
@@ -241,13 +254,32 @@
 <div class="toast" id="toast" hidden></div>
 
 <dialog id="savesDialog" aria-labelledby="savesTitle">
-  <header><h2 id="savesTitle">存档 / 读档</h2><button class="btn" id="closeSaves">关闭</button></header>
-  <form id="saveRunForm">
-    <label>存档名称 <input id="saveRunName" required maxlength="160" /></label>
-    <button type="submit" class="btn primary" id="saveCurrentRun">保存当前进度</button>
-  </form>
+  <header>
+    <div>
+      <h2 id="savesTitle">工程与检查点管理</h2>
+      <p class="muted" id="savesProjectSummary"></p>
+    </div>
+    <button class="btn" id="closeSaves" type="button">关闭</button>
+  </header>
+  <nav class="saves-tabs" role="tablist">
+    <button class="btn subtle on" type="button" id="tabCheckpoints" data-saves-tab="checkpoints" role="tab">检查点与回退</button>
+    <button class="btn subtle" type="button" id="tabProjects" data-saves-tab="projects" role="tab">全部隔离工程</button>
+  </nav>
   <p id="savesFeedback" role="status"></p>
-  <div id="saveList" aria-label="已保存存档"></div>
+  <section id="paneCheckpoints">
+    <form id="saveRunForm">
+      <label>检查点名称 <input id="saveRunName" required maxlength="160" placeholder="例如：选课规则确认完成" /></label>
+      <button type="submit" class="btn primary" id="saveCurrentRun">保存检查点</button>
+    </form>
+    <div id="saveList" aria-label="工程检查点列表"></div>
+  </section>
+  <section id="paneProjects" hidden>
+    <form id="createProjectForm" class="project-create-form">
+      <label>新工程名称 <input id="newProjectName" required maxlength="160" placeholder="输入新工程名称，例如：校园教务系统" /></label>
+      <button type="submit" class="btn primary" id="btnCreateProject">新建并切换</button>
+    </form>
+    <div id="projectList" aria-label="隔离工程列表"></div>
+  </section>
 </dialog>
 <dialog id="modelsDialog" aria-labelledby="modelsTitle">
   <header><h2 id="modelsTitle">模型配置中心</h2><button class="btn" id="closeModels">关闭</button></header>

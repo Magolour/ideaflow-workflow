@@ -276,6 +276,13 @@ const S = {
   betaLoaded: false,
   betaLoading: false,
   cursorForReplay: 0,
+  projects: [],
+  activeProjectId: "",
+  activeEpoch: null,
+  projectLifecycle: "idle",
+  reqRuns: [],
+  checkpoints: [],
+  activeCheckpointId: "",
 };
 
 /* 第 15 条「规格确认后的状态滞后」：确认到计划就绪之间要有分步可见的进度，
@@ -617,8 +624,27 @@ async function skipOptionalPending() {
 }
 
 /* ---------------------------------------------------------------- 3. 接口层 */
+let projectContextSyncing = false;
+
+function shouldAttachProjectHeaders(path, method, options) {
+  if (options && options.skipProjectHeaders) return false;
+  const upper = String(method || "GET").toUpperCase();
+  if (upper === "GET" || upper === "HEAD" || upper === "OPTIONS") return false;
+  if (!S.activeProjectId || S.activeEpoch == null) return false;
+  if (path === "/api/projects" || /\/api\/projects\/[^/]+\/switch(?:\?|$)/.test(path)) return false;
+  return true;
+}
+
 async function api(path, options) {
-  const response = await fetch(path, Object.assign({ headers: { Accept: "application/json" } }, options));
+  const opts = Object.assign({}, options || {});
+  const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+  if (shouldAttachProjectHeaders(path, opts.method, opts)) {
+    if (!headers["X-IdeaFlow-Project"]) headers["X-IdeaFlow-Project"] = String(S.activeProjectId);
+    if (!headers["X-IdeaFlow-Epoch"]) headers["X-IdeaFlow-Epoch"] = String(S.activeEpoch);
+  }
+  opts.headers = headers;
+  delete opts.skipProjectHeaders;
+  const response = await fetch(path, opts);
   const text = await response.text();
   let body = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = { raw: text }; }
@@ -633,6 +659,12 @@ async function api(path, options) {
       || (typeof rawErr === "string" && rawErr)
       || code
       || `HTTP ${response.status}`;
+    if (response.status === 409 && code === "PROJECT_CONTEXT_CHANGED") {
+      if (errObj && errObj.active_project_id) S.activeProjectId = errObj.active_project_id;
+      if (errObj && errObj.active_epoch != null) S.activeEpoch = errObj.active_epoch;
+      toast("当前活跃工程已在其他窗口切换或回退，正在同步最新状态…", "warn");
+      void syncProjectContext({ forceReload: true, silent: true });
+    }
     const error = new Error(message);
     error.status = response.status;
     error.body = body;
@@ -687,6 +719,17 @@ async function pollProgress() {
     if (S.progress?.status !== data.status || S.progress?.done !== data.done) {
       S.betaLoaded = false;
       S.beta = null;
+    }
+    const prevProjectId = S.activeProjectId;
+    const prevEpoch = S.activeEpoch;
+    if (data.project_id) S.activeProjectId = data.project_id;
+    if (data.active_epoch != null) S.activeEpoch = data.active_epoch;
+    if (data.lifecycle) S.projectLifecycle = data.lifecycle;
+    if ((prevProjectId && data.project_id && prevProjectId !== data.project_id)
+        || (prevEpoch != null && data.active_epoch != null && prevEpoch !== data.active_epoch)) {
+      S.progress = data;
+      void syncProjectContext({ forceReload: true, silent: true });
+      return;
     }
     S.progress = data;
     if (["completed", "blocked", "aborted"].includes(data.status)) void loadSummary();
@@ -1228,29 +1271,108 @@ function planReviewText(progress, count) {
 const PAUSED_TEXT = "已暂停（可观察当前状态与产物）";
 let pauseBusy = false;
 
+const PROJECT_LIFECYCLE_LABEL = {
+  idle: "空闲",
+  running: "运行中",
+  pausing: "暂停中",
+  paused: "已暂停",
+  switching: "切换中",
+  interrupted: "上次中断",
+  archived: "已归档",
+};
+
+const CHECKPOINT_STAGE_LABEL = {
+  spec_confirmed: "规格确认",
+  plan_ready: "计划待审",
+  pre_delivery: "交付验收前",
+  manual: "手动存档",
+  pre_rollback: "回退前保护点",
+};
+
+const CHECKPOINT_KIND_LABEL = {
+  auto: "自动节点",
+  manual: "手动存档",
+  pre_rollback: "保护点",
+};
+
+function activeProject() {
+  return (S.projects || []).find((p) => p.project_id === S.activeProjectId) || null;
+}
+
+function projectLifecycleOf() {
+  if (S.mode === "replay") return viewState()?.paused ? "paused" : "idle";
+  return (S.progress && S.progress.lifecycle) || activeProject()?.lifecycle || S.projectLifecycle || "idle";
+}
+
 function pauseTargets() {
   const p = viewState() || {};
   const j = viewJob();
+  const lifecycle = projectLifecycleOf();
   return {
-    job: j && !j.detached && ["queued", "running"].includes(j.state) ? j : null,
-    orch: p.total && !["completed", "blocked", "aborted", "error"].includes(p.status) ? p : null
+    project: S.activeProjectId && ["running", "pausing", "paused", "interrupted"].includes(lifecycle)
+      ? S.activeProjectId : null,
+    job: j && !j.detached && ["queued", "running", "awaiting_human"].includes(j.state) ? j : null,
+    orch: p.total && !["completed", "blocked", "aborted", "error"].includes(p.status) ? p : null,
   };
+}
+
+function isPausing() {
+  if (S.mode === "replay") return false;
+  const j = viewJob();
+  return projectLifecycleOf() === "pausing" || Boolean(j && j.pause_requested && j.quiescent === false);
 }
 
 function isPaused() {
   if (S.mode === "replay") return Boolean(viewState()?.paused);
+  const lifecycle = projectLifecycleOf();
+  if (lifecycle === "paused" || lifecycle === "interrupted") return true;
   const { job, orch } = pauseTargets();
-  return Boolean(job?.paused || orch?.paused);
+  return Boolean(job?.paused || orch?.paused || (S.progress && S.progress.execution_held));
+}
+
+async function pollUntilPaused(projectId) {
+  for (let i = 0; i < 15; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    if (S.activeProjectId !== projectId || S.mode !== "live") return;
+    await pollProgress();
+    await loadJob(false);
+    if (projectLifecycleOf() === "paused" && !isPausing()) {
+      await refreshProjects();
+      render(true);
+      toast("工程已安全暂停", "ok");
+      return;
+    }
+  }
 }
 
 async function toggleGlobalPause() {
   if (pauseBusy || S.mode !== "live") return;
-  const { job, orch } = pauseTargets();
-  if (!job && !orch) return;
-  const resume = isPaused();
+  const { project, job, orch } = pauseTargets();
+  if (!project && !job && !orch) return;
+  const resume = isPaused() && !isPausing();
   pauseBusy = true;
   renderTopbar();
   try {
+    if (S.activeProjectId) {
+      const endpoint = `/api/projects/${encodeURIComponent(S.activeProjectId)}/${resume ? "resume" : "pause"}`;
+      const res = await postJson(endpoint, {});
+      if (res && res.active_epoch != null) S.activeEpoch = res.active_epoch;
+      if (res && res.lifecycle) S.projectLifecycle = res.lifecycle;
+      if (res && res.progress) S.progress = res.progress;
+      if (resume) {
+        if (res?.progress?.execution_held && !res.progress.waiting_on) {
+          await postJson("/api/events", { type: "human_op", action: "resume_all", operator: "web" });
+        }
+        toast(res?.progress?.waiting_on ? "已恢复工程（等待人工门确认）" : "已继续运行", "ok");
+      } else if (res && res.quiescent === false) {
+        toast("正在等待当前步骤安全收尾后暂停…", "ok");
+        void pollUntilPaused(S.activeProjectId);
+      } else {
+        toast("工程已安全暂停", "ok");
+      }
+      await Promise.all([pollProgress(), loadJob(false), refreshProjects()]);
+      return;
+    }
     const results = await Promise.allSettled([
       ...(job && Boolean(job.paused) === resume ? [
         postJson("/api/job/" + (resume ? "resume" : "pause"), { job_id: job.id })
@@ -1263,6 +1385,8 @@ async function toggleGlobalPause() {
       if (result.status === "rejected") toast(result.reason.message, "error");
     }
     await Promise.all([pollProgress(), loadJob(false)]);
+  } catch (error) {
+    toast(errorMessage(error), "error");
   } finally {
     pauseBusy = false;
     render(true);
@@ -1604,10 +1728,24 @@ function acceptanceBadge(state) {
 /* ---------------------------------------------------------------- 5. 渲染：顶栏与左栏 */
 function renderTopbar() {
   const targets = pauseTargets();
+  const lifecycle = projectLifecycleOf();
+  const pausing = isPausing();
+  const paused = isPaused();
   const button = $("#btnGlobalPause");
-  button.disabled = pauseBusy || S.mode !== "live" || (!targets.job && !targets.orch);
-  button.textContent = isPaused() ? "继续运行" : "全局暂停";
-  $("#topPaused").hidden = !isPaused();
+  button.disabled = pauseBusy || pausing || S.mode !== "live" || (!targets.project && !targets.job && !targets.orch);
+  button.textContent = pausing ? "暂停中…" : (paused ? "继续运行" : "全局暂停");
+  const pauseText = pausing
+    ? "暂停中（等待当前步骤收尾…）"
+    : lifecycle === "interrupted"
+      ? "上次中断（可继续或回退检查点）"
+      : "已暂停（可观察当前状态与产物）";
+  const pauseState = pausing ? "pausing" : (lifecycle === "interrupted" ? "interrupted" : "paused");
+  for (const el of [$("#topPaused"), $("#statusPaused")]) {
+    if (!el) continue;
+    el.hidden = !pausing && !paused;
+    el.textContent = pauseText;
+    el.dataset.state = pauseState;
+  }
   const p = viewState() || {};
   const mode = p.mode;
   const badgeEl = $("#modeBadge");
@@ -1639,13 +1777,45 @@ function renderTopbar() {
 
   const runSel = $("#runSel");
   const instance = p.instance_id || "";
-  runSel.title = [instance, p.plan_id].filter(Boolean).join(" · ");
-  if (runSel.dataset.value !== instance) {
-    runSel.dataset.value = instance;
-    runSel.innerHTML = instance
-      ? `<option value="${esc(instance)}">${esc(instance)}${p.plan_id ? " · " + esc(p.plan_id) : ""}</option>`
-      : '<option value="">—</option>';
+  const curRunId = runIdFromUrl() || S.runDetail?.id || S.job?.run_id || "";
+  const proj = activeProject();
+  const boundRunIds = Array.isArray(proj?.req_run_ids) ? proj.req_run_ids : [];
+  const allRuns = Array.isArray(S.reqRuns) ? S.reqRuns : [];
+  const runOptions = [];
+  if (instance) {
+    runOptions.push({
+      value: `orch:${instance}`,
+      label: `编排 · ${instance}${p.plan_id ? " · " + p.plan_id : ""}`,
+    });
   }
+  const seenRuns = new Set();
+  for (const row of allRuns) {
+    const rid = row && (row.id || row.run_id);
+    if (!rid || seenRuns.has(rid)) continue;
+    seenRuns.add(rid);
+    const isBound = boundRunIds.includes(rid);
+    const ideaShort = String(row.idea || "").replace(/\s+/g, " ").trim().slice(0, 18);
+    runOptions.push({
+      value: `run:${rid}`,
+      label: `${isBound ? "★ " : ""}需求 · ${rid.slice(0, 16)}${ideaShort ? " · " + ideaShort : ""}`,
+    });
+  }
+  if (curRunId && !seenRuns.has(curRunId)) {
+    runOptions.push({ value: `run:${curRunId}`, label: `需求 · ${curRunId}` });
+  }
+  const selectedRunVal = curRunId ? `run:${curRunId}` : (instance ? `orch:${instance}` : "");
+  const runSig = runOptions.map((o) => `${o.value}=${o.label}`).join("|") + "::" + selectedRunVal;
+  runSel.title = [curRunId, instance, p.plan_id].filter(Boolean).join(" · ");
+  if (runSel.dataset.sig !== runSig) {
+    runSel.dataset.sig = runSig;
+    runSel.innerHTML = runOptions.length
+      ? runOptions.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join("")
+      : '<option value="">—</option>';
+    if (selectedRunVal && runOptions.some((o) => o.value === selectedRunVal)) {
+      runSel.value = selectedRunVal;
+    }
+  }
+
   const waiting = stageWaitingGate();
   const todo = $("#todoChip");
   if (todo) {
@@ -1677,13 +1847,31 @@ function renderTopbar() {
       todo.title = "";
     }
   }
-  const jobId = jobIdFromUrl();
-  const projectLabel = (p.spec && p.spec.spec_id ? `${p.spec.spec_id}${p.spec.version != null ? " v" + p.spec.version : ""}` : "")
-    || p.spec_version || p.plan_id || (jobId ? "需求模块 job" : "当前运行");
+
   const projectSel = $("#projectSel");
-  projectSel.title = jobId ? `${projectLabel} · job ${jobId}` : projectLabel;
-  if (!projectSel.options.length || projectSel.options[0].textContent !== projectLabel) {
-    projectSel.innerHTML = `<option>${esc(projectLabel)}</option>`;
+  const visibleProjects = (S.projects || []).filter((row) => !row.archived || row.project_id === S.activeProjectId);
+  if (visibleProjects.length) {
+    const projSig = visibleProjects.map((row) => `${row.project_id}:${row.name}:${row.lifecycle}`).join("|")
+      + "::" + S.activeProjectId;
+    const cur = activeProject();
+    projectSel.title = cur ? `${cur.name}（${PROJECT_LIFECYCLE_LABEL[cur.lifecycle] || cur.lifecycle}）` : "选择隔离工程";
+    if (projectSel.dataset.sig !== projSig) {
+      projectSel.dataset.sig = projSig;
+      projectSel.innerHTML = visibleProjects.map((row) => {
+        const lc = PROJECT_LIFECYCLE_LABEL[row.lifecycle] || row.lifecycle || "空闲";
+        return `<option value="${esc(row.project_id)}">${esc(row.name)} · ${esc(lc)}</option>`;
+      }).join("");
+      if (S.activeProjectId) projectSel.value = S.activeProjectId;
+    }
+  } else {
+    const jobId = jobIdFromUrl();
+    const projectLabel = (p.spec && p.spec.spec_id ? `${p.spec.spec_id}${p.spec.version != null ? " v" + p.spec.version : ""}` : "")
+      || p.spec_version || p.plan_id || (jobId ? "需求模块 job" : "当前工程");
+    projectSel.title = jobId ? `${projectLabel} · job ${jobId}` : projectLabel;
+    if (projectSel.dataset.sig !== `fallback:${projectLabel}`) {
+      projectSel.dataset.sig = `fallback:${projectLabel}`;
+      projectSel.innerHTML = `<option value="">${esc(projectLabel)}</option>`;
+    }
   }
 }
 
@@ -5535,9 +5723,16 @@ function openNewRun(tab) {
   $("#nrSpecName").textContent = "没有选择文件";
   const st = viewState() || {};
   const running = st.status && st.status !== "created";
+  const proj = activeProject();
+  const newProjBox = $("#nrNewProject");
+  const projNameInput = $("#nrProjectName");
+  const projNameField = $("#nrProjectNameField");
+  if (newProjBox) newProjBox.checked = Boolean(running || S.job || runIdFromUrl() || !S.activeProjectId);
+  if (projNameInput) projNameInput.value = "";
+  if (projNameField && newProjBox) projNameField.hidden = !newProjBox.checked;
   $("#nrInstance").textContent = running
-    ? `当前实例 ${st.instance_id || ""} · ${INSTANCE_LABEL[st.status] || st.status}。开始新运行会先重置这一轮，旧记录归档到 output/archive/。`
-    : "当前没有运行实例，本次会创建新实例。";
+    ? `当前工程「${proj?.name || "未命名工程"}」（${st.instance_id || ""} · ${INSTANCE_LABEL[st.status] || st.status}）。勾选上方“新建隔离工程”会保留当前工程并切到新空间；取消勾选则会重置当前工程。`
+    : `当前工程「${proj?.name || "未命名工程"}」处于空闲状态，可直接启动或新建独立工程。`;
   $("#nrIdea").value = "";
   $("#nrConfirmedBy").value = "";
   $("#nrSpec").value = "";
@@ -5652,6 +5847,12 @@ async function startNewRun() {
     const live = $("#nrLive").checked;
     const idea = $("#nrIdea").value.trim();
     const specText = $("#nrSpec").value.trim();
+    const createNewProject = Boolean(
+      $("#nrNewProject") && $("#nrNewProject").checked && typeof createIsolatedProject === "function"
+    );
+    const customProjectName = ($("#nrProjectName") ? $("#nrProjectName").value : "").trim();
+    const defaultProjectName = customProjectName
+      || (idea ? idea.replace(/\s+/g, " ").slice(0, 28) : "导入规格工程");
     if (NR.tab === "spec" || (!idea && specText)) {
       if (!specText) throw new Error("请选择规格文件或粘贴规格内容");
       let requestText = specText;
@@ -5661,7 +5862,12 @@ async function startNewRun() {
       status.textContent = "校验规格及审查记录…";
       await postRawJson("/api/validate-spec", requestText);
       // 原样发送粘贴/读到的文本：JSON 往返会把 0.0 变成 0，正文哈希就对不上了
-      await resetPreviousRun(status);
+      if (createNewProject) {
+        status.textContent = "创建完全隔离的新工程…";
+        await createIsolatedProject(defaultProjectName, "");
+      } else {
+        await resetPreviousRun(status);
+      }
       status.textContent = "提交规格到编排器…";
       await postRawJson("/api/start", requestText);
       S.handoffError = "";
@@ -5669,6 +5875,7 @@ async function startNewRun() {
       NR.busy = false;
       closeNewRun();
       await refreshAfterStart();
+      if (typeof refreshProjects === "function") await refreshProjects();
       return;
     }
     if (!idea) throw new Error("请输入需求文本，或切到入口 2 粘贴规格");
@@ -5679,13 +5886,28 @@ async function startNewRun() {
     }
     if (live && !models.bindings.requirements?.default && !serverHasLlmConfig() && !reqHasCliConfig())
       throw new Error("请在模型配置中心绑定需求模块的默认模型");
-    await resetPreviousRun(status);
+    let allocatedRunId = "";
+    if (createNewProject) {
+      status.textContent = "创建完全隔离的新工程…";
+      const createdProj = await createIsolatedProject(defaultProjectName, idea);
+      allocatedRunId = createdProj?.project?.req_run_id || "";
+    } else {
+      await resetPreviousRun(status);
+    }
     status.textContent = "需求分析中：讨论 → 快照 → 草案 → 评审 → 规格…";
     const payload = { idea, flow: "spec", live, await_answers: true, confirmed_by: confirmedBy };
+    if (allocatedRunId) payload.run_id = allocatedRunId;
     if (useReqCliBackend(live)) payload.backend = "cli";
     const created = await postJson("/api/generate", payload);
     const jobId = created && created.job_id;
     if (!jobId) throw new Error("需求模块没有返回 job_id");
+    if (S.activeProjectId && typeof patchJson === "function") {
+      try {
+        const patch = { req_job_id: jobId, idea };
+        if (allocatedRunId) patch.req_run_id = allocatedRunId;
+        await patchJson(`/api/projects/${encodeURIComponent(S.activeProjectId)}`, patch);
+      } catch { /* 不阻塞需求启动 */ }
+    }
     NR.jobId = jobId;
     S.job = { id: jobId, state: "queued", live, logs: [] };
     S.jobResult = null;
@@ -5702,8 +5924,12 @@ async function startNewRun() {
     $("#nrStart").disabled = false;
     closeNewRun();
     selectStage("discussion");
-    toast("需求分析已启动，正在实时刷新进度", "ok");
-    await loadJob(true);
+    toast(createNewProject ? "已创建隔离工程并启动需求分析" : "需求分析已启动，正在实时刷新进度", "ok");
+    await Promise.all([
+      loadJob(true),
+      typeof refreshProjects === "function" ? refreshProjects() : Promise.resolve(),
+      typeof refreshReqRuns === "function" ? refreshReqRuns() : Promise.resolve(),
+    ]);
   } catch (error) {
     const rawCode = error.code || (error.body && error.body.error);
     const code = typeof rawCode === "string"
@@ -5756,6 +5982,48 @@ function bindStaticEvents() {
     selectInspection(item);
   });
   bindSaveControls();
+  const projectSel = $("#projectSel");
+  if (projectSel) {
+    projectSel.addEventListener("change", () => {
+      const targetId = projectSel.value;
+      if (targetId && targetId !== S.activeProjectId) {
+        void switchProject(targetId);
+      }
+    });
+  }
+  const runSel = $("#runSel");
+  if (runSel) {
+    runSel.addEventListener("change", () => {
+      const val = runSel.value || "";
+      if (val.startsWith("run:")) {
+        const rid = val.slice(4);
+        const url = new URL(location.href);
+        url.searchParams.delete("job");
+        url.searchParams.delete("job_id");
+        url.searchParams.set("run", rid);
+        history.replaceState(null, "", url);
+        S.job = null;
+        S.jobResult = null;
+        S.runDetail = null;
+        saveRunContext("idea");
+        void loadJob(true).then(() => render(true));
+      } else if (val.startsWith("orch:")) {
+        const url = new URL(location.href);
+        url.searchParams.delete("run");
+        url.searchParams.delete("run_id");
+        history.replaceState(null, "", url);
+        S.runDetail = null;
+        render(true);
+      }
+    });
+  }
+  const nrNewProject = $("#nrNewProject");
+  if (nrNewProject) {
+    nrNewProject.addEventListener("change", () => {
+      const field = $("#nrProjectNameField");
+      if (field) field.hidden = !nrNewProject.checked;
+    });
+  }
   document.addEventListener("click", event => {
     const button = event.target.closest("[data-export-arrangement]");
     if (button) exportArrangement(button.dataset.exportArrangement);
@@ -5979,6 +6247,7 @@ async function init() {
   const restored = restoreRunContext();
   const replayAt = readHash();
   await loadHealth();
+  await Promise.all([refreshProjects(), refreshReqRuns()]);
   await pollProgress();
   await loadJob();
   saveRunContext(restored ? (loadRunContext() || {}).entry : undefined);
@@ -8379,6 +8648,141 @@ function exportArrangement(format) {
   setTimeout(() => URL.revokeObjectURL(href), 1000);
 }
 
+async function refreshProjects() {
+  try {
+    const data = await getJson("/api/projects");
+    if (data && Array.isArray(data.projects)) {
+      S.projects = data.projects;
+      if (data.active_project_id) S.activeProjectId = data.active_project_id;
+      if (data.active_epoch != null) S.activeEpoch = data.active_epoch;
+      const cur = activeProject();
+      if (cur && cur.lifecycle) S.projectLifecycle = cur.lifecycle;
+    }
+  } catch { /* 兼容未开启工程管理的旧测试桩 */ }
+}
+
+async function refreshReqRuns() {
+  try {
+    const data = await getJson("/api/runs");
+    if (data && Array.isArray(data.runs)) {
+      S.reqRuns = data.runs;
+    }
+  } catch { /* 需求服务离线时忽略 */ }
+}
+
+async function applyProjectSnapshot(payload, { toastMsg = "", keepUrl = false } = {}) {
+  const { project, progress } = payload || {};
+  if (payload && payload.active_project_id) S.activeProjectId = payload.active_project_id;
+  if (payload && payload.active_epoch != null) S.activeEpoch = payload.active_epoch;
+  if (project && project.lifecycle) S.projectLifecycle = project.lifecycle;
+  workspaceGeneration++;
+  jobLoading = false;
+  exitReplay();
+  if (!keepUrl) {
+    const url = new URL(location.href);
+    for (const key of ["job", "job_id", "run", "run_id"]) url.searchParams.delete(key);
+    const reqRunId = project?.req_run_id || "";
+    const reqJobId = project?.req_job_id || "";
+    const runExists = reqRunId && (S.reqRuns || []).some((r) => (r.id || r.run_id) === reqRunId);
+    if (reqJobId) url.searchParams.set("job", reqJobId);
+    else if (runExists) url.searchParams.set("run", reqRunId);
+    url.hash = "";
+    history.replaceState(null, "", url);
+  }
+  Object.assign(S, {
+    progress: progress || createEmptyProgress(),
+    job: null,
+    jobResult: null,
+    runDetail: null,
+    events: [],
+    cursor: 0,
+    cursorForReplay: 0,
+    workspace: null,
+    workspaceRoot: "",
+    workspaceLoaded: false,
+    lastDoneCount: 0,
+    lastWorkspaceKey: "",
+    beta: null,
+    betaLoaded: false,
+    betaLoading: false,
+    summary: null,
+    summaryState: "",
+    editing: null,
+    statusFilter: "",
+    onlyCritical: false,
+    errors: {},
+    handoffError: "",
+    overviewMode: "compact",
+    panOffset: { x: 0, y: 0 },
+    panAutoFocus: false,
+    panScroll: null,
+  });
+  const fileModal = $("#fileModal");
+  if (fileModal) fileModal.hidden = true;
+  const p = S.progress || {};
+  selectStage(p.waiting_on?.gate_type === "plan_approval" ? "plan"
+    : p.status === "created" ? "discussion" : p.phase || "plan");
+  await Promise.all([refreshProjects(), refreshReqRuns()]);
+  await Promise.all([pollProgress(), loadJob(true)]);
+  render(true);
+  if (toastMsg) toast(toastMsg, "ok");
+}
+
+async function syncProjectContext({ forceReload = false, silent = false } = {}) {
+  if (projectContextSyncing) return;
+  projectContextSyncing = true;
+  try {
+    await Promise.all([refreshProjects(), refreshReqRuns()]);
+    if (forceReload) {
+      const cur = activeProject();
+      await applyProjectSnapshot(
+        { project: cur, active_project_id: S.activeProjectId, active_epoch: S.activeEpoch, progress: S.progress },
+        { toastMsg: silent ? "" : `已同步到工程「${cur?.name || S.activeProjectId}」` }
+      );
+    }
+  } finally {
+    projectContextSyncing = false;
+  }
+}
+
+async function createIsolatedProject(name, idea = "") {
+  switchingSave = true;
+  try {
+    const res = await postJson("/api/projects", { name: (name || "未命名工程").trim().slice(0, 160), idea: idea || "", switch: true });
+    await applyProjectSnapshot(res, { toastMsg: `已新建并切换到隔离工程「${res.project?.name || name}」` });
+    return res;
+  } finally {
+    switchingSave = false;
+  }
+}
+
+async function switchProject(projectId) {
+  if (!projectId || projectId === S.activeProjectId) return;
+  switchingSave = true;
+  try {
+    const res = await postJson(`/api/projects/${encodeURIComponent(projectId)}/switch`, {});
+    await applyProjectSnapshot(res, { toastMsg: `已切换到工程「${res.project?.name || projectId}」` });
+  } catch (error) {
+    toast(`切换工程失败：${errorMessage(error)}`, "error");
+    renderTopbar();
+  } finally {
+    switchingSave = false;
+  }
+}
+
+async function rollbackToCheckpoint(projectId, checkpointId) {
+  switchingSave = true;
+  try {
+    const res = await postJson(`/api/projects/${encodeURIComponent(projectId)}/rollback`, { checkpoint_id: checkpointId });
+    await applyProjectSnapshot(res, {
+      toastMsg: `已回退到检查点「${res.checkpoint?.name || checkpointId}」（已自动创建回退前保护点，当前保持暂停）`,
+    });
+    return res;
+  } finally {
+    switchingSave = false;
+  }
+}
+
 function saveStatus(meta) {
   if (meta.paused) return "已暂停";
   return {completed: "已完成", waiting_human: "等待人工", delivery_pending: "待确认交付",
@@ -8421,58 +8825,219 @@ function bindSaveControls() {
   const name = $("#saveRunName");
   const feedback = $("#savesFeedback");
   const list = $("#saveList");
+  const projectList = $("#projectList");
+  const summaryEl = $("#savesProjectSummary");
+  const paneCheckpoints = $("#paneCheckpoints");
+  const paneProjects = $("#paneProjects");
+  const tabCheckpoints = $("#tabCheckpoints");
+  const tabProjects = $("#tabProjects");
+  const createForm = $("#createProjectForm");
+  const newProjName = $("#newProjectName");
+  const saveButton = $("#saveCurrentRun");
   let busy = false;
   let canSave = false;
-  const saveButton = $("#saveCurrentRun");
+  let activeTab = "checkpoints";
+
+  const setFeedback = (text = "", tone = "") => {
+    feedback.textContent = text;
+    feedback.dataset.tone = tone;
+  };
+
+  const setTab = (tab) => {
+    activeTab = tab;
+    if (paneCheckpoints) paneCheckpoints.hidden = tab !== "checkpoints";
+    if (paneProjects) paneProjects.hidden = tab !== "projects";
+    if (tabCheckpoints) tabCheckpoints.classList.toggle("on", tab === "checkpoints");
+    if (tabProjects) tabProjects.classList.toggle("on", tab === "projects");
+  };
+
+  const renderProjectsPane = () => {
+    if (!projectList) return;
+    const rows = Array.isArray(S.projects) ? S.projects : [];
+    const activeRows = rows.filter((r) => !r.archived);
+    const archivedRows = rows.filter((r) => r.archived);
+    const renderRow = (row) => {
+      const isActive = row.project_id === S.activeProjectId;
+      const lc = PROJECT_LIFECYCLE_LABEL[row.lifecycle] || row.lifecycle || "空闲";
+      return `<div class="project-entry ${isActive ? "is-active" : ""}">
+        <div>
+          <strong>${esc(row.name)}</strong> ${isActive ? '<span class="pill done">当前活跃</span>' : ""}
+          <p class="muted">${esc(row.project_id)} · 状态：${esc(lc)}${row.idea ? " · " + esc(row.idea.slice(0, 42)) : ""}</p>
+        </div>
+        <div class="project-entry-actions">
+          ${isActive ? "" : `<button class="btn primary small" type="button" data-switch-project="${esc(row.project_id)}" ${row.archived ? "disabled" : ""}>切换</button>`}
+          <button class="btn ghost small" type="button" data-rename-project="${esc(row.project_id)}">重命名</button>
+          ${isActive ? "" : `<button class="btn ghost small" type="button" data-archive-project="${esc(row.project_id)}" data-archived="${row.archived ? "1" : "0"}">${row.archived ? "取消归档" : "归档"}</button>`}
+        </div>
+      </div>`;
+    };
+    projectList.innerHTML = [
+      '<div class="project-group-title">进行中 / 可切换工程</div>',
+      activeRows.length ? activeRows.map(renderRow).join("") : "<p class='muted'>暂无工程。</p>",
+      archivedRows.length ? '<div class="project-group-title">已归档工程</div>' + archivedRows.map(renderRow).join("") : "",
+    ].join("");
+  };
+
   const refresh = async () => {
-    const {saves} = await getJson("/api/saves");
-    list.innerHTML = saves.map(meta => `<div class="save-entry">
+    await refreshProjects();
+    const cur = activeProject();
+    if (summaryEl) {
+      summaryEl.textContent = cur
+        ? `当前工程：${cur.name} · ${PROJECT_LIFECYCLE_LABEL[cur.lifecycle] || cur.lifecycle} · 代次 #${S.activeEpoch ?? "—"}`
+        : "使用经典存档模式";
+    }
+    renderProjectsPane();
+    if (S.activeProjectId) {
+      const data = await getJson(`/api/projects/${encodeURIComponent(S.activeProjectId)}/checkpoints`);
+      const cps = Array.isArray(data?.checkpoints) ? [...data.checkpoints].reverse() : [];
+      S.checkpoints = cps;
+      S.activeCheckpointId = data?.active_checkpoint_id || "";
+      list.innerHTML = cps.map((cp) => {
+        const kindLabel = CHECKPOINT_KIND_LABEL[cp.kind] || cp.kind || "存档";
+        const stageLabel = CHECKPOINT_STAGE_LABEL[cp.stage] || cp.stage || "";
+        const ts = String(cp.created_at || "").slice(0, 19).replace("T", " ");
+        const isCurrent = cp.checkpoint_id === S.activeCheckpointId;
+        return `<div class="save-entry">
+          <div>
+            <span class="cp-kind ${esc(cp.kind || "manual")}">${esc(kindLabel)}</span>
+            <strong>${esc(cp.name || stageLabel)}</strong>
+            ${isCurrent ? '<span class="pill done">最新点</span>' : ""}
+            <p class="muted">${esc(ts)} · 阶段：${esc(stageLabel)}${cp.req_run_id ? " · 绑定需求 " + esc(cp.req_run_id.slice(0, 16)) : ""}</p>
+          </div>
+          <div class="save-entry-actions">
+            <button class="btn" type="button" data-rollback-cp="${esc(cp.checkpoint_id)}" data-rollback-name="${esc(cp.name || stageLabel)}">回退到此</button>
+          </div>
+        </div>`;
+      }).join("") || "<p class='muted'>当前工程还没有检查点。系统会在规格确认、计划待审和交付前自动打点，也可以在上方手动保存。</p>";
+      return;
+    }
+    const { saves } = await getJson("/api/saves");
+    list.innerHTML = saves.map((meta) => `<div class="save-entry">
       <div><strong>${esc(meta.name)}</strong><p class="muted">${esc(meta.saved_at.slice(0, 19).replace("T", " "))}
         · <span class="pill ${meta.paused || meta.status === "waiting_human" ? "waiting" : meta.status === "completed" ? "done" : ""}">${esc(saveStatus(meta))}</span>
         · ${meta.done}/${meta.total} · ${meta.req_run_id ? "已关联需求运行" : meta.req_job_id ? "已关联需求任务" : "无关联需求运行"}</p></div>
-      <div><button class="btn" data-load-save="${esc(meta.save_id)}">读取并恢复</button>
-        <button class="btn ghost" data-delete-save="${esc(meta.save_id)}">删除</button></div>
-    </div>`).join("") || "<p>还没有存档。</p>";
+      <div class="save-entry-actions"><button class="btn" type="button" data-load-save="${esc(meta.save_id)}">读取并恢复</button>
+        <button class="btn ghost" type="button" data-delete-save="${esc(meta.save_id)}">删除</button></div>
+    </div>`).join("") || "<p class='muted'>还没有存档。</p>";
   };
-  const act = async action => {
+
+  const act = async (action) => {
     if (busy) return;
     busy = true;
     saveButton.disabled = true;
-    feedback.textContent = "";
+    setFeedback("");
     try { await action(); }
-    catch (error) { feedback.textContent = error.message; }
+    catch (error) { setFeedback(errorMessage(error), "error"); }
     finally { busy = false; saveButton.disabled = !canSave; }
   };
+
+  if (tabCheckpoints) tabCheckpoints.onclick = () => setTab("checkpoints");
+  if (tabProjects) tabProjects.onclick = () => { setTab("projects"); renderProjectsPane(); };
+
   $("#btnSaves").onclick = () => {
     const p = S.progress || {};
-    const title = S.job?.idea || S.runDetail?.idea || S.runDetail?.snapshot?.idea || p.plan_id || "IdeaFlow";
-    const stage = p.waiting_on?.gate_type === "plan_approval" ? "等待计划审批" : saveStatus(p) || "需求分析";
+    const title = activeProject()?.name || S.job?.idea || S.runDetail?.idea || S.runDetail?.snapshot?.idea || p.plan_id || "IdeaFlow";
+    const stage = p.waiting_on?.gate_type === "plan_approval" ? "计划待审" : saveStatus(p) || "需求分析";
     name.value = (title + " · " + stage).slice(0, 160);
-    canSave = S.mode !== "replay" && Boolean(p.total || S.job || runIdOf());
+    canSave = S.mode !== "replay" && Boolean(S.activeProjectId || p.total || S.job || runIdOf());
     list.replaceChildren();
+    setTab("checkpoints");
+    setFeedback("");
     dialog.showModal();
     void act(refresh);
   };
   $("#closeSaves").onclick = () => dialog.close();
-  $("#saveRunForm").onsubmit = event => {
+  $("#saveRunForm").onsubmit = (event) => {
     event.preventDefault();
     void act(async () => {
-      await postJson("/api/saves", {name: name.value, req_run_id: runIdOf(),
-        req_job_id: S.job?.id || "", idea: S.job?.idea || S.runDetail?.idea || S.runDetail?.snapshot?.idea || "",
-        req_job: runIdOf() ? null : S.job});
-      feedback.textContent = "已保存";
+      const payload = {
+        name: name.value.trim(),
+        req_run_id: runIdOf() || undefined,
+        req_job_id: S.job?.id || undefined,
+        idea: S.job?.idea || S.runDetail?.idea || S.runDetail?.snapshot?.idea || activeProject()?.idea || "",
+        req_job: runIdOf() ? null : S.job,
+      };
+      if (S.activeProjectId) {
+        await postJson(`/api/projects/${encodeURIComponent(S.activeProjectId)}/checkpoints`, payload);
+        setFeedback("检查点已保存", "ok");
+      } else {
+        await postJson("/api/saves", payload);
+        setFeedback("已保存", "ok");
+      }
       await refresh();
     });
   };
-  list.onclick = event => {
+  if (createForm) {
+    createForm.onsubmit = (event) => {
+      event.preventDefault();
+      const targetName = (newProjName ? newProjName.value : "").trim();
+      if (!targetName) return;
+      void act(async () => {
+        await createIsolatedProject(targetName, "");
+        if (newProjName) newProjName.value = "";
+        dialog.close();
+      });
+    };
+  }
+  list.onclick = (event) => {
+    const rollbackBtn = event.target.closest("[data-rollback-cp]");
+    if (rollbackBtn && S.activeProjectId) {
+      const cpId = rollbackBtn.dataset.rollbackCp;
+      const cpName = rollbackBtn.dataset.rollbackName || cpId;
+      if (window.confirm(`确认回退当前工程到「${cpName}」？\n\n系统会自动先创建一份“回退前保护点”防误操作，回退完成后保持暂停态供检查。`)) {
+        void act(async () => {
+          await rollbackToCheckpoint(S.activeProjectId, cpId);
+          dialog.close();
+        });
+      }
+      return;
+    }
     const load = event.target.closest("[data-load-save]");
     const remove = event.target.closest("[data-delete-save]");
     if (load) void act(async () => { await loadSavedWorkspace(load.dataset.loadSave); dialog.close(); });
     if (remove && window.confirm("删除这份存档？")) void act(async () => {
-      await api("/api/saves?id=" + encodeURIComponent(remove.dataset.deleteSave), {method: "DELETE"});
+      await api("/api/saves?id=" + encodeURIComponent(remove.dataset.deleteSave), { method: "DELETE" });
       await refresh();
     });
   };
+  if (projectList) {
+    projectList.onclick = (event) => {
+      const sw = event.target.closest("[data-switch-project]");
+      if (sw) {
+        void act(async () => {
+          await switchProject(sw.dataset.switchProject);
+          dialog.close();
+        });
+        return;
+      }
+      const rename = event.target.closest("[data-rename-project]");
+      if (rename) {
+        const pid = rename.dataset.renameProject;
+        const cur = (S.projects || []).find((r) => r.project_id === pid);
+        const next = window.prompt("输入新的工程名称：", cur?.name || "");
+        if (next && next.trim()) {
+          void act(async () => {
+            await patchJson(`/api/projects/${encodeURIComponent(pid)}`, { name: next.trim() });
+            setFeedback("工程名称已更新", "ok");
+            await refresh();
+            renderTopbar();
+          });
+        }
+        return;
+      }
+      const arch = event.target.closest("[data-archive-project]");
+      if (arch) {
+        const pid = arch.dataset.archiveProject;
+        const nextArchived = arch.dataset.archived !== "1";
+        void act(async () => {
+          await patchJson(`/api/projects/${encodeURIComponent(pid)}`, { archived: nextArchived });
+          setFeedback(nextArchived ? "工程已归档" : "工程已恢复", "ok");
+          await refresh();
+          renderTopbar();
+        });
+      }
+    };
+  }
 }
 
 init();

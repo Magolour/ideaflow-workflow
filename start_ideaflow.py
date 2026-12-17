@@ -86,7 +86,7 @@ def main() -> int:
     parser.add_argument("--req-port", type=int, default=8011, help="需求模块端口（默认 8011）")
     parser.add_argument("--orch-port", type=int, default=8012, help="编排器端口（默认 8012）")
     parser.add_argument("--port", type=int, default=8080, help="统一工作台端口（默认 8080）")
-    parser.add_argument("--out", default="output/live-run", help="编排器输出目录（默认 output/live-run）")
+    parser.add_argument("--out", default="output", help="编排器工程根目录（默认 output，工程保存在 projects 子目录）")
     parser.add_argument("--req-out", help="需求运行目录，默认使用需求模块下的 runs")
     parser.add_argument("--cli-config", type=Path, help="需求与编排共享的本地角色 CLI 配置 JSON")
     parser.add_argument("--orch-backend", choices=("api", "cli"), help="编排模型后端，默认 api")
@@ -147,6 +147,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     orch_env = env.copy()
+    orch_env["IDEAFLOW_REQ_URL"] = f"http://127.0.0.1:{args.req_port}"
     orch_env.setdefault("IDE_FLOW_LLM", "0")  # 规格解析默认不调模型，加快进计划速度
 
     req_cmd = [

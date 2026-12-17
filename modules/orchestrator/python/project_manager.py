@@ -1,0 +1,395 @@
+"""Single owner of the active runtime and project epoch on 8012."""
+import re
+import time
+from threading import RLock
+from uuid import uuid4
+
+from checkpoint_store import CheckpointStore
+from project_store import ProjectStore
+from requirements_client import ACTIVE, RequirementsClient
+
+
+def _name(value):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 160:
+        raise ValueError("工程名称须为 1–160 个字符")
+    return value.strip()
+
+
+class ProjectManager:
+    def __init__(self, output, *, agent_class=None, requirements_client=None, pause_timeout=45, **options):
+        if agent_class is None:
+            from agent import RealtimeAgent
+            agent_class = RealtimeAgent
+        self.agent_class = agent_class
+        self.options = options
+        self.lock = RLock()
+        self.store = ProjectStore(output)
+        self.checkpoints = CheckpointStore(self.store)
+        self.requirements = requirements_client if requirements_client is not None else RequirementsClient()
+        self.pause_timeout = pause_timeout
+        self._remote_pending = None
+        index = self.store.index()
+        if index["active_project_id"]:
+            self.checkpoints.recover(index["active_project_id"])
+            index = self.store.index()
+        self.projects = {p["project_id"]: self.store.meta(p["project_id"])
+                         for p in index["projects"]}
+        self.active_project_id = index["active_project_id"]
+        self.active_epoch = index["active_epoch"]
+        self.agent = None
+        if self.active_project_id:
+            self._available(self.active_project_id)
+            self.agent = self._open(self.active_project_id)
+            try:
+                meta = self.projects[self.active_project_id]
+                if not self.agent.started and meta.get("req_job_id") and meta["lifecycle"] == "running":
+                    # The previous 8011 worker cannot be reconstructed from a run ID.
+                    self.agent.request_pause(include_idle=True)
+                    self.agent.interrupted = True
+                elif meta["lifecycle"] == "interrupted":
+                    self.agent.interrupted = True
+                    self.agent.global_paused = True
+                self._persist()
+            except Exception:
+                self.agent.close()
+                raise
+
+    def _open(self, pid):
+        agent = self.agent_class.from_project(self.store, pid, **self.options)
+        agent.checkpoint_store = self.checkpoints
+        self._bind(agent, self.projects[pid])
+        return agent
+
+    @staticmethod
+    def _bind(agent, meta):
+        with agent.lock:
+            if agent.request_context.get("req_job_id") != meta.get("req_job_id"):
+                agent.request_context.pop("req_job", None)
+            agent.request_context.update({k: meta.get(k) for k in ("req_job_id", "req_run_id", "idea")})
+
+    def _available(self, pid):
+        self.store.directory(pid)
+        if pid not in self.projects:
+            raise FileNotFoundError("工程不存在")
+        if self.projects[pid]["archived"]:
+            raise RuntimeError("请先取消归档")
+
+    def context(self):
+        return dict(active_project_id=self.active_project_id, active_epoch=self.active_epoch)
+
+    def conflict(self, headers):
+        for name, expected in (("X-IdeaFlow-Project", self.active_project_id),
+                               ("X-IdeaFlow-Epoch", self.active_epoch)):
+            if name in headers and headers[name] != str(expected):
+                return {"error": dict(code="PROJECT_CONTEXT_CHANGED",
+                                      message="活跃工程已改变，请刷新后重试", **self.context())}
+
+    def refresh_pause(self):
+        with self.lock:
+            if self._remote_pending:
+                try:
+                    if self.requirements.wait_quiescent(self._remote_pending, 0):
+                        self._remote_pending = None
+                except (RuntimeError, OSError):
+                    return
+            if self.agent and self.projects[self.active_project_id]["lifecycle"] == "pausing":
+                if not self._remote_pending and self.agent.wait_quiescent(0):
+                    self.agent.persist_session()
+                self.sync_lifecycle()
+
+    def progress_fields(self):
+        agent = self.agent
+        lifecycle = "idle"
+        if agent and (agent.started or agent.global_paused or self.projects[self.active_project_id].get("req_job_id")):
+            if agent.interrupted:
+                lifecycle = "interrupted"
+            elif agent.global_paused:
+                lifecycle = "paused" if not self._remote_pending and agent.wait_quiescent(0) else "pausing"
+            else:
+                lifecycle = "running"
+        return dict(project_id=self.active_project_id, active_epoch=self.active_epoch,
+                    lifecycle=lifecycle, execution_held=bool(agent and agent._execution_held))
+
+    def listing(self):
+        with self.lock:
+            rows = [dict(row) for row in self.projects.values()]
+            for row in rows:
+                row["active_checkpoint_id"] = self.checkpoints.listing(row["project_id"])["active_checkpoint_id"]
+                if row["project_id"] == self.active_project_id:
+                    row["lifecycle"] = self.progress_fields()["lifecycle"]
+            return dict(projects=rows, **self.context())
+
+    def sync_lifecycle(self):
+        with self.lock:
+            if self.agent:
+                meta = self.projects[self.active_project_id]
+                if (meta["lifecycle"] != self.progress_fields()["lifecycle"] or
+                        meta["active_checkpoint_id"] != self.checkpoints.listing(self.active_project_id)["active_checkpoint_id"]):
+                    self._persist()
+
+    def _persist(self):
+        if self.agent:
+            meta = self.projects[self.active_project_id]
+            meta["active_checkpoint_id"] = self.checkpoints.listing(self.active_project_id)["active_checkpoint_id"]
+            meta["lifecycle"] = self.progress_fields()["lifecycle"]
+            self.store.write_meta(meta)
+        self.store.write_index(self.listing())
+
+    def create(self, name="未命名工程", idea="", switch=True):
+        with self.lock:
+            if not isinstance(idea, str) or type(switch) is not bool:
+                raise ValueError("idea 须为字符串，switch 须为布尔值")
+            pid = "prj_" + uuid4().hex
+            run = "req_" + uuid4().hex
+            meta = dict(project_id=pid, name=_name(name), idea=idea, archived=False,
+                        lifecycle="idle", req_run_id=run, req_run_ids=[run],
+                        req_job_id=None, active_checkpoint_id=None)
+            self.store.initialize(meta)
+            self.projects[pid] = meta
+            self._persist()
+            if switch:
+                return self.switch(pid)
+            return dict(project=dict(meta), **self.context())
+
+    def update(self, pid, changes):
+        with self.lock:
+            self.store.directory(pid)
+            if pid not in self.projects:
+                raise FileNotFoundError
+            if not changes or changes.keys() - {"name", "archived", "req_run_id", "req_job_id", "idea"}:
+                raise ValueError("未知工程字段")
+            meta = dict(self.projects[pid])
+            for key in ("req_run_id", "req_job_id"):
+                if key not in changes:
+                    continue
+                value = changes[key]
+                if key == "req_job_id" and value in (None, ""):
+                    value = None
+                elif (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value)
+                      or re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", value, re.I)):
+                    raise ValueError("非法需求标识")
+                if value and any(other != pid and (value.lower() in {
+                        rid.lower() for rid in p["req_run_ids"]} if key == "req_run_id"
+                        else value == p.get(key)) for other, p in self.projects.items()):
+                    raise RuntimeError("需求标识已绑定其他工程")
+                meta[key] = value
+            if "req_run_id" in changes:
+                meta["req_run_ids"] = list(dict.fromkeys([*meta["req_run_ids"], meta["req_run_id"]]))
+            if "idea" in changes:
+                if not isinstance(changes["idea"], str):
+                    raise ValueError("idea 须为字符串")
+                meta["idea"] = changes["idea"]
+            if "name" in changes:
+                meta["name"] = _name(changes["name"])
+            if "archived" in changes:
+                archived = changes["archived"]
+                if type(archived) is not bool:
+                    raise ValueError("archived 须为布尔值")
+                if archived and pid == self.active_project_id:
+                    raise RuntimeError("请先切换到其他工程")
+                meta["archived"] = archived
+                meta["lifecycle"] = ("archived" if archived else
+                                     "paused" if self.store.session(pid).get("started") else "idle")
+            previous = self.projects[pid]
+            if pid == self.active_project_id and previous.get("req_job_id") and (
+                    meta.get("req_job_id") != previous["req_job_id"] or
+                    meta["req_run_id"] != previous["req_run_id"]):
+                jid = self._live_job()
+                if jid:
+                    self.requirements.pause(jid)
+                    if not self.requirements.wait_quiescent(jid, self.pause_timeout):
+                        raise RuntimeError("旧需求任务尚未静止，不能更换绑定")
+                self._remote_pending = None
+                if "req_job_id" not in changes:
+                    meta["req_job_id"] = None
+            self.store.write_meta(meta)
+            self.projects[pid] = meta
+            if pid == self.active_project_id:
+                self._bind(self.agent, meta)
+                self.agent.persist_session()
+            self._persist()
+            return dict(project=dict(meta), **self.context())
+
+    def _active(self, pid):
+        self._available(pid)
+        if pid != self.active_project_id or not self.agent:
+            raise RuntimeError("请先切换到目标工程")
+
+    def _live_job(self):
+        meta = self.projects[self.active_project_id]
+        jid = meta.get("req_job_id")
+        if jid:
+            try:
+                job = self.requirements.status(jid)
+            except ConnectionRefusedError:
+                if self._remote_pending:
+                    raise RuntimeError("无法确认需求任务已暂停") from None
+                return None
+            if job and job["state"] in ACTIVE:
+                if job.get("run_id") and job["run_id"] != meta["req_run_id"]:
+                    raise RuntimeError("需求任务与工程运行目录不匹配")
+                return jid
+
+    def _drain(self, timeout, *, switching=False):
+        deadline = time.monotonic() + timeout
+        agent = self.agent
+        bound = self.projects[self.active_project_id].get("req_job_id")
+        agent.request_pause(draining=True, include_idle=bool(bound or not switching))
+        try:
+            jid = self._live_job()
+            self._remote_pending = jid
+            if jid:
+                self.requirements.pause(jid)
+                if self.requirements.wait_quiescent(jid, max(0, deadline - time.monotonic())):
+                    self._remote_pending = None
+            quiet = agent.wait_quiescent(max(0, deadline - time.monotonic())) and not self._remote_pending
+            if quiet:
+                agent.persist_session()
+            self._persist()
+            if not quiet and switching:
+                raise RuntimeError("任务仍在收尾，工程未静止")
+            return quiet
+        except Exception:
+            agent.request_pause(draining=False)
+            raise
+
+    def _result(self, pid):
+        with self.agent.lock:
+            progress = self.agent.enrich_progress({**self.agent.snapshot(), "edges": self.agent.edges})
+            progress.update(self.progress_fields())
+        return dict(project=dict(self.projects[pid]), progress=progress, **self.context())
+
+    def pause(self, pid):
+        with self.lock:
+            self._active(pid)
+            quiet = self._drain(min(0.3, self.pause_timeout))
+            return dict(self._result(pid), lifecycle="paused" if quiet else "pausing",
+                        paused=quiet, quiescent=quiet)
+
+    def resume(self, pid):
+        with self.lock:
+            self._active(pid)
+            if self.agent.global_paused and not self.agent.wait_quiescent(0):
+                raise RuntimeError("暂停尚未完成")
+            jid = self._live_job()
+            if jid:
+                self.requirements.resume(jid)
+            self._remote_pending = None
+            self.agent.resume_project()
+            self._persist()
+            return dict(self._result(pid), lifecycle=self.progress_fields()["lifecycle"], paused=False)
+
+    def checkpoint(self, pid, body):
+        with self.lock:
+            self._active(pid)
+            name = _name(body.get("name"))
+            changes = {k: body[k] for k in ("req_run_id", "req_job_id", "idea") if k in body}
+            if changes:
+                self.update(pid, changes)
+            agent = self.agent
+            if not agent.wait_quiescent(self.pause_timeout):
+                raise RuntimeError("任务仍在执行，暂时无法存档")
+            with agent._checkpoint_boundary():
+                state = agent.export_state()
+                job = body.get("req_job")
+                if isinstance(job, dict):
+                    summary = {k: job[k] for k in ("id", "idea", "state", "paused", "live")
+                               if isinstance(job.get(k), (str, bool))}
+                    if isinstance(job.get("constraints"), list):
+                        summary["constraints"] = [v for v in job["constraints"] if isinstance(v, str)]
+                    live = job.get("live_progress")
+                    if isinstance(live, dict):
+                        summary["live_progress"] = {k: live[k] for k in
+                            ("phase", "substage", "round", "spec_step") if isinstance(live.get(k), (str, int))}
+                    state["request_context"]["req_job"] = summary
+                meta = self.checkpoints.create(pid, state, "manual", name)
+            self._persist()
+            return meta
+
+    def rollback(self, pid, cid):
+        with self.lock:
+            self._active(pid)
+            target = self.checkpoints.find(pid, cid)
+            self._drain(self.pause_timeout, switching=True)
+            old, epoch, meta = self.agent, self.active_epoch, self.projects[pid]
+            replacement = None
+            try:
+                protection = self.checkpoints.create(pid, old.export_state(), "pre_rollback")
+                self.options["backend"] = old.backend
+                with self.checkpoints.restore(pid, cid) as state:
+                    context = state["request_context"]
+                    self.projects[pid] = dict(meta, **{k: context.get(k) for k in
+                        ("req_run_id", "req_job_id", "idea") if k in context})
+                    replacement = self._open(pid)
+                    self.agent = replacement
+                    self.active_epoch += 1
+                    self._persist()
+                    result = self._result(pid)
+            except Exception:
+                if replacement:
+                    replacement.close()
+                self.agent, self.active_epoch, self.projects[pid] = old, epoch, meta
+                old.request_pause(draining=False)
+                raise
+            old.close()
+            return dict(result, checkpoint=target, pre_rollback_checkpoint_id=protection["checkpoint_id"])
+
+    def _stop(self):
+        if not self.agent:
+            return
+        # An already queued resume must not restart dispatch during the drain.
+        self._drain(self.pause_timeout, switching=True)
+        self.options["backend"] = self.agent.backend
+        self.agent.close()
+        self.agent = None
+
+    def switch(self, pid):
+        with self.lock:
+            self._available(pid)
+            if pid != self.active_project_id:
+                old, epoch = self.active_project_id, self.active_epoch
+                self._stop()
+                try:
+                    self.agent = self._open(pid)
+                    self.active_project_id = pid
+                    self.active_epoch += 1
+                    self._persist()
+                except Exception:
+                    if self.agent:
+                        self.agent.close()
+                    self.active_project_id, self.active_epoch = old, epoch
+                    self.agent = self._open(old) if old else None
+                    raise
+            return self._result(pid)
+
+    def close(self):
+        with self.lock:
+            self._stop()
+
+    def route(self, method, path, body):
+        if not isinstance(body, dict):
+            raise ValueError("需要 JSON 对象")
+        if path == "/api/projects":
+            if method == "GET":
+                self.refresh_pause()
+                return 200, self.listing()
+            if method == "POST":
+                if body.keys() - {"name", "idea", "switch"}:
+                    raise ValueError("未知工程字段")
+                return 201, self.create(**body)
+        match = re.fullmatch(r"/api/projects/([^/]+)(/switch|/pause|/resume|/checkpoints|/rollback)?", path)
+        if match:
+            pid, action = match.groups()
+            if method == "POST" and action in {"/switch", "/pause", "/resume"}:
+                return 200, getattr(self, action[1:])(pid)
+            if action == "/checkpoints":
+                self._available(pid)
+                if method == "GET":
+                    return 200, self.checkpoints.listing(pid)
+                if method == "POST":
+                    return 201, {"checkpoint": self.checkpoint(pid, body)}
+            if action == "/rollback" and method == "POST":
+                return 200, self.rollback(pid, body.get("checkpoint_id"))
+            if method == "PATCH" and not action:
+                return 200, self.update(pid, body)
+        raise FileNotFoundError

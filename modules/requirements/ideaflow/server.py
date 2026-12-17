@@ -131,6 +131,9 @@ class Job:
     llm: dict[str, str] | None = None
     state: str = "queued"
     paused: bool = False
+    _parked: bool = False
+    _paused_at: float = 0.0
+    _paused_seconds: float = 0.0
     pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
     state_version: int = 0
     pending_questions: list[dict[str, Any]] = field(default_factory=list)
@@ -156,11 +159,42 @@ class Job:
         self.pause_event.set()
 
     def set_paused(self, paused: bool):
-        self.paused = paused
-        if paused:
-            self.pause_event.clear()
-        else:
-            self.pause_event.set()
+        with self._answer_lock:
+            if paused == self.paused:
+                return
+            self.paused = paused
+            if paused:
+                self._paused_at = time.monotonic()
+                self.pause_event.clear()
+            else:
+                self._paused_seconds += time.monotonic() - self._paused_at
+                self.pause_event.set()
+            self._answer_event.set()
+
+    @property
+    def pause_requested(self):
+        return self.paused and self.state in {"queued", "running", "awaiting_human"}
+
+    @property
+    def quiescent(self):
+        return self.state not in {"queued", "running"} or self._parked or (
+            self.state == "queued" and self.paused)
+
+    def pause_status(self):
+        with self._answer_lock:
+            return dict(paused=self.pause_requested, pause_requested=self.pause_requested,
+                        quiescent=self.quiescent)
+
+    def wait_if_paused(self):
+        while True:
+            with self._answer_lock:
+                self._parked = self.paused
+                if not self.paused:
+                    return
+            self.pause_event.wait()
+
+    def _active_time(self):
+        return (self._paused_at if self.paused else time.monotonic()) - self._paused_seconds
 
     def wait_for_answers(self, questions: list[dict[str, Any]]) -> dict[str, str]:
         """阻塞工作线程，直到阻断项都有答复；返回 question_id -> answer。
@@ -179,12 +213,14 @@ class Job:
             self._continue_requested = False
             self._answer_event.clear()
         self.log(f"等待人工处理：{len(items)} 项（阻断 {len(blocking)} 项）")
-        deadline = (time.monotonic() + self.answer_timeout) if self.answer_timeout > 0 else None
+        with self._answer_lock:
+            deadline = self._active_time() + self.answer_timeout if self.answer_timeout > 0 else None
         while True:
             with self._answer_lock:
+                wait = None if self.paused or deadline is None else max(0, deadline - self._active_time())
                 answered = set(self.received_answers)
                 left = [key for key in optional if key not in answered]
-                if all(key in answered for key in blocking) and (
+                if not self.paused and all(key in answered for key in blocking) and (
                         self._continue_requested or not left):
                     answers = {row["id"]: self.received_answers[row["id"]]["answer"]
                                for row in self.pending_questions
@@ -194,7 +230,7 @@ class Job:
                     self.state = "running"
                     self.state_version += 1
                     return answers
-                if deadline is not None and time.monotonic() >= deadline:
+                if wait == 0:
                     answers = {row["id"]: self.received_answers[row["id"]]["answer"]
                                for row in self.pending_questions
                                if row["id"] in self.received_answers}
@@ -207,7 +243,7 @@ class Job:
                     return answers
                 # 先清事件再释放锁：submit_answer 在锁内 set，避免丢唤醒。
                 self._answer_event.clear()
-            self._answer_event.wait(0.5)
+            self._answer_event.wait(wait)
 
     def request_continue(self) -> dict[str, Any]:
         """可选项不想逐条答时直接继续；阻断项没答完不放行。"""
@@ -376,7 +412,8 @@ class Job:
         payload = {
             "id": self.id,
             "state": self.state,
-            "paused": self.paused and self.state in {"queued", "running"},
+            **self.pause_status(),
+            "run_id": self.run_dir.name if self.run_dir else None,
             "flow": self.flow,
             "case": self.case,
             "live": self.live,
@@ -417,7 +454,8 @@ class JobStore:
             self._jobs[job.id] = job
             if len(self._jobs) > self.keep:
                 for stale in sorted(self._jobs.values(), key=lambda item: item.started_at)[:-self.keep]:
-                    self._jobs.pop(stale.id, None)
+                    if stale.state in {"done", "error"}:
+                        self._jobs.pop(stale.id, None)
         return job
 
     def get(self, job_id: str) -> Job | None:
@@ -513,6 +551,7 @@ class JobStore:
 
     def _execute(self, job: Job) -> None:
         job.state = "running"
+        job.wait_if_paused()
 
         def progress(message: str) -> None:
             job.log(message, self)
@@ -533,9 +572,9 @@ class JobStore:
                 return
         try:
             result = run(job.idea, constraints=job.constraints, out_dir=self.runs_dir,
-                         answers=job.answers, max_rounds=job.max_rounds,
+                         target_dir=job.run_dir, answers=job.answers, max_rounds=job.max_rounds,
                          threshold=job.threshold, progress=progress, agent=agent,
-                         on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait,
+                         on_progress_event=on_progress_event, wait_if_paused=job.wait_if_paused,
                          await_answers=job.await_answers,
                          answer_gate=job.wait_for_answers,
                          on_run_dir=lambda path: self.attach_run(job, path.name, path))
@@ -571,10 +610,10 @@ class JobStore:
         try:
             raw = load_case(job.case) if job.case else job.idea
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
-                              case_name=job.case, progress=progress, agent=agent,
+                              target_dir=job.run_dir, case_name=job.case, progress=progress, agent=agent,
                               confirm=job.confirmed_by,
                               discuss=True, answers=job.answers,
-                              on_progress_event=on_progress_event, wait_if_paused=job.pause_event.wait,
+                              on_progress_event=on_progress_event, wait_if_paused=job.wait_if_paused,
                               await_answers=job.await_answers,
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path))
@@ -680,7 +719,7 @@ class JobStore:
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path),
                               on_progress_event=lambda event: job.apply_progress_event(event, self),
-                              wait_if_paused=job.pause_event.wait,
+                              wait_if_paused=job.wait_if_paused,
                               target_dir=job.run_dir, cache_path=cache, checkpoint=job.checkpoint)
             payload = result.payload
         except ContractError as error:
@@ -1236,11 +1275,10 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     job = store.get(job_id) if isinstance(job_id, str) else None
                     if job is None:
                         raise ApiError(404, "UNKNOWN_JOB", "找不到需求任务")
-                    with store.lock:
-                        if job.state not in {"queued", "running"}:
-                            raise ApiError(409, "JOB_TERMINAL", "需求任务已结束")
-                        job.set_paused(route.path.endswith("/pause"))
-                    self._send_json(200, {"job_id": job.id, "paused": job.paused})
+                    if job.state not in {"queued", "running", "awaiting_human"}:
+                        raise ApiError(409, "JOB_TERMINAL", "需求任务已结束")
+                    job.set_paused(route.path.endswith("/pause"))
+                    self._send_json(200, {"job_id": job.id, **job.pause_status()})
                     return
                 if route.path == "/api/llm/config":
                     if self.headers.get("Origin"):
@@ -1269,10 +1307,22 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 options = _parse_generate(payload, runtime)
                 if not payload.get("answer_timeout"):
                     options["answer_timeout"] = answer_timeout
+                if "run_id" in payload:
+                    rid = payload["run_id"]
+                    if (not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", rid)
+                            or re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", rid, re.I)):
+                        raise ApiError(400, "INVALID_RUN_ID", "非法运行 ID")
+                    target = base / rid
+                    try:
+                        target.mkdir()
+                    except FileExistsError:
+                        raise ApiError(409, "RUN_EXISTS", "运行目录已存在") from None
+                    options["run_dir"] = target
                 job = store.create(**options)
                 store.submit(job)
                 self._send_json(HTTPStatus.ACCEPTED, {"job_id": job.id,
-                                                      "state": job.state})
+                                                      "state": job.state,
+                                                      "run_id": payload.get("run_id")})
             except ApiError as error:
                 self._send_error(error)
 

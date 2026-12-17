@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from contextvars import ContextVar
 import os
 import threading
 import time
@@ -357,6 +358,7 @@ ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/run", "requirements"),
     ("/api/req/replay", "requirements"),
     ("/api/progress", "orchestrator"),
+    ("/api/projects", "orchestrator"),
     ("/api/saves", "orchestrator"),
     ("/api/start", "orchestrator"),
     ("/api/validate-spec", "orchestrator"),
@@ -403,11 +405,21 @@ def _read_json(body: bytes):
         return None
 
 
+_request_context = ContextVar("project_headers", default=None)
+
+
+def _project_headers(headers):
+    return {key: headers[key] for key in ("X-IdeaFlow-Project", "X-IdeaFlow-Epoch")
+            if headers and key in headers}
+
+
 def _http_json(method: str, url: str, payload: dict | None = None,
-               timeout: float = 3.0) -> tuple[int, dict | None]:
-    """给 /api/agg/health 用的小工具，不参与代理主链路。"""
+               timeout: float = 3.0, *, headers=None) -> tuple[int, dict | None]:
+    """Forward only the project context, never arbitrary client headers."""
     data = None
-    headers = {"Accept": "application/json"}
+    if headers is None:
+        headers = _request_context.get()
+    headers = {"Accept": "application/json", **_project_headers(headers)}
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
@@ -519,8 +531,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         if not self.path.startswith("/api/llm/"):
             self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-IdeaFlow-Project, X-IdeaFlow-Epoch")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -567,13 +579,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         body = self._body() if method in ("POST", "PATCH", "PUT", "DELETE") else b""
         url = Config.upstream(upstream).rstrip("/") + self.path
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", **_project_headers(self.headers)}
         if body:
             headers["Content-Type"] = (self.headers.get("Content-Type")
                                        or "application/json; charset=utf-8")
         request = urllib.request.Request(url, data=body or None, headers=headers,
                                          method=method)
-        timeout = 180.0 if parsed.path in {"/api/start", "/api/saves", "/api/saves/load"} else Config.timeout
+        timeout = 180.0 if (parsed.path.startswith("/api/projects") or parsed.path in {
+            "/api/start", "/api/saves", "/api/saves/load"}) else Config.timeout
         try:
             with _NO_PROXY_OPENER.open(request, timeout=timeout) as response:
                 raw = response.read()
@@ -613,7 +626,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         body = json.dumps(spec, ensure_ascii=False).encode("utf-8")
         codegen = ((query.get("codegen") or ["on"])[0] or "on").strip().lower()
-        headers = {"Content-Type": "application/json; charset=utf-8"}
+        headers = {"Content-Type": "application/json; charset=utf-8", **_project_headers(self.headers)}
         if codegen in ("0", "off", "false", "no"):
             headers["X-IdeFlow-Codegen"] = "off"
             headers["X-IdeFlow-Deps"] = "off"  # 离线模式整轮不调模型
@@ -631,6 +644,14 @@ class Handler(BaseHTTPRequestHandler):
                         reason=str(getattr(error, "reason", error)))
 
     def _full_replay(self, path, query):
+        # All pages of a composite replay must use the caller's project context.
+        token = _request_context.set(_project_headers(self.headers))
+        try:
+            self._send_replay(path, query)
+        finally:
+            _request_context.reset(token)
+
+    def _send_replay(self, path, query):
         run_id = query.get("run_id", [""])[0]
         if path == "/api/full-replay":
             try:
@@ -738,7 +759,7 @@ class Handler(BaseHTTPRequestHandler):
                 if route == "/api/llm/config" and "backend" in payload:
                     if set(payload) != {"backend"} or payload["backend"] not in ("api", "cli"):
                         raise ValueError("切换只接受 backend=api 或 cli")
-                    status, result = _http_json("POST", Config.orchestrator + route, payload)
+                    status, result = _http_json("POST", Config.orchestrator + route, payload, headers=self.headers)
                     if not status:
                         self._error(502, "UPSTREAM_UNAVAILABLE", "编排器不可用")
                     else:

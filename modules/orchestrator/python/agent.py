@@ -4,10 +4,11 @@
     py -3 python/agent.py serve --host 127.0.0.1 --port 8000 --out output/chat_miniapp
 
 服务启动时不读取任务文件；POST /api/start 接收外部 JSON。
-上传原文保存为 json/uploaded_tasks.json；GET /api/progress 查询状态，带 since 查询事件。
+工程上传原文保存为 inputs/uploaded_tasks.json；GET /api/progress 查询状态，带 since 查询事件。
 """
 
 import argparse
+from copy import deepcopy
 from contextlib import contextmanager, nullcontext
 from uuid import uuid4
 import hashlib
@@ -36,6 +37,8 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit, parse_qs
 
 import workbench_tacc
+from project_manager import ProjectManager
+from project_store import atomic_write
 from cli_provider import CLIError, backend_name, json_provider
 from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
 from codegen import match_module, target_path as codegen_target_path
@@ -705,7 +708,111 @@ class RealtimeAgent:
         self._starting = False
         self._active_tasks = 0
         self._idle = threading.Condition(self.lock)
-        threading.Thread(target=self._worker, daemon=True).start()
+        self._project = None
+        self.checkpoint_store = None
+        self._delivery_checkpointed = False
+        self._execution_held = False
+        self._closed = False
+        self._draining = False
+        self.interrupted = False
+        self._auto_busy = False
+        self._worker_thread = threading.Thread(target=self._worker, daemon=True,
+                                               name="IdeaFlowWorker")
+        self._worker_thread.start()
+
+    @classmethod
+    def from_project(cls, store, pid, **options):
+        state = store.session(pid)
+        meta = store.meta(pid)
+        agent = cls(store.workspace(pid), upload_path=store.upload(pid), **options)
+        try:
+            agent._project = (store, pid)
+            if state:
+                agent.restore_state(state)
+            else:
+                agent.request_context = {k: meta[k] for k in ("idea", "req_run_id")}
+            return agent
+        except Exception:
+            agent.close()
+            raise
+
+    def _auto_checkpoint(self, stage):
+        if self.checkpoint_store:
+            self.checkpoint_store.create(self._project[1], self.export_state(), stage)
+
+    @property
+    def _assembled(self):
+        # A pre-assembly rollback reserves a scope without fabricating a build.
+        return bool(self._build and self._build.keys() - {"baseline_scope"})
+
+    def resume_project(self):
+        with self.lock:
+            self._draining = False
+            self.interrupted = False
+            if self.global_paused and self.started and self.status == "running":
+                # Only a subsequent explicit execution action may restart model work.
+                self._execution_held = True
+            self.global_paused = False
+            self.persist_session()
+
+    def request_pause(self, *, draining=False, include_idle=False):
+        with self.lock:
+            self._draining = draining
+            if self.started or include_idle:
+                self.global_paused = True
+                self.interrupted = False
+            self._auto_wakeup.set()
+
+    def wait_quiescent(self, timeout=45):
+        deadline = time.monotonic() + timeout
+        if not self.lock.acquire(timeout=timeout):
+            return False
+        try:
+            return self._idle.wait_for(
+                lambda: not (self._active_tasks or self._auto_busy or self._starting
+                             or self._checkpointing or self.queue.unfinished_tasks),
+                timeout=max(0, deadline - time.monotonic()))
+        finally:
+            self.lock.release()
+
+    def export_state(self):
+        with self.lock:
+            fields = {key: getattr(self, key) for key in self._SAVE_FIELDS}
+            return deepcopy(dict(fields, paused_tasks=sorted(self.paused),
+                                 test_baselines=self._test_baselines,
+                                 delivery_checkpointed=self._delivery_checkpointed))
+
+    def persist_session(self):
+        with self.lock:
+            if self._project:
+                store, pid = self._project
+                store.write_session(pid, self.export_state())
+
+    def restore_state(self, state):
+        with self.lock:
+            fields = {key: deepcopy(state[key]) for key in self._SAVE_FIELDS}
+            for key, value in fields.items():
+                setattr(self, key, value)
+            self.paused = set(state["paused_tasks"])
+            self._test_baselines = deepcopy(state.get("test_baselines", {}))
+            # Recovery never schedules work or clears a human gate.
+            self.interrupted = bool(self.started and self.status == "running"
+                                    and not self.global_paused)
+            self.global_paused = self.started or self.global_paused
+            self._delivery_checkpointed = state.get("delivery_checkpointed", False)
+
+    def close(self):
+        with self.lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._generation += 1
+            self._auto_wakeup.set()
+            self.queue.put((99, next(self._tick), self._generation, None))
+            self._idle.notify_all()
+        self._worker_thread.join()
+        if self._auto_thread:
+            self._auto_thread.join()
 
     def switch_backend(self, mode):
         with self.lock:
@@ -872,7 +979,9 @@ class RealtimeAgent:
 
     def start(self, data, raw: bytes) -> dict:
         with self.lock:
-            if self._checkpointing or self._starting:
+            if self.global_paused and self._project:
+                raise RuntimeError("请先恢复工程")
+            if self._closed or self._checkpointing or self._starting:
                 raise RuntimeError("正在处理存档或启动")
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
@@ -891,6 +1000,13 @@ class RealtimeAgent:
             entry = parse_start(data, req_out, list_version,
                                 use_llm=use_llm, provider=cli_provider)
             tasks, spec_obj = entry.tasks, entry.spec
+            if self.checkpoint_store and spec_obj and spec_obj.get("status") == "confirmed":
+                with self.lock:
+                    self.spec = spec_obj
+                    self.spec_version = entry.spec_version
+                    atomic_write(self.upload_path, raw)
+                    atomic_write(self.out_dir / "spec.json", json.dumps(spec_obj, ensure_ascii=False).encode())
+                    self._auto_checkpoint("spec_confirmed")
             spec_version, requirement, pm_summary = entry.spec_version, entry.requirement, entry.summary
             plan_id = entry.plan_id or f"PLAN-{instance_id}"
             if not re.fullmatch(r"PLAN-[A-Za-z0-9_-]+", plan_id):
@@ -921,8 +1037,12 @@ class RealtimeAgent:
                 self.analysis_summary = f"{pm_summary}｜{summary}".strip("｜") if pm_summary else summary
                 self.started = True
                 self._emit_test_policy(tasks)
-                self.upload_path.parent.mkdir(parents=True, exist_ok=True)
-                self.upload_path.write_bytes(raw)
+                if self._project:
+                    store, pid = self._project
+                    atomic_write(store.upload(pid), raw)
+                else:
+                    self.upload_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.upload_path.write_bytes(raw)
                 self._checkpoint_replay(0, now_iso())
                 self.emit("system", "instance", self.instance_id, "created",
                           f"实例创建，绑定计划 {self.plan_id}（规格 {spec_version}）"
@@ -941,6 +1061,7 @@ class RealtimeAgent:
         finally:
             with self.lock:
                 self._starting = False
+                self._idle.notify_all()
 
     def _build_plan_graph(self, tasks):
         try:
@@ -985,6 +1106,7 @@ class RealtimeAgent:
                         f"计划 {self.plan_id} v{self.plan['version']} 待批准")
         self.save(update_graph=True)
         self._write_plan_artifacts(self.plan)
+        self._auto_checkpoint("plan_ready")
 
     def _waiting_for_plan(self) -> bool:
         return bool(self.waiting_on and self.waiting_on["gate_type"] == "plan_approval")
@@ -999,7 +1121,11 @@ class RealtimeAgent:
                     packet = {**packet, "plan_id": self.plan_id,
                               "plan_version": self.plan["version"]}
         priority = PRIORITIES.get(str(packet.get("priority", "medium")), 1)
-        self.queue.put((priority, next(self._tick), self._generation, packet))
+        with self.lock:
+            if self._closed:
+                raise RuntimeError("实例已关闭")
+            self._check_project_pause(packet)
+            self.queue.put((priority, next(self._tick), self._generation, packet))
         return self.queue.qsize()
 
     def _worker(self) -> None:
@@ -1007,7 +1133,9 @@ class RealtimeAgent:
             _, _, generation, packet = self.queue.get()
             try:
                 with self.lock:
-                    self._idle.wait_for(lambda: not self._checkpointing)
+                    self._idle.wait_for(lambda: self._closed or not self._checkpointing)
+                    if self._closed:
+                        return
                     if generation != self._generation:
                         continue
                     if packet is None:
@@ -1019,11 +1147,21 @@ class RealtimeAgent:
             except Exception as exc:  # 处理失败留在 last_error，等待人工介入
                 self.last_error = str(exc)
                 print(f"数据包处理失败：{exc}")
+            finally:
+                with self.lock:
+                    self.queue.task_done()
+                    self._idle.notify_all()
+
+    def _check_project_pause(self, packet):
+        if (self._project and self.global_paused and not
+                (packet.get("type") == "human_op" and packet.get("action") in {"resume_all", "pause_all"})):
+            raise RuntimeError("请先恢复工程")
 
     def process(self, packet: dict) -> None:
         if not self.started:
             raise ValueError("实例尚未启动，请先 POST /api/start")
         kind = str(packet.get("type") or "")
+        self._check_project_pause(packet)
         if kind == "ai_report":
             self._ai_report(packet)
         elif kind == "human_op":
@@ -1076,14 +1214,20 @@ class RealtimeAgent:
             if self.status in {"completed", "blocked", "aborted", "error"}:
                 raise ValueError("实例已结束")
             paused = action == "pause_all"
-            if self.global_paused != paused:
+            if not paused and self._draining:
+                raise RuntimeError("工程切换中，不能恢复执行")
+            if self.global_paused != paused or (not paused and self._execution_held):
+                self._execution_held = False
                 self.global_paused = paused
+                self.interrupted = False
                 operator = packet.get("operator") or "demo"
                 self.emit(f"human:{operator}", "instance", self.instance_id,
                           "instance_paused" if paused else "instance_resumed",
                           "暂停实例" if paused else "继续实例")
                 if not paused:
                     self._dispatch_ready()
+                    if self.auto_execute and not self._waiting_for_plan():
+                        self._start_auto_executor()
                     self._auto_wakeup.set()
             return
         if action in {"pause", "resume"}:
@@ -1224,7 +1368,7 @@ class RealtimeAgent:
                 raise ValueError("落盘规格与批准版本不符")
             build = workbench_tacc.prepare(out_dir, spec, provider,
                                            use_paired=use_paired)
-            build["baseline_scope"] = uuid4().hex
+            build["baseline_scope"] = (self._build or {}).get("baseline_scope") or uuid4().hex
         except (Exception, SystemExit) as exc:
             if released:
                 self.lock.acquire()
@@ -1577,7 +1721,6 @@ class RealtimeAgent:
         if not self.started or self._waiting_for_plan():
             return
         if self.global_paused or self._checkpointing:
-            self._maybe_complete()
             return
         progressed = True
         while progressed:
@@ -1680,6 +1823,8 @@ class RealtimeAgent:
 
     def _maybe_complete(self) -> None:
         """收口实例状态：人工门开着时优先 waiting_human，全部终态后转交付。"""
+        if self.global_paused or self._checkpointing:
+            return
         states = [task["status"] for task in self.tasks.values()]
         if not states:
             return
@@ -1688,6 +1833,9 @@ class RealtimeAgent:
             if all_terminal:
                 if self.delivery is None:
                     if not self.pending_gates:
+                        if not self._delivery_checkpointed and self.checkpoint_store:
+                            self._auto_checkpoint("pre_delivery")
+                            self._delivery_checkpointed = True
                         self._run_delivery_checks()
                     if self.pending_gates:
                         self.status = "waiting_human"
@@ -1906,7 +2054,7 @@ class RealtimeAgent:
 
     def _execute_codegen(self, task: dict) -> dict:
         """T-19：调用模型生成单文件代码；生成成功也只记 unverified。"""
-        config = None if self._cli or (self._build and self.provider) else resolve_connection(
+        config = None if self._cli or (self._assembled and self.provider) else resolve_connection(
             "codegen", DEFAULT_BASE_URL, _model_candidates())
         model = config["model"] if config else getattr(self._cli or self.provider, "name", "injected")
         started = time.perf_counter()
@@ -1914,7 +2062,7 @@ class RealtimeAgent:
         released = self._release_lock_if_owned(self.lock)
         try:
             try:
-                if self._build:
+                if self._assembled:
                     generated = workbench_tacc.generate(
                         self.out_dir, self.spec, self._build, task, self._provider)
                 else:
@@ -1977,7 +2125,7 @@ class RealtimeAgent:
                     else:
                         evidence = self._execute_command(task, command)
                 elif (not manual_failure and self.codegen and task.get("kind") == "code"
-                      and (self._build or (self._cli and codegen_generatable(task)))):
+                      and (self._assembled or (self._cli and codegen_generatable(task)))):
                     evidence = self._execute_codegen(task)
                 elif _codegen_applicable(task, mock=self.mock, manual_failure=manual_failure,
                                         codegen=self.codegen):
@@ -2083,7 +2231,7 @@ class RealtimeAgent:
                 return
 
     def _run_task_with_command(self, task: dict) -> None:
-        if (not self.mock and self._build and task.get("kind") == "test"
+        if (not self.mock and self._assembled and task.get("kind") == "test"
                 and task.get("repair_round") and task.get("last_error")):
             latest = self._latest_evidence(task) or {}
             released = self._release_lock_if_owned(self.lock)
@@ -2226,7 +2374,7 @@ class RealtimeAgent:
             self.emit("system", kind, kind, f"{prefix}_{status}", detail)
 
         baseline = self._ensure_tacc_baseline()
-        if self._build and manifest.get("status") in {"passed", "skipped", "failed"}:
+        if self._assembled and manifest.get("status") in {"passed", "skipped", "failed"}:
             workbench_tacc.refresh_delivery_manifest(self.out_dir)
         t_acc = run_t_acc(self.out_dir, spec_path=self.out_dir / "spec.json",
                           attempt=self._t_acc_round + 1, baseline=baseline)
@@ -2237,7 +2385,7 @@ class RealtimeAgent:
             str(row.get("code") or row.get("target") or "未知失败") for row in failures[:3]
         ) or str(t_acc.get("detail") or "见 acceptance_report.json")
         if status == "passed" and t_acc.get("exit_code") == 0:
-            if self._build:
+            if self._assembled:
                 workbench_tacc.mark_manifest_verified(self.out_dir)
             detail = "T-ACC 通过：run_t_acc.py 退出码 0，门禁报告已落盘"
         elif status == "failed" and t_acc.get("exit_code") == 1:
@@ -2261,7 +2409,7 @@ class RealtimeAgent:
             self._open_gate("t_acc_internal_error", "T-ACC", detail, reason=detail)
         else:
             detail = f"T-ACC 未完成：{brief}"
-            if self._build or status != "skipped":
+            if self._assembled or status != "skipped":
                 self._open_gate("t_acc_internal_error", "T-ACC", detail, reason=detail)
         self.emit("system", "t_acc", "T-ACC", f"t_acc_{status}", detail)
 
@@ -2385,7 +2533,7 @@ class RealtimeAgent:
 
     def _start_auto_executor(self) -> None:
         """自动执行器：把 running 的 AI 任务逐个收尾，仅在 --auto-exec 时启用。"""
-        if self._auto_thread is not None and self._auto_thread.is_alive():
+        if self._closed or (self._auto_thread is not None and self._auto_thread.is_alive()):
             return
 
         generation = self._generation
@@ -2397,7 +2545,7 @@ class RealtimeAgent:
                 with self.lock:
                     if self._generation != generation:
                         return
-                    if not self.started or self.global_paused or self._checkpointing:
+                    if not self.started or self.global_paused or self._execution_held or self._checkpointing:
                         continue
                     if self.status in {"delivery_pending", "completed", "blocked", "aborted"}:
                         return
@@ -2406,12 +2554,16 @@ class RealtimeAgent:
                                      and not _task_command(item))), None)
                     if task is None:
                         continue
+                    self._auto_busy = True
                     try:
                         self._ai_report({"task_id": task["task_id"], "result": "done",
                                          "detail": "自动执行完成（--auto-exec）"})
                         self.save()
                     except Exception as exc:  # 自动执行失败留在 last_error，等人工介入
                         self.last_error = str(exc)
+                    finally:
+                        self._auto_busy = False
+                        self._idle.notify_all()
 
         self._auto_thread = threading.Thread(target=run, daemon=True)
         self._auto_thread.start()
@@ -2929,6 +3081,7 @@ class RealtimeAgent:
             previous = {"instance_id": self.instance_id, "status": self.status,
                         "plan_id": self.plan_id, "total": len(self.tasks)}
             self._generation += 1
+            self._delivery_checkpointed = self._execution_held = False
             self.status = "aborted"  # 先让自动执行线程退出
             self.started = False
             archived = self._archive_outputs(previous["instance_id"])
@@ -2952,6 +3105,7 @@ class RealtimeAgent:
             self.delivery = None
             self.paused = set()
             self.global_paused = False
+            self.interrupted = False
             self._auto_wakeup.set()
             self.gate_log = []
             self.pending_gates = []
@@ -2963,6 +3117,10 @@ class RealtimeAgent:
             self.auto_deps = True
             self.run_files_from = 0.0
             self.request_context = {}
+            if self._project:
+                store, pid = self._project
+                meta = store.meta(pid)
+                self.request_context = {k: meta.get(k) for k in ("idea", "req_run_id", "req_job_id")}
             self._auto_thread = None  # 上一轮的自动执行线程已退出，新一轮要能重新启动
             self.seq = 0
             self.status = "created"
@@ -2970,6 +3128,7 @@ class RealtimeAgent:
             while True:
                 try:
                     self.queue.get_nowait()
+                    self.queue.task_done()
                 except queuelib.Empty:
                     break
             self.replay_dir.mkdir(parents=True, exist_ok=True)
@@ -2978,6 +3137,7 @@ class RealtimeAgent:
                     path.unlink()
                 except OSError:
                     pass
+            self.persist_session()
             return {"reset": True, "previous": previous, "archived_to": str(archived)}
 
     def _archive_outputs(self, instance_id: str) -> Path:
@@ -3005,7 +3165,7 @@ class RealtimeAgent:
         "pending_gates", "_build", "delivery_checks", "_tacc_baseline", "_t_acc_round",
         "codegen", "auto_deps", "run_files_from", "request_context",
     )
-    _SAVE_EXCLUDE = {"archive", "saves", ".env", ".llm_config.json", ".git", "__pycache__"}
+    _SAVE_EXCLUDE = {"archive", "saves", ".env", "cli-config.local.json", ".llm_config.json", ".git", "__pycache__"}
 
     @contextmanager
     def _checkpoint_boundary(self):
@@ -3168,16 +3328,21 @@ class RealtimeAgent:
             self._auto_thread = None
             for key, value in state.items():
                 setattr(self, key, value)
+            self._delivery_checkpointed = bool(self.delivery_checks)
+            self._execution_held = False
             self._test_baselines.clear()
+            self.interrupted = False
             self.paused = paused
             self.replay_dir.mkdir(exist_ok=True)
             self._auto_wakeup.set()
             if self.started and self.auto_execute and self.status not in TERMINAL_INSTANCE_STATUSES | {"delivery_pending"}:
                 self._start_auto_executor()
+            self.persist_session()
             return {"meta": meta, "progress": self.enrich_progress(self.snapshot())}
 
     def save(self, update_graph: bool = False) -> None:
         with self.lock:
+            self.persist_session()
             payload = {"state": self.enrich_progress(self.snapshot()), "edges": self.edges,
                        "updated_at": now_iso()}
             self.state_path.write_text(
@@ -3206,6 +3371,9 @@ class AgentHandler(BaseHTTPRequestHandler):
     timeout = 10
 
     def _send(self, code: int, payload: dict) -> None:
+        manager = getattr(self.server, "manager", None)
+        if manager and code < 300 and self.command == "POST":
+            manager.sync_lifecycle()
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send_raw(code, body)
 
@@ -3214,8 +3382,8 @@ class AgentHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-IdeaFlow-Project, X-IdeaFlow-Epoch")
         self.end_headers()
         self.wfile.write(body)
 
@@ -3223,8 +3391,8 @@ class AgentHandler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Length", "0")
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-IdeaFlow-Project, X-IdeaFlow-Epoch")
         self.end_headers()
 
     def _send_error(self, code: int, error: str, message: str,
@@ -3252,7 +3420,42 @@ class AgentHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:
+    def _dispatch(self):
+        manager = getattr(self.server, "manager", None)
+        method = self.command
+        path = urlsplit(self.path).path
+        handler = getattr(self, "_legacy_" + method, None)
+        if manager is None:
+            return handler() if handler else self._send(404, {"error": "not found"})
+        # Bind per request, including subsequent requests on a keep-alive socket.
+        with manager.lock:
+            conflict = manager.conflict(self.headers)
+            if conflict:
+                self.close_connection = True
+                return self._send(409, conflict)
+            if path == "/api/projects" or path.startswith("/api/projects/"):
+                try:
+                    body = self._body()[0] if method in {"POST", "PATCH"} else {}
+                    status, result = manager.route(method, path, body)
+                except FileNotFoundError:
+                    return self._send_error(404, "PROJECT_NOT_FOUND", "工程不存在")
+                except ValueError as exc:
+                    return self._send_error(400, "INVALID_PROJECT", str(exc))
+                except RuntimeError as exc:
+                    return self._send_error(409, "PROJECT_BUSY", str(exc))
+                except (OSError, KeyError, TypeError):
+                    return self._send_error(500, "PROJECT_IO_ERROR", "读写工程失败")
+                return self._send(status, result)
+            if not handler:
+                return self._send(404, {"error": "not found"})
+            if manager.agent is None:
+                manager.create(name="默认工程")
+            self.agent = manager.agent
+            return handler()
+
+    do_GET = do_POST = do_PATCH = do_DELETE = _dispatch
+
+    def _legacy_GET(self) -> None:
         parsed = urlsplit(self.path)
         if parsed.path in {"/", "/index.html"}:
             self._send_page()
@@ -3303,9 +3506,14 @@ class AgentHandler(BaseHTTPRequestHandler):
                     self._send(400, {"error": "since 不能为负数，limit 必须是大于 0 的整数"})
                     return
                 limit = min(limit, 1000)
+            manager = getattr(self.server, "manager", None)
+            if manager:
+                manager.refresh_pause()
             with self.agent.lock:
                 payload = self.agent.enrich_progress(
                     {**self.agent.snapshot(), "edges": self.agent.edges})
+                if manager:
+                    payload.update(manager.progress_fields())
                 if paged:
                     stream = self.agent.event_stream()
                     remaining = [e for e in stream["event_log"] if e["seq"] > since]
@@ -3371,7 +3579,7 @@ class AgentHandler(BaseHTTPRequestHandler):
         else:
             self._send(404, {"error": "not found"})
 
-    def do_POST(self) -> None:
+    def _legacy_POST(self) -> None:
         parsed = urlsplit(self.path)
         try:
             data, raw = self._body()
@@ -3453,7 +3661,7 @@ class AgentHandler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError) as exc:
             self._send(400, {"error": str(exc)})
 
-    def do_DELETE(self) -> None:
+    def _legacy_DELETE(self) -> None:
         parsed = urlsplit(self.path)
         if parsed.path != "/api/saves":
             self._send(404, {"error": "not found"})
@@ -3491,7 +3699,7 @@ def serve_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="agent.py serve", description="实时编排运行时")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--out", type=Path, default=ROOT / "output")
+    parser.add_argument("--out", type=Path, default=ROOT.parents[1] / "output")
     parser.add_argument("--backend", choices=("api", "cli"))
     parser.add_argument("--mock", action="store_true", help="不调模型")
     parser.add_argument("--auto-exec", dest="auto_exec", action="store_true",
@@ -3499,11 +3707,16 @@ def serve_cli(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     try:
-        agent = RealtimeAgent(args.out, args.mock, args.auto_exec, backend=args.backend)
+        manager = ProjectManager(args.out, agent_class=RealtimeAgent, mock=args.mock,
+                                 auto_exec=args.auto_exec, backend=args.backend)
     except CLIError as exc:
         parser.error(str(exc))
-    AgentHandler.agent = agent
-    server = AgentServer((args.host, args.port), AgentHandler)
+    try:
+        server = AgentServer((args.host, args.port), AgentHandler)
+    except OSError:
+        manager.close()
+        raise
+    server.manager = manager
     print(f"编排器已启动：http://{args.host}:{args.port}")
     print(f"网页原型：http://{args.host}:{args.port}/")
     print("POST /api/start | POST /api/events | GET /api/progress[?since=N&limit=200] | GET /api/health")
@@ -3513,6 +3726,7 @@ def serve_cli(argv: list[str]) -> int:
         pass
     finally:
         server.server_close()
+        manager.close()
     return 0
 
 

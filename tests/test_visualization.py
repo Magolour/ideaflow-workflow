@@ -3169,6 +3169,96 @@ toast = () => {};
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    def test_m4_project_management_ui_and_epoch_headers(self):
+        """M4：隔离工程管理、检查点回退、历史入口 1 切换与多标签页 409 防串写。"""
+        web_dir = Path(__file__).resolve().parents[1] / "modules" / "visualization" / "web"
+        html = (web_dir / "index.html").read_text(encoding="utf-8")
+        js = (web_dir / "app.js").read_text(encoding="utf-8")
+        css = (web_dir / "app.css").read_text(encoding="utf-8")
+        for token in ('id="projectSel"', 'id="runSel"', 'id="nrNewProject"', 'id="nrProjectName"',
+                      'id="tabCheckpoints"', 'id="tabProjects"', 'id="createProjectForm"', 'id="projectList"'):
+            self.assertIn(token, html, f"index.html 缺少 M4 控件 {token}")
+        for token in ("X-IdeaFlow-Project", "X-IdeaFlow-Epoch", "PROJECT_CONTEXT_CHANGED",
+                      "/api/projects", "/checkpoints", "/rollback", "/api/runs",
+                      "createIsolatedProject", "switchProject", "rollbackToCheckpoint", "syncProjectContext"):
+            self.assertIn(token, js, f"app.js 缺少 M4 逻辑 {token}")
+        for token in ('.paused-badge[data-state="pausing"]', '.paused-badge[data-state="interrupted"]',
+                      ".cp-kind.auto", ".project-entry.is-active"):
+            self.assertIn(token, css, f"app.css 缺少 M4 样式 {token}")
+
+        api_start = js.index("let projectContextSyncing = false;")
+        api_end = js.index("const postJson = ")
+        pause_start = js.index("const PROJECT_LIFECYCLE_LABEL = {")
+        pause_end = js.index("function computeStages()")
+        script = """
+const assert = require("node:assert/strict");
+const S = { mode: "live", activeProjectId: "prj_a", activeEpoch: 3, projectLifecycle: "running", progress: { status: "running", total: 4 }, projects: [] };
+let pauseBusy = false, synced = 0, toasts = [], fetched = [];
+const viewState = () => S.progress;
+const viewJob = () => null;
+const renderTopbar = () => {};
+const render = () => {};
+const toast = (msg, tone) => toasts.push({ msg, tone });
+const errorMessage = (e) => e.message;
+const pollProgress = async () => {};
+const loadJob = async () => {};
+const refreshProjects = async () => {};
+const syncProjectContext = async () => { synced += 1; };
+let nextFetch = async () => ({ ok: true, status: 200, text: async () => "{}" });
+global.fetch = async (path, opts) => { fetched.push({ path, opts }); return nextFetch(path, opts); };
+""" + js[api_start:api_end] + """
+const postJson = (path, payload) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+""" + js[pause_start:pause_end] + """
+(async () => {
+  // 1. 写请求自动携带 X-IdeaFlow-Project 与 X-IdeaFlow-Epoch，GET 与 /switch 不携带
+  await api("/api/progress");
+  assert.equal(fetched[0].opts.headers["X-IdeaFlow-Project"], undefined);
+  await postJson("/api/events", { type: "human_op" });
+  assert.equal(fetched[1].opts.headers["X-IdeaFlow-Project"], "prj_a");
+  assert.equal(fetched[1].opts.headers["X-IdeaFlow-Epoch"], "3");
+  await postJson("/api/projects/prj_b/switch", {});
+  assert.equal(fetched[2].opts.headers["X-IdeaFlow-Project"], undefined);
+
+  // 2. 409 PROJECT_CONTEXT_CHANGED 自动刷新代次并触发同步
+  nextFetch = async () => ({
+    ok: false, status: 409,
+    text: async () => JSON.stringify({ error: { code: "PROJECT_CONTEXT_CHANGED", message: "活跃工程已改变", active_project_id: "prj_b", active_epoch: 4 } })
+  });
+  await assert.rejects(() => postJson("/api/events", { type: "human_op" }), /活跃工程已改变/);
+  assert.equal(S.activeProjectId, "prj_b");
+  assert.equal(S.activeEpoch, 4);
+  assert.equal(synced, 1);
+
+  // 3. 工程恢复时若 execution_held=true 且无人工门自动补发 resume_all；若有人工门则绝不自动放行
+  S.projectLifecycle = "paused";
+  S.progress = { status: "running", total: 4, paused: true, execution_held: true, waiting_on: null };
+  fetched = [];
+  nextFetch = async (path) => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify(path.endsWith("/resume")
+      ? { lifecycle: "running", paused: false, active_epoch: 4, progress: { status: "running", total: 4, execution_held: true, waiting_on: null } }
+      : { ok: true })
+  });
+  await toggleGlobalPause();
+  assert.equal(fetched[0].path, "/api/projects/prj_b/resume");
+  assert.equal(fetched[1].path, "/api/events");
+
+  S.projectLifecycle = "paused";
+  S.progress = { status: "waiting_human", total: 4, paused: true, execution_held: true, waiting_on: { gate_type: "plan_approval" } };
+  fetched = [];
+  nextFetch = async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({ lifecycle: "running", paused: false, active_epoch: 4, progress: { status: "waiting_human", total: 4, execution_held: true, waiting_on: { gate_type: "plan_approval" } } })
+  });
+  await toggleGlobalPause();
+  assert.equal(fetched.length, 1);
+  assert.equal(fetched[0].path, "/api/projects/prj_b/resume");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()
