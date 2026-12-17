@@ -623,10 +623,20 @@ async function api(path, options) {
   let body = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = { raw: text }; }
   if (!response.ok) {
-    const error = new Error((body && (body.message || body.error)) || `HTTP ${response.status}`);
+    const rawErr = body && body.error;
+    const errObj = rawErr && typeof rawErr === "object" ? rawErr : null;
+    const code = errObj
+      ? (typeof errObj.code === "string" ? errObj.code : "")
+      : (typeof rawErr === "string" ? rawErr : "");
+    const message = (body && typeof body.message === "string" && body.message)
+      || (errObj && typeof errObj.message === "string" && errObj.message)
+      || (typeof rawErr === "string" && rawErr)
+      || code
+      || `HTTP ${response.status}`;
+    const error = new Error(message);
     error.status = response.status;
     error.body = body;
-    error.code = body && (body.error || (body.error && body.error.code));
+    error.code = code;
     throw error;
   }
   return body;
@@ -2742,7 +2752,10 @@ async function answerPendingOption(itemId, option, optionText) {
     toast(`已选择 ${itemId}：${optionText}`, "ok");
     applyAnswerResult(res, itemId, optionText);
   } catch (error) {
-    const code = errorCode(error);
+    const rawCode = error.code || (error.body && error.body.error);
+    const code = typeof rawCode === "string"
+      ? rawCode
+      : (rawCode && typeof rawCode === "object" && typeof rawCode.code === "string" ? rawCode.code : "");
     if (code === "QUESTION_ALREADY_ANSWERED" || code === "STALE_STATE" || code === "STALE_QUESTION") {
       toast("状态已变化，已刷新列表", "warn");
       await loadJob(true);
@@ -2806,7 +2819,10 @@ async function continueDiscussion() {
     }
     render();
   } catch (error) {
-    const code = errorCode(error);
+    const rawCode = error.code || (error.body && error.body.error);
+    const code = typeof rawCode === "string"
+      ? rawCode
+      : (rawCode && typeof rawCode === "object" && typeof rawCode.code === "string" ? rawCode.code : "");
     if (code === "BLOCKING_UNANSWERED") {
       toast("还有阻断项没有答复，无法继续", "error");
       await loadJob(true);
@@ -5436,8 +5452,16 @@ function reqHasCliConfig() {
 }
 
 function useReqCliBackend(live) {
-  if (!live || models.bindings.requirements?.default || !reqHasCliConfig()) return false;
-  return !serverHasLlmConfig() || orchBackend === "cli";
+  if (!live) return false;
+  const defaultId = models.bindings?.requirements?.default;
+  if (defaultId) {
+    const profile = Array.isArray(models.profiles)
+      ? models.profiles.find(p => p && p.id === defaultId)
+      : null;
+    if (profile) return profile.mode === "cli";
+    return false;
+  }
+  return reqHasCliConfig() && (!serverHasLlmConfig() || orchBackend === "cli");
 }
 
 function openNewRun(tab) {
@@ -5571,7 +5595,10 @@ async function startNewRun() {
     toast("需求分析已启动，正在实时刷新进度", "ok");
     await loadJob(true);
   } catch (error) {
-    const code = error.code || (error.body && error.body.error) || "";
+    const rawCode = error.code || (error.body && error.body.error);
+    const code = typeof rawCode === "string"
+      ? rawCode
+      : (rawCode && typeof rawCode === "object" && typeof rawCode.code === "string" ? rawCode.code : "");
     const http = error.status ? `HTTP ${error.status}` : "";
     const details = (error.body && error.body.details) || {};
     let text = [error.message || "启动失败", http, code].filter(Boolean).join(" · ");

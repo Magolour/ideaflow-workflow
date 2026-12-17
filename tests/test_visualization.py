@@ -2881,6 +2881,119 @@ render = () => {};
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证入口 1 CLI 绑定与嵌套错误解析")
+    def test_req_cli_backend_and_api_nested_error_parsing(self):
+        """入口 1 绑定 CLI Bot 时 useReqCliBackend 返回 true；api() 兼容嵌套与扁平错误体，绝不出现 [object Object]。"""
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {
+  querySelector: (key) => (nodes[key] ||= {
+    dataset: {}, options: [], classList: { toggle() {}, add() {}, remove() {} }, addEventListener() {},
+  }),
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+const location = { search: "", href: "http://localhost/", hash: "" };
+const window = { location };
+let mockResponse = null;
+const fetch = async () => mockResponse;
+""" + self.js.rsplit("init();", 1)[0] + r"""
+(async () => {
+  // 1. requirements.default 绑定 CLI Bot profile 时，useReqCliBackend(true) 必须返回 true
+  models = {
+    profiles: [
+      { id: "cli-codex-astra", name: "Codex CLI", mode: "cli", cli_config: { command: ["codex"] } },
+      { id: "api-main", name: "API Model", mode: "api", model: "gpt-4o" },
+    ],
+    bindings: { requirements: { default: "cli-codex-astra" } },
+    sync: {},
+  };
+  S.health = { requirements: { payload: { llm_configured: true, cli_configured: true } } };
+  orchBackend = "api";
+  assert.equal(useReqCliBackend(true), true);
+  assert.equal(useReqCliBackend(false), false);
+
+  // 即使 S.health 尚未刷新 cli_configured，只要绑定了 mode === "cli" 的 profile 也应返回 true
+  S.health = { requirements: { payload: { llm_configured: false, cli_configured: false } } };
+  assert.equal(useReqCliBackend(true), true);
+
+  // 2. requirements.default 绑定 API profile 时，useReqCliBackend(true) 必须返回 false
+  models.bindings.requirements.default = "api-main";
+  S.health = { requirements: { payload: { llm_configured: false, cli_configured: true } } };
+  orchBackend = "cli";
+  assert.equal(useReqCliBackend(true), false);
+
+  // 3. 未绑定 requirements.default 时，保持原兜底逻辑
+  models.bindings.requirements.default = "";
+  S.health = { requirements: { payload: { llm_configured: false, cli_configured: true } } };
+  orchBackend = "api";
+  assert.equal(useReqCliBackend(true), true);
+  S.health = { requirements: { payload: { llm_configured: true, cli_configured: true } } };
+  assert.equal(useReqCliBackend(true), false);
+  orchBackend = "cli";
+  assert.equal(useReqCliBackend(true), true);
+  S.health = { requirements: { payload: { llm_configured: false, cli_configured: false } } };
+  assert.equal(useReqCliBackend(true), false);
+
+  // 4. api() 收到需求模块嵌套错误体 { error: { code, message } }（HTTP 400）
+  mockResponse = {
+    ok: false,
+    status: 400,
+    text: async () => JSON.stringify({
+      error: { code: "LLM_NOT_CONFIGURED", message: "请先分配需求模块的默认模型" },
+    }),
+  };
+  await assert.rejects(
+    () => api("/api/generate", { method: "POST" }),
+    (err) => {
+      assert.equal(err.status, 400);
+      assert.equal(err.message, "请先分配需求模块的默认模型");
+      assert.equal(err.code, "LLM_NOT_CONFIGURED");
+      assert.equal(errorCode(err), "LLM_NOT_CONFIGURED");
+      assert.doesNotMatch(err.message, /\[object Object\]/);
+      assert.doesNotMatch(String(err.code), /\[object Object\]/);
+      return true;
+    }
+  );
+
+  // 5. api() 兼容编排模块扁平错误体 { error: "CODE", message: "..." } 与仅 { error: "CODE" }
+  mockResponse = {
+    ok: false,
+    status: 409,
+    text: async () => JSON.stringify({ error: "SPEC_AUDIT_MISMATCH", message: "规格哈希不匹配" }),
+  };
+  await assert.rejects(
+    () => api("/api/start", { method: "POST" }),
+    (err) => err.message === "规格哈希不匹配" && err.code === "SPEC_AUDIT_MISMATCH"
+  );
+
+  mockResponse = {
+    ok: false,
+    status: 409,
+    text: async () => JSON.stringify({ error: "NOT_TERMINAL" }),
+  };
+  await assert.rejects(
+    () => api("/api/summary"),
+    (err) => err.message === "NOT_TERMINAL" && err.code === "NOT_TERMINAL"
+  );
+
+  // 6. api() 收到空对象 error: {} 时回退到 HTTP 状态码，不出现 [object Object]
+  mockResponse = {
+    ok: false,
+    status: 500,
+    text: async () => JSON.stringify({ error: {} }),
+  };
+  await assert.rejects(
+    () => api("/api/generate"),
+    (err) => err.message === "HTTP 500" && err.code === "" && !err.message.includes("[object Object]")
+  );
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()
