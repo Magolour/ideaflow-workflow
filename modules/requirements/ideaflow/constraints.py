@@ -15,7 +15,7 @@ _NUMBER = {
 _DEADLINE = re.compile(r"(\d+|[一二两三四五六七八九十]+)\s*(天|日|周|星期|个月|月)")
 _HEADCOUNT = re.compile(r"(\d+|[一二两三四五六七八九十]+)\s*(?:名|个|位)?\s*(?:开发|工程师|人)")
 _FORBIDDEN = re.compile(
-    r"(?:不(?:默认)?(?:接入|引入|支持|采用|使用|实现|提供|包含|允许|做|接)|禁止|不得|排除|拒绝|拦截|非目标)"
+    r"(?:不(?:默认)?(?:接入|引入|支持|采用|使用|实现|提供|包含|允许|做|接)|禁止|禁用|不得|排除|拒绝|拦截|非目标)"
     r"[\s:：]*(\w{2,}(?:、\w{2,})*)"
 )
 _GENERIC_TOPIC = re.compile(
@@ -88,6 +88,9 @@ def shares_topic(left: str, right: str, *, window: int = 2) -> bool:
         return bool(re.search(
             rf"(?<![A-Za-z0-9_]){re.escape(left.strip())}(?![A-Za-z0-9_])",
             right))
+    literal = _GENERIC_TOPIC.sub("", left).strip()
+    if len(literal) >= 2 and literal in _GENERIC_TOPIC.sub("", right):
+        return True
     size = 4 if len(left) >= 6 else window
     right_parts = _GENERIC_TOPIC.split(right)
     for part in _GENERIC_TOPIC.split(left):
@@ -100,7 +103,7 @@ def shares_topic(left: str, right: str, *, window: int = 2) -> bool:
 
 NEGATIONS = ("不做", "不支持", "禁止", "不引入", "不接", "改为线下", "不使用",
              "无需", "不需", "不需要", "不必", "免于", "不涉及", "不包含", "不允许",
-             "不得", "不实现", "不提供", "不采用", "不默认", "排除", "拒绝", "拦截",
+             "禁用", "不得", "不实现", "不提供", "不采用", "不默认", "排除", "拒绝", "拦截",
              "报错", "非目标", "返回错误", "不读取", "不依赖", "不持久化", "无额外", "没有", "无")
 _ACTION = r"支持(?!被|属于|为非目标)|提供|实现|引入|接入|采用|使用|包含|允许|启用|新增|开放|保留|读取"
 _CLAUSE = re.compile(r"[，,。；;！？\n]|但是?|然而|不过|而是|同时|并且|并对|并为|并在|却|反而")

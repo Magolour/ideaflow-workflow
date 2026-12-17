@@ -122,6 +122,15 @@ class LLMAgentTest(unittest.TestCase):
         self.assertEqual(data["assumptions"], [])
         self.assertEqual(data["questions"], ["由谁验收？"])
 
+    def test_clarify_with_only_default_assumptions_is_valid(self) -> None:
+        from ideaflow.contracts import validate_role_output
+        result = validate_role_output({
+            "role": "ba", "questions": [],
+            "assumptions": [{"text": "除法结果按小数输出", "verify_by": "运行 5/2 应输出 2.5"}],
+        }, role_id="ba", stage="clarify")
+        self.assertEqual(result["questions"], [])
+        self.assertEqual(result["assumptions"][0]["text"], "除法结果按小数输出")
+
     def test_model_question_objects_preserve_explicit_false(self):
         from ideaflow.agents import LLMAgent
         from ideaflow.blackboard import Blackboard

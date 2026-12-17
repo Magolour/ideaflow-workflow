@@ -36,10 +36,11 @@ from .contracts import (CONSENSUS_LABEL, DIVERGENCE_LABEL, SEVERITY_LABEL,
                         STANCE_LABEL, ContractError)
 from .pipeline import clarify_questions, run
 from .render_html import PAPER_CSS, document_html, render_markdown
-from .resolutions import answer_question
+from .resolutions import _answer_lock, answer_question
 from .roles import ALL_ROLES, DISCUSSION_ROLES
 from .spec import load_spec
 from .spec_edit import edit_spec_item
+from .spec_reconcile import reconcile_spec
 from .prd import trace_requirement
 from .resume import resume_final_gate
 from .drafts import Draft
@@ -1210,6 +1211,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             route = urlparse(self.path)
             try:
                 if route.path not in ("/api/generate", "/api/spec/answer", "/api/clarify",
+                                      "/api/spec/reconcile",
                                       "/api/spec/confirm", "/api/llm/config", "/api/llm/test",
                                       "/api/job/pause", "/api/job/resume", "/api/job/answer",
                                       "/api/job/retry"):
@@ -1251,6 +1253,9 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     return
                 if route.path == "/api/spec/answer":
                     self._handle_spec_answer(payload)
+                    return
+                if route.path == "/api/spec/reconcile":
+                    self._handle_spec_reconcile(payload)
                     return
                 if route.path == "/api/clarify":
                     self._handle_clarify(payload)
@@ -1304,20 +1309,21 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 expected = payload.get("expected_version")
                 if expected is not None and type(expected) is not int:
                     raise ApiError(400, "INVALID_FIELD", "expected_version 必须是整数")
-                result = edit_spec_item(
-                    directory, item_id=str(payload.get("item_id") or ""),
-                    text=str(payload.get("text") or ""),
-                    actor=str(payload.get("actor") or ""),
-                    expected_version=expected,
-                    expected_hash=(str(payload["expected_hash"]).strip()
-                                   if payload.get("expected_hash") else None),
-                )
+                with _answer_lock(directory):
+                    result = edit_spec_item(
+                        directory, item_id=str(payload.get("item_id") or ""),
+                        text=str(payload.get("text") or ""),
+                        actor=str(payload.get("actor") or ""),
+                        expected_version=expected,
+                        expected_hash=(str(payload["expected_hash"]).strip()
+                                       if payload.get("expected_hash") else None),
+                    )
             except ApiError as error:
                 self._send_error(error)
                 return
             except ContractError as error:
                 status = {"UNKNOWN_RUN": 404, "UNKNOWN_ITEM": 404,
-                          "STALE_VERSION": 409, "NOT_EDITABLE": 422,
+                          "STALE_VERSION": 409, "ANSWER_IN_PROGRESS": 409, "NOT_EDITABLE": 422,
                           "INVALID_TEXT": 422}.get(error.code, 400)
                 self._send_error(ApiError(status, error.code, error.message))
                 return
@@ -1375,6 +1381,33 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 "job": job.view(include_result=False, store=store),
             })
 
+        def _handle_spec_reconcile(self, payload: Any) -> None:
+            if not isinstance(payload, dict) or payload.get("action") not in ("preview", "apply"):
+                raise ApiError(400, "INVALID_BODY", "请指定预览或应用")
+            run_id = str(payload.get("run_id") or "").strip()
+            directory = store.run_dir(run_id)
+            if directory is None:
+                raise ApiError(404, "UNKNOWN_RUN", "找不到该次规格运行")
+            applying = payload["action"] == "apply"
+            fields = {}
+            if applying:
+                fields = {name: payload.get(name) for name in
+                          ("actor", "expected_version", "expected_hash", "expected_preview")}
+                if (type(fields["expected_version"]) is not int
+                        or any(not isinstance(fields[key], str) or not fields[key].strip()
+                               for key in ("actor", "expected_hash", "expected_preview"))):
+                    raise ApiError(400, "INVALID_BODY", "应用答复需要操作人及完整的预览引用")
+            try:
+                result = reconcile_spec(directory, **fields)
+            except ContractError as error:
+                raise ApiError(404 if error.code == "UNKNOWN_RUN" else 409,
+                               error.code, error.message) from error
+            if applying:
+                requirement_replay.record_spec(directory, "spec_updated")
+                store.refresh_spec_status(run_id, status=result["status"],
+                                          version=result["version"], hash_value=result["hash"])
+            self._send_json(HTTPStatus.OK, result)
+
         def _handle_spec_confirm(self, payload: Any) -> None:
             if not isinstance(payload, dict):
                 raise ApiError(400, "INVALID_BODY", "请求体必须是对象")
@@ -1383,11 +1416,12 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             if directory is None:
                 raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
             try:
-                result = confirm_spec(directory, actor=str(payload.get("actor") or ""),
-                                      reason=str(payload.get("reason") or ""))
+                with _answer_lock(directory):
+                    result = confirm_spec(directory, actor=str(payload.get("actor") or ""),
+                                          reason=str(payload.get("reason") or ""))
             except ContractError as error:
                 status = {"UNKNOWN_RUN": 404, "AUDIT_BLOCKED": 409,
-                          "UNRESOLVED_QUESTION": 409}.get(error.code, 400)
+                          "UNRESOLVED_QUESTION": 409, "ANSWER_IN_PROGRESS": 409}.get(error.code, 400)
                 raise ApiError(status, error.code, error.message) from error
             store.refresh_spec_status(run_id, status=result["status"],
                                       version=result["version"], hash_value=result["hash"])
@@ -1429,7 +1463,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             except ContractError as error:
                 raise ApiError(422, error.code, error.message) from error
             self._send_json(HTTPStatus.OK, {"questions": [
-                {"id": row["id"], "text": row["text"], "blocking": row.get("blocking", True)}
+                {"id": row["id"], "text": row["text"], "blocking": row.get("blocking", True),
+                 **{key: row.get(key) for key in ("options", "why_human", "impact", "answer_hint", "recommendation")}}
                 for row in rows
             ]})
 

@@ -19,6 +19,9 @@ from .blackboard import Blackboard, EventLog, _question_key, _question_topic, no
 
 USER_FACT = re.compile(r"谁|负责人|验收人|预算|期限|截止|联系方式|客户|用户是谁|目标用户")
 
+# 每轮最多向用户提交 5 个候选问题，超出部分先转内部讨论收敛。
+MAX_HUMAN_CANDIDATES = 5
+
 
 BUSINESS_DECISION = re.compile(
     r"验收(?:口径|标准|条件|规则|通过|判定|要求|结果)|"
@@ -91,10 +94,10 @@ def merge_duplicates(board: Blackboard, events: EventLog | None = None) -> None:
         topic = _question_topic(row["text"])
         fingerprint = _card_key(row["text"])
         kind = "objection" if row["id"].startswith("OBJ-") else "question"
-        options = tuple(sorted(_question_key(option["text"]) for option in row.get("options") or []))
         # 整理后的原子题能跨父项合并，但不能反向归并到自己的父项。
         atom = bool(row.get("parent_id"))
-        key = (atom, topic, options) if topic else (atom, kind, row.get("target"), fingerprint, options)
+        # 同一道题的选项措辞不是问题身份，不能因选项不同重复要求用户回答。
+        key = (atom, topic) if topic else (atom, kind, row.get("target"), fingerprint)
         if not fingerprint:
             continue
         canonical = seen.setdefault(key, row)
@@ -111,6 +114,10 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
         if (row.get("resolution") or row.get("status") == "resolved" or row.get("duplicate_of")
                 or row.get("gate_children")):
             continue
+        if row.get("human_deferred"):
+            # 已因超出人工候选上限降级的条目，后续分诊保持内部讨论，不再重新升级为阻断。
+            row.update(blocking=False, triage="needs_discussion")
+            continue
         text = row["text"]
         if (row["id"].startswith("Q-") and not row.get("parent_id")
                 and PROCESS_ADVICE.search(text) and not PRODUCT_CONTRACT.search(text)):
@@ -126,6 +133,24 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
         row["triage"] = "needs_human_candidate" if candidate else "needs_discussion"
     merge_duplicates(board, events)
 
+    def settled(row):
+        return bool(row.get("resolution") or row.get("status") == "resolved"
+                    or row.get("duplicate_of") or row.get("gate_children"))
+
+    # 已通过独立复核的人工题先占名额；其余候选按黑板顺序取前若干条，
+    # 超出上限的降级为内部讨论项，避免把普通可默认细节全部推给用户。
+    ready = sum(1 for row in rows if row.get("human_ready") and not settled(row))
+    remaining = max(0, MAX_HUMAN_CANDIDATES - ready)
+    for row in rows:
+        if (row.get("triage") != "needs_human_candidate" or settled(row)
+                or row.get("human_ready") or not row["id"].startswith("Q-")):
+            continue
+        if remaining > 0:
+            remaining -= 1
+            continue
+        row.update(blocking=False, triage="needs_discussion",
+                   human_deferred=f"超出每轮 {MAX_HUMAN_CANDIDATES} 条人工候选上限，先转内部收敛")
+
     summary = {"resolved": 0, "duplicates": 0, "needs_human": 0, "technical_errors": 0}
     entries = []
     for row in rows:
@@ -136,14 +161,14 @@ def triage_questions(board: Blackboard, *, out_dir: Path | None = None,
         elif row.get("resolution") or row.get("status") == "resolved":
             status = "resolved"
             summary["resolved"] += 1
-        elif row.get("human_ready"):
-            status = "needs_human"
-            summary["needs_human"] += 1
         elif row.get("triage") == "technical_error":
             status = "technical_error"
             summary["technical_errors"] += 1
         elif row.get("triage") == "technical_deferred":
             status = "technical_deferred"
+        elif row.get("human_ready"):
+            status = "needs_human"
+            summary["needs_human"] += 1
         entry = {"question_id": row["id"], "status": status,
                  "resolution": row.get("resolution") or "",
                  "evidence": list(row.get("resolution_basis_ids") or []),

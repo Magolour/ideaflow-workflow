@@ -5,7 +5,7 @@ import tempfile
 from ideaflow.agents import MockAgent
 from ideaflow.blackboard import Blackboard, EventLog
 from ideaflow.contracts import ContractError
-from ideaflow.human_gate import prepare_human_gate, apply_gate_answers, validate_review
+from ideaflow.human_gate import is_compound_question, prepare_human_gate, apply_gate_answers, validate_review
 from ideaflow.triage import triage_questions
 from ideaflow.pipeline import _pending_items, run
 from ideaflow.convergence import evaluate_termination, consensus_from
@@ -307,6 +307,22 @@ class HumanGateTest(unittest.TestCase):
         self.assertEqual(context["decisions"][0]["choice"], "只做 CLI")
         self.assertNotIn("triage", context["decisions"][0])
 
+    def test_discussion_context_keeps_explicit_references_and_related_claims(self):
+        from ideaflow.human_gate import _discussion_context
+
+        board = Blackboard("交付业务系统")
+        board.claims = [
+            {"id": "CLM-001", "text": "设备预约失败后提示用户修改时段"},
+            {"id": "CLM-002", "text": "建立历史归档目录"},
+            {"id": "CLM-003", "text": "检查发票税费"},
+            {"id": "CLM-004", "text": "审查预算"},
+        ]
+        board.add_decision(scope="归档", choice="每周保存历史记录", reason="维护", based_on=["CLM-002"])
+        items = [{"text": "设备预约失败如何提示？"},
+                 {"text": "复核DEC-001的归档决定", "integrity_claim": "CLM-002"}]
+        compact = _discussion_context(board, items, limit=3)
+        self.assertEqual(set(compact["discussion_evidence"]), {"CLM-001", "CLM-002", "DEC-001"})
+
     def test_pipeline_discusses_technical_question_before_human_gate(self):
         class TechnicalAgent(MockAgent):
             stages = []
@@ -333,3 +349,7 @@ class HumanGateTest(unittest.TestCase):
         self.assertFalse(any('stdin' in r['text'] or 'argv' in r['text'] for r in shown))
         self.assertIn('respond', agent.stages)
         self.assertEqual(original['owner'], 'system:discussion')
+
+    def test_alternative_question_with_comma_is_not_compound(self):
+        self.assertFalse(is_compound_question('这个计算器需要支持带小数的运算，还是只处理整数？'))
+        self.assertTrue(is_compound_question('谁负责验收，什么时候上线？'))

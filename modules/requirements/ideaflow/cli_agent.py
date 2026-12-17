@@ -614,7 +614,10 @@ class CLIAgent:
     def respond(self, stage, role, context):
         profile = self.profiles.get(role.id, self.profiles["default"])
         key = (role.id, stage)
-        reuse = profile.reuse_session and stage in {"clarify", "critique", "respond"}
+        # WorkBuddy CLI 按工作目录保存会话，而每次调用使用新的临时目录；
+        # 带 --resume 必然 SessionNotFound，因此该协议不做跨调用会话复用。
+        reuse = (profile.reuse_session and profile.protocol != "workbuddy-jsonl"
+                 and stage in {"clarify", "critique", "respond"})
         with self._session_lock:
             session = {"id": self._sessions.get(key)} if reuse else None
 

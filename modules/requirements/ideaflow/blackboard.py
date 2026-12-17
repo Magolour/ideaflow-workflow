@@ -99,6 +99,8 @@ class Blackboard:
         self.stage = "intake"
         self.round = 0
         self.version = 1
+        self.decision_serial = 0
+        self.clarification_loop: dict[str, Any] = {}
         self.history: list[dict[str, Any]] = []
 
     # ---------- 写入 ----------
@@ -303,8 +305,11 @@ class Blackboard:
     def add_decision(self, *, scope: str, choice: str, reason: str,
                      based_on: list[str] | None = None,
                      decider: str = "human") -> dict[str, Any]:
+        self.decision_serial = max(self.decision_serial, max(
+            (int(row["id"].split("-")[1]) for row in self.decisions
+             if re.fullmatch(r"DEC-\d+", str(row.get("id", "")))), default=0)) + 1
         decision = {
-            "id": new_id("DEC", self.decisions),
+            "id": f"DEC-{self.decision_serial:03d}",
             "scope": scope,
             "choice": choice,
             "reason": reason,
@@ -387,6 +392,8 @@ class Blackboard:
             "stage": self.stage,
             "round": self.round,
             "version": self.version,
+            "clarification_loop": deepcopy(self.clarification_loop),
+            "decision_serial": self.decision_serial,
             "consensus": {
                 "state": self.consensus_state(),
                 "label": CONSENSUS_LABEL[self.consensus_state()],
@@ -403,12 +410,13 @@ class Blackboard:
         for attr in ("assumptions", "claims", "objections", "options", "stances",
                      "decisions", "non_goals", "not_adopted", "open_questions",
                      "work_packages", "narrative", "stance_changes", "divergence",
-                     "responses", "reviews", "termination", "pseudo_check", "history"):
+                     "responses", "reviews", "termination", "pseudo_check", "history", "clarification_loop"):
             if attr in data:
                 setattr(board, attr, deepcopy(data[attr]))
         board.stage = str(data.get("stage") or "guard")
         board.round = int(data.get("round") or 0)
         board.version = int(data.get("version") or 1)
+        board.decision_serial = int(data.get("decision_serial") or 0)
         return board
 
     def claim_by_id(self, claim_id: str) -> dict[str, Any]:

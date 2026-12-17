@@ -118,6 +118,7 @@ def group_context(snapshot: Snapshot, profile: GroupProfile) -> dict[str, Any]:
             "只能引用快照中存在的条目编号",
             "每条明确要求都必须给出本组的选择",
             "与约束冲突时必须写明冲突，不能静默忽略",
+            "标为人工裁决的快照条目是已确认答复；与讨论推断或候选范围冲突时采用人工裁决",
         ],
         "snapshot": {
             "snapshot_id": snapshot.snapshot_id,

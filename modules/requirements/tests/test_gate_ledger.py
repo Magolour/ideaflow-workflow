@@ -9,7 +9,7 @@ from typing import Any
 
 from ideaflow.agents import MockAgent
 from ideaflow.blackboard import Blackboard, EventLog
-from ideaflow.gate_ledger import GateLedger
+from ideaflow.gate_ledger import GateLedger, unmapped_clauses
 from ideaflow.human_gate import apply_gate_answers, gate_cover_from_answers, prepare_human_gate
 from ideaflow.pipeline import _pending_items
 
@@ -60,6 +60,14 @@ class Recorder(MockAgent):
 
 
 class GateLedgerTest(unittest.TestCase):
+    def test_bookkeeping_note_does_not_create_a_question_or_hide_real_gaps(self):
+        fields = ["首版用哪种方式输入算式？"]
+        note = "是唯一无法用默认值消解的交付范围冲突（合并 Q-007~Q-011）"
+        self.assertEqual(unmapped_clauses(f"首版用哪种方式输入算式。{note}。", fields), [])
+        missing = unmapped_clauses(f"首版用哪种方式输入算式。{note}。日志保留多久？", fields)
+        self.assertEqual(len(missing), 1)
+        self.assertTrue(missing[0].endswith("日志保留多久？"))
+
     def make(self) -> tuple[Blackboard, GateLedger, tempfile.TemporaryDirectory]:
         tmp = tempfile.TemporaryDirectory()
         return Blackboard("命令行四则运算计算器", []), GateLedger(Path(tmp.name) / "gate.json"), tmp

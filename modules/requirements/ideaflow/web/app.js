@@ -668,6 +668,10 @@ function renderPendingQuestions(job) {
     <div><span class="pending-tag${row.blocking ? " blocking" : ""}">${tag}</span>
       <b>${escapeHtml(row.id)}</b> ${escapeHtml(row.text)}</div>
     ${hint ? `<div class="pending-hint">${escapeHtml(hint)}</div>` : ""}
+    ${row.why_human ? `<div class="pending-hint">需要你确认的原因：${escapeHtml(row.why_human)}</div>` : ""}
+    ${row.impact ? `<div class="pending-hint">影响：${escapeHtml(row.impact)}</div>` : ""}
+    ${row.answer_hint ? `<div class="pending-hint">答复方式：${escapeHtml(row.answer_hint)}</div>` : ""}
+    ${row.recommendation ? `<div class="pending-hint">讨论建议：${escapeHtml(row.recommendation)}</div>` : ""}
     ${done
       ? `<div class="pending-actions"><span class="muted">已答复</span></div>`
       : `<div class="pending-actions">
@@ -1679,8 +1683,12 @@ async function clarifySpec() {
       ${group.rows.map((question) => `<div class="clarity-q" data-qid="${escapeHtml(question.id)}">
         <div class="q-head"><span class="q-id">${escapeHtml(question.id)}</span>
           <b>${escapeHtml(question.text)}</b></div>
-        <p class="q-why">${escapeHtml(clarifyWhy(question.text))}</p>
-        <input data-qid="${escapeHtml(question.id)}" placeholder="输入你的答复，或留空按假设继续">
+        <p class="q-why">${escapeHtml(question.why_human || clarifyWhy(question.text))}</p>
+        ${question.impact ? `<p class="q-why">影响：${escapeHtml(question.impact)}</p>` : ""}
+        ${question.recommendation ? `<p class="q-why">讨论建议：${escapeHtml(question.recommendation)}</p>` : ""}
+        <input data-qid="${escapeHtml(question.id)}" placeholder="${escapeHtml(question.answer_hint || "输入你的答复")}">
+        <div class="q-actions">${(question.options || []).map(option => `<button type="button"
+          data-clarify-option="${escapeHtml(question.id)}" data-answer-value="${escapeHtml(option.text)}">${escapeHtml(option.text)}</button>`).join("")}</div>
         <div class="q-actions">
           <button type="button" data-skip="${escapeHtml(question.id)}">跳过</button>
           <button type="button" data-unknown="${escapeHtml(question.id)}">暂时无法确定</button>
@@ -1693,6 +1701,15 @@ async function clarifySpec() {
         if (value) state.clarifyAnswers[input.dataset.qid] = value;
         else delete state.clarifyAnswers[input.dataset.qid];
         updateCounts();
+      });
+    });
+    els.clarifyQuestions.querySelectorAll("[data-clarify-option]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const input = els.clarifyQuestions.querySelector(`input[data-qid="${CSS.escape(button.dataset.clarifyOption)}"]`);
+        if (input) {
+          input.value = button.dataset.answerValue;
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        }
       });
     });
     els.clarifyQuestions.querySelectorAll("[data-skip]").forEach((button) => {

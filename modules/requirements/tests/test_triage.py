@@ -68,6 +68,24 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(zero["triage"], "needs_human_candidate")
         self.assertTrue(zero["blocking"])
 
+    def test_human_candidates_are_capped_at_five_per_round(self) -> None:
+        board = Blackboard("做一个预约系统", [])
+        rows = [board.add_question(f"第{i}项功能是否纳入首版？", source="critique")
+                for i in range(8)]
+        report = triage_questions(board)
+        candidates = [row for row in rows if row.get("triage") == "needs_human_candidate"]
+        deferred = [row for row in rows if row.get("triage") == "needs_discussion"]
+        self.assertEqual(len(candidates), 5)
+        self.assertEqual(len(deferred), 3)
+        self.assertTrue(all(row["blocking"] for row in candidates))
+        self.assertTrue(all(not row["blocking"] for row in deferred))
+        self.assertTrue(all(row.get("human_deferred") for row in deferred))
+        self.assertEqual(report["summary"]["needs_human"], 0)
+        # 重复分诊不应把已降级条目重新升级成未处理阻断
+        triage_questions(board)
+        self.assertTrue(all(not row["blocking"] and row["triage"] == "needs_discussion"
+                            for row in deferred))
+
     def test_business_tradeoffs_override_internal_triage(self):
         board = Blackboard("做一个预约系统", [])
         for text in ("预约取消的业务规则是什么？", "首版是否支持多人预约？",

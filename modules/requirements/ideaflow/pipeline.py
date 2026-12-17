@@ -11,7 +11,7 @@ import json
 import os
 import re
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from .agents import Agent, MockAgent, isolated_context
 from .blackboard import Blackboard, EventLog, _question_key, now_iso
-from .contracts import ContractError, validate_stances, validate_synthesis
+from .contracts import ContractError, has_confirmed_answer, validate_stances, validate_synthesis
 from .convergence import (consensus_from, divergence_map, evaluate_termination,
                           integrity_issues, key_opinions, needs_counterexample,
                           option_support)
@@ -29,8 +29,10 @@ from .triage import is_blocking, merge_duplicates, triage_questions
 from .human_gate import (gate_cover_from_answers, gate_failure_message,
                          prepare_human_gate, apply_gate_answers)
 from .gate_ledger import GateLedger
+from .question_gate import PUBLIC_GUIDANCE, audit_human_gate, reviewed_question
 from .replay import append as append_replay
 from .roles import DISCUSSION_ROLES, SYNTHESIZER, role_card
+from .snapshot import reconcile_discussion_answers
 from .storage import replace_with_retry
 
 PUBLIC_QUESTION_FIELDS = ("id", "text", "blocking", "consequence", "options", "resolution")
@@ -111,9 +113,13 @@ def clarify_questions(idea: str, constraints: list[str] | None = None,
     raw = agent.respond("clarify", role_card("ba"), isolated_context(idea, board.constraints))
     board.add_role_output(raw, role_id="ba", stage="clarify")
     triage_questions(board)
-    prepare_human_gate(board, agent, EventLog())
-    return [row for row in board.open_questions
-            if row.get("human_ready") and not row.get("duplicate_of")]
+    events = EventLog()
+    prepare_human_gate(board, agent, events)
+    audit_human_gate(board, agent, events)
+    pending = {item["id"] for item in _pending_items(board, {}, reviewed=True)}
+    if not pending and _technical_errors(board):
+        raise ContractError("TECHNICAL_ERROR", _technical_error_message(_technical_errors(board)), "discussion")
+    return [row for row in board.open_questions if row["id"] in pending]
 
 
 AnswerGate = Callable[[list[dict[str, Any]]], dict[str, str]]
@@ -286,7 +292,7 @@ def _human_objection(row: dict[str, Any]) -> dict[str, Any]:
             "original": row.get("original", row["text"])}
 
 
-def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[dict[str, Any]]:
+def _pending_items(board: Blackboard, answers: dict[str, str] | None, *, reviewed=False) -> list[dict[str, Any]]:
     """只公开已验证的人工题，主项和必要子项仍受阻断门约束。"""
     merge_duplicates(board)
     answered = {key for key, value in (answers or {}).items() if str(value or "").strip()}
@@ -294,8 +300,11 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
     optional: list[dict[str, Any]] = []
     for row in board.open_questions + board.unresolved_blocking():
         if (not row.get("human_ready") or row.get("resolution") or row["id"] in answered
+                or row.get("clarification_deferred")
                 or row.get("duplicate_of") or row.get("gate_children")
                 or row.get("triage") in {"needs_discussion", "contract_repair_failed", "technical_error", "technical_deferred"}):
+            continue
+        if reviewed and not reviewed_question(row):
             continue
         objection = row["id"].startswith("OBJ-")
         item = {"kind": "objection" if objection else "question",
@@ -304,6 +313,7 @@ def _pending_items(board: Blackboard, answers: dict[str, str] | None) -> list[di
                 "round": int(row.get("round") or board.round),
                 "options": list(row["options"]) if row.get("options") is not None else [],
                 "if_undecided": "阻断不解除，讨论无法收敛" if is_blocking(row) else "保持待定"}
+        item.update({field: row[field] for field in PUBLIC_GUIDANCE if row.get(field)})
         if row.get("repair_fallback"):
             item["repair_fallback"] = True
         if objection:
@@ -387,7 +397,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
         on_run_dir: Callable[[Path], None] | None = None,
         cache_path: str | Path | None = None,
         target_dir: str | Path | None = None,
-        gate_ledger_path: str | Path | None = None) -> RunResult:
+        gate_ledger_path: str | Path | None = None,
+        handoff_to_spec: bool = False) -> RunResult:
     if not idea.strip():
         raise ContractError("EMPTY_IDEA", "想法不能为空", "idea")
     if max_rounds < 1:
@@ -550,30 +561,39 @@ def run(idea: str, *, constraints: list[str] | None = None,
             except ContractError as error:
                 return None, error
 
-        outcomes: dict[int, tuple[Any, ContractError | None]] = {}
-        if misses:
-            if workers > 1 and len(misses) > 1:
-                with ThreadPoolExecutor(max_workers=min(workers, len(misses))) as pool:
-                    for index, outcome in zip(misses, pool.map(call, misses)):
-                        outcomes[index] = outcome
-            else:
-                for index in misses:
-                    outcomes[index] = call(index)
-        for index in misses:
-            raw, error = outcomes[index]
+        def record_outcome(index, outcome):
+            raw, error = outcome
             role = entries[index][0]
             if error is not None:
                 warn(stage, role, error)
                 emit_progress({"type": "role_failed", "phase": "discussion",
                                "substage": board.stage, "role": role.id,
                                "round": board.round})
-                continue
+                return
             raws[index] = raw
             if raw is not None:
                 pending_cache[id(raw)] = keys[index]
             emit_progress({"type": "role_done", "phase": "discussion",
                            "substage": board.stage, "role": role.id,
                            "round": board.round})
+            if stage == "review":
+                say(f"  · 整合复核：{role.name}已返回")
+
+        if misses:
+            if (workers > 1 and len(misses) > 1) or stage == "review":
+                with ThreadPoolExecutor(max_workers=max(1, min(workers, len(misses)))) as pool:
+                    pending = {pool.submit(call, index): index for index in misses}
+                    while pending:
+                        done, _ = wait(pending, timeout=15 if stage == "review" else None,
+                                       return_when=FIRST_COMPLETED)
+                        for future in done:
+                            record_outcome(pending.pop(future), future.result())
+                        if stage == "review" and pending:
+                            names = "、".join(entries[index][0].name for index in sorted(pending.values()))
+                            say(f"  · 整合复核：{len(entries) - len(pending)}/{len(entries)} 已返回，待返回 {names}")
+            else:
+                for index in misses:
+                    record_outcome(index, call(index))
         return raws
     created_at = now_iso()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -643,24 +663,50 @@ def run(idea: str, *, constraints: list[str] | None = None,
         (target / "events.jsonl").write_text(events.to_jsonl() + "\n", encoding="utf-8")
         gate.save()
 
+    def apply_confirmed_discussion_answers() -> dict[str, list[str]]:
+        closed = reconcile_discussion_answers(board) if handoff_to_spec else {}
+        for item_id in closed:
+            gate.mark(item_id, "resolved")
+        if closed:
+            events.emit("host", "discussion_answers_applied",
+                        f"已用人工答复关闭 {len(closed)} 项讨论事项", version=board.version)
+        return closed
+
     def review_human_items(*, final: bool) -> None:
         triage_questions(board, events=events)
+        say("开始问题收敛：复用已有答案、合并问题并处理可由讨论解决的条目")
         prepare_human_gate(board, agent, events, persist=persist_gate, final=final,
-                           ledger=gate)
+                           ledger=gate, progress=say)
+        apply_gate_answers(board, answers)
+        if final:
+            apply_confirmed_discussion_answers()
+        gate_cover_from_answers(board, gate)
+        say("开始人工问题独立复核：检查语义重复、提问必要性和可答性")
+        audit_human_gate(board, agent, events, persist=persist_gate, ledger=gate,
+                         respond=safe_respond, progress=say,
+                         on_validated=lambda context, raw: remember("question_audit", "ba", context, raw))
         triage_questions(board, out_dir=target, events=events)
         gate_cover_from_answers(board, gate)
         persist_gate()
+        say("问题收敛与人工问题复核处理结束")
+        if gate.failures() or _technical_errors(board):
+            say("部分条目还需内部处理，已通过复核的人工问题可以先回答。")
 
-    def ask_human(stage_label: str, *, final: bool) -> None:
+    def ask_human(stage_label: str, *, final: bool, prepared: bool = False) -> None:
         """把待处理的阻断项与待澄清问题交给人工，等答复后再继续。
 
         回调只负责等人；收到什么由这里落到黑板上：澄清问题进答复表，
         阻断异议按人工裁决关闭。没有开启等待时不打扰调用方。
         """
-        review_human_items(final=final)
+        if not prepared:
+            review_human_items(final=final)
         apply_gate_answers(board, answers)
+        if final:
+            apply_confirmed_discussion_answers()
         gate_cover_from_answers(board, gate)
-        items = _pending_items(board, answers)
+        items = _pending_items(board, answers, reviewed=True)
+        if not final and (gate.failures() or _technical_errors(board)):
+            say("首轮未能审核的条目保留到讨论收尾，再结合讨论结果处理。")
         if await_answers and answer_gate and items:
             blocking = sum(item["blocking"] for item in items)
             say(f"等待人工处理：{stage_label} {len(items)} 项（阻断 {blocking} 项）")
@@ -673,7 +719,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
             for item_id, value in received.items():
                 text = str(value or "").strip()
                 item = by_id.get(item_id)
-                if not text or item is None:
+                if not text or item is None or (final and not has_confirmed_answer(text)):
                     continue
                 replay_answers[item_id] = {"question_id": item_id, "answer": text,
                                            "text": item["text"], "created_at": now_iso()}
@@ -686,6 +732,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 else:
                     answers[item_id] = text
             apply_gate_answers(board, answers)
+            if final:
+                apply_confirmed_discussion_answers()
             gate_cover_from_answers(board, gate)
             triage_questions(board, out_dir=target, events=events)
             persist_gate()
@@ -693,18 +741,15 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 remaining = [item for item in items if item["id"] not in replay_answers]
                 record_discussion("answers_submitted", "人工答复已提交", pending=remaining)
             unanswered = [item["id"] for item in items if item["blocking"]
-                          and not str(received.get(item["id"]) or "").strip()]
+                          and (not has_confirmed_answer(received.get(item["id"])) if final
+                               else not str(received.get(item["id"]) or "").strip())]
             if unanswered:
                 raise ContractError("UNRESOLVED_BLOCKING",
                                     "仍需人工裁决：" + "、".join(unanswered), "discussion")
-            say("收到人工答复，继续讨论" if received.get("__timeout__") != "1"
-                else "可选问题等待超时，继续讨论")
-        if final:
-            failures = gate.failures()
-            if failures:
-                raise ContractError("TECHNICAL_ERROR", gate_failure_message(failures),
-                                    "discussion")
-
+            if received.get("__timeout__") == "1":
+                say("可选问题等待超时，继续处理")
+            else:
+                say("收到人工答复，整理规格输入" if final and handoff_to_spec else "收到人工答复，继续讨论")
     # ---------- 阶段 1：首轮澄清 ----------
     board.stage = "clarify"
     events.stage = "clarify"
@@ -786,7 +831,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         new_objections = 0
         known_objections = {(row["target"], _question_key(row["text"]), row["severity"])
                             for row in board.objections}
-        say(f"  · 批判：6 个角色并发（{round_no + 1} 轮）…")
+        say(f"  · 批判：6 个角色并发，第 {round_no} 轮")
         raws = respond_all("critique", [
             (role, deepcopy({"idea": idea, "constraints": board.constraints,
                              "claims": view}))
@@ -979,6 +1024,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
             "id": f"OBJ-{len(board.objections) + 1:03d}",
             "role": "system", "round": board.round,
             "target": issue["claim"],
+            "integrity_claim": issue["claim"],
             "text": f"整合复核发现主张被{issue['verdict']}：{issue['note']}",
             "consequence": "方案与讨论结论不一致，须修订后再确认",
             "severity": "blocking", "status": "open",
@@ -1003,18 +1049,29 @@ def run(idea: str, *, constraints: list[str] | None = None,
                         warnings=warnings, resolutions=resolutions)
 
     checkpoint_gate()
+    before_tail = set(replay_answers)
     try:
-        ask_human("收敛前", final=True)
+        ask_human("收尾澄清", final=True)
+        direct_handoff = handoff_to_spec and bool(set(replay_answers) - before_tail or resolutions)
+        if direct_handoff:
+            board.stage = "clarified"
+        checkpoint_gate()
+        if not direct_handoff and (gate.failures() or _technical_errors(board)):
+            raise ContractError("TECHNICAL_ERROR", gate_failure_message(gate.failures()) if gate.failures()
+                                else _technical_error_message(_technical_errors(board)), "discussion")
     except ContractError:
         checkpoint_gate()
         raise
 
     apply_gate_answers(board, answers)
+    if apply_confirmed_discussion_answers():
+        gate_cover_from_answers(board, gate)
+        checkpoint_gate()
     triage_questions(board, out_dir=target, events=events)
     persist_gate()
 
     # ---------- 收敛判定与 Proposal ----------
-    if await_answers:
+    if await_answers and not direct_handoff:
         require_resolved_blockers(board)
     board.divergence = divergence_map(board)
     termination = evaluate_termination(board, max_rounds=max_rounds,
@@ -1060,6 +1117,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         "consensus": board.snapshot()["consensus"],
         "opinions": opinion_counts,
         "warnings": warnings,
+        "direct_spec_handoff": direct_handoff,
     }
     (target / "run.json").write_text(
         json.dumps({**report, "idea": idea, "constraints": board.constraints,

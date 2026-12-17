@@ -17,6 +17,14 @@ import json
 import re
 from typing import Any, Iterable
 
+
+def has_confirmed_answer(value: Any) -> bool:
+    text = str(value or "").strip()
+    return bool(text and not re.fullmatch(
+        r"(?:不知道|不清楚|未知|无法确定|暂时无法确定|不确定|待定|未定|不了解|暂不清楚|unknown|i don't know)"
+        r"(?:[，,。.!！\s]*(?:按假设继续|暂时跳过|跳过|先继续))?[。.!！\s]*", text, re.I))
+
+
 # 立场四态（文档 3.2）
 STANCES = ("agree", "conditional", "oppose", "unreviewed")
 STANCE_LABEL = {
@@ -276,8 +284,9 @@ def validate_role_output(payload: Any, *, role_id: str, stage: str,
         if position_changed["from"] == position_changed["to"]:
             raise ContractError("INVALID_FIELD", "立场变化前后不能相同", "position_changed.to")
 
-    if not claims_out and not objections_out and not questions and not responses_out and not reviews_out:
-        raise ContractError("EMPTY_OUTPUT", "本轮没有任何主张、异议、回应或复核", "")
+    if (not claims_out and not assumptions_out and not objections_out and not questions
+            and not responses_out and not reviews_out):
+        raise ContractError("EMPTY_OUTPUT", "本轮没有任何主张、假设、异议、回应或复核", "")
 
     return {
         "role": role_id,

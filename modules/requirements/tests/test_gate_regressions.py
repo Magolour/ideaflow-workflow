@@ -144,7 +144,7 @@ class GateRegressions(unittest.TestCase):
                 for call in agent.respond.call_args_list[1:]:
                     hint = call.args[2]['repair_errors']['Q-076']
                     self.assertTrue(hint.startswith('本题涉及对外行为或功能范围，严禁再次使用 action="engineering"；'
-                                                    '下一轮必须改用 action="resolved"（引用已确认范围答复）或 action="human"（提业务确认题）。'))
+                                                    '请用 resolved 引用答复、converged 收敛通用惯例，或 human 确认实质业务取舍。'))
                 self.assertFalse(ledger.failures())
                 self.assertFalse(item.get('resolution'))
                 child_id, = item['gate_children']

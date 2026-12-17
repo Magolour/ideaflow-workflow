@@ -20,8 +20,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
-from .constraints import shares_topic
-from .contracts import ContractError
+from .blackboard import _question_key
+from .constraints import forbidden_subjects, introduces_subject, shares_topic
+from .contracts import ContractError, has_confirmed_answer
 from .storage import content_hash, now_iso, read_json, write_json
 
 ITEM_TYPES = ("requirement", "constraint", "open")
@@ -449,9 +450,12 @@ def _discussion_items(board: Any, *, existing: Iterable[str] = (),
             "source": source,
         })
 
+    covered = covered_discussion_ids(board)
     blocking = getattr(board, "unresolved_blocking", None)
     if callable(blocking):
         for row in blocking():
+            if row.get("id") in covered:
+                continue
             text = row.get("text", "")
             consequence = row.get("consequence", "")
             add("open", f"未解决阻断：{text}（{consequence}）" if consequence
@@ -463,7 +467,8 @@ def _discussion_items(board: Any, *, existing: Iterable[str] = (),
         if not isinstance(row, dict):
             continue
         for scope in row.get("scope") or []:
-            add("requirement", f"范围：{scope}", "should",
+            kind = "constraint" if re.match(r"^(?:禁止|禁用|不得|不允许|不使用)", scope.strip()) else "requirement"
+            add(kind, scope if kind == "constraint" else f"范围：{scope}", "must" if kind == "constraint" else "should",
                 actor=row.get("role") or "synthesizer", key_text=scope)
 
     for row in getattr(board, "assumptions", []):
@@ -474,7 +479,7 @@ def _discussion_items(board: Any, *, existing: Iterable[str] = (),
             key_text=text)
 
     for row in getattr(board, "open_questions", []):
-        if not isinstance(row, dict) or row.get("resolution"):
+        if not isinstance(row, dict) or row.get("resolution") or row.get("id") in covered:
             continue
         add("open", row.get("text", ""), "must" if row.get("blocking") else "should",
             actor=row.get("source"), round_no=row.get("round"))
@@ -504,22 +509,117 @@ def _human_resolutions(board: Any) -> list[dict[str, Any]]:
     """人工裁决是快照的一等输入，优先于此前候选范围。"""
     rows: list[dict[str, Any]] = []
     for row in getattr(board, "objections", []):
-        if row.get("status") != "resolved" or not row.get("resolution"):
+        if row.get("duplicate_of") or row.get("gate_children") or row.get("confirmed_answer_ids"):
+            continue
+        if row.get("status") != "resolved" or not has_confirmed_answer(row.get("resolution")):
             continue
         if row.get("outcome") not in ("human", None):
             continue
-        rows.append({"id": row.get("id"), "kind": "objection",
+        rows.append({"id": row.get("id"), "kind": "objection", "question": row.get("text", ""),
                      "text": str(row["resolution"]).strip(),
                      "decider": row.get("decided_by") or "human",
                      "version": getattr(board, "version", 1)})
     for row in getattr(board, "open_questions", []):
-        if not row.get("resolution") or row.get("owner") != "human":
+        if row.get("duplicate_of") or row.get("gate_children") or row.get("confirmed_answer_ids"):
             continue
-        rows.append({"id": row.get("id"), "kind": "question",
+        if not has_confirmed_answer(row.get("resolution")) or row.get("owner") != "human":
+            continue
+        rows.append({"id": row.get("id"), "kind": "question", "question": row.get("text", ""),
                      "text": str(row["resolution"]).strip(),
                      "decider": row.get("owner") or "human",
                      "version": getattr(board, "version", 1)})
     return rows
+
+
+def _legacy_scope_answers(rows: dict, answers: dict) -> dict[str, set[str]]:
+    """兼容没有结构化决策键的旧版算式讨论。"""
+    def same_scope(text: str) -> bool:
+        return (bool(re.search(r"(?:算式|表达式|二元运算|首版语法)", text))
+                and "优先级" in text and "括号" in text
+                and bool(re.search(r"二元|算式语法|交付范围", text))
+                and not re.search(r"一元|负数|嵌套深度|函数调用|浮点|小数精度|批量|历史记录", text))
+
+    candidates = [answer for answer in answers.values() if same_scope(answer["question"])]
+    supporting = {
+        answer["id"] for answer in candidates
+        if re.search(r"(?:首版|第一版).*?(?:支持|接受).*?优先级.*?括号", answer["text"])
+        and all(introduces_subject(term, answer["text"]) for term in ("优先级", "括号"))
+    }
+    if not supporting or len(supporting) != len(candidates):
+        return {}
+    covered = {key for key, row in rows.items() if same_scope(row["text"])}
+    for key, row in rows.items():
+        if row.get("parent_id") in covered and (
+            same_scope(row["text"])
+            or re.search(r"(?:决定验收用例集|原始描述仅.{0,20}支持加减乘除[」』”\"]?)[？?]$", row["text"])
+        ):
+            covered.add(key)
+    return {key: supporting for key in covered}
+
+
+def _decision_key(row: dict) -> tuple[str, ...]:
+    key = row.get("decision_key")
+    if not isinstance(key, dict):
+        return ("", "", "")
+    return tuple(_question_key(key.get(part) or "") for part in ("subject", "condition", "dimension"))
+
+
+def discussion_answer_coverage(board: Any) -> dict[str, set[str]]:
+    """为覆盖的事项返回实际答复编号。组合问题的所有子项都须有答复。"""
+    rows = {row["id"]: row for row in getattr(board, "open_questions", []) + getattr(board, "objections", [])
+            if isinstance(row, dict) and row.get("id")}
+    answers = {row["id"]: row for row in _human_resolutions(board) if row["id"] in rows}
+    if not answers:
+        return {}
+    covered = {key: {key} for key in answers}
+    legacy = _legacy_scope_answers(rows, answers)
+    for key, row in rows.items():
+        if key in covered or row.get("gate_children") or row.get("duplicate_of"):
+            continue
+        if row.get("resolution") and not row.get("confirmed_answer_ids"):
+            continue
+        identity = _decision_key(row)
+        matches = [
+            other for other in answers
+            if (all(identity) and identity == _decision_key(rows[other]))
+            or (key.startswith("Q-") and other.startswith("Q-")
+                and (not all(identity) or not all(_decision_key(rows[other])))
+                and row.get("text") and row["text"].strip() == rows[other].get("text", "").strip())
+        ]
+        if matches:
+            if len({_question_key(answers[other]["text"]) for other in matches}) == 1:
+                covered[key] = set(matches)
+        elif not all(identity) and key in legacy:
+            covered[key] = legacy[key]
+
+    while True:
+        propagated = {}
+        for key, row in rows.items():
+            linked = row.get("gate_children") or [row.get("duplicate_of")]
+            if key not in covered and all(other in covered for other in linked):
+                propagated[key] = set().union(*(covered[other] for other in linked))
+        if not propagated:
+            return covered
+        covered.update(propagated)
+
+
+def covered_discussion_ids(board: Any) -> set[str]:
+    return set(discussion_answer_coverage(board))
+
+
+def reconcile_discussion_answers(board: Any) -> dict[str, list[str]]:
+    coverage = discussion_answer_coverage(board)
+    closed = {}
+    for row in board.open_questions + board.objections:
+        basis = sorted(coverage.get(row["id"], ()))
+        if not basis or row.get("resolution"):
+            continue
+        row.update(resolution=f"已由人工答复覆盖（{'、'.join(basis)}）",
+                   owner="system:discussion", triage="resolved", confirmed_answer_ids=basis)
+        if row["id"].startswith("OBJ-"):
+            row.update(status="resolved", outcome="system", decided_by="system:discussion")
+        closed[row["id"]] = basis
+    return closed
 
 
 def _topic_overlap(resolution: str, item_text: str) -> bool:
@@ -535,23 +635,54 @@ def _topic_overlap(resolution: str, item_text: str) -> bool:
     return False
 
 
-def _apply_human_resolutions(items: list[dict[str, Any]], board: Any) -> None:
-    for resolution in _human_resolutions(board):
+def supersede_provisional_constraints(items: list[dict[str, Any]],
+                                      resolutions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    superseded = []
+    for resolution in resolutions:
         text = resolution["text"]
         if not text:
             continue
+        for item in items:
+            old = item["text"]
+            if item["type"] != "constraint" or not re.search(r"待裁决|待人工确认|待人工裁决|默认范围外", old):
+                continue
+            # 只替换明确标成待裁决、且答复正面确认了同一组能力的默认约束。
+            match = re.fullmatch(
+                r"\s*(?:首版\s*)?不(?:做|支持|包含)\s*(?:首版)?(?:支持)?\s*"
+                r"([^，,。；;（(]+)\s*[（(][^）)]*(?:待裁决|待人工确认|待人工裁决|默认范围外)[^）)]*[）)]\s*", old)
+            if not match:
+                continue
+            subjects = [part.strip() for part in re.split(r"[/／、]|与|和", match.group(1)) if part.strip()]
+            if subjects and all(part in text and introduces_subject(part, text) for part in subjects):
+                item.update(type="open", priority="should", acceptance=[], text=f"已由人工裁决覆盖的默认范围：{old}")
+                item["source"] = {**item["source"], "superseded_by": resolution["id"]}
+                superseded.append({"id": item.get("id"), "text": old, "answer_ids": [resolution["id"]]})
+    return superseded
+
+
+def _apply_human_resolutions(items: list[dict[str, Any]], board: Any) -> None:
+    resolutions = _human_resolutions(board)
+    supersede_provisional_constraints(items, resolutions)
+    for resolution in resolutions:
+        text = resolution["text"]
+        question = resolution.get("question", "").strip()
+        contextual_answer = bool(re.fullmatch(
+            r"(?:是|否|可以|不可以|允许|不允许|支持|不支持|有|没有|我|我自己|本人|同意|不同意)[。！.!]?", text
+        ))
+        requirement_text = f"{question} 答复：{text}" if question and contextual_answer else text
         # 已裁决的旧候选范围/待裁决条目，不再作为有效规格来源。
         items[:] = [item for item in items
-                    if not ((("待人工裁决" in item.get("text", "")
+                    if not (((item["type"] != "constraint" and not item["source"].get("superseded_by")
+                              and ("待人工裁决" in item.get("text", "")
                               or "待确认" in item.get("text", "")
-                              or "待定" in item.get("text", ""))
+                              or "待定" in item.get("text", "")))
                              and _topic_overlap(text, item.get("text", "")))
                             or _normalize_text(item.get("text", "")) == _normalize_text(text))]
         items.append({
             "type": "requirement",
-            "text": f"人工裁决：{text}",
+            "text": f"人工裁决：{requirement_text}",
             "priority": "must",
-            "acceptance": _acceptance(text),
+            "acceptance": _acceptance(requirement_text),
             "source": {
                 "section": "人工裁决", "start_line": 0, "end_line": 0,
                 "excerpt": text[:120], "kind": "human_resolution",

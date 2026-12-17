@@ -22,6 +22,7 @@ TYPE_SEVERITY = {
     "COVERAGE_MISSING_MODULE": "blocking",
     "COVERAGE_MISSING_ACCEPTANCE": "blocking",
     "REQUIREMENT_OVERRIDDEN": "blocking",
+    "DISCUSSION_UNRESOLVED": "blocking",
     "CONSTRAINT_CONFLICT": "blocking",
     "CONSTRAINT_VIOLATION": "blocking",
     "CONSTRAINT_RISK": "major",
@@ -40,6 +41,7 @@ TYPE_LABEL = {
     "COVERAGE_MISSING_MODULE": "需求没有对应模块",
     "COVERAGE_MISSING_ACCEPTANCE": "需求没有验收条件",
     "REQUIREMENT_OVERRIDDEN": "需求被降级或未满足",
+    "DISCUSSION_UNRESOLVED": "讨论仍有未解决的阻断",
     "CONSTRAINT_CONFLICT": "估算与期限冲突",
     "CONSTRAINT_VIOLATION": "方案违反禁止项",
     "CONSTRAINT_RISK": "人力与并行度不匹配",
@@ -78,6 +80,10 @@ def _issue(rows: list[dict[str, Any]], issue_type: str, message: str, *,
 
 def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
+    for item in spec.blocking_open_items:
+        if item.get("origin") == "discussion":
+            _issue(issues, "DISCUSSION_UNRESOLVED", item["question"],
+                   fix_hint="核实该事项并将结论写入规格，再确认交付。")
     modules = {module_id for row in spec.modules for module_id in [row["id"]]}
     mapped = {row["requirement_id"] for row in spec.mapping}
     accepted = {row["requirement_id"] for row in spec.acceptance}

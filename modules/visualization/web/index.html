@@ -147,6 +147,7 @@
       <p id="modalHint" class="muted"></p>
     </header>
     <div class="modal-body">
+      <div id="modalPreview" class="modal-preview" hidden></div>
       <label class="field" id="modalReasonField">
         <span id="modalReasonLabel">理由（必填）</span>
         <textarea id="modalReason" rows="3" placeholder="写清原因，会写入决策记录"></textarea>
@@ -191,7 +192,7 @@
           <input type="checkbox" id="nrLive" checked />
           <span class="field-inline-text">
             <strong>走真实模型</strong>
-            <small>讨论 → 规格约 6–14 分钟；取消勾选则使用离线模板，执行阶段不调模型</small>
+            <small>耗时取决于模型和需求复杂度。取消勾选使用离线模板。</small>
           </span>
         </label>
         <div id="nrBindings" class="nr-bindings"><span id="bindingSummary"></span> <button class="btn small" id="editBindings" type="button">去修改模型配置</button></div>

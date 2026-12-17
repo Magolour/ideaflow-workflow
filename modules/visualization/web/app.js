@@ -2078,7 +2078,7 @@ function stageRunning(title, extraHtml = "") {
   const rows = logs.slice(-40).reverse().map((row) => `
     <li><span class="mono">${row.at != null ? `${Math.round(row.at)}s` : ""}</span><span>${esc(row.text || "")}</span></li>`).join("");
   return `<div class="page">
-    ${pageHero(title, "需求分析进行中 · 模型单轮约 10–60 秒，页面每 2 秒刷新", "")}
+    ${pageHero(title, "需求分析进行中 · 各阶段耗时取决于模型和问题数量，页面每 2 秒刷新", "")}
     <div class="card"><h4>${icon("clock")}实时进度<span class="count">${logs.length} 条</span></h4>
       ${rows ? `<ul class="claim-list">${rows}</ul>` : '<p class="muted">正在提交任务，等待第一条进度…</p>'}
       <p class="muted">每个阶段结束会写进运行目录；全部完成后这里自动换成结果。</p>
@@ -2339,6 +2339,8 @@ function auditDetails({ collapsible = true, hasEscalation = (typeof escalationOf
         <h5>${version === "unknown" ? "版本未提供" : `规格 v${esc(version)}`}</h5>
         ${passBadge}
         ${countsHtml}
+        ${counts.blocking && S.mode !== "replay" && runIdOf()
+          ? '<button class="btn ghost small" data-reconcile-spec>应用已有答复并重新审查</button>' : ""}
       </div>
       ${issuesBlock}
     </div>`;
@@ -2579,6 +2581,50 @@ function specRefOf() {
   const spec = currentSpecOf() || {};
   return { spec_id: spec.spec_id || spec.id || "", version: spec.version, hash: spec.hash || "" };
 }
+async function previewDiscussionAnswers(button) {
+  const runId = runIdOf();
+  if (!runId || S.mode === "replay" || button.disabled) return;
+  const generation = workspaceGeneration;
+  button.disabled = true;
+  try {
+    const preview = await postJson("/api/spec/reconcile", { run_id: runId, action: "preview" });
+    if (generation !== workspaceGeneration || S.mode === "replay") return;
+    const section = (title, rows, format) => `<section><h4>${title}（${rows.length}）</h4>
+      ${rows.length ? `<ul>${rows.map(row => `<li>${format(row)}</li>`).join("")}</ul>`
+        : '<p class="muted">无</p>'}</section>`;
+    const covered = row => `<strong>${esc(row.id)}</strong> ${esc(row.text)}
+      <span class="muted">（答复 ${esc(row.answer_ids.join("、"))}）</span>`;
+    const closedTexts = new Set(preview.closed_discussion.map(row => row.text));
+    const issue = row => `<strong>${esc(row.label)}</strong> ${esc(row.message)}`;
+    openModal({
+      title: "应用已有答复并重新审查",
+      hint: preview.can_apply ? `确认后将为规格 v${preview.version} 生成新版本并重新审查。`
+        : "本次没有可应用的已确认答复或可解除的审查阻断。",
+      content: section("将关闭的讨论项", preview.closed_discussion, covered)
+        + section("将失效的默认约束", preview.superseded_constraints, covered)
+        + section("其他将解除的审查阻断", preview.cleared_audit.filter(row => !closedTexts.has(row.message)), issue)
+        + section("仍需处理的审查阻断", preview.remaining_blockers, issue),
+      confirmLabel: "应用并重新审查",
+      needReason: false,
+      onOk: preview.can_apply ? async () => {
+        const result = await postJson("/api/spec/reconcile", {
+          run_id: runId, action: "apply", actor: "human:web",
+          expected_version: preview.version, expected_hash: preview.hash,
+          expected_preview: preview.preview_hash,
+        });
+        const remaining = result.audit.counts.blocking;
+        toast(remaining ? `审查已更新，仍有 ${remaining} 项阻断` : "答复已应用，规格审查通过",
+          remaining ? "warn" : "ok");
+        await loadJob(true);
+      } : null,
+    });
+  } catch (error) {
+    toast(errorMessage(error), "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function editSnapshotItem(itemId) {
   if (S.mode === "replay") return;
   const res = getResult() || {};
@@ -2675,8 +2721,14 @@ function pendingHumanCard() {
     return `<li class="pending-item${row.blocking ? " is-blocking" : ""}">
       <div class="pending-head"><span class="mono">${esc(row.id)}</span>${tag}<span class="pending-src">${esc(row.source || "")}</span></div>
       <p class="pending-text">${esc(row.text || "")}</p>
+      ${row.why_human ? `<p class="pending-hint">需要你确认的原因：${esc(row.why_human)}</p>` : ""}
+      ${row.impact ? `<p class="pending-hint">影响：${esc(row.impact)}</p>` : ""}
+      ${row.answer_hint ? `<p class="pending-hint">答复方式：${esc(row.answer_hint)}</p>` : ""}
+      ${row.recommendation ? `<p class="pending-hint">讨论建议：${esc(row.recommendation)}</p>` : ""}
       ${hint ? `<p class="pending-hint">${esc(hint)}</p>` : ""}
       ${optionButtons ? `<div class="row-actions pending-options">${optionButtons}</div>` : ""}
+      ${S.mode === "live" && row.recommendation ? `<button class="btn ghost small" data-pending-option=""
+        data-pending-id="${esc(row.id)}" data-pending-text="${esc(row.recommendation)}">采用讨论建议</button>` : ""}
       ${row.original ? `<details class="pending-original"><summary>查看原始异议</summary><p>${esc(row.original)}</p></details>` : ""}
       ${S.mode === "live" ? `<button class="btn small" data-answer-pending="${esc(row.id)}">${row.kind === "objection" ? "自定义裁决" : "自定义答复"}</button>` : ""}
     </li>`;
@@ -5346,12 +5398,17 @@ function editSpecItem(itemId) {
 /* ---------------------------------------------------------------- 10. 弹层 */
 let modalHandler = null;
 function openModal(opts) {
-  const { title, hint, needReason, reasonLabel, requireText, textLabel, textValue, onOk } = opts;
+  const { title, hint, content, confirmLabel, needReason, reasonLabel, requireText, textLabel, textValue, onOk } = opts;
   $("#modalTitle").textContent = title;
   $("#modalHint").textContent = hint || "";
   $("#modalReasonField").hidden = needReason === false;
   $("#modalReasonLabel").textContent = reasonLabel || "理由";
   $("#modalReason").value = "";
+  const previewField = $("#modalPreview");
+  if (previewField) {
+    previewField.hidden = !content;
+    previewField.innerHTML = content || "";
+  }
   const textField = $("#modalTextField");
   if (textField) textField.remove();
   if (textValue !== undefined || (requireText && needReason === false)) {
@@ -5363,8 +5420,12 @@ function openModal(opts) {
     wrap.querySelector("textarea").value = textValue ?? "";
   }
   $("#modalError").hidden = true;
+  $("#modalOk").hidden = !onOk;
+  $("#modalOk").textContent = confirmLabel || "确认";
+  const cancelButton = $("#modalCancel");
+  if (cancelButton) cancelButton.textContent = onOk ? "取消" : "关闭";
   $("#modalOk").disabled = false;
-  modalHandler = async () => {
+  modalHandler = onOk ? async () => {
     const reason = $("#modalReason").value.trim();
     const textEl = $("#modalText");
     const text = textEl ? textEl.value.trim() : undefined;
@@ -5379,13 +5440,14 @@ function openModal(opts) {
     } finally {
       $("#modalOk").disabled = false;
     }
-  };
+  } : null;
   $("#modal").hidden = false;
   setTimeout(() => {
     if ($("#modal").hidden) return;
     const textInput = $("#modalText");
     if (textInput) textInput.focus();
     else if (!$("#modalReasonField").hidden) $("#modalReason").focus();
+    else cancelButton?.focus();
   }, 30);
 }
 function showModalError(text) {
@@ -5440,7 +5502,7 @@ function setNrTab(tab) {
   $("#nrPaneIdea").hidden = NR.tab !== "idea";
   $("#nrPaneSpec").hidden = NR.tab !== "spec";
   $("#newRunHint").textContent = NR.tab === "idea"
-    ? "入口 1：需求文本 → 讨论 → 规格 → 计划。真模型一轮约 6–14 分钟，期间不要关页面。"
+    ? "入口 1：需求文本 → 讨论 → 规格 → 计划。"
     : "入口 2：导入已审定的规格 JSON 或需求模块导出的 Markdown，校验后生成计划。";
 }
 
@@ -5768,6 +5830,8 @@ function bindStaticEvents() {
     if (urlBtn) { openUrl(urlBtn.dataset.fileUrl); return; }
     const editBtn = ev.target.closest("[data-edit-item]");
     if (editBtn) { editSnapshotItem(editBtn.dataset.editItem); return; }
+    const reconcileBtn = ev.target.closest("[data-reconcile-spec]");
+    if (reconcileBtn) { previewDiscussionAnswers(reconcileBtn); return; }
     const answerBtn = ev.target.closest("[data-answer]");
     if (answerBtn) { answerEscalation(answerBtn.dataset.answer); return; }
     const optionBtn = ev.target.closest("[data-pending-option]");

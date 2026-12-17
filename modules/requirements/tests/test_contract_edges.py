@@ -12,6 +12,10 @@ from ideaflow.specflow import run
 
 
 class ContractEdges(unittest.TestCase):
+    def test_explicit_disable_is_distinct_from_using_a_prohibited_feature(self):
+        self.assertFalse(introduces_subject("eval", "用白名单解析算式，禁用 eval/exec。"))
+        self.assertTrue(introduces_subject("eval", "用白名单解析算式，但错误时使用 eval。"))
+
     def test_reserved_names_are_not_exports(self):
         for name in [*dir(builtins), *keyword.kwlist, '__hidden', 'hidden__']:
             with self.subTest(name=name):

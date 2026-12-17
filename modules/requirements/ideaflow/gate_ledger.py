@@ -24,7 +24,7 @@ from typing import Any, Iterable
 from .storage import now_iso, replace_with_retry
 
 FIELD_KEY = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
-COVER_KINDS = {"evidence", "engineering", "human", "default"}
+COVER_KINDS = {"evidence", "engineering", "discussion", "human", "default"}
 DECISION_WORDS = re.compile(
     r"是否|什么|如何|怎样|怎么|多少|哪[个些种]|谁|何时|多久|还是|能否|输出|输入|格式|通道|退出码|"
     r"精度|范围|保留|支持|采用|处理|显示|返回|定义|限制|方式|流程|权限|时限|验收")
@@ -64,13 +64,22 @@ def _covers(clause: str, field_text: str) -> bool:
     return len(shared) >= need
 
 
+def is_question_bookkeeping(clause: str) -> bool:
+    """识别自动拆解时误当成问题的议题归并备注。"""
+    clause = clause.strip().rstrip("？?。")
+    references = r"(?:Q|OBJ)-\d+(?:\s*[~～—–至、,，]\s*(?:Q|OBJ)-\d+)*"
+    return bool(re.fullmatch(
+        r"(?:是(?:唯一)?无法用默认值消解的交付范围冲突\s*)?"
+        rf"[（(]?\s*(?:合并|归并)\s*{references}\s*[）)]?", clause, re.I))
+
+
 def unmapped_clauses(item_text: str, field_texts: Iterable[str]) -> list[str]:
     """模型拆解后仍未映射到的原文片段；只保留带决策词的片段。"""
     fields = [text for text in field_texts if text]
     gaps = []
     clauses = _clauses(item_text)
     for index, clause in enumerate(clauses):
-        if len(clause) < 4 or not DECISION_WORDS.search(clause):
+        if len(clause) < 4 or not DECISION_WORDS.search(clause) or is_question_bookkeeping(clause):
             continue
         if (re.search(r"用.+验证|(?:应|需|请|建议|必须)(?:验证|测试|确保|核验|检查)|^(?:验证|测试|确保|核验|检查)", clause)
                 and not re.search(r"是否|什么|如何|怎样|怎么|多少|哪|谁|何时|多久|还是|能否|吗|或者", clause)

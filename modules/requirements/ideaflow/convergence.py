@@ -107,6 +107,7 @@ def evaluate_termination(board: Blackboard, *, max_rounds: int,
             "blocking": len(blocking), "value_open": len(value_open),
             "fact_open": len(fact_open), "max_rounds": max_rounds}
 
+
     technical_pending = [row for row in board.open_questions
                          if row.get("triage") == "technical_error"]
     if technical_pending:

@@ -159,7 +159,7 @@ class RetryGuardTest(unittest.TestCase):
 class SpecJobRetryTest(unittest.TestCase):
     """规格任务失败后从同一 job 重试：缓存复用 + 同目录产出 spec.json。"""
 
-    def test_e1_07_retry_only_failed_final_items(self):
+    def test_human_answer_goes_directly_to_spec_with_internal_blocker_recorded(self):
         from unittest.mock import patch
         from ideaflow.pipeline import save_checkpoint
 
@@ -195,26 +195,18 @@ class SpecJobRetryTest(unittest.TestCase):
             with patch.object(store, '_agent', return_value=agent), patch.object(job, 'wait_for_answers', answer):
                 with patch('ideaflow.pipeline.save_checkpoint', checkpoint):
                     store._execute(job)
-                self.assertEqual(job.error['code'], 'TECHNICAL_ERROR', job.error)
-                target = job.run_dir
-                with patch('ideaflow.specflow.run_discussion', side_effect=AssertionError('重放讨论')):
-                    for broken in (True, False):
-                        reviewed.clear()
-                        prompts.clear()
-                        agent.broken = broken
-                        store.retry(job)
-                        deadline = time.monotonic() + 20
-                        while job.state == 'running' and time.monotonic() < deadline:
-                            time.sleep(0.05)
-                        self.assertEqual(reviewed, [injected[-1]])
-                        if broken:
-                            self.assertEqual(job.error['code'], 'TECHNICAL_ERROR')
-                            self.assertFalse(prompts)
-                self.assertEqual(job.state, 'done', job.error)
-                self.assertEqual(prompts, [['是否允许删除订单？']])
-                self.assertEqual(job.run_dir, target)
-                self.assertTrue((target / 'spec.json').is_file())
-                self.assertTrue((target / 'review.json').is_file())
+                self.assertEqual(job.state, "done", job.error)
+                self.assertIn(["是否允许导出订单？"], prompts)
+                self.assertFalse(any("是否允许删除订单？" in batch for batch in prompts))
+                from ideaflow.snapshot import load
+                from ideaflow.spec import load_spec
+                snapshot = load(job.run_dir)
+                self.assertTrue(any("是否允许导出订单" in item["text"] and "允许" in item["text"]
+                                    for item in snapshot.items if item["type"] == "requirement"))
+                spec = load_spec(job.run_dir)
+                self.assertEqual(spec.status, "blocked")
+                self.assertTrue(any("是否允许删除订单？" in item["question"]
+                                    for item in spec.blocking_open_items))
 
     def test_failed_spec_job_retries_into_same_run_dir(self) -> None:
         from unittest.mock import patch

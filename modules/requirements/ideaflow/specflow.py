@@ -27,7 +27,8 @@ from .reviews import review_all
 from .replay import append as append_replay, record_spec
 from .roles import DISCUSSION_ROLES
 from .revisions import save_revisions, scope_revision
-from .snapshot import build, load, save
+from .triage import is_blocking
+from .snapshot import build, covered_discussion_ids, load, save
 from .spec import build_spec, save_spec
 from .spec_doc import export_spec
 from .spec_review import finalize_review, save_reviewed_spec
@@ -145,7 +146,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             discussion = resume_final_gate(checkpoint, agent=agent, progress=progress,
                                            answers=answers, await_answers=needs_resolution,
                                            answer_gate=answer_gate if await_answers else None,
-                                           gate_ledger_path=gate_ledger_path)
+                                           gate_ledger_path=gate_ledger_path, handoff_to_spec=True)
         else:
             say("先跑讨论：澄清 → 六角色发散 → 批判/回应 → 整合 → 签署")
             discussion = run_discussion(raw_text, constraints=constraints,
@@ -156,14 +157,14 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                                         await_answers=needs_resolution,
                                         answer_gate=answer_gate if await_answers else None,
                                         replay_root=target, cache_path=cache_path,
-                                        gate_ledger_path=gate_ledger_path)
+                                        gate_ledger_path=gate_ledger_path, handoff_to_spec=True)
         board = discussion.board
-        require_resolved_blockers(board)
+        if not discussion.report.get("direct_spec_handoff"):
+            require_resolved_blockers(board)
         _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")
         if agent is not None and hasattr(agent, "bind_run"):
             agent.bind_run(target)
-        say(f"讨论完成：{len(board.claims)} 条主张、"
-            f"{len(board.unresolved_blocking())} 条未解决阻断")
+        say("整理需求快照：合并已完成的讨论与人工答复，人工答复优先于候选方案")
         proposal_markdown = render_proposal(
             board, run_id=run_id, created_at=now_iso(),
             agent_name=getattr(agent, "name", "mock") if agent else "mock")
@@ -230,6 +231,20 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     emit_progress({"type": "spec_step_start", "phase": "spec", "spec_step": "spec"})
     spec = build_spec(snapshot, race.drafts, reviews, features=feature_payload,
                       claim_refs=claim_refs)
+    if discussion is not None and discussion.report.get("direct_spec_handoff"):
+        covered = covered_discussion_ids(board)
+        for row in board.open_questions + board.unresolved_blocking():
+            if (not is_blocking(row) or row.get("resolution") or row.get("duplicate_of")
+                    or row.get("gate_children") or row["id"] in covered):
+                continue
+            spec.open_items.append({
+                "id": f"OPEN-{len(spec.open_items) + 1:02d}",
+                "question": f"讨论未决（{row['id']}）：{row['text']}",
+                "impact": [], "blocking": True, "candidates": [],
+                "origin": "discussion", "resolution": None,
+            })
+        if spec.blocking_open_items:
+            spec.status = "blocked"
     write_json(target / "review.json", reviews)
     save_spec(spec, target)
     say(f"评审整合：以 {spec.base_draft} 为基线，{len(spec.decisions)} 条决策、"
