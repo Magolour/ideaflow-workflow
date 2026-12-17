@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import llm_profiles
 from codegen import target_path
 from cli_provider import CLIError, backend_name, json_provider
+from model_failure import ProviderUnavailable
 
 _runtime_models = {"default": {}, "roles": {}}
 
@@ -111,6 +112,9 @@ def chat_json(system: str, user: str) -> dict:
                 body = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace").replace(api_key, "••••")[:200]
+            if exc.code in {401, 402, 403}:
+                raise ProviderUnavailable('authentication' if exc.code != 402 else 'quota',
+                                          f'模型接口 HTTP {exc.code}：{detail}') from None
             if exc.code in FALLBACK_STATUS or exc.code >= 500:
                 errors.append(f"{model} HTTP {exc.code}: {detail}")
                 continue

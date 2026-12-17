@@ -1,4 +1,4 @@
-﻿"""可视化模块（成员5）的回归断言。
+"""可视化模块（成员5）的回归断言。
 
 两类检查：
   1. 页面锚点：计划号/规格版本徽标、按 layers 并排的依赖图、任务详情（来源/产物）、
@@ -234,6 +234,7 @@ const document = {createElement() {
 const setTimeout = callback => callback();
 const esc = text => text;
 const S = {mode: "live"};
+const viewState = () => ({delivery_gate: {can_confirm: true, reasons: []}});
 const delivery = () => ({delivery_id: "DLV-001"});
 const progressStats = () => ({risky: true});
 const deliveryRiskText = () => "存在未验证项";
@@ -2401,7 +2402,7 @@ const history = { replaceState() {} };
   for (const r of ["default", "ba", "user", "tech", "innovation", "risk", "skeptic", "synthesizer", "feature", "group-A", "group-B"]) {
     assert.ok(modelRoles.requirements[r], "requirements 缺少角色 " + r);
   }
-  for (const r of ["default", "codegen", "deps", "spec_parse", "plan_review", "impact", "product_profile", "repair"]) {
+  for (const r of ["default", "codegen", "deps", "spec_parse", "plan_review", "impact", "product_profile", "repair", "final_review"]) {
     assert.ok(modelRoles.orchestrator[r], "orchestrator 缺少角色 " + r);
   }
 

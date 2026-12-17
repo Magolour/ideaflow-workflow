@@ -16,10 +16,125 @@ from __future__ import annotations
 
 import argparse
 import copy
+import io
 import json
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 import urllib.parse
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _prepare_demo_workspace() -> Path:
+    """演示夹具使用与当前校园二手书流程一致的独立成品目录，不复用其他项目的交付物。"""
+    root = Path(tempfile.mkdtemp(prefix="ideaflow-demo-campus-books-"))
+    main_lines = [
+        "import sys",
+        "",
+        "BOOKS = ['高等数学（第七版）', '线性代数同济版', '大学英语综合教程', '计算机组成原理']",
+        "query = ' '.join(sys.argv[1:]).strip()",
+        "matches = [book for book in BOOKS if query in book] if query else BOOKS",
+        "print('校园二手书交易 · 教材列表')",
+        "for book in matches:",
+        "    print('-', book)",
+        "if query and not matches:",
+        "    print('未找到匹配教材')",
+        "    sys.exit(1)",
+        "",
+    ]
+    (root / "main.py").write_text("\n".join(main_lines), encoding="utf-8")
+    readme_lines = [
+        "# 校园二手书交易 · 演示成品",
+        "",
+        "运行方式：`python main.py 数学`",
+        "",
+        "支持按关键词检索校内二手教材。",
+        "",
+    ]
+    (root / "README.md").write_text("\n".join(readme_lines), encoding="utf-8")
+    (root / "requirements.lock").write_text("# 演示成品仅使用 Python 标准库\n", encoding="utf-8")
+    (root / "tests").mkdir(exist_ok=True)
+    test_lines = [
+        "import unittest",
+        "from main import BOOKS",
+        "",
+        "class BookTests(unittest.TestCase):",
+        "    def test_has_books(self):",
+        "        self.assertGreaterEqual(len(BOOKS), 4)",
+        "",
+    ]
+    (root / "tests" / "test_books.py").write_text("\n".join(test_lines), encoding="utf-8")
+    manifest = {
+        "schema_version": "v2", "manifest_id": "MAN-CAMPUS-BOOKS-001", "spec_id": "SPEC-2026-001",
+        "stage": "verified", "app_name": "Campus Books", "app_type": "cli",
+        "summary": "校园二手书交易演示成品：支持按关键词检索校内二手教材。",
+        "entrypoint": {"path": "main.py", "start_command": ["python", "main.py"],
+                       "readme_path": "README.md",
+                       "usage_examples": ["python main.py 数学", "python main.py 英语", "python main.py 计算机"]},
+        "functional_check": {"command": ["python", "-m", "unittest", "discover", "-s", "tests", "-v"]},
+        "user_journeys": [{"journey_id": "UJ-01", "title": "按关键词找教材",
+                           "steps": ["执行 python main.py 数学"],
+                           "expected_outcome": "输出包含高等数学或线性代数的匹配结果"}],
+        "created_at": "2026-11-26T10:20:00+08:00",
+        "health_check": {"mode": "cli_smoke", "command": ["python", "main.py", "数学"],
+                         "expected_exit_codes": [0], "expected_stdout_contains": "高等数学"},
+    }
+    (root / "app_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return root
+
+
+_FIXTURE_WORKSPACE = _prepare_demo_workspace()
+_FIXTURE_TACC = _ROOT / "deliverables" / "calculator-auto-evidence" / "tacc" / "TACC-V2-A1"
+
+
+def _workspace_files():
+    rows = []
+    if _FIXTURE_WORKSPACE.is_dir():
+        for path in sorted(_FIXTURE_WORKSPACE.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            rows.append({"path": path.relative_to(_FIXTURE_WORKSPACE).as_posix(),
+                         "size": path.stat().st_size})
+    return rows
+
+
+def _workspace_file(relative: str):
+    root = _FIXTURE_WORKSPACE.resolve()
+    target = (root / relative).resolve()
+    if root not in target.parents or not target.is_file():
+        raise FileNotFoundError(relative)
+    data = target.read_bytes()
+    return {"path": relative, "size": len(data), "content": data.decode("utf-8")}
+
+
+def _workspace_zip():
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for row in _workspace_files():
+            archive.write(_FIXTURE_WORKSPACE / row["path"], row["path"])
+    return buffer.getvalue()
+
+
+def _tacc_payload():
+    checks = [
+        {"id": "functional_check", "status": "passed", "message": "functional_check 通过（校园二手书检索用例）", "evidence": "output/acceptance_report.json"},
+        {"id": "g1_engineering", "status": "passed", "message": "G1 工程层通过", "evidence": ""},
+        {"id": "anti_shell", "status": "passed", "message": "入口真实导入并调用项目模块", "evidence": ""},
+        {"id": "entry_behavior", "status": "passed", "message": "入口行为有集成用例覆盖", "evidence": ""},
+        {"id": "integrity", "status": "passed", "message": "受保护文件未被修改", "evidence": ""},
+        {"id": "case_execution", "status": "passed", "message": "12/12 用例通过", "evidence": ""},
+        {"id": "coverage", "status": "passed", "message": "覆盖完整", "evidence": ""},
+        {"id": "baseline", "status": "passed", "message": "基线一致", "evidence": ""},
+    ]
+    return {"report": {"attempt_id": "TACC-CAMPUS-01", "status": "passed", "checks": checks,
+                       "coverage": {"requirements": 6, "with_evidence": 6}, "failures": []},
+            "pipeline": {"attempt": 1}}
 
 TS = "2026-11-26T10:%02d:%02d+08:00"
 
@@ -131,6 +246,7 @@ def now_seq() -> int:
 class Orchestrator:
     def __init__(self) -> None:
         self.lock = threading.RLock()
+        self.backend = "api"
         self.tasks = copy.deepcopy(TASKS)
         self.edges = copy.deepcopy(EDGES)
         self.layers = copy.deepcopy(LAYERS)
@@ -618,6 +734,58 @@ JOB_RESULT = {
     "files": {"markdown": "spec.v2.md", "html": "spec.v2.html"},
     "markdown": "# 校园二手书交易\n", "html": "<h1>校园二手书交易</h1>",
 }
+JOB_RESULT["files"] = {"prd": "prd.md", "proposal": "proposal.md", "snapshot": "snapshot.json"}
+FIXTURE_PRD = """# 校园二手书交易小程序 · 产品需求文档（PRD）
+
+## 1. 项目背景与目标
+
+面向本校学生的二手教材交易场景，提供**发布、搜索、线下交易与自提**的完整闭环。首版目标是在 14 天内交付可演示版本，优先保证交易主链路可用。
+
+## 2. 目标用户与核心场景
+
+| 用户角色 | 核心诉求 | 典型场景 |
+| --- | --- | --- |
+| 卖家学生 | 快速发布闲置教材 | 学期末整理教材，拍照发布 |
+| 买家学生 | 按学院/书名找到教材 | 开学前搜索指定课程教材 |
+| 自提点管理员 | 核验自提码交付 | 线下核销订单 |
+
+## 3. 功能需求
+
+- **R-01 发布与浏览**：支持填写书名、价格、成色并发布；首页展示最新教材。
+- **R-02 列表与检索**：支持按学院筛选、按书名搜索，列表分页 20 条。
+- **R-03 订单与自提**：下单后生成自提码，60 秒内可查看；支持卖家确认交付。
+- **R-04 搜索性能**：单校万级数据下搜索响应不超过 100ms。
+- **R-05 交易后互评**：交易完成后支持双方评价，评价不可撤销（首版后置，需人工裁决）。
+
+## 4. 约束与边界
+
+- 约束 **C-01**：只做本校范围，不做跨校交易。
+- 约束 **C-02**：首版不引入线上支付，仅支持线下交易。
+- 明确非目标：跨校交易、线上支付、复杂信用体系。
+
+## 5. 待澄清事项
+
+1. **Q-01 自提点归属**：由校方提供还是校企共建尚未确定，涉及交付责任划分。
+2. **OQ-01 信用分体系**：是否与学院数据打通，首版是否需要展示。
+
+## 6. 验收与成功标准
+
+- 主流程可走通：发布 → 搜索 → 下单 → 自提码 → 确认交付。
+- 关键页面在移动端视口下可正常操作。
+- 所有阻断性需求均有对应验收用例与证据。
+"""
+FIXTURE_PROPOSAL = """# 讨论纪要（proposal.md）
+
+## 结论摘要
+
+- 首版范围聚焦发布、搜索、线下交易与自提，**评价能力后置**。
+- 基线采用 A 组方案，全局工期约 **14 天**。
+
+## 主要分歧
+
+- 风险评审认为自提点归属未定，属于 blocking 风险，需人工裁决。
+- 质疑者指出评价不可撤销会放大差评风险，建议延期验证。
+"""
 JOB = {
     "id": "JOB-20261126-01", "state": "done", "flow": "spec", "case": "campus-books",
     "live": False, "idea": "校园二手书交易小程序", "constraints": ["只做本校"],
@@ -677,6 +845,15 @@ def make_handler(role: str):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_bytes(self, status, body: bytes, content_type: str, filename: str = ""):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def log_message(self, fmt, *args):
             return
 
@@ -685,7 +862,7 @@ def make_handler(role: str):
             query = urllib.parse.parse_qs(parsed.query)
             if role == "orchestrator":
                 if parsed.path == "/api/health":
-                    return self._send(200, {"status": "ok", "started": True,
+                    return self._send(200, {"status": "ok", "started": True, "backend": ORCH.backend,
                                             "instance_status": ORCH.status})
                 if parsed.path == "/api/progress":
                     with ORCH.lock:
@@ -705,12 +882,55 @@ def make_handler(role: str):
                 if parsed.path == "/api/summary":
                     with ORCH.lock:
                         return self._send(*ORCH.summary())
+                if parsed.path == "/api/saves":
+                    return self._send(200, {"saves": []})
+                if parsed.path == "/api/workspace":
+                    files = _workspace_files()
+                    root = str(_FIXTURE_WORKSPACE)
+                    with ORCH.lock:
+                        snap = ORCH.snapshot()
+                    return self._send(200, {"root": root, "root_dir": root, "files": files, "total": len(files),
+                                            "instance_id": snap.get("instance_id"), "run_id": snap.get("instance_id"),
+                                            "plan_id": snap.get("plan_id")})
+                if parsed.path == "/api/workspace/download":
+                    try:
+                        body = _workspace_zip()
+                    except Exception:
+                        return self._send(404, {"error": "NO_DELIVERY_FILES", "message": "当前工作区暂无可下载的成品文件"})
+                    return self._send_bytes(200, body, "application/zip", "ideaflow-fixture-delivery.zip")
+                if parsed.path == "/api/file":
+                    relative = (query.get("path") or [""])[0]
+                    try:
+                        return self._send(200, _workspace_file(relative))
+                    except (FileNotFoundError, UnicodeDecodeError):
+                        return self._send(404, {"error": "FILE_NOT_FOUND", "message": "文件不存在或不在工作区内"})
+                if parsed.path == "/api/tacc/report":
+                    return self._send(200, _tacc_payload())
             else:
                 if parsed.path == "/api/health":
                     return self._send(200, {"ok": True, "mode": "fixture"})
                 if parsed.path == "/api/job":
                     with REQ.lock:
                         return self._send(200, {"job": REQ.job})
+                if parsed.path == "/api/runs":
+                    return self._send(200, {"runs": [{"id": "RUN-20261126-01", "flow": "spec", "status": "draft", "idea": "校园二手书交易小程序", "updated": "2026-11-26T10:20:00+08:00"}]})
+                if parsed.path == "/api/run":
+                    with REQ.lock:
+                        payload = copy.deepcopy(REQ.job["result"])
+                        payload["id"] = payload.get("run_id") or "RUN-20261126-01"
+                        payload.setdefault("files", {"prd": "prd.md", "proposal": "proposal.md", "snapshot": "snapshot.json"})
+                        return self._send(200, payload)
+                if parsed.path == "/api/download":
+                    artifact = (query.get("artifact") or ["prd"])[0]
+                    run_id = (query.get("run_id") or ["RUN-20261126-01"])[0]
+                    if artifact == "prd":
+                        return self._send_bytes(200, FIXTURE_PRD.encode("utf-8"), "text/markdown; charset=utf-8", "prd.md")
+                    if artifact == "proposal":
+                        return self._send_bytes(200, FIXTURE_PROPOSAL.encode("utf-8"), "text/markdown; charset=utf-8", "proposal.md")
+                    if artifact == "snapshot":
+                        body = json.dumps(REQ.job["result"].get("snapshot") or {}, ensure_ascii=False, indent=2).encode("utf-8")
+                        return self._send_bytes(200, body, "application/json; charset=utf-8", "snapshot.json")
+                    return self._send(404, {"error": "ARTIFACT_NOT_FOUND", "message": artifact})
             return self._send(404, {"error": "NOT_FOUND", "message": parsed.path, "details": {}})
 
         def do_POST(self):  # noqa: N802
@@ -718,6 +938,32 @@ def make_handler(role: str):
             length = int(self.headers.get("Content-Length") or 0)
             packet = json.loads(self.rfile.read(length) or b"{}")
             if role == "orchestrator":
+                if parsed.path == "/api/llm/config":
+                    if isinstance(packet, dict) and set(packet) == {"backend"} and packet.get("backend") in ("api", "cli"):
+                        ORCH.backend = packet["backend"]
+                        return self._send(200, {"ok": True, "backend": ORCH.backend})
+                    return self._send(200, {"ok": True})
+                if parsed.path == "/api/project/run":
+                    text = str((packet or {}).get("input") or "").strip()
+                    cmd = [sys.executable, "main.py"] + ([text] if text else [])
+                    started = time.monotonic()
+                    try:
+                        env = dict(__import__("os").environ)
+                        env["PYTHONIOENCODING"] = "utf-8"
+                        done = subprocess.run(cmd, cwd=str(_FIXTURE_WORKSPACE), capture_output=True, timeout=10,
+                                              stdin=subprocess.DEVNULL, env=env)
+                        return self._send(200, {"ok": done.returncode == 0, "kind": "cli", "command": cmd,
+                                                "exit_code": done.returncode,
+                                                "stdout": done.stdout.decode("utf-8", "replace"),
+                                                "stderr": done.stderr.decode("utf-8", "replace"),
+                                                "duration_ms": round((time.monotonic() - started) * 1000),
+                                                "message": "程序运行完成"})
+                    except subprocess.TimeoutExpired:
+                        return self._send(200, {"ok": False, "kind": "cli", "command": cmd, "exit_code": -1,
+                                                "stdout": "", "stderr": "程序运行超时", "duration_ms": 10000,
+                                                "message": "程序运行超时"})
+                if parsed.path == "/api/project/stop":
+                    return self._send(200, {"ok": True, "stopped": False})
                 with ORCH.lock:
                     if parsed.path == "/api/events":
                         return self._send(*ORCH.human_op(packet))
@@ -725,6 +971,8 @@ def make_handler(role: str):
                         return self._send(*ORCH.graph_edit(packet))
             else:
                 with REQ.lock:
+                    if parsed.path == "/api/llm/config":
+                        return self._send(200, {"ok": True})
                     if parsed.path == "/api/spec/answer":
                         return self._send(200, {"ok": True, "answer": packet.get("answer")})
                     if parsed.path == "/api/generate":

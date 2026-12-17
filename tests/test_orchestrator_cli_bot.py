@@ -126,12 +126,23 @@ class CliIntegration(unittest.TestCase):
         self.replies["spec_parse"] = {"tasks": plan_adapter.plan_from_spec(
             self.data, with_test_tasks=False)["tasks"]}
         self.save_config()
-        a = self.make_agent()
-        a.start(self.data, self.spec.read_bytes())
-        with a.lock:
-            a.process({"type": "human_op", "action": "approve"})
+        with patch.object(agent.workbench_tacc, "_paired_profile", return_value=None):
+            a = self.make_agent()
+            a.start(self.data, self.spec.read_bytes())
+            with a.lock:
+                a.process({"type": "human_op", "action": "approve"})
         self.assertIn("CLI_BAD_JSON", a.waiting_on["reason"])
         self.assertIsNone(a.delivery)
+
+    def test_json_retries_once_on_bad_json(self):
+        from cli_provider import OrchestratorCLIProvider
+        self.settings["profiles"]["one"]["retries"] = 1
+        self.save_config()
+        bot = OrchestratorCLIProvider(self.config)
+        with patch.object(OrchestratorCLIProvider, "__call__",
+                          side_effect=["not json", '{"ok": true}']) as call:
+            self.assertEqual(bot.json("sys", "user", role="spec_parse"), {"ok": True})
+        self.assertEqual(call.call_count, 2)
 
     def test_cli_commands(self):
         def run(script, *args):
@@ -195,8 +206,10 @@ class CliIntegration(unittest.TestCase):
             self.assertEqual(result["report"]["status"], "passed")
             self.assertFalse((a.out_dir / "acceptance_report.json").exists())
             for route in ("spec_parse spec_parse", "spec_parse deps", "plan_review plan_review",
-                          "product_profile profile", "codegen codegen:MOD-"):
+                          "codegen codegen:MOD-"):
                 self.assertIn(route, self.calls())
+            # 标准规格有精确配对画像，CLI 后端也不应该再调用模型现场生成画像
+            self.assertNotIn("product_profile profile", self.calls())
 
     def test_level_one_cli_repair_reruns_unittest(self):
         # Break one implementation only. The separate repair reply remains intact.

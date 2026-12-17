@@ -1,0 +1,250 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ideaflow.local/contracts/v2/execution.schema.json",
+  "title": "执行身份、变更预览与交付门",
+  "$defs": {
+    "inputPin": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "spec",
+        "plan",
+        "scaffold"
+      ],
+      "properties": {
+        "spec": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "plan": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "scaffold": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    },
+    "attempt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dispatch_id",
+        "task_id",
+        "status",
+        "process_state",
+        "input_pin",
+        "file_scope",
+        "started_at"
+      ],
+      "properties": {
+        "dispatch_id": {
+          "type": "string",
+          "pattern": "^DSP-[a-f0-9]{32}$"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "retry_of": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "running",
+            "succeeded",
+            "failed",
+            "acknowledged",
+            "interrupted"
+          ]
+        },
+        "process_state": {
+          "enum": [
+            "not_started",
+            "active",
+            "exited",
+            "unknown"
+          ]
+        },
+        "input_pin": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "spec",
+            "plan",
+            "scaffold"
+          ],
+          "properties": {
+            "spec": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "plan": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "scaffold": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          }
+        },
+        "file_scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "finished_at": {
+          "type": "string"
+        }
+      }
+    },
+    "deliveryGate": {
+      "type": "object",
+      "required": [
+        "can_confirm",
+        "technical_verified",
+        "reasons"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "can_confirm": {
+          "type": "boolean"
+        },
+        "technical_verified": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "evidence_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence_hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "changePreview": {
+      "type": "object",
+      "required": [
+        "change_id",
+        "baseline_hash",
+        "plan_hash",
+        "impacted_task_ids",
+        "retained_task_ids",
+        "classification",
+        "summary",
+        "created_at"
+      ],
+      "properties": {
+        "change_id": {
+          "type": "string",
+          "pattern": "^CR-[a-f0-9]{32}$"
+        },
+        "baseline_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "plan_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "impacted_task_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "retained_task_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "classification": {
+          "type": "object",
+          "required": [
+            "tier",
+            "reason",
+            "stages"
+          ],
+          "properties": {
+            "tier": {
+              "enum": [
+                "T0",
+                "T1",
+                "T2",
+                "T3"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            },
+            "stages": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "reasons": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "new_tasks": {
+          "type": "array"
+        },
+        "new_edges": {
+          "type": "array"
+        },
+        "proposed_spec": {
+          "type": "object"
+        },
+        "proposed_plan": {
+          "type": "object"
+        },
+        "added_modules": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

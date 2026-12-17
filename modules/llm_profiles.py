@@ -15,7 +15,7 @@ ROLES = {
     ),
     "orchestrator": (
         "codegen", "deps", "spec_parse",
-        "plan_review", "impact", "product_profile", "repair",
+        "plan_review", "impact", "product_profile", "repair", "final_review",
     ),
 }
 
@@ -36,7 +36,7 @@ _REQ_CLI_ROLE_MAP = {
     "synthesizer": "synth",
 }
 _REQ_CLI_ROLES = ("ba", "user", "tech", "innovation", "risk", "skeptic", "synth", "feature", "group-A", "group-B")
-_ORCH_CLI_ROLES = ("spec_parse", "plan_review", "impact", "product_profile", "codegen", "repair")
+_ORCH_CLI_ROLES = ("spec_parse", "plan_review", "impact", "product_profile", "codegen", "repair", "final_review")
 
 
 def connection(value):

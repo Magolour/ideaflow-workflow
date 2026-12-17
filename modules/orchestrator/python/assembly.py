@@ -18,17 +18,22 @@
 from __future__ import annotations
 
 import ast
+import pprint
 import hashlib
 import json
 import re
 import os
+import shutil
 import subprocess
+import tempfile
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from delivery_files import excluded
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 from scaffold_contract import write_json
 
 DEFAULT_PYTHON = "python"
@@ -329,6 +334,12 @@ def _py_literal(value) -> str:
     return repr(value)
 
 
+def _literal_lines(name: str, value) -> list[str]:
+    text = pprint.pformat(value, width=76, sort_dicts=False)
+    first, *rest = text.splitlines()
+    return [f"{name} = {first}", *(f"    {line}" for line in rest)]
+
+
 def generate_integration_test_source(scaffold: dict, profile: dict, manifest: dict) -> str:
     """生成跨模块集成测试：AST 防套壳 + 入口调用链 + 黑盒 CLI 示例。"""
     modules = scaffold.get("modules") or []
@@ -375,8 +386,10 @@ def generate_integration_test_source(scaffold: dict, profile: dict, manifest: di
         "import main as entry  # noqa: E402",
         *import_lines,
         "",
-        f"EXAMPLES = {_py_literal(examples)}",
-        f"MUST_IMPORTS = {_py_literal(export_names)}",
+        *_literal_lines("EXAMPLES", examples),
+        *_literal_lines("MUST_IMPORTS", export_names),
+        *_literal_lines("MODULES", [{"import_path": module["import_path"], "exports": [
+            export["name"] for export in module["exports"]]} for module in modules]),
         "",
         "",
         "class IntegrationTest(unittest.TestCase):",
@@ -404,9 +417,7 @@ def generate_integration_test_source(scaffold: dict, profile: dict, manifest: di
         "            self.assertIn(name, called)",
         "",
         "    def test_upstream_modules_are_importable(self):",
-        "        for module in " + _py_literal(
-            [{"import_path": module["import_path"], "exports": [
-                export["name"] for export in module["exports"]]} for module in modules]) + ":",
+        "        for module in MODULES:",
         "            imported = __import__(module[\"import_path\"], fromlist=module[\"exports\"])",
         "            for name in module[\"exports\"]:",
         "                self.assertTrue(callable(getattr(imported, name)), name)",
@@ -440,6 +451,75 @@ def generate_integration_test_source(scaffold: dict, profile: dict, manifest: di
         "",
     ])
     return "\n".join(lines)
+
+
+def _safe_relative(raw: str) -> str:
+    value = str(raw or "").replace("\\", "/").strip()
+    while value.startswith("./"):
+        value = value[2:]
+    if not value or value.startswith("/") or re.match(r"^[A-Za-z]:", value) or ".." in value.split("/"):
+        raise AssemblyError("UNSAFE_PATH", f"画像附加文件路径不安全：{raw!r}")
+    return value
+
+
+def _clean_replay_dir(root: Path) -> Path:
+    """Copy product files into an isolated empty directory for standalone replay."""
+    target = Path(tempfile.mkdtemp(prefix="ideaflow-clean-replay-"))
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if "__pycache__" in relative.parts or excluded(relative):
+            continue
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, destination)
+    return target
+
+
+def _apply_profile_artifacts(root: Path, profile: dict) -> None:
+    """Copy explicitly declared support files and run declared acceptance verifiers."""
+    for row in profile.get("support_files") or []:
+        if not isinstance(row, dict):
+            raise AssemblyError("BAD_PROFILE", "support_files 项必须是对象")
+        target_rel = _safe_relative(row.get("path"))
+        source_rel = _safe_relative(row.get("source"))
+        source = (REPO_ROOT / source_rel).resolve()
+        if not source.is_file() or REPO_ROOT.resolve() not in source.parents:
+            raise AssemblyError("SUPPORT_MISSING", f"找不到附加文件来源：{source_rel}")
+        target = root / target_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.read_bytes())
+    for row in profile.get("verify_commands") or []:
+        if not isinstance(row, dict) or not isinstance(row.get("command"), list) or not row["command"]:
+            raise AssemblyError("BAD_PROFILE", "verify_commands 项必须包含 command 数组")
+        display = [str(item) for item in row["command"]]
+        clean = bool(row.get("clean_dir"))
+        replay_dir = _clean_replay_dir(root) if clean else None
+        try:
+            result = _run(_resolve_command(display), replay_dir or root, 180)
+        finally:
+            if replay_dir is not None:
+                shutil.rmtree(replay_dir, ignore_errors=True)
+        log_rel = _safe_relative(row.get("log") or "eval/verify.log")
+        target = root / log_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        header = "$ " + " ".join(display) + "\n"
+        if clean:
+            header += "cwd: clean replay directory\n"
+        stdout = str(result.get("stdout") or "")
+        text = (header
+                + f"exit_code: {result['exit_code']}\n"
+                + "stdout:\n" + stdout + "\n"
+                + "stderr:\n" + str(result.get("stderr") or "") + "\n")
+        target.write_text(text, encoding="utf-8", newline="\n")
+        expected_exit = row.get("expected_exit_code")
+        expected_stdout = row.get("expected_stdout_contains")
+        if (expected_exit is not None and int(result["exit_code"]) != int(expected_exit)) or (
+                expected_stdout and str(expected_stdout) not in stdout):
+            raise AssemblyError(
+                "VERIFY_FAILED",
+                f"验收命令未通过：{' '.join(display)}（exit={result['exit_code']}，日志 {log_rel}）")
 
 
 def generate_readme(manifest: dict, scaffold: dict, files: list[str],
@@ -487,6 +567,19 @@ def generate_readme(manifest: dict, scaffold: dict, files: list[str],
         "",
         "单测按模块配对生成（`tests/test_<module>.py`），集成测试覆盖入口对全部上游模块的调用链。",
         "",
+    ])
+    verify_rows = [row for row in (profile or {}).get("verify_commands") or []
+                   if isinstance(row, dict) and isinstance(row.get("command"), list)]
+    if verify_rows:
+        lines.extend(["## 规格验收校验", "", "```bash"])
+        for row in verify_rows:
+            lines.append(" ".join(str(item) for item in row["command"]))
+        lines.extend(["```", ""])
+        logs = [str(row.get("log") or "") for row in verify_rows if row.get("log")]
+        if logs:
+            lines.extend(["运行结果记录在：" + "、".join(f"`{path}`" for path in logs) + "。",
+                          "上述命令在干净目录独立复跑并留存日志，验收成员可按本 README 复核。", ""])
+    lines.extend([
         "## 工程结构",
         "",
         "```text",
@@ -739,10 +832,17 @@ def assemble(workspace: str | Path, spec: dict, scaffold: dict, profile: dict, *
     _write_text(root / "requirements.lock", "")
     if case_mapping:
         write_json(root / "tests" / "t_acc_cases.json", case_mapping)
+    _apply_profile_artifacts(root, profile)
     files = []
     for path in sorted(root.rglob("*")):
-        if path.is_file() and "__pycache__" not in path.parts:
-            files.append(path.relative_to(root).as_posix())
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        relative = path.relative_to(root)
+        if relative.as_posix() in {"README.md", "manifest.json"} or excluded(relative):
+            continue
+        if relative.name.startswith(".env"):
+            continue
+        files.append(relative.as_posix())
     _write_text(root / "README.md", generate_readme(manifest, scaffold, files, profile))
     write_g1_manifest(root, manifest)
     return {

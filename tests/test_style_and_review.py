@@ -1,0 +1,227 @@
+"""Style gate and deterministic structured review node tests."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "modules/orchestrator/python"))
+
+import agent  # noqa: E402
+import codegen  # noqa: E402
+import repair  # noqa: E402
+import review_gate  # noqa: E402
+import style_gate  # noqa: E402
+import testgen  # noqa: E402
+import workbench_tacc  # noqa: E402
+
+CLEAN_MODULE = 'def hello(name: str) -> str:\n    return "hi " + name\n'
+CLEAN_TEST = (
+    "import unittest\n\n"
+    "from app.greeter import hello\n\n\n"
+    "class GreeterTest(unittest.TestCase):\n"
+    "    def test_hello(self):\n"
+    '        self.assertEqual(hello("a"), "hi a")\n'
+)
+
+
+def greeter_setup():
+    module = {
+        "module_id": "MOD-A",
+        "task_id": "T1",
+        "file_path": "src/app/greeter.py",
+        "test_file": "tests/test_greeter.py",
+        "import_path": "app.greeter",
+        "responsibility": "greeting",
+        "exports": [{"name": "hello", "kind": "function",
+                     "signature": "hello(name: str) -> str", "description": "greet"}],
+        "allowed_imports": [],
+    }
+    scaffold = {"modules": [module], "testing": {"test_dir": "tests"},
+                "shared_exceptions": [], "assembly": {"entry_file": "main.py"}}
+    task = {"task_id": "T1", "name": "greeter", "deliverable": "src/app/greeter.py",
+            "acceptance_items": ["hello works"], "write_paths": ["src/app/greeter.py"],
+            "design_refs": ["M-01"]}
+    return module, scaffold, task
+
+
+class StyleGateTest(unittest.TestCase):
+    def test_structured_style_issues(self):
+        issues = style_gate.check_source(
+            "import os, sys\n\ndef bad():\n\treturn 1 == True  \n", "x.py")
+        rules = {row["rule"] for row in issues}
+        self.assertTrue({"STYLE-E401", "STYLE-W191", "STYLE-W291", "STYLE-E712"} <= rules)
+        for row in issues:
+            self.assertEqual(row["file"], "x.py")
+            self.assertIsInstance(row["line"], int)
+            self.assertIsInstance(row["column"], int)
+        self.assertEqual([], style_gate.check_source(CLEAN_MODULE, "x.py"))
+
+    def test_prompts_include_style_rules(self):
+        for prompt in (codegen.SYSTEM_PROMPT, codegen.PAIR_SYSTEM_PROMPT, repair.SYSTEM_PROMPT):
+            self.assertIn("PEP 8", prompt)
+            self.assertIn("STYLE-E501", prompt)
+            self.assertIn("100", prompt)
+
+    def test_codegen_repairs_style_issue_and_fails_after_retry(self):
+        module, scaffold, task = greeter_setup()
+        replies = [
+            {"code": 'def hello(name: str) -> str:\n    value = "hi " + name  \n    return value\n',
+             "notes": "bad"},
+            {"code": CLEAN_MODULE, "notes": "fixed"},
+        ]
+        calls = []
+
+        def chat(system, user):
+            calls.append((system, user))
+            return replies[len(calls) - 1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = codegen.generate_scaffolded(task, tmp, chat, module, scaffold,
+                                                 require_test=False, write_test=False)
+            self.assertEqual(result["path"], "src/app/greeter.py")
+            self.assertEqual((Path(tmp) / "src/app/greeter.py").read_text(encoding="utf-8"),
+                             CLEAN_MODULE)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("STYLE-W291", calls[1][1])
+
+        def always_bad(system, user):
+            return {"code": 'def hello(name: str) -> str:\n    value = "x"  \n    return value\n',
+                    "notes": "bad"}
+
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(
+                codegen.CodegenError, "STYLE_VIOLATION|STYLE-W291"):
+            codegen.generate_scaffolded(task, tmp, always_bad, module, scaffold,
+                                        require_test=False, write_test=False)
+
+    def test_repair_retries_style_then_succeeds(self):
+        module, scaffold, _ = greeter_setup()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src/app").mkdir(parents=True)
+            (root / "tests").mkdir()
+            (root / "src/app/greeter.py").write_text(
+                'def hello(name: str) -> str:\n    return "old"\n', encoding="utf-8")
+            (root / "tests/test_greeter.py").write_text(CLEAN_TEST, encoding="utf-8")
+            calls = []
+
+            def chat(system, user):
+                calls.append((system, user))
+                if len(calls) == 1:
+                    return {"code": 'def hello(name: str) -> str:\n    value = "new"  \n    return value\n'}
+                return {"code": CLEAN_MODULE, "notes": "fixed"}
+
+            result = repair.apply_module_repair(root, module, scaffold, {"summary": "style"},
+                                                chat, round_no=1)
+            self.assertTrue(result["changed"])
+            self.assertEqual((root / "src/app/greeter.py").read_text(encoding="utf-8"),
+                             CLEAN_MODULE)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("STYLE-W291", calls[1][1])
+            self.assertIn("PEP 8", calls[0][0])
+
+
+class ReviewGateTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "project"
+        self.root.mkdir(parents=True)
+        spec = json.loads((ROOT / "cases/specs/wordcount.spec.json").read_text(encoding="utf-8"))
+        self.build = workbench_tacc.prepare(self.root, spec, None, use_paired=True)
+        self.scaffold = self.build["scaffold"]
+        self.module = self.scaffold["modules"][0]
+        self.clean = (ROOT / "cases/specs/replies/wordcount/tokenizer.py").read_text(encoding="utf-8")
+        self.test_source = testgen.build_unit_test_source(
+            self.module, self.build["plan"][self.module["module_id"]])
+        self.write_files(self.clean)
+
+    def write_files(self, module_source):
+        path = self.root / self.module["file_path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(module_source, encoding="utf-8", newline="\n")
+        test_path = self.root / self.module["test_file"]
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        test_path.write_text(self.test_source, encoding="utf-8", newline="\n")
+
+    def review_task(self):
+        return {"task_id": "T1R", "name": "review", "kind": "review", "status": "pending",
+                "attempts": 0, "suggested_role": "ai", "priority": "high",
+                "write_paths": [], "design_refs": ["M-01"], "depends_on": ["T1T"]}
+
+    def make_agent(self, **kwargs):
+        runtime = agent.RealtimeAgent(self.root, mock=True,
+                                      upload_path=self.root / "uploaded.json", **kwargs)
+        runtime._build = self.build
+        base = {"name": "task", "priority": "high", "deliverable": "d",
+                "acceptance_items": ["ok"], "suggested_role": "ai", "attempts": 0}
+        runtime.tasks = {
+            "T1": {**base, "task_id": "T1", "name": "code", "kind": "code", "status": "done",
+                   "design_refs": ["M-01"], "write_paths": [self.module["file_path"]]},
+            "T1T": {**base, "task_id": "T1T", "name": "test", "kind": "test", "status": "done",
+                    "depends_on": ["T1"]},
+            "T1R": {**base, **self.review_task()},
+        }
+        runtime.order = ["T1", "T1T", "T1R"]
+        return runtime
+
+    def test_review_report_is_structured_and_has_rule_file_line(self):
+        self.write_files(self.clean + "\nVALUE = 1  \n")
+        report = review_gate.review_module(self.root, self.module, self.scaffold, task_id="T1R")
+        self.assertEqual(report["status"], "failed")
+        style_rows = [row for row in report["issues"] if row["rule"] == "STYLE-W291"]
+        self.assertTrue(style_rows)
+        self.assertEqual(style_rows[0]["file"], self.module["file_path"])
+        self.assertIsInstance(style_rows[0]["line"], int)
+
+    def test_agent_review_task_passes_clean_and_fails_dirty(self):
+        runtime = self.make_agent()
+        task = runtime.tasks["T1R"]
+        clean_evidence = runtime._execute_task(task)
+        self.assertEqual(clean_evidence["command"], "review:deterministic")
+        self.assertEqual(clean_evidence["exit_code"], 0)
+        runtime._record_evidence(task, clean_evidence)
+        task["status"] = "done"
+        self.assertEqual(runtime._own_acceptance(task), "passed")
+        report = json.loads((self.root / "reviews/T1R.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "passed")
+
+        self.write_files(self.clean + "\nVALUE = 1  \n")
+        dirty_evidence = runtime._execute_task(task)
+        self.assertEqual(dirty_evidence["exit_code"], 1)
+        self.assertIn("STYLE-W291", dirty_evidence["stdout_tail"])
+        payload = json.loads(dirty_evidence["stdout_tail"])
+        self.assertEqual(payload["status"], "failed")
+        self.assertTrue(payload["issues"])
+        report = json.loads((self.root / "reviews/T1R.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("file", report["issues"][0])
+        self.assertIn("line", report["issues"][0])
+
+    def test_review_repair_loop_repairs_style_violation(self):
+        self.write_files(self.clean + "\nVALUE = 1  \n")
+        calls = []
+
+        def provider(system, user, request_id=None):
+            calls.append(request_id)
+            return {"code": CLEAN_MODULE if self.module["module_id"] == "MOD-A" else self.clean,
+                    "notes": "style fixed"}
+
+        runtime = self.make_agent(provider=provider)
+        runtime.auto_execute = True
+        runtime.codegen = True
+        task = runtime.tasks["T1R"]
+        evidence = runtime._execute_task(task)
+        self.assertEqual(evidence["exit_code"], 0, evidence)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((self.root / self.module["file_path"]).read_text(encoding="utf-8"),
+                         self.clean)
+        payload = json.loads(evidence["stdout_tail"])
+        self.assertEqual(payload["repair_rounds"], 1)
+        report = json.loads((self.root / "reviews/T1R.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "passed")
+
+
+if __name__ == "__main__":
+    unittest.main()

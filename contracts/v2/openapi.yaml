@@ -8,6 +8,75 @@ info:
 servers:
   - url: http://127.0.0.1:8000
 paths:
+  /api/project:
+    get:
+      summary: 只读查看当前工程入口、接口及文件指纹
+      responses:
+        "200": {description: 工程清单，不执行扫描到的脚本}
+  /api/change/preview:
+    post:
+      summary: 预览指定任务、需求、文件或已签核下一版规格的影响
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                summary: {type: string, maxLength: 4000}
+                task_ids: {type: array, items: {type: string}}
+                requirement_ids: {type: array, items: {type: string}}
+                files: {type: array, items: {type: string}}
+                signals: {type: object}
+                spec: {$ref: "spec.schema.json"}
+      responses:
+        "200":
+          description: 只生成预览，不修改工程或任务
+          content:
+            application/json:
+              schema: {$ref: "execution.schema.json#/$defs/changePreview"}
+        "400": {description: 目标或签核版本无效}
+  /api/change/confirm:
+    post:
+      summary: 确认与当前基线一致的变更预览
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [change_id, expected_baseline]
+              properties:
+                change_id: {type: string}
+                expected_baseline: {type: string}
+      responses:
+        "200": {description: 变更后的进度，修订规格仍需计划确认}
+        "400": {description: 预览已过期或仍有写任务}
+  /api/delivery/check:
+    post:
+      summary: 对已完成任务的当前工程重新执行独立验收
+      responses:
+        "200": {description: 新尝试与当前进度，原报告保持不变}
+        "400": {description: 存在未完成任务}
+  /api/delivery/confirm:
+    post:
+      summary: 同步复核当前证据并确认或退回交付
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [delivery_id, action]
+              properties:
+                delivery_id: {type: string}
+                evidence_hash: {type: string, description: 真实工程签收时必须匹配当前报告}
+                action: {enum: [approve, reject]}
+                reason: {type: string}
+                operator: {type: string}
+      responses:
+        "200": {description: 服务端已完成版本及证据复核}
+        "400": {description: 交付过期、证据不足或未通过}
   /api/validate-spec:
     post:
       summary: 只读校验导入规格，不生成计划或改变运行状态
@@ -272,6 +341,18 @@ components:
       additionalProperties: true
       required: ["instance_id", "status", "total", "tasks"]
       properties:
+        delivery_gate: {$ref: "execution.schema.json#/$defs/deliveryGate"}
+        input_pin: {$ref: "execution.schema.json#/$defs/inputPin"}
+        change_previews:
+          type: array
+          items: {$ref: "execution.schema.json#/$defs/changePreview"}
+        model_usage:
+          type: object
+          properties:
+            calls: {type: integer, minimum: 0}
+            budget: {type: integer, minimum: 1}
+            tokens: {type: [integer, "null"]}
+            cost: {type: [number, "null"]}
         paused:
           type: boolean
           description: 是否暂停实例的后续任务派发和自动执行
@@ -365,6 +446,12 @@ components:
       additionalProperties: true
       required: ["task_id", "name", "status"]
       properties:
+        execution:
+          oneOf:
+            - {$ref: "execution.schema.json#/$defs/attempt"}
+            - {type: "null"}
+        evidence_current: {type: boolean}
+        change_context: {type: [object, "null"]}
         task_id: { type: string }
         name: { type: string }
         status:
@@ -429,6 +516,9 @@ components:
       additionalProperties: false
       required: ["artifact_id", "exit_code"]
       properties:
+        dispatch_id: {type: [string, "null"]}
+        check_kind: {type: [string, "null"]}
+        input_pin: {$ref: "execution.schema.json#/$defs/inputPin"}
         artifact_id: { type: string }
         kind: { $ref: "enums.schema.json#/$defs/taskKind" }
         exit_code: { type: integer }

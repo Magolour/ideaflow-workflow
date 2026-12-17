@@ -59,12 +59,24 @@ SYNC = {}
 
 def _active_cli_config_path() -> Path:
     env_path = os.environ.get("IDEAFLOW_CLI_CONFIG", "").strip()
-    return Path(env_path) if env_path else CLI_CONFIG_PATH
+    if env_path:
+        return Path(env_path)
+    repo_root = ROOT.parents[1]
+    for candidate in (CLI_CONFIG_PATH, repo_root / "output" / "cli-config.local.json",
+                      ROOT.parent / "requirements" / "cli-config.local.json"):
+        if candidate.is_file():
+            return candidate
+    return CLI_CONFIG_PATH
 
 
 def _seed_cli_into_data(data: dict) -> dict:
-    """若工作台尚未存任何 CLI 配置，则从本机 cli-config.local.json 导入供前端编辑。"""
-    if any(p.get("mode") == "cli" for p in data.get("profiles", [])):
+    """导入本机 cli-config.local.json：没有 CLI 配置时补齐 profile 与绑定；已有 CLI profile 但从未绑定角色时也补齐绑定。"""
+    existing_cli = [p for p in data.get("profiles", []) if p.get("mode") == "cli"]
+    bound_cli = any(
+        any(pid in {p.get("id") for p in existing_cli} for pid in (group or {}).values() if pid)
+        for group in (data.get("bindings") or {}).values()
+    )
+    if existing_cli and bound_cli:
         return data
     path = _active_cli_config_path()
     if not path.is_file():
@@ -76,13 +88,18 @@ def _seed_cli_into_data(data: dict) -> dict:
         return data
     if not cli_profiles:
         return data
-    merged_profiles = [*data["profiles"], *cli_profiles]
+    if existing_cli:
+        # 已有 CLI profile 但绑定仍全部指向 API 默认，保留现有 profile，仅从本机配置补齐绑定。
+        cli_profiles = []
+        merged_profiles = list(data["profiles"])
+    else:
+        merged_profiles = [*data["profiles"], *cli_profiles]
     merged_bindings = {m: dict(data["bindings"].get(m, {})) for m in llm_profiles.ROLES}
     for m, group in cli_bindings.items():
         if m not in merged_bindings:
             continue
         for role, pid in group.items():
-            if not merged_bindings[m].get(role):
+            if pid in {p.get("id") for p in merged_profiles}:
                 merged_bindings[m][role] = pid
     return llm_profiles.normalize({"profiles": merged_profiles, "bindings": merged_bindings}, [])
 
@@ -91,7 +108,7 @@ def model_config(update=None):
     with CONFIG_LOCK:
         existed = CONFIG_PATH.exists()
         data = llm_profiles.load(CONFIG_PATH, SEED_PATH)
-        if update is None and not existed and not data["profiles"]:
+        if update is None:
             data = _seed_cli_into_data(data)
         if update is not None:
             data = llm_profiles.normalize(update, data["profiles"])
@@ -346,6 +363,9 @@ def probe(payload):
 
 # 路径前缀 → 上游名。顺序敏感：长的放前面。
 ROUTES: tuple[tuple[str, str], ...] = (
+    ('/api/change/', 'orchestrator'),
+    ('/api/delivery/', 'orchestrator'),
+    ('/api/project', 'orchestrator'),
     ("/api/spec/", "requirements"),
     ("/api/job", "requirements"),
     ("/api/case", "requirements"),

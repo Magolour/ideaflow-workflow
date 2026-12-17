@@ -39,7 +39,8 @@ _GATE = """
 import os, subprocess, sys
 if os.read(0, 1) != b'+':
     sys.exit(1)
-sys.exit(subprocess.call(sys.argv[1:], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr))
+command = sys.argv[2] if sys.argv[1:2] == ['--ideaflow-raw-command'] else sys.argv[1:]
+sys.exit(subprocess.call(command, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr))
 """
 
 
@@ -95,6 +96,8 @@ def start_windows_tree(command, **kwargs):
     tree = _WindowsJob()
     process = None
     try:
+        if isinstance(command, str):
+            command = ['--ideaflow-raw-command', command]
         process = subprocess.Popen([sys.executable, "-I", "-S", "-c", _GATE, *command],
                                    stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
                                    **kwargs)

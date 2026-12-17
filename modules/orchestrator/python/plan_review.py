@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+from file_scope import normalize, overlaps
 
 MAX_ESTIMATE_DAYS = 3.0
 DAYS_TOLERANCE = 0.05  # 工期合计容差 5%，因为浮点数均分可能产生微小误差
@@ -285,6 +286,36 @@ def review_plan(spec: dict, plan: dict) -> dict:
                             f"拆成 {len(ids)} 条任务：{', '.join(ids)}"),
             })
 
+    by_id = {t['task_id']: t for t in tasks}
+    def precedes(before, after):
+        pending = list(by_id[after].get('depends_on', []))
+        seen = set()
+        while pending:
+            tid = pending.pop()
+            if tid == before:
+                return True
+            if tid not in seen:
+                seen.add(tid)
+                pending.extend(by_id.get(tid, {}).get('depends_on', []))
+        return False
+    writers = []
+    for task in tasks:
+        if _task_kind(task) != 'code':
+            continue
+        try:
+            paths = [normalize(p, pattern=True) for p in task.get('write_paths', [])]
+        except ValueError as exc:
+            issues.append({'code': 'UNSAFE_WRITE_PATH', 'severity': 'blocking',
+                           'task_id': task['task_id'], 'message': str(exc)})
+            continue
+        for other, other_paths in writers:
+            if (paths and other_paths and overlaps(paths, other_paths)
+                    and not precedes(other['task_id'], task['task_id'])
+                    and not precedes(task['task_id'], other['task_id'])):
+                issues.append({'code': 'WRITE_SCOPE_OVERLAP', 'severity': 'minor',
+                               'task_id': task['task_id'], 'related_task_id': other['task_id'],
+                               'message': '文件范围重合，调度时必须串行执行'})
+        writers.append((task, paths))
     # ── 汇总 ────────────────────────────────────────────────
     counts = {"blocking": 0, "major": 0, "minor": 0, "total": len(issues)}
     for issue in issues:
