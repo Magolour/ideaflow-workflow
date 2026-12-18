@@ -54,6 +54,35 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(agent.tasks[key]["status"], "done")
         return pid
 
+    def test_switch_stops_project_preview(self):
+        self.manager.create("preview")
+        agent = self.manager.agent
+        (agent.out_dir / "index.html").write_text("preview", encoding="utf-8")
+        agent.run_project_preview({})
+        process = agent._preview_process
+        self.assertIsNone(process.poll())
+        self.manager.create("other")
+        self.assertIsNotNone(process.wait(timeout=5))
+
+    def test_managed_change_preserves_pre_repair_delivery(self):
+        pid = self.run_task("TaskA")
+        server = AgentServer(("127.0.0.1", 0), AgentHandler)
+        server.manager = self.manager
+        url = "http://127.0.0.1:" + str(self.serve(server))
+        from tests.test_api_gaps import get_json, post_json
+        baseline = get_json(url + "/api/project")["baseline_hash"]
+        preview = post_json(url + "/api/change/preview", {"task_ids": ["TaskA"], "summary": "retry"})
+        self.assertEqual(preview["baseline_hash"], baseline)
+        post_json(url + "/api/change/confirm", {"change_id": preview["change_id"], "expected_baseline": baseline})
+        self.assertIsNone(self.manager.agent.delivery)
+        rows = self.manager.checkpoints.listing(pid)["checkpoints"]
+        repair, = [row for row in rows if row["stage"] == "pre_repair"]
+        self.manager.rollback(pid, repair["checkpoint_id"])
+        restored = self.manager.agent
+        self.assertEqual(restored.delivery["delivery_id"], "DLV-0001")
+        self.assertEqual(restored.tasks["TaskA"]["status"], "done")
+        self.assertIn(preview["change_id"], restored._change_previews)
+
     def test_switch_isolates_files_events_replay_and_upload(self):
         a = self.run_task("TaskA")
         old = self.manager.agent

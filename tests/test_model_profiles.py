@@ -6,12 +6,16 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from test_api_gaps import running_server, get_json, post_json
+from tests.test_api_gaps import running_server, get_json, post_json
 from modules.visualization import server as viz
 from plan_adapter import configure_models, role_config
 
 
 class ModelProfilesTest(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(viz, "CLI_CONFIG_PATH", Path(folder) / "cli.json"))
+
     def test_proxy_seed_mask_update_and_sync(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / ".llm_config.json"
@@ -145,7 +149,8 @@ class ModelProfilesTest(unittest.TestCase):
                         ],
                         "bindings": {
                             "requirements": {"default": "cli-agy", "synthesizer": "cli-codex"},
-                            "orchestrator": {"default": "cli-agy", "codegen": "cli-codex", "repair": "cli-codex"},
+                            "orchestrator": {"default": "cli-agy", "codegen": "cli-codex", "repair": "cli-codex",
+                                             "final_review": "cli-codex"},
                         },
                     }
                     saved = post_json(base + "/api/llm/config", payload)
@@ -170,6 +175,8 @@ class ModelProfilesTest(unittest.TestCase):
                     orch_profiles, _ = cli_agent.cli_settings(config_path=str(cli_out), orchestrator=True)
                     self.assertEqual(req_profiles["synthesizer"].profile_id, "cli-codex")
                     self.assertEqual(orch_profiles["codegen"].profile_id, "cli-codex")
+                    self.assertEqual(orch_profiles["final_review"].profile_id, "cli-codex")
+                    self.assertLessEqual(set(exported["roles"]), req_profiles.keys() | orch_profiles.keys())
 
                     legacy = dict(exported, roles={**exported["roles"], "synth": {"profile": "cli-codex"}})
                     legacy["roles"].pop("synthesizer", None)

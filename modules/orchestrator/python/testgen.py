@@ -16,7 +16,10 @@ import inspect
 import json
 import re
 import symtable
+import textwrap
 from pathlib import Path
+
+import style_gate
 
 CONTRACT_RULE = (
     "会话或有状态模块的每个单测必须自包含，使用契约允许的完整输入或 setup_calls 建立前置状态，"
@@ -468,6 +471,13 @@ def _contains_array(value) -> bool:
         isinstance(value, dict) and any(_contains_array(v) for v in value.values()))
 
 
+def _wrapped_call(indent: str, prefix: str, args: list[str]) -> list[str]:
+    single = f"{indent}{prefix}({', '.join(args)})"
+    if len(single) <= style_gate.MAX_LINE_LENGTH:
+        return [single]
+    return [f"{indent}{prefix}(", *(f"{indent}    {arg}," for arg in args), f"{indent})"]
+
+
 def build_unit_test_source(module: dict, plan: dict) -> str:
     """把一个模块的用例渲染成 `tests/test_<module>.py` 源码。"""
     exports = {export["name"]: export for export in module["exports"]}
@@ -521,7 +531,11 @@ def build_unit_test_source(module: dict, plan: dict) -> str:
             "", "",
         ])
     lines.append(f"class {class_name}(unittest.TestCase):")
-    lines.append(f'    """{module["module_id"]}：{module["responsibility"]}"""')
+    doc = f'{module["module_id"]}：{module["responsibility"]}'
+    doc_lines = textwrap.wrap(doc, width=84) or [""]
+    lines.append('    """')
+    lines.extend(f"    {row}" for row in doc_lines)
+    lines.append('    """')
     lines.append("")
     if isolated:
         lines.extend([
@@ -543,17 +557,17 @@ def build_unit_test_source(module: dict, plan: dict) -> str:
             actual, expected = case["call"], _repr(case["expect"])
             if _contains_array(case["expect"]):
                 actual, expected = f"_norm({actual})", f"_norm({expected})"
-            lines.append(f"        self.assertEqual({actual}, {expected})")
+            lines.extend(_wrapped_call("        ", "self.assertEqual", [actual, expected]))
         elif "expect_almost" in case:
-            lines.append(
-                f"        self.assertAlmostEqual({case['call']}, {_repr(case['expect_almost'])}, "
-                f"places={case['places']})")
+            lines.extend(_wrapped_call(
+                "        ", "self.assertAlmostEqual",
+                [case["call"], _repr(case["expect_almost"]), f"places={case['places']}"]))
         else:
             if case.get("message"):
                 lines.append(f"        with self.assertRaises({case['raises']}) as ctx:")
                 lines.append(f"            {case['call']}")
-                lines.append(
-                    f"        self.assertIn({_repr(case['message'])}, str(ctx.exception))")
+                lines.extend(_wrapped_call(
+                    "        ", "self.assertIn", [_repr(case["message"]), "str(ctx.exception)"]))
             else:
                 lines.append(f"        with self.assertRaises({case['raises']}):")
                 lines.append(f"            {case['call']}")
@@ -629,6 +643,10 @@ def require_unit_test_quality(source: str, module: dict, plan: dict) -> None:
     problems = validate_unit_test_source(source, module, plan)
     if problems:
         raise TestgenError("WEAK_TEST", f"{module['module_id']} 单测不合格：" + "；".join(problems))
+    style_issues = style_gate.check_source(source, str(module.get("test_file") or "tests/test_generated.py"))
+    if style_issues:
+        raise TestgenError("STYLE_VIOLATION",
+                           f"{module['module_id']} 单测不符合编码规范：" + style_gate.format_issues(style_issues))
 
 
 def _required_categories(policy: dict | None) -> tuple[str, ...]:

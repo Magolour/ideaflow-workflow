@@ -24,6 +24,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -36,6 +37,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit, parse_qs
 
+import change_control
+import delivery_packet
+import execution_contract as execution
+import file_scope
+import review_gate
+import project_review
+from process_capture import run_command as _capture_process
+from model_failure import ProviderUnavailable, permanent
 import workbench_tacc
 from project_manager import ProjectManager
 from project_store import atomic_write
@@ -71,7 +80,7 @@ REPLAY_DIR = "replay"
 SUMMARY_FILE = "summary.json"
 EXEC_TIMEOUT = float(os.getenv("EXEC_TIMEOUT", "30"))
 EXEC_IGNORED_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache",
-                     "artifacts", "replay", "requirements"}
+                     "artifacts", "replay", "requirements", "attempts", "changes", "change-packets", "reviews"}
 EXEC_IGNORED_FILES = {"runtime_state.json", "events.jsonl", "event_stream_example.json",
                       "decisions.jsonl", "delivery.json", "summary.json",
                       "plan.json", "plan.md", "task_flow.png", "uploaded.json"}
@@ -131,26 +140,7 @@ def _terminate_process_tree(process: subprocess.Popen) -> None:
 
 def _run_command_capture(command, *, env, cwd, timeout):
     """运行命令并带超时；超时时结束整棵进程树，避免子进程继续写文件或占用管道。"""
-    win = os.name == "nt"
-    process = subprocess.Popen(
-        command, env=env, cwd=str(cwd), stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        shell=isinstance(command, str) and not win,
-        start_new_session=not win,
-        creationflags=(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                       | getattr(subprocess, "CREATE_NO_WINDOW", 0)) if win else 0,
-    )
-    try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _terminate_process_tree(process)
-        try:
-            stdout, stderr = process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            stdout, stderr = process.communicate()
-        raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from None
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    return _capture_process(command, env=env, cwd=cwd, timeout=timeout)
 
 
 def _task_command(task: dict) -> str | None:
@@ -215,19 +205,15 @@ def _snapshot_files(root: Path) -> dict[str, str]:
             stat = path.stat()
         except OSError:
             continue
-        files[relative.as_posix()] = f"{stat.st_size}:{stat.st_mtime_ns}"
+        if not path.resolve().is_relative_to(root.resolve()):
+            files[relative.as_posix()] = 'LINKED_PATH'
+        else:
+            files[relative.as_posix()] = _file_hash(path)
     return files
 
 
 def _path_allowed(relative: str, write_paths: list[str]) -> bool:
-    candidate = relative.replace("\\", "/").lstrip("./")
-    for raw in write_paths:
-        allowed = str(raw).replace("\\", "/").strip().lstrip("./").rstrip("/")
-        if not allowed:
-            continue
-        if candidate == allowed or candidate.startswith(allowed + "/"):
-            return True
-    return False
+    return file_scope.allows(relative, write_paths)
 
 
 class GraphEditError(Exception):
@@ -368,7 +354,10 @@ def chat_json(system: str, user: str, config=None) -> dict:
                 data = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace").replace(api_key, "••••")[:300]
-            if exc.code in {401, 403, 404, 408, 409, 429} or exc.code >= 500:
+            if exc.code in {401, 402, 403}:
+                raise ProviderUnavailable('authentication' if exc.code != 402 else 'quota',
+                                          f'模型接口 HTTP {exc.code}：{detail}') from None
+            if exc.code in {404, 408, 409, 429} or exc.code >= 500:
                 errors.append(f"{model} HTTP {exc.code}: {detail}")
                 continue
             raise SystemExit(f"模型接口 HTTP {exc.code}：{detail}")
@@ -688,6 +677,12 @@ class RealtimeAgent:
         self.delivery: dict | None = None
         self.delivery_checks: dict | None = None
         self.delivery_seq = 0
+        self._input_pin = None
+        self._verification_pin = None
+        self._change_previews = {}
+        self._prepare_revision = False
+        self.model_calls = 0
+        self.model_budget = max(1, int(os.getenv('IDEAFLOW_MODEL_CALL_BUDGET', '256')))
         self.paused: set[str] = set()
         self.global_paused = False
         self._auto_wakeup = threading.Event()
@@ -759,6 +754,8 @@ class RealtimeAgent:
     def request_pause(self, *, draining=False, include_idle=False):
         with self.lock:
             self._draining = draining
+            if draining:
+                self.stop_project_preview()
             if self.started or include_idle:
                 self.global_paused = True
                 self.interrupted = False
@@ -798,12 +795,27 @@ class RealtimeAgent:
                 store, pid = self._project
                 store.write_session(pid, self.export_state())
 
+    def _saved_fields(self, data):
+        defaults = dict(_build=None, delivery_checks=None, _tacc_baseline=None, _t_acc_round=0,
+                        _input_pin=None, _verification_pin=None, _change_previews={},
+                        _prepare_revision=False, model_calls=0, model_budget=self.model_budget)
+        values = {**defaults, **data}
+        return {key: values[key] for key in self._SAVE_FIELDS}
+
+    def _interrupt_restored_processes(self):
+        for task in self.tasks.values():
+            row = task.get('execution') or {}
+            if not self.mock and row.get('process_state') == 'active':
+                row.update(process_state='unknown', status='interrupted')
+                self.paused.add(task['task_id'])
+
     def restore_state(self, state):
         with self.lock:
-            fields = {key: deepcopy(state[key]) for key in self._SAVE_FIELDS}
+            fields = deepcopy(self._saved_fields(state))
             for key, value in fields.items():
                 setattr(self, key, value)
             self.paused = set(state["paused_tasks"])
+            self._interrupt_restored_processes()
             self._test_baselines = deepcopy(state.get("test_baselines", {}))
             # Recovery never schedules work or clears a human gate.
             self.interrupted = bool(self.started and self.status == "running"
@@ -817,6 +829,7 @@ class RealtimeAgent:
             if self._closed:
                 return
             self._closed = True
+            self.stop_project_preview()
             self._generation += 1
             self._auto_wakeup.set()
             self.queue.put((99, next(self._tick), self._generation, None))
@@ -824,6 +837,186 @@ class RealtimeAgent:
         self._worker_thread.join()
         if self._auto_thread:
             self._auto_thread.join()
+
+    def _freeze_inputs(self):
+        self._input_pin = execution.inputs(self.spec, self.plan, load_contract(self.out_dir))
+
+    def _check_inputs(self):
+        if self._input_pin is None:
+            return
+        current = execution.inputs(self.spec, self.plan, load_contract(self.out_dir))
+        spec_file = self.out_dir / 'spec.json'
+        if self.spec:
+            if not spec_file.is_file() or execution.digest(workbench_tacc.read(spec_file)) != execution.digest(self.spec):
+                raise ValueError('INPUT_VERSION_STALE: 已确认规格文件发生变化')
+        if current != self._input_pin:
+            raise ValueError('INPUT_VERSION_STALE: 请重新确认规格、计划或骨架')
+
+    def _begin_attempt(self, task):
+        previous = task.get('execution') or {}
+        row = {'dispatch_id': 'DSP-' + uuid4().hex, 'task_id': task['task_id'],
+               'retry_of': previous.get('dispatch_id'), 'status': 'queued',
+               'input_pin': self._input_pin, 'started_at': now_iso(),
+               'process_state': 'not_started', 'file_scope': task.get('write_paths', [])}
+        task['execution'] = row
+        self._persist_attempt(task)
+        row.update(status='running', process_state='active')
+        self._persist_attempt(task)
+        return row
+
+    def _persist_attempt(self, task):
+        row = task.get('execution')
+        if row:
+            execution.atomic_json(self.out_dir / 'attempts' / (row['dispatch_id'] + '.json'), row)
+
+    def _final_review_required(self) -> bool:
+        return bool(not self.mock and self.spec
+                    and (self.spec.get("acceptance") or self.spec.get("modules")))
+
+    def delivery_gate(self):
+        required = bool(not self.mock and (self.spec or self._assembled))
+        result = execution.gate_status(self.out_dir, self.delivery_checks,
+                                       self._verification_pin, required=required)
+        if required:
+            try:
+                self._check_inputs()
+            except (OSError, ValueError) as exc:
+                result['reasons'].append(str(exc))
+            if self.pending_gates or any(t['status'] != 'done' for t in self.tasks.values()):
+                result['reasons'].append('仍有未完成任务或人工门')
+            if self._final_review_required():
+                review = (self.delivery_checks or {}).get('final_review') or {}
+                status = str(review.get('status') or '')
+                if not review:
+                    result['reasons'].append('缺少最终语义评审结果')
+                elif status != 'passed':
+                    detail = str(review.get('summary') or status or '未通过')
+                    errors = review.get('errors') or []
+                    if errors:
+                        detail += '：' + '；'.join(str(item) for item in errors[:2])
+                    result['reasons'].append(f'最终语义评审未通过（{status}）：{detail}')
+                else:
+                    report_path = Path(str(review.get('report_path') or '__missing__'))
+                    if not report_path.is_file():
+                        result['reasons'].append('最终语义评审报告缺失')
+                    elif _file_hash(report_path) != review.get('report_hash'):
+                        result['reasons'].append('最终语义评审报告已变化，需要重新评审')
+            result['can_confirm'] = result['technical_verified'] = not result['reasons']
+        return result
+
+    def preview_change(self, packet):
+        with self.lock:
+            if not self.started:
+                raise ValueError('请先启动项目')
+            if not isinstance(packet, dict):
+                raise ValueError('变更需要 JSON 对象')
+            targets = packet.get('task_ids', [])
+            requirements = packet.get('requirement_ids', [])
+            files = packet.get('files', [])
+            if not all(isinstance(v, list) and all(isinstance(x, str) for x in v)
+                       for v in (targets, requirements, files)):
+                raise ValueError('影响目标必须是字符串数组')
+            replacement = None
+            next_plan = None
+            if packet.get('spec') is not None:
+                if not self.spec:
+                    raise ValueError('本轮没有可修订的规格')
+                replacement = reviewed_replacement(self.spec, packet['spec'])
+                old_modules = {m['id']: m for m in self.spec.get('modules', [])}
+                changed_modules = {m['id'] for m in replacement.get('modules', [])
+                                   if old_modules.get(m['id']) != m}
+                changed_modules |= set(old_modules) - {m['id'] for m in replacement.get('modules', [])}
+                targets = sorted(set(targets) | {t['task_id'] for t in self.tasks.values()
+                                                if changed_modules.intersection(t.get('design_refs', []))})
+                next_plan = plan_from_spec(replacement, plan_id=self.plan_id,
+                                           max_parallel=(self.plan or {}).get('max_parallel', 2))
+                next_plan['version'] = (self.plan or {}).get('version', 1) + 1
+            if not targets and not requirements and not files and not replacement:
+                raise ValueError('请明确任务、需求或文件范围，不能凭自由文本猜测影响')
+            plan = change_control.impact(self.tasks.values(), task_ids=targets,
+                                         requirements=requirements, files=files)
+            baseline = change_control.inspect_project(self.out_dir)
+            preview = {**plan, 'change_id': 'CR-' + uuid4().hex,
+                       'summary': str(packet.get('summary', ''))[:4000],
+                       'classification': change_control.classify(packet.get('signals') or {}),
+                       'baseline_hash': baseline['baseline_hash'],
+                       'plan_hash': execution.digest(self.plan), 'created_at': now_iso()}
+            if replacement:
+                preview.update(proposed_spec=replacement, proposed_plan=next_plan,
+                               added_modules=sorted({m['id'] for m in replacement['modules']} - set(old_modules)))
+                preview['classification'] = change_control.classify({
+                    **(packet.get('signals') or {}), 'modules_touched': len(changed_modules)
+                    + len(preview['added_modules']), 'public_api': any(
+                        old_modules.get(m['id'], {}).get('interfaces') != m.get('interfaces')
+                        for m in replacement['modules'])})
+            if len(self._change_previews) >= 50:
+                self._change_previews.pop(next(iter(self._change_previews)))
+            self._change_previews[preview['change_id']] = preview
+            execution.atomic_json(self.out_dir / 'changes' / (preview['change_id'] + '.json'), preview)
+            return preview
+
+    def confirm_change(self, packet):
+        with self.lock:
+            if not isinstance(packet, dict):
+                raise ValueError('变更确认需要 JSON 对象')
+            change = self._change_previews.get(packet.get('change_id'))
+            if not change or packet.get('expected_baseline') != change['baseline_hash']:
+                raise ValueError('CHANGE_VERSION_STALE: 需要匹配的变更预览')
+            if (execution.digest(execution.workspace_files(self.out_dir)) != change['baseline_hash']
+                    or execution.digest(self.plan) != change['plan_hash']):
+                raise ValueError('CHANGE_VERSION_STALE: 工程或计划已变化，请重新预览')
+            if self._active_tasks or any(t['status'] == 'running' for t in self.tasks.values()):
+                raise ValueError('CHANGE_WRITER_ACTIVE: 等待当前执行结束后再确认变更')
+            ids = change['impacted_task_ids']
+            if not ids and not change.get('proposed_spec'):
+                raise ValueError('变更没有可重开的任务')
+            if change.get('proposed_spec'):
+                previous = self.tasks
+                next_spec, next_plan = change['proposed_spec'], change['proposed_plan']
+                normalized, _ = normalize_tasks(next_plan)
+                edges, analysis, layers, order = self._build_plan_graph(normalized)
+                review = self._review(next_spec, next_plan)
+                self._prepare_rework()
+                self._change_previews.pop(change['change_id'])
+                self.spec, self.plan = change['proposed_spec'], change['proposed_plan']
+                self.tasks = {}
+                for item in normalized:
+                    tid = item['task_id']
+                    old = previous.get(tid) or {}
+                    preserve = (tid not in ids and old.get('status') == 'done'
+                                and item.get('kind', 'code') == 'code'
+                                and all(old.get(k) == item.get(k) for k in
+                                        ('design_refs', 'write_paths', 'acceptance_items', 'depends_on')))
+                    self.tasks[tid] = {**(old if preserve else {}), **item,
+                                       'status': 'done' if preserve else 'pending', 'attempts': 0,
+                                       'evidence_current': False,
+                                       'change_context': {'change_id': change['change_id'], 'summary': change['summary']}}
+                self.spec_version = f"v{self.spec['version']}"
+                self.edges, self.analysis_summary, self.layers, self.order = edges, analysis, layers, order
+                self.plan_review = review
+                self.pending_gates = []
+                self._build = self._input_pin = self._tacc_baseline = None
+                self._t_acc_round = 0
+                self._prepare_revision = True
+                self._publish_plan_for_approval()
+                self.save()
+                return self.snapshot()
+            self._prepare_rework()
+            self._change_previews.pop(change['change_id'])
+            for tid in ids:
+                task = self.tasks[tid]
+                task['change_context'] = {'change_id': change['change_id'], 'summary': change['summary']}
+                task['evidence_current'] = False
+                if task['status'] not in TERMINAL | {'blocked', 'failed'}:
+                    task['status'] = 'blocked'
+            if self._assembled:
+                affected = {ref for tid in ids for ref in self.tasks[tid].get('design_refs', [])}
+                self._build['done'] = [mid for mid in self._build.get('done', [])
+                                       if mid.removeprefix('MOD-') not in affected]
+            self.status = 'running'
+            self._reopen_tasks(ids, change['change_id'], change['summary'], prepared=True)
+            self.save()
+            return self.snapshot()
 
     def switch_backend(self, mode):
         with self.lock:
@@ -883,7 +1076,7 @@ class RealtimeAgent:
         self._replay_path(seq).write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    WORKSPACE_SKIP_DIRS = {"saves", "archive", "artifacts", "replay", "requirements", "json", "__pycache__", ".git"}
+    WORKSPACE_SKIP_DIRS = {"saves", "archive", "artifacts", "replay", "requirements", "json", "__pycache__", ".git", "attempts", "changes", "change-packets", "reviews"}
     WORKSPACE_SKIP_FILES = {"events.jsonl", "runtime_state.json", "event_stream_example.json",
                             "decisions.jsonl", "delivery.json", "summary.json",
                             "plan.json", "plan.md", "uploaded.json", "uploaded_tasks.json"}
@@ -913,7 +1106,8 @@ class RealtimeAgent:
                     continue  # 运行开始前就存在的文件不是本次产物（例如预置的校验脚本）
                 rows.append({"path": relative.as_posix(), "size": stat.st_size})
         rows.sort(key=lambda row: row["path"])
-        return {"root": str(root), "root_dir": str(root), "files": rows[:limit], "total": len(rows)}
+        return {"root": str(root), "root_dir": str(root), "files": rows[:limit], "total": len(rows),
+                "instance_id": self.instance_id, "run_id": self.instance_id, "plan_id": self.plan_id or ""}
 
     def export_workspace_zip(self) -> tuple[str, bytes]:
         root = self.out_dir.resolve()
@@ -921,7 +1115,7 @@ class RealtimeAgent:
 
         def allowed(path: Path) -> bool:
             name = path.name.lower()
-            return (name not in excluded and not name.startswith("plan-")
+            return (name not in excluded and not name.startswith(('plan-', '.env'))
                     and not name.endswith(".pyc") and "\\" not in name
                     and not path.is_symlink() and path.resolve().is_relative_to(root)
                     and not (getattr(path.lstat(), "st_file_attributes", 0)
@@ -938,6 +1132,12 @@ class RealtimeAgent:
                     if not allowed(path) or not path.is_file():
                         continue
                     relative = path.relative_to(root).as_posix()
+                    if self.run_files_from:
+                        try:
+                            if path.stat().st_mtime + 1 < self.run_files_from:
+                                continue  # 只导出本次运行生成的产物，避免上一轮文件混入
+                        except OSError:
+                            continue
                     archive.write(path, relative)
                     if relative == "app_manifest.json":
                         try:
@@ -949,6 +1149,22 @@ class RealtimeAgent:
                             name = re.sub(r"[^A-Za-z0-9_-]", "", app)
             if not archive.namelist():
                 raise FileNotFoundError("当前工作区暂无可下载的成品文件")
+            if self.spec or self.plan or self.tasks or self.delivery:
+                report_path = ((self.delivery_checks or {}).get('t_acc') or {}).get('report_path')
+                report = Path(report_path) if report_path else None
+                packet_root = 'docs/changes/' + re.sub(r'[^A-Za-z0-9_-]', '', self.plan_id or self.instance_id)
+                views = delivery_packet.documents(self.spec, self.plan, self.tasks.values(),
+                                                   self.delivery, self.delivery_gate(), report=report)
+                for filename, content in views.items():
+                    archive.writestr(packet_root + '/' + filename, content)
+                if report and report.is_file():
+                    archive.writestr(packet_root + '/acceptance_report.json', report.read_bytes())
+                review = (self.delivery_checks or {}).get('final_review') or {}
+                for key, target in (('report_json', 'final-review.json'),
+                                    ('report_md', 'final-review.md')):
+                    source = self.out_dir / str(review.get(key) or '__missing__')
+                    if source.is_file():
+                        archive.writestr(packet_root + '/' + target, source.read_bytes())
         name = name or re.sub(r"[^A-Za-z0-9_-]", "", self.instance_id)
         return f"ideaflow-{name}-delivery.zip", buffer.getvalue()
 
@@ -968,6 +1184,135 @@ class RealtimeAgent:
         except UnicodeDecodeError:
             raise ValueError("不是 UTF-8 文本文件") from None
         return {"path": relative, "size": len(data), "content": text}
+
+    def stop_project_preview(self) -> dict:
+        proc = getattr(self, "_preview_process", None)
+        tree = getattr(self, "_preview_tree", None)
+        self._preview_tree = None
+        self._preview_process = None
+        self._preview_url = ""
+        if tree is not None:
+            try:
+                if not tree.stop():
+                    raise OSError("PROCESS_CLEANUP_FAILED: 无法确认预览进程树退出")
+            finally:
+                tree.close()
+            proc.wait(timeout=5)
+            return {"ok": True, "stopped": True}
+        if proc is None or proc.poll() is not None:
+            return {"ok": True, "stopped": False}
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        return {"ok": True, "stopped": True}
+
+    @staticmethod
+    def _preview_decode(raw: bytes) -> str:
+        if not raw:
+            return ""
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode(locale.getpreferredencoding(False), errors="replace")
+
+    def run_project_preview(self, packet) -> dict:
+        """Run the delivered project for hands-on verification (CLI args or static web preview)."""
+        root = self.out_dir.resolve()
+        if not root.is_dir():
+            raise ValueError("当前工作区不存在")
+        packet = packet if isinstance(packet, dict) else {}
+        manifest = None
+        try:
+            manifest = json.loads((root / "app_manifest.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            manifest = None
+        entry = manifest.get("entrypoint") if isinstance(manifest, dict) else None
+        entry = entry if isinstance(entry, dict) else {}
+        raw_cmd = entry.get("start_command")
+        if isinstance(raw_cmd, str):
+            cmd = shlex.split(raw_cmd, posix=(os.name != "nt"))
+        elif isinstance(raw_cmd, list):
+            cmd = [str(item) for item in raw_cmd if str(item)]
+        else:
+            cmd = []
+        app_type = str((manifest.get("app_type") if isinstance(manifest, dict) else "") or "").lower()
+        joined = " ".join(cmd).lower()
+        has_index = (root / "index.html").is_file()
+        entry_path = str(entry.get("path") or "")
+        is_web = (has_index and not cmd) or app_type in {"web", "static", "frontend", "site", "http"}             or any(token in joined for token in ("http.server", "uvicorn", "flask", "streamlit", "vite", "npm run dev"))
+        if is_web and has_index and (not cmd or "http.server" in joined or app_type in {"web", "static", "frontend", "site"}):
+            self.stop_project_preview()
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            sock.close()
+            serve_cmd = [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1", "--directory", str(root)]
+            options = dict(cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if os.name == "nt":
+                modules = str(Path(__file__).resolve().parents[2])
+                if modules not in sys.path:
+                    sys.path.insert(0, modules)
+                from requirements.ideaflow.cli_process import start_windows_tree
+                proc, self._preview_tree = start_windows_tree(serve_cmd, **options)
+            else:
+                proc = subprocess.Popen(serve_cmd, **options)
+            self._preview_process = proc
+            deadline = time.time() + 2.5
+            ready = False
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    self.stop_project_preview()
+                    raise ValueError("静态页面服务启动失败")
+                probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    if probe.connect_ex(("127.0.0.1", port)) == 0:
+                        ready = True
+                        break
+                finally:
+                    probe.close()
+                time.sleep(0.08)
+            if not ready:
+                self.stop_project_preview()
+                raise ValueError("静态页面服务未就绪")
+            page = "/" + entry_path if entry_path and entry_path.lower().endswith(".html") and entry_path.lower() != "index.html" else "/"
+            url = f"http://127.0.0.1:{port}{page}"
+            self._preview_url = url
+            return {"ok": True, "kind": "web", "url": url, "command": serve_cmd, "message": "已启动本地页面预览"}
+        if not cmd:
+            if (root / "main.py").is_file():
+                cmd = [sys.executable, "main.py"]
+            else:
+                raise ValueError("未找到可运行的入口；请确认 app_manifest.json 的 start_command 或工作区存在 index.html / main.py")
+        incoming = packet.get("input")
+        extra = []
+        if isinstance(incoming, list):
+            extra = [str(item) for item in incoming]
+        elif isinstance(incoming, str) and incoming.strip():
+            extra = [incoming.strip()]
+        run_cmd = [*cmd, *extra]
+        env = os.environ.copy()
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        started = time.monotonic()
+        try:
+            completed = subprocess.run(run_cmd, cwd=str(root), stdin=subprocess.DEVNULL,
+                                       capture_output=True, timeout=15, env=env,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            duration = round((time.monotonic() - started) * 1000)
+            return {"ok": completed.returncode == 0, "kind": "cli", "command": run_cmd,
+                    "exit_code": completed.returncode,
+                    "stdout": self._preview_decode(completed.stdout),
+                    "stderr": self._preview_decode(completed.stderr),
+                    "duration_ms": duration, "message": "程序运行完成"}
+        except subprocess.TimeoutExpired as exc:
+            return {"ok": False, "kind": "cli", "command": run_cmd, "exit_code": -1,
+                    "stdout": self._preview_decode(exc.stdout or b""),
+                    "stderr": self._preview_decode(exc.stderr or b"") or "程序运行超时（15 秒）",
+                    "duration_ms": round((time.monotonic() - started) * 1000), "message": "程序运行超时"}
+        except OSError as exc:
+            raise ValueError(f"无法启动程序：{exc}")
 
     def replay(self, seq: int) -> dict:
         if type(seq) is not int or seq < 0 or seq > self.seq:
@@ -1125,6 +1470,9 @@ class RealtimeAgent:
     # ----- 队列与处理 -----
 
     def enqueue(self, packet: dict) -> int:
+        if (packet.get('type') == 'ai_report' and not self.mock and self.spec
+                and not packet.get('dispatch_id')):
+            raise ValueError('DISPATCH_REQUIRED: 外部回报必须包含当前 dispatch_id')
         if (packet.get("type") == "human_op" and packet.get("action") == "approve"
                 and "plan_id" not in packet and "plan_version" not in packet):
             with self.lock:
@@ -1189,6 +1537,12 @@ class RealtimeAgent:
         task = self.tasks.get(task_id)
         if not task:
             raise ValueError(f"AI 回报引用了不存在的任务：{task_id}")
+        attempt = task.get('execution') or {}
+        supplied = packet.get('dispatch_id')
+        if supplied and supplied != attempt.get('dispatch_id'):
+            raise ValueError('STALE_DISPATCH: 回执属于旧执行尝试')
+        if supplied and task['status'] == 'done' and attempt.get('status') in {'succeeded', 'acknowledged'}:
+            return
         if task["status"] != "running":
             raise ValueError(
                 f"任务 {task_id} 当前状态为 {task['status']}，只有 running 的 AI 任务可以回报")
@@ -1203,6 +1557,10 @@ class RealtimeAgent:
             if task["attempts"] <= MAX_RETRY and (self.global_paused or task_id in self.paused):
                 task["status"] = "pending"
             elif task["attempts"] <= MAX_RETRY:
+                if attempt:
+                    attempt.update(status='failed', process_state='exited', finished_at=now_iso())
+                    self._persist_attempt(task)
+                self._begin_attempt(task)
                 task["repair_round"] = int(task.get("repair_round", 0)) + 1
                 self.emit("ai", "task", task_id, "task_self_heal",
                           f"第 {task['repair_round']}/{MAX_RETRY} 轮定向自修：{task['last_error']}")
@@ -1259,7 +1617,7 @@ class RealtimeAgent:
         if gate is None:
             if (self.status == "delivery_pending" and self.delivery
                     and self.delivery["status"] == "draft" and action in {"approve", "reject"}):
-                self._decide_delivery(action, reason, operator)
+                self._decide_delivery(action, reason, operator, expected_evidence=packet.get('evidence_hash'))
                 return
             raise ValueError("当前没有等待中的人工节点")
         task_id = gate["object_id"]
@@ -1289,6 +1647,7 @@ class RealtimeAgent:
                 self._prepare_project()
                 if self.pending_gates:
                     return
+                self._freeze_inputs()
                 if self.auto_execute:
                     self._start_auto_executor()
             self._dispatch_ready()
@@ -1356,22 +1715,28 @@ class RealtimeAgent:
             self._dispatch_ready()
 
     def _provider(self, system, user, request_id=None):
+        with self.lock:
+            if self.model_calls >= self.model_budget:
+                raise ProviderUnavailable('budget', 'MODEL_BUDGET_EXHAUSTED: 本轮模型调用额度已耗尽')
+            self.model_calls += 1
         if self._cli is not None:
             return self._cli(system, user, request_id=request_id)
         if self.provider is not None:
             return self.provider(system, user, request_id=request_id)
-        config = resolve_connection("codegen", DEFAULT_BASE_URL, _model_candidates())
+        role = (request_id or 'codegen').split(':', 1)[0]
+        role = {'profile': 'product_profile', 'deps': 'spec_parse'}.get(role, role)
+        config = resolve_connection(role, DEFAULT_BASE_URL, _model_candidates())
         return chat_json(system, user, config)
 
     def _prepare_project(self):
         spec = self.spec or {}
         if (self.mock or not self.codegen or spec.get("status") != "confirmed"
                 or not spec.get("modules") or not spec.get("acceptance")
-                or (self.out_dir / "scaffold_contract.json").exists()
+                or ((self.out_dir / "scaffold_contract.json").exists() and not self._prepare_revision)
                 or not (self._cli or self.provider or _codegen_enabled())):
             return
         out_dir = self.out_dir
-        use_paired = self._cli is None
+        use_paired = True
         provider = self._provider
         released = self._release_lock_if_owned(self.lock)
         try:
@@ -1380,6 +1745,22 @@ class RealtimeAgent:
             build = workbench_tacc.prepare(out_dir, spec, provider,
                                            use_paired=use_paired)
             build["baseline_scope"] = (self._build or {}).get("baseline_scope") or uuid4().hex
+            if self._prepare_revision:
+                for task in self.tasks.values():
+                    if task.get('status') != 'done' or task.get('kind') != 'code':
+                        continue
+                    module = match_module(build['scaffold'], task)
+                    if module:
+                        source = workbench_tacc.testgen.build_unit_test_source(
+                            module, build['plan'][module['module_id']])
+                        test_path = file_scope.resolve_inside(self.out_dir, module['test_file'])
+                        test_path.parent.mkdir(parents=True, exist_ok=True)
+                        test_path.write_text(source, encoding='utf-8', newline='\n')
+                        build['done'].append(module['module_id'])
+                if len(build['done']) == len(build['scaffold']['modules']):
+                    workbench_tacc.assembly.assemble(out_dir, spec, build['scaffold'],
+                                                    build['profile'], case_mapping=build['cases'])
+                self._prepare_revision = False
         except (Exception, SystemExit) as exc:
             if released:
                 self.lock.acquire()
@@ -1418,6 +1799,7 @@ class RealtimeAgent:
             self._prepare_project()
             if self.pending_gates:
                 return
+            self._freeze_inputs()
             self._dispatch_ready()
             if self.auto_execute:
                 self._start_auto_executor()
@@ -1536,6 +1918,9 @@ class RealtimeAgent:
         if change_type == "repair":
             return  # 无指定目标时只登记返修意见，不擅自改图
         impact = self._impact_analysis(summary)
+        if (impact["impacted_task_ids"] or impact["new_tasks"]) and (
+                self.delivery is not None or self.status in {"blocked", "completed", "delivery_pending"}):
+            self._prepare_rework(save_checkpoint=True)
         self.emit("human:demo", "change_request", change_id, "change_confirmed",
                   f"变更确认：影响 {len(impact['impacted_task_ids'])} 个任务，"
                   f"新增 {len(impact['new_tasks'])} 个任务、{len(impact['new_edges'])} 条依赖")
@@ -1547,9 +1932,6 @@ class RealtimeAgent:
         self.list_version = self._bump(self.list_version, "v")
         self.graph_id = self._bump(self.graph_id, "G-v")
 
-        if (impact["impacted_task_ids"] or impact["new_tasks"]) and (
-                self.delivery is not None or self.status in {"blocked", "completed", "delivery_pending"}):
-            self._prepare_rework(save_checkpoint=True)
         reset = []
         for task_id in impact["impacted_task_ids"]:
             task = self.tasks[task_id]
@@ -1572,11 +1954,11 @@ class RealtimeAgent:
         """返修/变更重开前保存检查点，清空旧交付并恢复运行态。"""
         if save_checkpoint and self.checkpoint_store and self._project:
             self._auto_checkpoint("pre_repair")
+        self._verification_pin = self.delivery_checks = None
+        self._delivery_checkpointed = False
         if self.delivery is not None:
             self.delivery_seq = max(self.delivery_seq, self._infer_delivery_seq())
             self.delivery = None
-            self.delivery_checks = None
-            self._delivery_checkpointed = False
             for row in self.gate_log:
                 if row.get("pending") and row.get("gate_type") == "delivery_confirm":
                     row.update({"pending": False, "exited_at": now_iso(), "actor": "system"})
@@ -1591,7 +1973,7 @@ class RealtimeAgent:
             self._start_auto_executor()
             self._auto_wakeup.set()
 
-    def _reopen_tasks(self, task_ids: list[str], change_id: str, summary: str) -> None:
+    def _reopen_tasks(self, task_ids: list[str], change_id: str, summary: str, *, prepared=False) -> None:
         """把已终态任务重置回 pending，重新进入调度（变更/返工入口）。"""
         targets = []
         for task_id in task_ids:
@@ -1605,7 +1987,8 @@ class RealtimeAgent:
         if not targets:
             raise ValueError("没有可重新打开的任务（blocked / failed / done / skipped）")
 
-        self._prepare_rework(save_checkpoint=True)
+        if not prepared:
+            self._prepare_rework()
         reopened = []
         for task_id in targets:
             task = self.tasks[task_id]
@@ -1719,9 +2102,19 @@ class RealtimeAgent:
     # ----- 调度与状态 -----
 
     def _deps_done(self, task_id: str) -> bool:
-        return all(self.tasks[edge["from"]]["status"] in TERMINAL
-                   for edge in self.edges
-                   if edge["to"] == task_id and edge.get("type") in BLOCKING_EDGE_TYPES)
+        parents = {edge['from'] for edge in self.edges
+                   if edge['to'] == task_id and edge.get('type') in BLOCKING_EDGE_TYPES}
+        if not all(self.tasks[parent]['status'] in TERMINAL for parent in parents):
+            return False
+        if self._assembled:
+            for parent in parents:
+                verifier_id = parent + 'T'
+                verifier = self.tasks.get(verifier_id)
+                if (verifier and verifier_id != task_id and self.tasks[parent].get('kind') == 'code'
+                        and task_id != parent + 'R'):
+                    if verifier.get('status') != 'done' or self._own_acceptance(verifier) != 'passed':
+                        return False
+        return True
 
     def _unit_spec(self, task: dict, *, check_file: bool = False) -> list[str] | str | None:
         contract = load_contract(self.out_dir) or {}
@@ -1780,6 +2173,31 @@ class RealtimeAgent:
                     continue
                 if task_id in self.paused:
                     continue
+                limit = (self.plan or {}).get('max_parallel', 32)
+                active = [t for t in self.tasks.values() if t['status'] == 'running']
+                if len(active) >= limit:
+                    continue
+                scope = list(task.get('write_paths') or [])
+                file_scope.validate_scopes(self.out_dir, scope)
+                writes = bool(scope) or (task.get('kind') or 'code') == 'code'
+                blocking = [t for t in active
+                            if (t.get('write_paths') or []) or (t.get('kind') or 'code') == 'code']
+
+                def scope_conflict(other):
+                    other_scope = list(other.get('write_paths') or [])
+                    if scope and other_scope:
+                        return file_scope.overlaps(scope, other_scope)
+                    return bool(self.spec and not self.mock)
+
+                if writes and any(scope_conflict(other) for other in blocking):
+                    continue
+                if ((task.get("kind") or "") == "review" and self.spec and not self.mock
+                        and not self._review_target(task)[0]):
+                    if self.pending_gates:
+                        continue
+                    self._open_gate("task_execution", task_id,
+                                    f"评审任务 {task_id} 需要人工评审：未找到可验证的骨架或源码")
+                    continue
                 if "human" in task["suggested_role"]:
                     if self.pending_gates:
                         continue
@@ -1787,6 +2205,7 @@ class RealtimeAgent:
                                     f"人工节点 {task_id}：{task['name']}，等待人工操作")
                     continue
                 task["status"] = "running"
+                self._begin_attempt(task)
                 self.emit("system", "task", task_id, "task_dispatched",
                           f"派发 {task['name']}（{task['suggested_role']}）")
                 started = self.emit("system", "task", task_id, "task_started",
@@ -1951,7 +2370,11 @@ class RealtimeAgent:
             "duration_ms": max(0, int(evidence.get("duration_ms", 0))),
             "environment": evidence.get("environment") or _environment(),
             "content_hash": evidence.get("content_hash") or _sha256_text(""),
+            "dispatch_id": (task.get('execution') or {}).get('dispatch_id'),
+            "check_kind": execution.command_kind(evidence.get('command'), task),
+            "input_pin": self._input_pin,
         }
+        task['evidence_current'] = True
         (folder / "evidence.json").write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -2076,8 +2499,8 @@ class RealtimeAgent:
         duration_ms = max(0, int((time.perf_counter() - started) * 1000))
 
         after = _snapshot_files(cwd)
-        changed = sorted(path for path, signature in after.items()
-                         if before.get(path) != signature)
+        changed = sorted(path for path in before.keys() | after.keys()
+                         if before.get(path) != after.get(path))
         write_paths = [str(path) for path in task.get("write_paths") or []]
         violations = [path for path in changed if not _path_allowed(path, write_paths)]
         if violations:
@@ -2107,6 +2530,7 @@ class RealtimeAgent:
         model = config["model"] if config else getattr(self._cli or self.provider, "name", "injected")
         started = time.perf_counter()
         generated = None
+        failure_kind = None
         released = self._release_lock_if_owned(self.lock)
         try:
             try:
@@ -2120,8 +2544,10 @@ class RealtimeAgent:
                 output = f"CODEGEN_FAILED: {exc}"
             except SystemExit as exc:  # 未配置模型 key
                 output = f"CODEGEN_FAILED: {exc}"
+                failure_kind = 'provider'
             except Exception as exc:  # 网络或解析异常也要留证据
                 output = f"CODEGEN_ERROR: {exc}"
+                failure_kind = 'provider' if permanent(exc) else 'generation'
         finally:
             if released:
                 self.lock.acquire()
@@ -2135,12 +2561,85 @@ class RealtimeAgent:
                       f"生成 {generated['path']}（{generated['lines']} 行，{model}）")
         return {
             "command": f"codegen:{model}",
+            "failure_kind": failure_kind,
             "exit_code": 0 if generated is not None else -1,
             "stdout_tail": self._tail(output),
             "duration_ms": duration_ms,
             "environment": _environment(),
             "content_hash": (generated["content_hash"] if generated is not None
                              else _sha256_text(output)),
+        }
+
+    def _review_target(self, task: dict):
+        if not self._build:
+            return None, None
+        scaffold = self._build.get("scaffold") or {}
+        candidates: list[str] = []
+        task_id = str(task.get("task_id") or "")
+        if task_id.endswith("R"):
+            candidates.append(task_id[:-1])
+        for dep in task.get("depends_on") or []:
+            if dep not in candidates:
+                candidates.append(str(dep))
+        index = 0
+        while index < len(candidates):
+            current = self.tasks.get(candidates[index])
+            index += 1
+            if not current:
+                continue
+            for dep in current.get("depends_on") or []:
+                if dep not in candidates:
+                    candidates.append(str(dep))
+        for candidate in candidates:
+            owner = self.tasks.get(candidate)
+            if owner and (owner.get("kind") or "code") == "code":
+                module = match_module(scaffold, owner)
+                if module:
+                    return module, owner
+        module = match_module(scaffold, task)
+        return (module, task) if module else (None, None)
+
+    def _execute_review(self, task: dict) -> dict:
+        started = time.perf_counter()
+        module, owner = self._review_target(task)
+        if not module:
+            return self._manual_evidence(task, detail="需人工评审：未找到可验证的骨架模块或源码")
+        scaffold = self._build["scaffold"]
+        report = review_gate.review_module(
+            self.out_dir, module, scaffold, task_id=str(task.get("task_id") or ""))
+        review_path = review_gate.write_report(self.out_dir, str(task.get("task_id") or ""), report)
+        rounds = 0
+        repair_error = ""
+        while (report["status"] == "failed" and rounds < 2 and self.auto_execute
+               and self.codegen and (self._cli or self.provider or _codegen_enabled())):
+            rounds += 1
+            repair_task = dict(owner or task)
+            repair_task["repair_round"] = rounds
+            try:
+                result = workbench_tacc.repair_module(
+                    self.out_dir, self._build, repair_task, self._provider, {},
+                    failure={"review_issues": report["issues"],
+                             "summary": "编码规范/契约评审未通过"})
+            except Exception as exc:
+                repair_error = f"{type(exc).__name__}: {exc}"[:300]
+                break
+            if result.get("changed"):
+                self._record_module_repair(result)
+            report = review_gate.review_module(
+                self.out_dir, module, scaffold, task_id=str(task.get("task_id") or ""))
+            review_path = review_gate.write_report(
+                self.out_dir, str(task.get("task_id") or ""), report)
+        passed = report["status"] == "passed"
+        payload = {"review_path": review_path, "status": report["status"],
+                   "counts": report["counts"], "issues": report["issues"][:50],
+                   "repair_rounds": rounds, "repair_error": repair_error}
+        return {
+            "command": "review:deterministic",
+            "exit_code": 0 if passed else 1,
+            "stdout_tail": self._tail(json.dumps(payload, ensure_ascii=False)),
+            "duration_ms": max(0, int((time.perf_counter() - started) * 1000)),
+            "environment": _environment(),
+            "content_hash": review_gate.report_hash(report),
         }
 
     def _mock_skips_syntax_check(self, task: dict, command: str) -> bool:
@@ -2165,6 +2664,16 @@ class RealtimeAgent:
         with self.lock if not self.lock._is_owned() else nullcontext():
             self._active_tasks += 1
             try:
+                if (task.get('execution') or {}).get('process_state') == 'unknown':
+                    raise ValueError('PROCESS_STATE_UNKNOWN: 请先核实旧执行已经退出，不能直接重新派发')
+                if (task.get('execution') or {}).get('status') != 'running':
+                    self._begin_attempt(task)
+                try:
+                    self._check_inputs()
+                except (ValueError, OSError) as exc:
+                    evidence = {'command': 'input-check', 'exit_code': -1, 'stdout_tail': str(exc)}
+                    self._record_evidence(task, evidence)
+                    return evidence
                 command = self._effective_command(task)
                 if command and not manual_failure:
                     if self._mock_skips_syntax_check(task, command):
@@ -2172,6 +2681,9 @@ class RealtimeAgent:
                             task, detail="离线演示未生成源码，语法检查未执行")
                     else:
                         evidence = self._execute_command(task, command)
+                elif (not manual_failure and task.get("kind") == "review"
+                      and self._assembled):
+                    evidence = self._execute_review(task)
                 elif (not manual_failure and self.codegen and task.get("kind") == "code"
                       and (self._assembled or (self._cli and codegen_generatable(task)))):
                     evidence = self._execute_codegen(task)
@@ -2190,6 +2702,11 @@ class RealtimeAgent:
                      failure_detail: str = "", manual_failure: bool = False) -> None:
         """按证据结果收口任务状态并写事件；失败任务开门等待人工接管。"""
         task_id = task["task_id"]
+        if task.get('execution'):
+            task['execution'].update(status=('succeeded' if evidence.get('exit_code') == 0 else
+                                             'acknowledged' if evidence.get('command') == 'manual' and not manual_failure else 'failed'),
+                                     process_state='exited', finished_at=now_iso())
+            self._persist_attempt(task)
         manual_ok = (str(evidence.get("command") or "") == "manual"
                      and not manual_failure)
         if evidence["exit_code"] == 0 or manual_ok:
@@ -2210,7 +2727,8 @@ class RealtimeAgent:
                 summary += f"：{brief}"
         summary = summary.splitlines()[0][:400]
         # 自动执行模式下，命令类失败先做定向自修（重新派发），超限再转人工门。
-        if (not manual_failure and self.auto_execute and self._effective_command(task)
+        if (not manual_failure and evidence.get('failure_kind') != 'provider'
+                and self.auto_execute and self._effective_command(task)
                 and task.get("kind") in {"code", "test"}
                 and task["attempts"] < LEVEL1_HEAL_ROUNDS):
             baseline = self._test_baselines.get(task_id)
@@ -2319,6 +2837,8 @@ class RealtimeAgent:
                 if meta:
                     row["command"] = str(meta.get("command") or "manual")
                     row["stdout_tail"] = str(meta.get("stdout_tail") or "")
+                    for key in ('dispatch_id', 'check_kind', 'input_pin'):
+                        row[key] = meta.get(key)
                 rows.append(row)
             task["evidence"] = rows
         return payload
@@ -2349,7 +2869,7 @@ class RealtimeAgent:
         if task["status"] == "failed":
             return "failed"
         latest = self._latest_evidence(task)
-        if latest is None:
+        if latest is None or task.get('evidence_current') is False:
             return "unverified"
         command = str(latest.get("command") or "manual")
         # manual 的 exit_code 固定为 -1，但它是人工证据，不是执行失败。
@@ -2357,10 +2877,18 @@ class RealtimeAgent:
             return "unverified"
         if int(latest.get("exit_code", 0)) != 0:
             return "failed"
+        if command.startswith("review:"):
+            return "passed"
+        if self.spec and not self.mock:
+            if task.get('kind') == 'code' or execution.command_kind(command, task) != 'test':
+                return 'unverified'
         return "passed"
 
     def _acceptance_verifier(self, task: dict) -> str | None:
         """下游任务跑过指向本任务产物的命令并取得退出码 0，返回该任务号。"""
+        if self.spec and not self.mock:
+            return ('T-ACC' if task.get('kind') in {'code', 'test'}
+                    and self.delivery_gate()['technical_verified'] else None)
         names = {Path(str(path)).name for path in (task.get("write_paths") or []) if path}
         deliverable = Path(str(task.get("deliverable") or "").strip()).name
         if deliverable and "." in deliverable:
@@ -2402,6 +2930,38 @@ class RealtimeAgent:
                           f"基线未冻结：{state.get('detail')}")
         return self._tacc_baseline
 
+    def _run_project_review(self) -> dict:
+        """Call the independent reviewer model on the whole project after T-ACC passes."""
+        started = time.perf_counter()
+        calls_before = self.model_calls
+        context = project_review.build_context(
+            self.out_dir, self.spec or {}, plan=self.plan,
+            scaffold=(self._build or {}).get("scaffold"),
+            tasks=list(self.tasks.values()),
+            delivery_checks=self.delivery_checks)
+        with self.lock:
+            self._active_tasks += 1
+        released = self._release_lock_if_owned(self.lock)
+        try:
+            summary, _report = project_review.run_review(
+                self._provider, self.out_dir, self.spec or {},
+                context=context, request_id="final_review")
+        finally:
+            if released:
+                self.lock.acquire()
+            with self.lock:
+                self._active_tasks -= 1
+                self._idle.notify_all()
+        summary["duration_ms"] = max(0, int((time.perf_counter() - started) * 1000))
+        summary["model_calls"] = self.model_calls - calls_before
+        status = str(summary.get("status") or "manual_required")
+        action = {"passed": "final_review_passed", "issues_found": "final_review_failed"}.get(
+            status, "final_review_manual")
+        blocking = (summary.get("counts") or {}).get("blocking", 0)
+        self.emit("system", "final_review", self.plan_id or self.instance_id, action,
+                  f"最终语义评审：{status}（blocking {blocking}）")
+        return summary
+
     def _run_delivery_checks(self) -> None:
         """交付前做关系级核验与成品探活；缺契约/清单时降级为 missing，不阻断交付。"""
         scaffold = check_scaffold(self.out_dir)
@@ -2424,8 +2984,17 @@ class RealtimeAgent:
         baseline = self._ensure_tacc_baseline()
         if self._assembled and manifest.get("status") in {"passed", "skipped", "failed"}:
             workbench_tacc.refresh_delivery_manifest(self.out_dir)
+        tested_files = execution.workspace_files(self.out_dir)
+        verification_inputs = {str(path.resolve()): _file_hash(path) for path in (
+            workbench_tacc.POLICY_PATH, Path(baseline.get('path') or '__missing_baseline__'))
+            if Path(path).is_file()}
         t_acc = run_t_acc(self.out_dir, spec_path=self.out_dir / "spec.json",
                           attempt=self._t_acc_round + 1, baseline=baseline)
+        if (t_acc.get('status') == 'passed' and t_acc.get('exit_code') == 0
+                and execution.workspace_files(self.out_dir) != tested_files):
+            t_acc = {**t_acc, 'status': 'input_error', 'exit_code': 2,
+                     'detail': '工程在验收期间变化，本次报告不能绑定当前工程'}
+        self._verification_pin = None
         self.delivery_checks = {"scaffold": scaffold, "manifest": manifest, "t_acc": t_acc}
         status = str(t_acc.get("status") or "skipped")
         failures = t_acc.get("failures") or []
@@ -2435,6 +3004,20 @@ class RealtimeAgent:
         if status == "passed" and t_acc.get("exit_code") == 0:
             if self._assembled:
                 workbench_tacc.mark_manifest_verified(self.out_dir)
+            report = Path(t_acc.get('report_path') or '__missing_report__')
+            self._verification_pin = ({'workspace_hash': execution.digest(execution.workspace_files(self.out_dir)),
+                                       'report_hash': _file_hash(report), 'verified_at': now_iso(),
+                                       'verification_inputs': verification_inputs}
+                                      if report.is_file() else None)
+            if self._final_review_required():
+                try:
+                    self.delivery_checks["final_review"] = self._run_project_review()
+                except Exception as exc:
+                    self.delivery_checks["final_review"] = {
+                        "status": "manual_required", "verdict": "manual_required",
+                        "summary": "最终语义评审未完成", "counts": {"blocking": 0, "total": 0},
+                        "errors": [f"{type(exc).__name__}: {exc}"],
+                    }
             detail = "T-ACC 通过：run_t_acc.py 退出码 0，门禁报告已落盘"
         elif status == "failed" and t_acc.get("exit_code") == 1:
             detail = f"T-ACC 未通过（退出码 1）：{brief}"
@@ -2560,9 +3143,15 @@ class RealtimeAgent:
         (self.out_dir / "delivery.json").write_text(
             json.dumps(self.delivery, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    def _decide_delivery(self, action: str, reason: str, operator: str) -> None:
+    def _decide_delivery(self, action: str, reason: str, operator: str, *, expected_evidence=None) -> None:
         delivery = self.delivery
         approved = action == "approve"
+        if approved:
+            gate = self.delivery_gate()
+            if not gate['can_confirm']:
+                raise ValueError('DELIVERY_BLOCKED: ' + '；'.join(gate['reasons']))
+            if gate['technical_verified'] and expected_evidence != gate.get('evidence_hash'):
+                raise ValueError('DELIVERY_VERSION_STALE: 请确认页面中当前报告的版本')
         decision = self._record_decision(action, delivery["delivery_id"], reason,
                                          operator, target_type="delivery")
         self._gate_close(decision["actor"], decision["decision_id"])
@@ -2910,6 +3499,9 @@ class RealtimeAgent:
                  "review_required": t.get("review_required", False),
                  "artifact_ids": list(t.get("artifact_ids") or []),
                  "evidence": [dict(row) for row in (t.get("evidence") or [])],
+                 "execution": t.get('execution'),
+                 "evidence_current": t.get('evidence_current', False),
+                 "change_context": t.get('change_context'),
                  **({"estimate_days": t["estimate_days"]} if "estimate_days" in t else {})}
                 for t in self.tasks.values()
             ],
@@ -2917,6 +3509,11 @@ class RealtimeAgent:
             "execution_order": self.order,
             "decisions": list(self.decisions),
             "delivery": self.delivery,
+            "delivery_gate": self.delivery_gate(),
+            "input_pin": self._input_pin,
+            "model_usage": {'calls': self.model_calls, 'budget': self.model_budget,
+                            'tokens': None, 'cost': None},
+            "change_previews": list(self._change_previews.values()),
         }
 
     def event_stream(self) -> dict:
@@ -3124,6 +3721,10 @@ class RealtimeAgent:
                     self._build = self.delivery_checks = self._tacc_baseline = None
                     self._t_acc_round = 0
                     self._test_baselines.clear()
+                    self._input_pin = self._verification_pin = None
+                    self._change_previews = {}
+                    self._prepare_revision = False
+                    self.model_calls = 0
                     return {"reset": True, "status": "created", "archived_to": str(archived)}
                 return {"reset": False, "status": "created",
                         "message": "当前没有运行实例"}
@@ -3131,6 +3732,10 @@ class RealtimeAgent:
                         "plan_id": self.plan_id, "total": len(self.tasks)}
             self._generation += 1
             self._delivery_checkpointed = self._execution_held = False
+            self._input_pin = self._verification_pin = None
+            self._change_previews = {}
+            self._prepare_revision = False
+            self.model_calls = 0
             self.status = "aborted"  # 先让自动执行线程退出
             self.started = False
             archived = self._archive_outputs(previous["instance_id"])
@@ -3214,6 +3819,9 @@ class RealtimeAgent:
         "log", "decisions", "delivery", "global_paused", "artifact_seq", "gate_log",
         "pending_gates", "_build", "delivery_checks", "_tacc_baseline", "_t_acc_round",
         "codegen", "auto_deps", "run_files_from", "request_context",
+        "_input_pin", "_verification_pin", "_change_previews",
+        "_prepare_revision",
+        "model_calls", "model_budget",
     )
     _SAVE_EXCLUDE = {"archive", "saves", ".env", "cli-config.local.json", ".llm_config.json", ".git", "__pycache__"}
 
@@ -3296,9 +3904,8 @@ class RealtimeAgent:
             if not self.started and job:
                 meta.update(status=job.get("state", "created"), paused=bool(job.get("paused")),
                             phase=(job.get("live_progress") or {}).get("phase", "discussion"))
-            state = {key: getattr(self, key) for key in self._SAVE_FIELDS}
-            state.update(paused_tasks=sorted(self.paused), request_context=context,
-                         delivery_seq=self.delivery_seq)
+            state = self.export_state()
+            state["request_context"] = context
             try:
                 self._copy_run(self.out_dir, staged / "files")
                 for file, data in (("meta.json", meta), ("state.json", state)):
@@ -3337,9 +3944,7 @@ class RealtimeAgent:
             path = self._save_path(save_id)
             meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
             data = json.loads((path / "state.json").read_text(encoding="utf-8"))
-            for key in ("_build", "delivery_checks", "_tacc_baseline", "_t_acc_round"):
-                data.setdefault(key, 0 if key == "_t_acc_round" else None)
-            state = {key: data[key] for key in self._SAVE_FIELDS}
+            state = self._saved_fields(data)
             paused = set(data["paused_tasks"])
             if state["status"] == "running":
                 state["global_paused"] = True
@@ -3379,12 +3984,13 @@ class RealtimeAgent:
             self._auto_thread = None
             for key, value in state.items():
                 setattr(self, key, value)
-            self._delivery_checkpointed = bool(self.delivery_checks)
+            self._delivery_checkpointed = data.get("delivery_checkpointed", bool(self.delivery_checks))
             self.delivery_seq = int(data.get("delivery_seq") or self._infer_delivery_seq())
             self._execution_held = False
-            self._test_baselines.clear()
+            self._test_baselines = data.get("test_baselines", {})
             self.interrupted = False
             self.paused = paused
+            self._interrupt_restored_processes()
             self.replay_dir.mkdir(exist_ok=True)
             self._auto_wakeup.set()
             if self.started and self.auto_execute and self.status not in TERMINAL_INSTANCE_STATUSES | {"delivery_pending"}:
@@ -3397,8 +4003,7 @@ class RealtimeAgent:
             self.persist_session()
             payload = {"state": self.enrich_progress(self.snapshot()), "edges": self.edges,
                        "updated_at": now_iso()}
-            self.state_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            execution.atomic_json(self.state_path, payload)
             self._checkpoint_replay(self.seq, now_iso(),
                                     state=payload["state"], edges=self.edges)
             if self.status in TERMINAL_INSTANCE_STATUSES and self.started:
@@ -3496,6 +4101,8 @@ class AgentHandler(BaseHTTPRequestHandler):
                     return self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc)})
                 except RuntimeError as exc:
                     return self._send_error(409, "PROJECT_BUSY", str(exc))
+                except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+                    return
                 except (OSError, KeyError, TypeError):
                     return self._send_error(500, "PROJECT_IO_ERROR", "读写工程失败")
                 return self._send(status, result)
@@ -3546,6 +4153,9 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._send_page()
         elif parsed.path == "/favicon.ico":
             self._send_empty(204)
+        elif parsed.path == '/api/project':
+            with self.agent.lock:
+                self._send(200, change_control.inspect_project(self.agent.out_dir))
         elif parsed.path == "/api/saves":
             self._send(200, {"saves": self.agent.list_saves()})
         elif parsed.path == "/api/tacc/report":
@@ -3668,7 +4278,46 @@ class AgentHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         try:
             data, raw = self._body()
-            if parsed.path in {"/api/saves", "/api/saves/load"}:
+            if parsed.path == '/api/project/run':
+                with self.agent.lock:
+                    self._send(200, self.agent.run_project_preview(data))
+            elif parsed.path == '/api/project/stop':
+                with self.agent.lock:
+                    self._send(200, self.agent.stop_project_preview())
+            elif parsed.path == '/api/change/preview':
+                self._send(200, self.agent.preview_change(data))
+            elif parsed.path == '/api/change/confirm':
+                self._send(200, {'progress': self.agent.confirm_change(data)})
+            elif parsed.path == '/api/delivery/check':
+                with self.agent.lock:
+                    if self.agent._active_tasks or any(t['status'] != 'done' for t in self.agent.tasks.values()):
+                        raise ValueError('请先完成任务再重新验收')
+                    if any(not row['gate_type'].startswith('t_acc_') for row in self.agent.pending_gates):
+                        raise ValueError('仍有未处理的人工决定')
+                    while self.agent.pending_gates:
+                        self.agent._gate_pop('human:web')
+                    self.agent._prepare_rework(save_checkpoint=False)
+                    self.agent._run_delivery_checks()
+                    if not self.agent.pending_gates:
+                        self.agent._create_delivery()
+                        self.agent.status = 'delivery_pending'
+                    self.agent.save()
+                    self._send(200, {'progress': self.agent.snapshot()})
+            elif parsed.path == '/api/delivery/confirm':
+                with self.agent.lock:
+                    if not isinstance(data, dict) or data.get('action') not in {'approve', 'reject'}:
+                        raise ValueError('需要 approve 或 reject 操作')
+                    current = self.agent.delivery or {}
+                    if current.get('status') != 'draft' or data.get('delivery_id') != current.get('delivery_id'):
+                        raise ValueError('DELIVERY_VERSION_STALE: 请刷新交付记录')
+                    if data['action'] == 'reject' and not str(data.get('reason', '')).strip():
+                        raise ValueError('退回必须填写原因')
+                    self.agent._decide_delivery(data['action'], str(data.get('reason', '')),
+                                                str(data.get('operator') or 'web'),
+                                                expected_evidence=data.get('evidence_hash'))
+                    self.agent.save()
+                    self._send(200, {'progress': self.agent.snapshot()})
+            elif parsed.path in {"/api/saves", "/api/saves/load"}:
                 if not isinstance(data, dict):
                     raise ValueError("需要 JSON 对象")
                 if parsed.path.endswith("/load"):

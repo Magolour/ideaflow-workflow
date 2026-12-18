@@ -5,7 +5,12 @@
   "description": "每个产物一份，写在 artifacts/ART-xxxx/evidence.json；passed 必须有证据支撑",
   "type": "object",
   "additionalProperties": false,
-  "required": ["artifact_id", "task_id", "command", "exit_code"],
+  "required": [
+    "artifact_id",
+    "task_id",
+    "command",
+    "exit_code"
+  ],
   "properties": {
     "artifact_id": {
       "type": "string",
@@ -42,6 +47,47 @@
     },
     "content_hash": {
       "$ref": "enums.schema.json#/$defs/hash"
+    },
+    "dispatch_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "check_kind": {
+      "enum": [
+        "generation",
+        "manual",
+        "syntax",
+        "test",
+        "command"
+      ]
+    },
+    "input_pin": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "spec",
+        "plan",
+        "scaffold"
+      ],
+      "properties": {
+        "spec": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "plan": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "scaffold": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
     }
   }
 }

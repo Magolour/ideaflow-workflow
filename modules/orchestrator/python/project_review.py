@@ -1,0 +1,506 @@
+"""Independent full-project LLM semantic review before delivery.
+
+Deterministic acceptance (tests, T-ACC, functional gates) stays authoritative.
+This layer asks an independent reviewer model to read the confirmed spec,
+acceptance criteria, generated files and test evidence, then returns structured
+findings whose file/line/reference citations are validated by code. It never
+edits project files and never overrides deterministic failures.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+from delivery_files import excluded as delivery_excluded
+
+REVIEW_VERSION = "final-review-v1"
+MAX_FILE_CHARS = 20000
+MAX_TOTAL_FILE_CHARS = 140000
+MAX_FILES = 160
+TEXT_SUFFIXES = {
+    ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
+    ".java", ".kt", ".kts", ".go", ".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+    ".cs", ".rb", ".php", ".swift", ".scala", ".sql", ".sh", ".bash", ".ps1", ".bat",
+    ".cmd", ".html", ".htm", ".css", ".scss", ".less", ".json", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".conf", ".xml", ".md", ".txt", ".lock", ".gradle",
+    ".dockerfile", ".env.example", ".tf", ".proto",
+}
+LANGUAGE_BY_SUFFIX = {
+    ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".jsx": "javascript", ".ts": "typescript", ".tsx": "typescript", ".vue": "vue",
+    ".java": "java", ".kt": "kotlin", ".go": "go", ".rs": "rust", ".c": "c",
+    ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".cs": "csharp", ".rb": "ruby",
+    ".php": "php", ".swift": "swift", ".scala": "scala", ".sql": "sql",
+    ".sh": "shell", ".ps1": "powershell", ".html": "html", ".css": "css",
+    ".json": "json", ".yaml": "yaml", ".yml": "yaml", ".toml": "toml",
+    ".md": "markdown", ".xml": "xml",
+}
+SKIP_DIRS = {
+    ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache", "dist", "build", "target", ".next", ".nuxt", "coverage",
+    "artifacts", "replay", "saves", "archive", "requirements", "attempts", "changes",
+    "change-packets", "reviews", "output", ".idea", ".vscode",
+}
+REQUIRED_REVIEW_DIMENSIONS = (
+    "需求/ACC 覆盖：逐条检查规格里的验收标准是否有实现与测试证据",
+    "功能语义正确性：行为、输出格式、错误语义、退出码/状态码是否与规格和决策一致",
+    "边界与异常：空值、非法输入、极值、失败路径、并发/状态等是否按约定处理",
+    "范围与约束：是否违反非目标、首选项或已确认约束，是否有明显缺失功能",
+    "接口与装配一致性：导出/签名/入口/模块协作/清单/构建与运行说明是否一致",
+    "质量与安全：明显的逻辑缺陷、重复/死代码、危险调用、密钥或路径泄漏",
+    "测试与证据：测试是否真实覆盖正常/边界/异常，结果是否对应当前工程版本",
+    "交付可用性：构建、启动、运行示例与实际产物一致，用户能按说明复现",
+)
+SYSTEM_PROMPT = (
+    "你是独立软件工程最终评审员（final_review）。你的任务是通读已确认规格、验收标准、"
+    "生成工程源码、测试与现有证据，对整个项目做全面语义评审；你不修改任何文件，也不执行命令。"
+    "评审必须覆盖以下通用维度，不假设语言、框架、入口文件名或产品类型："
+    + "；".join(REQUIRED_REVIEW_DIMENSIONS) + "。"
+    "确定性测试、T-ACC 与人工签收仍是独立事实：你既不能凭空认可它们，也不能用自己的判断覆盖明确的确定性失败。"
+    "所有 finding 必须引用上下文中真实存在的相对文件路径与 1-based 行号，并写清可核对的 evidence；"
+    "不要为了凑数编造问题，也不要因为已有测试通过就跳过语义核对。"
+    "必须对 spec.acceptance 中每一个验收 ID 在 checked_acceptance 中给出 covered/missing/mismatch 和 evidence。"
+    "只输出一个 JSON 对象，不要 Markdown 围栏或额外解释。输出形状："
+    '{"schema_version":"1.0","verdict":"passed|issues_found|manual_required",'
+    '"summary":"整体结论","stack":{"languages":["..."],"project_type":"..."},'
+    '"checked_acceptance":[{"acceptance_id":"ACC-01",'
+    '"status":"covered|missing|mismatch","evidence":"..."}],'
+    '"findings":[{"severity":"blocking|advisory","rule":"检查规则编号",'
+    '"requirement_refs":["R-01"],"acceptance_refs":["ACC-01"],"file":"相对路径","line":1,'
+    '"evidence":"具体依据","suggestion":"修改建议"}]}。'
+    "只要有 severity=blocking 的 finding 或任何 ACC 不是 covered，verdict 必须是 issues_found，"
+    "不能是 passed；信息不足无法判断时使用 manual_required。"
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if len(data) > 512 * 1024 or b"\x00" in data[:4096]:
+        return None
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("utf-8", "replace")
+
+
+def _is_product_file(relative: Path, path: Path) -> bool:
+    if any(part in SKIP_DIRS for part in relative.parts):
+        return False
+    if delivery_excluded(relative):
+        return False
+    name = path.name.lower()
+    if name.startswith(".env") or name == ".llm_config.json" or path.is_symlink():
+        return False
+    if name.endswith((".pyc", ".pyo", ".tmp", ".png", ".jpg", ".jpeg", ".gif",
+                      ".zip", ".pdf", ".exe", ".dll", ".so", ".dylib", ".jar", ".class")):
+        return False
+    return True
+
+
+def _numbered(text: str, limit: int) -> tuple[str, bool]:
+    lines = text.splitlines()
+    clipped = len(text) > limit
+    if clipped:
+        rows = []
+        budget = limit
+        for index, line in enumerate(lines, 1):
+            row = f"{index:4d}| {line}"
+            if budget <= 0:
+                break
+            rows.append(row[:budget])
+            budget -= len(row) + 1
+        text = "\n".join(rows)
+        return text, True
+    return "\n".join(f"{index:4d}| {line}" for index, line in enumerate(lines, 1)), False
+
+
+def project_files(root) -> tuple[list[dict], dict]:
+    root = Path(root).resolve()
+    entries: list[dict] = []
+    languages: dict[str, int] = {}
+    total_chars = 0
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if not _is_product_file(relative, path):
+            continue
+        suffix = path.suffix.lower()
+        language = LANGUAGE_BY_SUFFIX.get(suffix)
+        if language:
+            languages[language] = languages.get(language, 0) + 1
+        try:
+            raw = path.stat().st_size
+        except OSError:
+            continue
+        if len(entries) < MAX_FILES:
+            entries.append({"path": relative.as_posix(), "bytes": raw,
+                            "language": language or "other", "content": None,
+                            "truncated": False})
+        if suffix in TEXT_SUFFIXES or path.name in {"Dockerfile", "Makefile", "README"}:
+            text = _read_text(path)
+            if text is not None and total_chars < MAX_TOTAL_FILE_CHARS and entries:
+                allowance = min(MAX_FILE_CHARS, MAX_TOTAL_FILE_CHARS - total_chars)
+                numbered, clipped = _numbered(text, allowance)
+                entries[-1]["content"] = numbered
+                entries[-1]["truncated"] = clipped
+                total_chars += len(numbered)
+    summary = {"languages": sorted(languages, key=lambda k: (-languages[k], k)),
+               "counts": languages,
+               "file_count": len(entries),
+               "content_chars": total_chars,
+               "truncated": len(entries) >= MAX_FILES or total_chars >= MAX_TOTAL_FILE_CHARS}
+    return entries, summary
+
+
+def _known_ids(spec: dict) -> tuple[set[str], set[str]]:
+    acceptance = {str(row.get("id")) for row in spec.get("acceptance") or []
+                  if isinstance(row, dict) and row.get("id")}
+    requirements: set[str] = set()
+    for row in spec.get("decisions") or []:
+        if isinstance(row, dict):
+            requirements.update(str(item) for item in row.get("requirement_ids") or [])
+    for row in spec.get("mapping") or []:
+        if isinstance(row, dict) and row.get("requirement_id"):
+            requirements.add(str(row["requirement_id"]))
+    for module in spec.get("modules") or []:
+        if isinstance(module, dict):
+            requirements.update(str(item) for item in module.get("requirement_ids") or [])
+    for row in spec.get("acceptance") or []:
+        if isinstance(row, dict) and row.get("requirement_id"):
+            requirements.add(str(row["requirement_id"]))
+    for row in spec.get("requirements") or []:
+        if isinstance(row, dict) and row.get("id"):
+            requirements.add(str(row["id"]))
+    return requirements, acceptance
+
+
+def _spec_summary(spec: dict) -> dict:
+    keys = ("spec_id", "version", "hash", "status", "architecture", "decisions",
+            "modules", "mapping", "acceptance", "non_goals", "open_items", "not_adopted",
+            "requirements")
+    return {key: spec.get(key) for key in keys if key in spec}
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _manifest_summary(root: Path) -> dict:
+    for name in ("app_manifest.json", "manifest.json"):
+        data = _read_json(root / name)
+        if data:
+            return {key: data.get(key) for key in (
+                "app_name", "app_type", "summary", "dependencies", "entrypoint",
+                "health_check", "usage_examples", "user_journeys") if key in data}
+    return {}
+
+
+def _existing_reviews(root: Path) -> list[dict]:
+    rows = []
+    folder = root / "reviews"
+    if not folder.is_dir():
+        return rows
+    for path in sorted(folder.glob("*.json")):
+        if path.name == "final-review.json":
+            continue
+        data = _read_json(path)
+        if data:
+            rows.append({"file": path.relative_to(root).as_posix(),
+                         "status": data.get("status"),
+                         "counts": data.get("counts"),
+                         "issues": (data.get("issues") or [])[:20]})
+    return rows[:20]
+
+
+def build_context(root, spec: dict, *, plan: dict | None = None,
+                  scaffold: dict | None = None, tasks=None,
+                  delivery_checks: dict | None = None) -> dict:
+    root = Path(root).resolve()
+    files, stack = project_files(root)
+    manifest = _manifest_summary(root)
+    project_type = (manifest.get("app_type") or (scaffold or {}).get("app_type")
+                    or (scaffold or {}).get("product_type") or "unknown")
+    if scaffold is None:
+        scaffold = _read_json(root / "scaffold_contract.json") or {}
+    task_rows = []
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        task_rows.append({
+            "task_id": task.get("task_id"), "name": task.get("name"),
+            "kind": task.get("kind"), "status": task.get("status"),
+            "acceptance": task.get("acceptance"),
+            "evidence": [{key: row.get(key) for key in
+                          ("artifact_id", "command", "exit_code", "check_kind")}
+                         for row in (task.get("evidence") or []) if isinstance(row, dict)],
+        })
+    t_acc = (delivery_checks or {}).get("t_acc") or {}
+    t_acc_summary = {key: t_acc.get(key)
+                     for key in ("status", "exit_code", "category", "attempt",
+                                 "detail", "failures") if key in t_acc}
+    manifest_scaffold = {key: scaffold.get(key) for key in
+                         ("modules", "assembly", "testing", "shared_exceptions") if key in scaffold}
+    return {
+        "review_version": REVIEW_VERSION,
+        "project": {
+            "name": root.name,
+            "project_type": project_type,
+            "stack": stack,
+            "manifest": manifest,
+            "modules": manifest_scaffold.get("modules") or [],
+            "assembly": manifest_scaffold.get("assembly") or {},
+            "testing": manifest_scaffold.get("testing") or {},
+            "files": files,
+        },
+        "spec": _spec_summary(spec or {}),
+        "plan": {"plan_id": (plan or {}).get("plan_id"),
+                 "version": (plan or {}).get("version"),
+                 "tasks": task_rows},
+        "deterministic_evidence": {
+            "t_acc": t_acc_summary,
+            "accepted_task_count": sum(1 for row in task_rows if row.get("status") == "done"),
+            "reviews": _existing_reviews(root),
+            "checks": {key: {k: value.get(k) for k in ("status", "issues")}
+                       for key, value in (delivery_checks or {}).items()
+                       if isinstance(value, dict) and key != "final_review"},
+        },
+    }
+
+
+def build_prompt(context: dict) -> tuple[str, str]:
+    return SYSTEM_PROMPT, json.dumps(context, ensure_ascii=False, sort_keys=False)
+
+
+def _check_file_line(root: Path, relative: str, line, line_cache: dict) -> str | None:
+    raw = str(relative or "").strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or ".." in raw.split("/") or re.match(r"^[A-Za-z]:", raw):
+        return f"文件路径不安全：{relative!r}"
+    path = root / raw
+    if not path.is_file():
+        return f"引用了不存在的文件：{raw}"
+    if type(line) is not int or line < 1:
+        return f"finding 行号必须是正整数：{line!r}"
+    if raw not in line_cache:
+        text = _read_text(path) or ""
+        line_cache[raw] = max(1, len(text.splitlines()))
+    if line > line_cache[raw]:
+        return f"行号超出文件范围：{raw}:{line}（共 {line_cache[raw]} 行）"
+    return None
+
+
+def validate(raw, *, root, spec: dict) -> tuple[dict | None, list[str]]:
+    errors: list[str] = []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError as exc:
+            return None, [f"评审输出不是合法 JSON：{exc}"]
+    if not isinstance(raw, dict):
+        return None, ["评审输出必须是 JSON 对象"]
+    verdict = raw.get("verdict")
+    if verdict not in {"passed", "issues_found", "manual_required"}:
+        errors.append("verdict 必须是 passed / issues_found / manual_required")
+    known_requirements, known_acceptance = _known_ids(spec or {})
+    checked = raw.get("checked_acceptance")
+    checked_rows = []
+    if not isinstance(checked, list):
+        errors.append("checked_acceptance 必须是数组")
+        checked = []
+    seen_acceptance = set()
+    for index, row in enumerate(checked):
+        if not isinstance(row, dict):
+            errors.append(f"checked_acceptance[{index}] 必须是对象")
+            continue
+        identifier = str(row.get("acceptance_id") or "")
+        status = row.get("status")
+        if identifier not in known_acceptance:
+            errors.append(f"checked_acceptance 引用了规格外验收项：{identifier!r}")
+        if identifier in seen_acceptance:
+            errors.append(f"checked_acceptance 重复验收项：{identifier}")
+        seen_acceptance.add(identifier)
+        if status not in {"covered", "missing", "mismatch"}:
+            errors.append(f"checked_acceptance[{identifier}] 状态非法：{status!r}")
+        evidence = row.get("evidence")
+        if not isinstance(evidence, str) or not evidence.strip():
+            errors.append(f"checked_acceptance[{identifier}] 缺少 evidence")
+        checked_rows.append({"acceptance_id": identifier, "status": status,
+                             "evidence": str(evidence or "")})
+    missing_checked = sorted(known_acceptance - seen_acceptance)
+    if missing_checked:
+        errors.append("checked_acceptance 未覆盖验收项：" + "、".join(missing_checked))
+    findings_raw = raw.get("findings")
+    findings = []
+    line_cache: dict[str, int] = {}
+    if not isinstance(findings_raw, list):
+        errors.append("findings 必须是数组")
+        findings_raw = []
+    for index, row in enumerate(findings_raw):
+        if not isinstance(row, dict):
+            errors.append(f"findings[{index}] 必须是对象")
+            continue
+        severity = row.get("severity")
+        if severity not in {"blocking", "advisory"}:
+            errors.append(f"findings[{index}] severity 非法：{severity!r}")
+        rule = str(row.get("rule") or "").strip()
+        if not rule:
+            errors.append(f"findings[{index}] 缺少 rule")
+        evidence = str(row.get("evidence") or "").strip()
+        if not evidence:
+            errors.append(f"findings[{index}] 缺少 evidence")
+        file_value = row.get("file")
+        if not isinstance(file_value, str) or not file_value.strip():
+            errors.append(f"findings[{index}] 缺少 file")
+        else:
+            problem = _check_file_line(Path(root), file_value, row.get("line"), line_cache)
+            if problem:
+                errors.append(f"findings[{index}] {problem}")
+        req_refs = row.get("requirement_refs", [])
+        acc_refs = row.get("acceptance_refs", [])
+        if not isinstance(req_refs, list) or not all(isinstance(x, str) for x in req_refs):
+            errors.append(f"findings[{index}] requirement_refs 必须是字符串数组")
+            req_refs = []
+        if not isinstance(acc_refs, list) or not all(isinstance(x, str) for x in acc_refs):
+            errors.append(f"findings[{index}] acceptance_refs 必须是字符串数组")
+            acc_refs = []
+        unknown_req = sorted(set(req_refs) - known_requirements)
+        unknown_acc = sorted(set(acc_refs) - known_acceptance)
+        if unknown_req:
+            errors.append(f"findings[{index}] 引用了规格外需求：{', '.join(unknown_req)}")
+        if unknown_acc:
+            errors.append(f"findings[{index}] 引用了规格外验收项：{', '.join(unknown_acc)}")
+        findings.append({
+            "severity": severity, "rule": rule, "file": str(file_value or ""),
+            "line": row.get("line"), "evidence": evidence,
+            "requirement_refs": req_refs, "acceptance_refs": acc_refs,
+            "suggestion": str(row.get("suggestion") or ""),
+        })
+    blocking = [row for row in findings if row.get("severity") == "blocking"]
+    uncovered = [row["acceptance_id"] for row in checked_rows if row.get("status") != "covered"]
+    if verdict == "passed" and (blocking or uncovered):
+        errors.append("存在 blocking finding 或未覆盖 ACC 时 verdict 不能是 passed")
+    if verdict == "issues_found" and not blocking and not uncovered:
+        errors.append("verdict 为 issues_found 时至少要有一条 blocking finding 或未通过 ACC")
+    if errors:
+        return None, errors
+    normalized = {
+        "schema_version": "1.0",
+        "review_version": REVIEW_VERSION,
+        "reviewer": raw.get("reviewer") if isinstance(raw.get("reviewer"), dict) else {},
+        "verdict": verdict,
+        "status": ("manual_required" if verdict == "manual_required"
+                   else "issues_found" if blocking or uncovered else "passed"),
+        "summary": str(raw.get("summary") or ""),
+        "stack": raw.get("stack") if isinstance(raw.get("stack"), dict) else {},
+        "checked_acceptance": checked_rows,
+        "findings": findings,
+        "counts": {"blocking": len(blocking), "advisory": len(findings) - len(blocking),
+                   "total": len(findings)},
+        "created_at": _now(),
+    }
+    return normalized, []
+
+
+def report_markdown(report: dict) -> str:
+    lines = [
+        "# 最终语义评审",
+        "",
+        f"- 状态：{report.get('status')}",
+        f"- 评审版本：{report.get('review_version')}",
+        f"- 评审器：{json.dumps(report.get('reviewer') or {}, ensure_ascii=False)}",
+        f"- 摘要：{report.get('summary') or '（无）'}",
+        f"- 问题统计：{json.dumps(report.get('counts') or {}, ensure_ascii=False)}",
+        "",
+        "## ACC 覆盖",
+        "",
+    ]
+    for row in report.get("checked_acceptance") or []:
+        lines.append(f"- {row.get('acceptance_id')}: {row.get('status')} — {row.get('evidence')}")
+    lines.extend(["", "## Findings", ""])
+    if not report.get("findings"):
+        lines.append("（无）")
+    for row in report.get("findings") or []:
+        lines.append(
+            f"- [{row.get('severity')}] {row.get('rule')} "
+            f"{row.get('file')}:{row.get('line')} — {row.get('evidence')}"
+            + (f"（建议：{row.get('suggestion')}）" if row.get("suggestion") else ""))
+    return "\n".join(lines) + "\n"
+
+
+def write_report(root, report: dict) -> tuple[str, str, str]:
+    folder = Path(root) / "reviews"
+    folder.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    json_path = folder / "final-review.json"
+    md_path = folder / "final-review.md"
+    json_path.write_text(payload, encoding="utf-8", newline="\n")
+    md_path.write_text(report_markdown(report), encoding="utf-8", newline="\n")
+    return (json_path.relative_to(root).as_posix(), md_path.relative_to(root).as_posix(),
+            hashlib.sha256(payload.encode("utf-8")).hexdigest())
+
+
+def run_review(provider, root, spec: dict, *, context: dict | None = None,
+               request_id: str = "final_review", max_attempts: int = 2) -> tuple[dict, dict]:
+    """Call the reviewer model, validate citations/shape, return a report summary."""
+    root = Path(root).resolve()
+    context = context or build_context(root, spec)
+    system, user = build_prompt(context)
+    errors: list[str] = []
+    raw = None
+    for attempt in range(max(1, max_attempts)):
+        try:
+            raw = provider(system, user if attempt == 0 else user + "\n\n上次输出校验失败，请修正后重新返回 JSON：\n"
+                           + "\n".join(errors), request_id=request_id if attempt == 0
+                           else f"{request_id}:retry")
+        except (Exception, SystemExit) as exc:
+            errors = [f"评审模型调用失败：{type(exc).__name__}: {exc}"]
+            break
+        report, errors = validate(raw, root=root, spec=spec)
+        if report is not None:
+            report["reviewer"] = {**(report.get("reviewer") or {}),
+                                  "provider": getattr(provider, "name", "model"),
+                                  "role": "final_review"}
+            json_rel, md_rel, report_hash = write_report(root, report)
+            summary = {
+                "status": report["status"], "verdict": report["verdict"],
+                "report_path": str(root / json_rel), "report_json": json_rel,
+                "report_md": md_rel, "report_hash": report_hash,
+                "counts": report["counts"], "summary": report["summary"],
+                "reviewer": report["reviewer"], "attempts": attempt + 1,
+                "checked_acceptance": report["checked_acceptance"],
+                "findings": report["findings"][:20], "errors": [],
+            }
+            return summary, report
+    # Reviewer failed or output could not be validated: never mark passed.
+    report = {
+        "schema_version": "1.0", "review_version": REVIEW_VERSION,
+        "reviewer": {"provider": getattr(provider, "name", "model"), "role": "final_review"},
+        "verdict": "manual_required", "status": "manual_required",
+        "summary": "最终语义评审未完成", "stack": {}, "checked_acceptance": [],
+        "findings": [], "counts": {"blocking": 0, "advisory": 0, "total": 0},
+        "errors": errors, "created_at": _now(),
+    }
+    json_rel, md_rel, report_hash = write_report(root, report)
+    summary = {
+        "status": "manual_required", "verdict": "manual_required",
+        "report_path": str(root / json_rel), "report_json": json_rel,
+        "report_md": md_rel, "report_hash": report_hash,
+        "counts": report["counts"], "summary": report["summary"],
+        "reviewer": report["reviewer"], "attempts": max(1, max_attempts),
+        "checked_acceptance": [], "findings": [], "errors": errors,
+    }
+    return summary, report

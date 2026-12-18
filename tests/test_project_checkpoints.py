@@ -185,6 +185,40 @@ class ProjectCheckpoints(unittest.TestCase):
         self.assertEqual(manager.agent._build["baseline_scope"], "future")
         self.assertEqual(control.read_text(), "future")
 
+    def test_review_and_execution_survive_save_switch_and_rollback(self):
+        self.start()
+        self.agent.process({"type": "human_op", "action": "approve"})
+        self.agent.process({"type": "ai_report", "task_id": "A", "result": "done"})
+        self.agent._tacc_baseline = {"status": "frozen"}
+        self.agent.delivery_checks["final_review"] = {"status": "issues_found"}
+        self.agent._verification_pin = {"report_hash": "original"}
+        self.agent.model_calls = 7
+        self.agent.model_budget = 20
+        self.agent.delivery_seq = 4
+        preview = self.agent.preview_change({"task_ids": ["A"], "summary": "revisit"})
+        dispatch = self.agent.tasks["A"]["execution"]["dispatch_id"]
+        saved = self.agent.create_save({"name": "review"})
+        self.agent.model_calls = self.agent.delivery_seq = 0
+        self.agent.load_save(saved["save_id"])
+
+        def check_restored():
+            current = self.manager.agent
+            self.assertEqual(current.delivery_seq, 4)
+            self.assertEqual((current.model_calls, current.model_budget), (7, 20))
+            self.assertEqual(current.delivery_checks["final_review"]["status"], "issues_found")
+            self.assertEqual(current._verification_pin, {"report_hash": "original"})
+            self.assertEqual(current.tasks["A"]["execution"]["dispatch_id"], dispatch)
+            self.assertIn(preview["change_id"], current._change_previews)
+
+        check_restored()
+        self.manager.create("other")
+        self.manager.switch(self.pid)
+        check_restored()
+        checkpoint = self.manager.checkpoint(self.pid, {"name": "review"})
+        self.manager.agent.delivery_checks = None
+        self.manager.rollback(self.pid, checkpoint["checkpoint_id"])
+        check_restored()
+
     def test_manual_filter_and_foreign_id(self):
         self.start()
         workspace = self.agent.out_dir

@@ -297,6 +297,16 @@
             "ACC-02",
             "ACC-05"
           ]
+        },
+        {
+          "category": "boundary",
+          "name": "large_integer_overflow_rejected",
+          "export": "compute",
+          "call": "compute((10 ** 400, '+', 1))",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-05"
+          ]
         }
       ]
     },
@@ -508,6 +518,16 @@
           "acc": [
             "ACC-05"
           ]
+        },
+        {
+          "category": "boundary",
+          "name": "large_integer_overflow",
+          "export": "evaluate",
+          "call": "evaluate('9' * 400 + ' + 1')",
+          "raises": "ValueError",
+          "acc": [
+            "ACC-05"
+          ]
         }
       ]
     }
@@ -648,6 +668,59 @@
         "exit_code": 1
       },
       "oracle_ref": "spec.json#ACC-05"
+    }
+  ],
+  "support_files": [
+    {
+      "path": "eval/arith_check.py",
+      "source": "eval/arith_check.py"
+    }
+  ],
+  "verify_commands": [
+    {
+      "acc": [
+        "ACC-01",
+        "ACC-02",
+        "ACC-06"
+      ],
+      "command": [
+        "python",
+        "-B",
+        "eval/arith_check.py",
+        "--target",
+        "main.py",
+        "--count",
+        "400",
+        "--seed",
+        "20261130"
+      ],
+      "log": "eval/arith_check.log",
+      "expected_exit_code": 0,
+      "expected_stdout_contains": "400/400 passed",
+      "clean_dir": true
+    },
+    {
+      "acc": [
+        "ACC-03",
+        "ACC-04",
+        "ACC-05",
+        "ACC-06"
+      ],
+      "command": [
+        "python",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-p",
+        "test_*.py",
+        "-v"
+      ],
+      "log": "eval/unittest.log",
+      "expected_exit_code": 0,
+      "clean_dir": true
     }
   ]
 }

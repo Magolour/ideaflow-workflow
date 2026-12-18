@@ -165,6 +165,9 @@ class CheckpointStore:
         state.update(global_paused=True, _tacc_baseline=ref["baseline"] if frozen else None,
                      _t_acc_round=ref["round"] if frozen else 0,
                      delivery_checks=ref["delivery_checks"] if frozen else None)
+        if not frozen:
+            state["_verification_pin"] = None
+            state["delivery_checkpointed"] = False
         if not frozen or ref["baseline_scope"]:
             state["_build"] = dict(state["_build"] or {},
                                    baseline_scope=ref["baseline_scope"] if frozen else uuid4().hex)

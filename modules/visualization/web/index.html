@@ -29,13 +29,14 @@
   <div class="grow"></div>
 
   <div class="topbar-group topbar-ops">
-    <div class="health" id="healthChip" data-state="unknown">
+    <span class="stage-status" id="topStage" title="当前阶段与运行状态"></span>
+    <button class="btn primary topbar-primary" id="primaryAction" type="button">下一步</button>
+    <div class="health" id="healthChip" data-state="unknown" title="服务连接与同步状态">
       <i></i><span id="healthText">连接中</span>
       <em id="syncAge">同步 —</em>
     </div>
     <button class="chip warn" id="todoChip" hidden title="当前等待人工处理"></button>
-    <span class="paused-badge" id="topPaused" hidden>已暂停（可观察当前状态与产物）</span>
-    <span class="topbar-sep" aria-hidden="true"></span>
+    <span class="paused-badge" id="topPaused" hidden>已暂停</span>
     <div class="topbar-btn-cluster">
       <button class="btn ghost" id="btnExport" title="导出当前运行摘要（JSON）">导出报告</button>
       <button class="btn subtle" id="btnGlobalPause" disabled>全局暂停</button>
@@ -53,26 +54,40 @@
 <main class="workbench">
 
   <!-- 左：阶段导航 + 观测 -->
-  <aside class="rail" aria-label="阶段导航">
-    <div class="rail-pan-wrap">
-      <button class="rail-panorama" id="btnPanorama" type="button" aria-current="false">
-        <span class="rail-pan-badge" aria-hidden="true">
-          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 13l9 5 9-5M3 17l9 5 9-5"/></svg>
-        </span>
-        <span class="rail-pan-copy">
-          <strong>全景流程图</strong>
-          <small>双泳道总览 · 子图下钻</small>
-        </span>
-      </button>
-    </div>
-    <div class="rail-title">阶段</div>
+  <aside class="rail" aria-label="工作台导航">
+    <button class="rail-panorama" id="navOverview" type="button" data-nav="overview" aria-current="false">
+      <span class="rail-pan-badge" aria-hidden="true">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h7V3h4v9h7v9H3z"/><path d="M10 12h4v9h-4z"/></svg>
+      </span>
+      <span class="rail-pan-copy">
+        <strong>运行总览</strong>
+        <small>当前进度 · 阻塞 · 下一步</small>
+      </span>
+    </button>
+    <div class="rail-progress" id="railProgress"></div>
+    <div class="rail-title">业务流程</div>
     <ol class="stage-list" id="stageList"></ol>
+    <div class="rail-title">工作台</div>
+    <button class="rail-entry" id="navRecords" data-nav="records">
+      <span class="rail-entry-label">运行记录</span><span class="rail-sub">历史与存档</span>
+    </button>
+    <button class="rail-entry" id="navModels" data-nav="models">
+      <span class="rail-entry-label">模型设置</span><span class="rail-sub">API / CLI</span>
+    </button>
+    <button class="rail-entry" id="btnPanorama" type="button">
+      <span class="rail-entry-label">全景流程图</span><span class="rail-sub">九阶段总览</span>
+    </button>
     <div class="rail-title">观测</div>
     <button class="rail-entry" data-obs="gates">
-      质量门禁<span class="rail-count" id="gateCount">—</span>
+      <span class="rail-entry-label">质量门禁</span><span class="rail-count" id="gateCount">—</span>
     </button>
-    <button class="rail-entry" data-obs="replay">事件回放<span class="rail-sub" id="replaySub">—</span></button>
-    <button class="rail-entry" disabled title="文档 8.3：本周不做运行对比">运行对比<span class="rail-sub">后续</span></button>
+    <button class="rail-entry" data-obs="replay">
+      <span class="rail-entry-label">事件回放</span><span class="rail-sub" id="replaySub">—</span>
+    </button>
+    <div class="rail-foot">
+      <span class="rail-foot-dot"></span>
+      <span>数据保存在本机运行目录</span>
+    </div>
   </aside>
 
   <!-- 中：三视图 -->

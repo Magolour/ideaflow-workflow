@@ -11,6 +11,7 @@ import repair as module_repair
 import scaffold_contract
 import tacc_repair
 import testgen
+from model_failure import permanent
 from build_project import ROOT, POLICY_PATH
 from t_acc_pipeline import control_root
 
@@ -151,6 +152,8 @@ def prepare(root, spec, provider, *, use_paired=True):
     try:
         scaffold, plan, cases = _validate_profile_and_plan(spec, profile, policy)
     except Exception as exc:
+        if permanent(exc):
+            raise
         if paired is not None:
             raise
         repair_user = json.dumps({
@@ -214,7 +217,7 @@ def mark_manifest_verified(root):
     assembly.write_g1_manifest(root, manifest)
 
 
-def repair_module(root, build, task, provider, evidence):
+def repair_module(root, build, task, provider, evidence, *, failure=None):
     scaffold = build["scaffold"]
     module = codegen.match_module(scaffold, task)
     if not module:
@@ -233,9 +236,10 @@ def repair_module(root, build, task, provider, evidence):
         return {"changed": False, "test_restored": True, "round": round_no}
     rid = (f"repair:{module['module_id']}:approved-{approval['decision_id']}" if approval
            else f"repair:{module['module_id']}:{round_no}")
+    failure_data = (failure if failure is not None
+                    else module_repair.parse_failure(str((evidence or {}).get("stdout_tail") or "")))
     result = module_repair.apply_module_repair(
-        root, module, scaffold,
-        module_repair.parse_failure(str((evidence or {}).get("stdout_tail") or "")),
+        root, module, scaffold, failure_data,
         lambda system, user: provider(system, user, request_id=rid), round_no=round_no,
         approved_retry=approval)
     if result.get("proposal") is not None:

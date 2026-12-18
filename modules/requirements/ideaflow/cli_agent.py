@@ -27,6 +27,7 @@ CLI_ROLES.update({"feature": "功能归纳", "group-A": "草案 A", "group-B": "
 ORCHESTRATOR_ROLES = {
     "spec_parse": "规格拆解", "plan_review": "计划评审", "impact": "变更影响",
     "product_profile": "产品画像", "codegen": "业务编码", "repair": "工程返修",
+    "final_review": "最终评审",
 }
 
 # WorkBuddy/CodeBuddy CLI 会复用本机登录态和会话资源；允许有限并发，

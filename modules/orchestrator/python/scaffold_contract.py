@@ -68,7 +68,11 @@ def _clean_relative(raw: str, label: str = "路径") -> str:
         value = value[2:]
     if not value or not _SAFE_RELATIVE.match(value):
         raise ScaffoldError("UNSAFE_PATH", f"{label}必须是相对工程根目录的路径：{raw!r}")
-    return value
+    from file_scope import normalize
+    try:
+        return normalize(value)
+    except ValueError as exc:
+        raise ScaffoldError('UNSAFE_PATH', f'{label}包含非法路径：{raw!r}') from exc
 
 
 def _slug(text: str, fallback: str = "module") -> str:

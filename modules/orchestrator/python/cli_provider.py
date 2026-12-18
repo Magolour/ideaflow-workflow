@@ -45,6 +45,9 @@ class OrchestratorCLIProvider:
 
     def __call__(self, system: str, user: str, *, role: str = "codegen",
                  request_id: str | None = None) -> str:
+        return self._request(system, user, role, request_id, parse_json=False)
+
+    def _request(self, system, user, role, request_id, *, parse_json):
         if role not in self.transport.ORCHESTRATOR_ROLES:
             raise CLIError("CLI_UNKNOWN_ROLE", role, "未知编排角色")
         profile = self.profiles[role]
@@ -56,7 +59,13 @@ class OrchestratorCLIProvider:
             try:
                 text, _ = self.transport.call_cli(profile, messages, stage=role,
                                                   role=role, temperature=0.2, control=control)
-                return text
+                if not parse_json:
+                    return text
+                try:
+                    return self._extract_json_object(text)
+                except (ValueError, RecursionError):
+                    if attempt >= profile.retries:
+                        raise CLIError("CLI_BAD_JSON", role, "模型答复必须是 JSON 对象") from None
             except self.transport.ContractError as exc:
                 if attempt < profile.retries and exc.code in {
                         "CLI_BAD_OUTPUT", "CLI_TURN_FAILED", "CLI_EXIT_FAILED", "CLI_NETWORK_UNAVAILABLE"}:
@@ -103,11 +112,7 @@ class OrchestratorCLIProvider:
 
     def json(self, system, user, *, request_id=None, role=None):
         role = role or request_role(request_id)
-        text = self(system, user, role=role, request_id=request_id).strip()
-        try:
-            return self._extract_json_object(text)
-        except (ValueError, RecursionError):
-            raise CLIError("CLI_BAD_JSON", role, "模型答复必须是 JSON 对象") from None
+        return self._request(system, user, role, request_id, parse_json=True)
 
 
 def json_provider(config_path=None):
