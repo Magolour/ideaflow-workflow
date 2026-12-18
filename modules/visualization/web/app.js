@@ -1258,6 +1258,67 @@ function totalSeconds() {
   return Math.max(0, (t1 - t0) / 1000);
 }
 
+const EXECUTION_STALL_THRESHOLD_SEC = 180;
+
+function parseTimestampMs(raw) {
+  if (raw == null || raw === "") return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  const text = String(raw).trim();
+  if (!text) return null;
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function computeExecutionStall(p = viewState(), nowMs = Date.now()) {
+  if (S.mode === "replay" || fullReplay()) return null;
+  if (!p || typeof p !== "object") return null;
+  if (p.status !== "running") return null;
+  if (p.global_paused || p.paused || p.execution_held || isPaused() || isPausing()) return null;
+  if (p.waiting_on) return null;
+  const pausedTaskIds = new Set(Array.isArray(p.paused_tasks) ? p.paused_tasks : []);
+  const runningTasks = (Array.isArray(p.tasks) ? p.tasks : [])
+    .filter((t) => t && t.status === "running" && !pausedTaskIds.has(t.task_id));
+  if (!runningTasks.length) return null;
+
+  const eventSources = Array.isArray(p.events)
+    ? [p.events]
+    : [p.event_log, S.events];
+  let latestMs = null;
+  for (const list of eventSources) {
+    if (!Array.isArray(list)) continue;
+    for (const ev of list) {
+      const ms = parseTimestampMs(ev && (ev.ts ?? ev.at));
+      if (ms != null && (latestMs == null || ms > latestMs)) latestMs = ms;
+    }
+  }
+  for (const task of runningTasks) {
+    const ms = parseTimestampMs(task && task.started_at);
+    if (ms != null && (latestMs == null || ms > latestMs)) latestMs = ms;
+  }
+  if (latestMs == null || !Number.isFinite(nowMs)) return null;
+  const silenceSec = Math.floor((nowMs - latestMs) / 1000);
+  if (silenceSec <= EXECUTION_STALL_THRESHOLD_SEC) return null;
+  const minutes = Math.floor(silenceSec / 60);
+  const seconds = silenceSec % 60;
+  return {
+    stalled: true,
+    silenceSec,
+    minutes,
+    seconds,
+    lastTsMs: latestMs,
+    taskIds: runningTasks.map((t) => t.task_id).filter(Boolean),
+  };
+}
+
+function executionStallMessage(stall) {
+  if (!stall) return "";
+  const ids = stall.taskIds && stall.taskIds.length ? `（${stall.taskIds.join("、")}）` : "";
+  return `⚠ 当前任务${ids}已超过 ${stall.minutes} 分 ${stall.seconds} 秒无新进展（疑似卡住），请检查执行日志，或使用「全局暂停 / 恢复」「检查点回滚」介入。`;
+}
+
 /* 阶段状态：需求侧取 job，编排侧取事件与快照（文档 3.4：由事件驱动，不猜状态） */
 function isPlanReviewHandled(progress) {
   return progress.waiting_on?.gate_type !== "plan_approval" &&
@@ -1558,15 +1619,19 @@ function computeStages() {
       ? `${GATE_LABEL[waiting.gate_type] || waiting.gate_type}：${waiting.object_id}` : null,
   });
   const dlv = delivery();
+  const dlvRejected = Boolean(dlv && dlv.status === "rejected");
   const deliveryStarted = !!dlv || seeAction("delivery_created")
     || ["delivery_pending", "completed"].includes(status);
   Object.assign(by("delivery"), {
     state: dlv && dlv.status === "confirmed" ? "done"
-      : (deliveryStarted ? (status === "delivery_pending" ? "waiting" : "running") : "pending"),
-    meta: dlv ? `${dlv.delivery_id} · ${dlv.status === "confirmed" ? "已确认" : "待确认"}`
+      : (dlvRejected ? "blocked"
+        : (deliveryStarted ? (status === "delivery_pending" ? "waiting" : "running") : "pending")),
+    meta: dlv
+      ? `${dlv.delivery_id} · ${dlv.status === "confirmed" ? "已确认" : (dlvRejected ? "已退回 · 待返修" : "待确认")}`
       : (deliveryStarted ? "等待生成交付记录" : "未开始"),
     at: lastAt("delivery_created"),
-    blocked: status === "delivery_pending" ? "等待人工确认交付" : null,
+    blocked: status === "delivery_pending" ? "等待人工确认交付"
+      : (dlvRejected ? "交付已退回，待发起返修" : null),
   });
 
   /* Progress.phase 优先（契约 6.1 / 文档 3.4）：取值 discussion…delivery，与九阶段 key 一一对应。
@@ -1969,6 +2034,8 @@ function renderSignature() {
   const wsSig = `${S.workspace && Array.isArray(S.workspace.files) ? S.workspace.files.length : ""}:${S.workspaceRoot || (S.workspace && S.workspace.root_dir) || ""}:${S.beta && S.beta.manifest ? 1 : 0}`;
   const errSig = `${S.errors.progress ? S.errors.progress.message : ""}:${S.errors.job ? S.errors.job.message : ""}`;
   const healthSig = `${S.health && S.health.orchestrator ? (S.health.orchestrator.ok ? 1 : 0) : ""}:${S.health && S.health.requirements ? (S.health.requirements.ok ? 1 : 0) : ""}`;
+  const stall = computeExecutionStall(p);
+  const stallSig = stall ? `1:${Math.floor(stall.silenceSec / 10)}:${stall.taskIds.join(",")}` : "0";
   return [S.stage, S.view, p.paused, p.paused_tasks?.join(","), viewJob()?.paused, S.overviewMode, S.panZoom, S.handoffError,
     handoffTrack ? `${handoffTrack.stage}:${handoffTrack.done}:${handoffTrack.error || ""}` : "",
     JSON.stringify(models), S.mode, S.replay ? S.replay.seq : "",
@@ -1976,7 +2043,7 @@ function renderSignature() {
     p.delivery ? p.delivery.status : "", rows,
     S.editing ? S.editing.mode : "", S.onlyCritical, S.statusFilter, S.zoom,
     S.selected ? `${S.selected.type}:${S.selected.id}` : "", S.events.length,
-    jobSig, resSig, wsSig, errSig, healthSig, S.summary ? "1" : "0"].join("|");
+    jobSig, resSig, wsSig, errSig, healthSig, stallSig, S.summary ? "1" : "0"].join("|");
 }
 
 function render(force) {
@@ -2061,6 +2128,11 @@ function isRecheckGateType(gateType) {
   return gt === "scaffold_failed" || gt.startsWith("t_acc_");
 }
 
+function isTaskExecutionGate(wait, taskId = null) {
+  return Boolean(wait && wait.gate_type === "task_execution"
+    && (taskId == null || wait.object_id === taskId));
+}
+
 function recheckGateButtons(wait, small = false) {
   if (!wait || S.mode !== "live" || !isRecheckGateType(wait.gate_type)) return "";
   const gt = String(wait.gate_type || "");
@@ -2079,7 +2151,9 @@ function gateBanner(wait) {
   const waitName = STAGES[STAGE_INDEX[waitStage]].name;
   const gotoBtn = waitStage !== S.stage || S.view === "panorama"
     ? `<button class="btn primary small" data-goto-wait="${waitStage}">去「${esc(waitName)}」处理</button>` : "";
-  const gateActions = recheckGateButtons(wait, true);
+  const taskExecBtn = S.mode === "live" && isTaskExecutionGate(wait) && wait.object_id
+    ? `<button class="btn primary small" data-task-op="approve" data-task-id="${esc(wait.object_id)}">批准放行</button>` : "";
+  const gateActions = recheckGateButtons(wait, true) || taskExecBtn;
   const actionWrap = (gateActions || gotoBtn)
     ? `<div class="gate-banner-actions">${gateActions}${gotoBtn}</div>` : "";
   const reasons = new Set([wait.detail, wait.reason].map(value => String(value || "").trim()).filter(Boolean));
@@ -2116,11 +2190,16 @@ function renderStageHead() {
   const labels = { done: "已完成", running: "进行中", waiting: "等待人工",
     failed: "失败", blocked: "阻塞", pending: "未开始", skipped: "跳过" };
   const banner = gateBanner(stageWaitingGate());
+  const execStall = stage.key === "execution" ? computeExecutionStall(viewState()) : null;
+  const stallPill = execStall
+    ? `<span class="pill blocked stall-pill" data-stall-pill title="${esc(executionStallMessage(execStall))}">疑似卡住 · ${execStall.minutes}分${execStall.seconds}秒</span>`
+    : "";
   $("#stageHead").innerHTML = `
     <div class="sh-main">
       <span class="sh-icon">${icon(STAGE_ICON[stage.key] || "file")}</span>
       <div class="sh-text"><h2>${esc(stage.name)}</h2><p>${esc(stage.meta || "")}${S.editing ? " · 编辑中：只能改未开始的任务，已开始的任务请用变更重新入队" : ""}</p></div>
       <span class="pill ${stage.state}">${labels[stage.state] || stage.state}</span>
+      ${stallPill}
     </div>
     <div class="sh-actions">${stageActions(stage.key)}</div>
     ${handoffStrip()}
@@ -2153,18 +2232,48 @@ async function reopenTask(taskId) {
 }
 
 async function requestChange() {
+  const dlv = delivery();
+  const isDeliveryRejected = Boolean(dlv && dlv.status === "rejected");
+  const reopenable = isDeliveryRejected
+    ? tasks().filter((t) => t && ["done", "failed", "blocked", "skipped"].includes(t.status))
+    : [];
+  const reopenContent = reopenable.length
+    ? `<section class="change-reopen-box">
+        <h4>选择需要返修重开的任务（可选）</h4>
+        <div class="change-reopen-list">${reopenable.map((t) => {
+          const checked = ["failed", "blocked"].includes(t.status) ? " checked" : "";
+          return `<label class="change-reopen-item">
+            <input type="checkbox" data-change-reopen value="${esc(t.task_id)}"${checked} />
+            <span class="mono">${esc(t.task_id)}</span>
+            <span class="change-reopen-name">${esc(t.name || "")}</span>
+            ${badge(t.status)}
+          </label>`;
+        }).join("")}</div>
+      </section>`
+    : "";
   openModal({
-    title: "提交变更",
-    hint: "用一句话说明要改什么（例如：把通知提醒拆成两个任务）。系统会按影响面重置相关任务，重新待批准。",
+    title: isDeliveryRejected ? "发起返修 / 变更" : "提交变更",
+    hint: isDeliveryRejected
+      ? "交付已退回，实例处于「阻塞（待返修）」状态。可勾选需要重新打开的目标任务进行返修（或留空按说明做影响分析），后端会自动保存返修前检查点并重新执行以生成新交付。"
+      : "用一句话说明要改什么（例如：把通知提醒拆成两个任务）。系统会按影响面重置相关任务，重新待批准。",
+    content: reopenContent,
+    confirmLabel: isDeliveryRejected ? "提交返修 / 变更" : "确认",
     needReason: true,
     requireText: true,
-    reasonLabel: "变更内容（必填）",
+    reasonLabel: isDeliveryRejected ? "返修 / 变更说明（必填）" : "变更内容（必填）",
     onOk: async (reason) => {
-      await postJson("/api/events", {
+      const reopenIds = Array.from(document.querySelectorAll?.("#modalPreview input[data-change-reopen]:checked") || [])
+        .map((el) => el.value)
+        .filter(Boolean);
+      const payload = {
         type: "change", change_id: `CR-${Date.now()}`,
         change_type: "task", summary: reason,
-      });
-      toast("变更已提交，相关任务重新进入调度", "ok");
+      };
+      if (reopenIds.length) payload.reopen = reopenIds;
+      await postJson("/api/events", payload);
+      toast(reopenIds.length
+        ? `返修已提交，已重新打开 ${reopenIds.length} 个任务进入调度`
+        : "变更已提交，相关任务重新进入调度", "ok");
       await pollProgress();
     },
   });
@@ -2189,6 +2298,9 @@ function stageActions(key) {
     if (dlv && dlv.status === "draft" && p.status === "delivery_pending") {
       buttons.push(`<button class="btn primary" data-deliver="ok">确认交付</button>`,
         `<button class="btn ghost" data-deliver="no">退回</button>`);
+    } else if (dlv && dlv.status === "rejected" && S.mode !== "replay") {
+      buttons.push(`<span class="pill blocked">交付已退回 · 待返修</span>`,
+        `<button type="button" class="btn primary" data-change="1">发起返修 / 变更</button>`);
     }
   }
   if (key === "execution" && waiting && waiting.gate_type === "task_failed") {
@@ -3416,6 +3528,12 @@ function pageExecution() {
     const isTaskRecheckGate = Boolean(waiting && isRecheckGateType(waiting.gate_type) && waiting.object_id === t.task_id);
     if (isTaskRecheckGate) {
       if (S.mode === "live") ops.push(recheckGateButtons(waiting, true));
+    } else if (S.mode === "live" && isTaskExecutionGate(waiting, t.task_id)) {
+      ops.push(
+        `<button class="btn primary small" data-task-op="approve" data-task-id="${esc(t.task_id)}">批准放行</button>`,
+        `<button class="btn ghost small" data-task-op="return" data-task-id="${esc(t.task_id)}">退回</button>`,
+        `<button class="btn ghost small" data-task-op="skip" data-task-id="${esc(t.task_id)}">跳过</button>`
+      );
     } else if (t.status === "failed") {
       ops.push(S.retryingTask === t.task_id
         ? `<span class="badge blocked" data-retrying="${esc(t.task_id)}">正在返修…</span>`
@@ -3439,8 +3557,13 @@ function pageExecution() {
   }).join("");
   if (S.mode === "live" && !S.workspaceLoaded) loadWorkspace();
   const files = fullReplay() ? [] : ((S.workspace && S.workspace.files) || []);
+  const stall = computeExecutionStall(viewState());
+  const stallBanner = stall
+    ? `<div class="gate-banner stall-banner" role="alert" data-stall-banner>${icon("alert")}<span data-stall-banner-text>${esc(executionStallMessage(stall))}</span></div>`
+    : "";
   return `<div class="page">
     ${pageHero("执行", `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成`, "")}
+    ${stallBanner}
     ${S.retryError ? `<div class="gate-banner risk-banner" data-retry-error>${icon("alert")}<span>${esc(S.retryError)}</span></div>` : ""}
     ${S.retryingTask ? `<div class="gate-banner"><span>正在返修：<b>${esc(S.retryingTask)}</b> 已重新入队，等待执行结果…</span></div>` : ""}
     ${statsChips()}${showExecutionRisk() ? `<div class="gate-banner risk-banner">${icon("alert")}
@@ -3579,10 +3702,24 @@ function pageDelivery() {
         ev.map(commandEvidenceDetail).join("")) : ev ? "0 条证据" : "未提供"}</td></tr>`;
   }).join("");
   const riskText = dlv.status === "draft" && progressStats().risky ? deliveryRiskText() : "";
+  const rejectReason = dlv.status === "rejected"
+    ? (dlv.reason
+      || (dlv.decision_id && (decisions() || []).find((d) => d && d.decision_id === dlv.decision_id)?.reason)
+      || "")
+    : "";
+  const rejectedBanner = dlv.status === "rejected" && S.mode !== "replay"
+    ? `<div class="gate-banner delivery-rejected-banner" data-delivery-rejected-banner>${icon("alert")}
+        <span><span class="pill blocked">交付已退回 · 待返修</span>
+          本次交付已被退回，实例已进入「阻塞（待返修）」状态，不会自动重跑任务。请点击「发起返修 / 变更」重新打开目标任务进行返修（后端会自动保存返修前检查点并重跑以生成新交付）。${rejectReason ? `<span class="fail-reason">退回理由：${esc(rejectReason)}</span>` : ""}</span>
+        <div class="gate-banner-actions">
+          <button type="button" class="btn primary small" data-change="1">发起返修 / 变更</button>
+        </div></div>`
+    : "";
   return `<div class="page">${pageHero("交付", `${dlv.delivery_id} · ${DLV_STATUS_LABEL[dlv.status] || dlv.status}`,
       ["passed", "unverified", "failed"].map(value => detailButton("delivery_bucket", value,
         {passed: "通过", unverified: "未验证", failed: "失败"}[value])).join(""))}
     ${statsChips()}
+    ${rejectedBanner}
     ${riskText ? `<div class="gate-banner risk-banner">${icon("alert")}<span>交付风险：${esc(riskText)}。确认交付需二次确认。</span></div>` : ""}
     ${deliveryGuideCard()}
     <div class="card"><div class="stage-table-scroll"><table class="grid"><thead><tr><th>任务</th><th>名称</th><th>结论</th><th>产物</th><th>证据</th></tr></thead><tbody>${rows}</tbody></table></div></div>
@@ -4354,16 +4491,28 @@ function deliveryBlock() {
   const canConfirm = items.length > 0 && items.every((i) => ["passed", "failed", "unverified"].includes(i.acceptance || "unverified"));
   const isPending = p.status === "delivery_pending";
   const dlvStatus = dlv ? dlv.status : (p.status === "completed" ? "confirmed" : "未提供");
-  const actions = S.mode === "replay" || !isPending
-    ? `<span class="muted">${S.mode === "replay" ? "回放只读"
-      : (dlv && dlv.status === "confirmed" ? "交付已确认"
-      : (dlv && dlv.status === "rejected" ? "交付已退回" : "未进入交付确认"))}</span>`
-    : `<button class="btn primary" id="btnDeliveryOk" ${canConfirm ? "" : "disabled title=\"清单未齐\""}>确认交付</button>
-       <button class="btn danger" id="btnDeliveryReturn">退回</button>`;
+  const isRejectedLive = Boolean(dlv && dlv.status === "rejected" && S.mode !== "replay");
+  const actions = isRejectedLive
+    ? `<span class="pill blocked">交付已退回 · 待返修</span>
+       <button type="button" class="btn primary small" data-change="1">发起返修 / 变更</button>`
+    : (S.mode === "replay" || !isPending
+      ? `<span class="muted">${S.mode === "replay" ? "回放只读"
+        : (dlv && dlv.status === "confirmed" ? "交付已确认"
+        : (dlv && dlv.status === "rejected" ? "交付已退回" : "未进入交付确认"))}</span>`
+      : `<button class="btn primary" id="btnDeliveryOk" ${canConfirm ? "" : "disabled title=\"清单未齐\""}>确认交付</button>
+         <button class="btn danger" id="btnDeliveryReturn">退回</button>`);
+  const rejectedNotice = isRejectedLive
+    ? `<div class="gate-banner delivery-rejected-banner delivery-board-rejected-hint" data-delivery-rejected-banner>${icon("alert")}
+        <span>当前交付已退回，实例处于「阻塞（待返修）」状态，不会自动重跑任务。请点击「发起返修 / 变更」重新打开目标任务（后端会保存返修前检查点并重跑生成新交付）。</span>
+        <div class="gate-banner-actions">
+          <button type="button" class="btn primary small" data-change="1">发起返修 / 变更</button>
+        </div></div>`
+    : "";
   return `<section class="section"><header><h3>交付看板</h3><span class="grow"></span>
       <span class="muted">${dlv ? esc(dlv.delivery_id) + " · " + esc(dlvStatus) : "交付记录未提供"}${dlv && dlv.decided_by ? " · " + esc(dlv.decided_by) : ""}</span>
       ${actions}</header>
     <div class="body${rows ? " flush" : ""}">
+      ${rejectedNotice}
       ${rows ? `<table class="grid"><thead><tr><th>任务</th><th>名称</th><th>产物</th><th>验收结论</th><th>证据</th></tr></thead><tbody>${rows}</tbody></table>`
         : `<p class="insp-empty">未提供：交付清单为空。</p>`}
     </div></section>`;
@@ -4375,6 +4524,12 @@ function bindBoard() {
   });
   $$("#view-board [data-edit-item]").forEach((btn) => {
     btn.addEventListener("click", () => editSpecItem(btn.dataset.editItem));
+  });
+  $$("#view-board [data-change]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      requestChange();
+    });
   });
   const ok = $("#btnDeliveryOk");
   if (ok) ok.addEventListener("click", () => confirmDelivery(true));
@@ -4983,11 +5138,14 @@ function renderTaskInspector(taskId) {
   const related = viewEvents()
     .filter((e) => e.object_id === task.task_id || task.artifact_ids?.includes(e.object_id)).reverse();
   const relatedDecisions = (decisions() || []).filter((d) => d.target_id === task.task_id);
-  const ops = OP_MATRIX[task.status] || [];
   const liveState = viewState() || {};
   const isGateObject = liveState.waiting_on
     && liveState.waiting_on.object_id === task.task_id;
   const isRecheckGate = Boolean(isGateObject && isRecheckGateType(liveState.waiting_on.gate_type));
+  const baseOps = OP_MATRIX[task.status] || [];
+  const ops = isTaskExecutionGate(liveState.waiting_on, task.task_id)
+    ? Array.from(new Set([...baseOps, "approve", "return", "skip", "terminate"]))
+    : baseOps;
   const paused = (liveState.paused_tasks || []).includes(task.task_id);
   const canPause = !paused && ["pending", "running"].includes(task.status) && S.mode === "live";
   const canResume = paused && S.mode === "live";
@@ -5076,6 +5234,9 @@ function renderTaskInspector(taskId) {
 
 function opReason(task, op) {
   if (S.mode === "replay") return "回放只读";
+  const waiting = (viewState() || {}).waiting_on || null;
+  if (isTaskExecutionGate(waiting, task.task_id)
+    && ["approve", "return", "skip", "terminate"].includes(op)) return "";
   const allowed = OP_MATRIX[task.status] || [];
   if (allowed.includes(op)) return "";
   return `${STATUS[task.status] ? STATUS[task.status].text : task.status} 状态不允许「${OP_LABEL[op]}」`;
@@ -5113,6 +5274,29 @@ function renderStatusbar() {
   $("#sbGates").innerHTML = `质量门禁：<span class="${warn ? "warn" : "ok"}">${ok} 通过</span>`
     + (warn ? ` · <span class="warn">${warn} 待处理</span>` : "")
     + (unknown ? ` · <span class="muted">${unknown} 未提供</span>` : "");
+
+  const stall = computeExecutionStall(p);
+  let stallEl = $("#statusStall");
+  if (!stallEl && stall) {
+    const bar = document.querySelector(".statusbar");
+    const syncEl = $("#sbSync");
+    if (bar && typeof bar.insertBefore === "function" && typeof document.createElement === "function") {
+      stallEl = document.createElement("span");
+      stallEl.id = "statusStall";
+      stallEl.className = "stall-badge";
+      bar.insertBefore(stallEl, syncEl || null);
+    }
+  }
+  if (stallEl) {
+    stallEl.hidden = !stall;
+    if (stall) {
+      stallEl.textContent = `⚠ 疑似卡住 · ${stall.minutes}分${stall.seconds}秒无进展`;
+      stallEl.title = executionStallMessage(stall);
+    } else {
+      stallEl.textContent = "";
+      stallEl.title = "";
+    }
+  }
 
   const stale = S.lastSync ? (Date.now() - S.lastSync) / 1000 : null;
   $("#sbSync").innerHTML = S.mode === "replay"
@@ -5516,10 +5700,11 @@ function confirmDelivery(ok) {
     return;
   }
   const affected = tasks().filter((t) => t.status !== "done").map((t) => t.task_id);
+  const affectedHint = affected.length ? ` 当前未完成任务：${affected.join("、")}。` : "";
   openModal({
     title: "退回交付",
-    hint: `退回必须说明理由；受影响任务：${affected.join("、") || "无"}。旧产物保留。`,
-    needReason: true, reasonLabel: "退回理由（必填）",
+    hint: `退回后会将本次交付标记为「已退回」，实例转入「阻塞（待返修）」状态，不会自动重跑任务（旧产物保留）。${affectedHint}退回后请点击「发起返修 / 变更」重新打开目标任务进行返修（后端会自动保存返修前检查点并重跑以生成新交付）。`,
+    needReason: true, requireText: true, reasonLabel: "退回理由（必填）",
     onOk: async (reason) => sendEvent({
       type: "human_op", action: "reject", target_type: "delivery",
       object_id: dlv ? dlv.delivery_id : undefined, operator: "web",
@@ -6283,6 +6468,20 @@ async function init() {
     if (elapsedEl && handoffTrack && handoffTrack.stage !== "error" && handoffTrack.stage !== "ready") {
       const sec = Math.max(0, Math.round((Date.now() - handoffTrack.startedAt) / 1000));
       elapsedEl.textContent = `${sec}s${sec > 90 ? " · 较慢，请稍候" : ""}`;
+    }
+    const stallNow = computeExecutionStall(viewState());
+    const stallBannerText = $("[data-stall-banner-text]");
+    if (stallBannerText && stallNow) stallBannerText.textContent = executionStallMessage(stallNow);
+    const stallPill = $("[data-stall-pill]");
+    if (stallPill && stallNow) {
+      stallPill.textContent = `疑似卡住 · ${stallNow.minutes}分${stallNow.seconds}秒`;
+      stallPill.title = executionStallMessage(stallNow);
+    }
+    const statusStall = $("#statusStall");
+    if (statusStall && stallNow) {
+      statusStall.hidden = false;
+      statusStall.textContent = `⚠ 疑似卡住 · ${stallNow.minutes}分${stallNow.seconds}秒无进展`;
+      statusStall.title = executionStallMessage(stallNow);
     }
   }, 1000);
 }

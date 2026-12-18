@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 
 class CLIError(RuntimeError):
@@ -51,19 +52,28 @@ class OrchestratorCLIProvider:
         messages = [{"role": "system", "content": header + system},
                     {"role": "user", "content": user}]
         for attempt in range(profile.retries + 1):
+            control = self.transport.CliControl(track_attempt=True)
             try:
                 text, _ = self.transport.call_cli(profile, messages, stage=role,
-                                                  role=role, temperature=0.2)
+                                                  role=role, temperature=0.2, control=control)
                 return text
             except self.transport.ContractError as exc:
-                if attempt < profile.retries and exc.code in {"CLI_BAD_OUTPUT", "CLI_TURN_FAILED"}:
+                if attempt < profile.retries and exc.code in {
+                        "CLI_BAD_OUTPUT", "CLI_TURN_FAILED", "CLI_EXIT_FAILED", "CLI_NETWORK_UNAVAILABLE"}:
+                    if exc.code == "CLI_NETWORK_UNAVAILABLE":
+                        time.sleep(2 ** attempt)
                     continue
                 # Never put untrusted CLI stdout/stderr or prompt text into the event log.
                 detail = {"CLI_TIMEOUT": f"调用超时（{profile.timeout:g} 秒）",
                           "CLI_BAD_OUTPUT": f"输出不符合 {profile.protocol}",
-                          "CLI_AUTH_REQUIRED": "请先登录对应 CLI",
-                          "CLI_START_FAILED": "无法启动本地 CLI"}.get(exc.code, "CLI 调用失败")
-                raise CLIError(exc.code, role, detail) from None
+                          "CLI_AUTH_REQUIRED": "认证失败或超时，请检查网络及 CLI 登录状态",
+                          "CLI_NETWORK_DENIED": "套接字访问被拒绝（10013），请检查网络权限",
+                          "CLI_NETWORK_UNAVAILABLE": "网络重连持续失败或资格检查连接中断",
+                          "CLI_QUOTA_EXHAUSTED": "请检查 CLI 账户额度",
+                          "CLI_START_FAILED": "无法启动本地 CLI",
+                          "CLI_EXIT_FAILED": "CLI 非零退出"}.get(exc.code, "CLI 调用失败")
+                summary = control.diagnostics.summary
+                raise CLIError(exc.code, role, f"{detail} attempt={attempt + 1} {summary}") from None
 
     @staticmethod
     def _extract_json_object(text: str) -> dict:

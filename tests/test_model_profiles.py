@@ -155,9 +155,26 @@ class ModelProfilesTest(unittest.TestCase):
                     self.assertEqual(exported["default_profile"], "cli-agy")
                     self.assertEqual(exported["profiles"]["cli-agy"]["protocol"], "agy-jsonl")
                     self.assertEqual(exported["profiles"]["cli-agy"]["reasoning_effort"], "high")
-                    self.assertEqual(exported["roles"]["synth"]["profile"], "cli-codex")
+                    self.assertNotIn("synth", exported["roles"])
+                    self.assertEqual(exported["roles"]["synthesizer"]["profile"], "cli-codex")
                     self.assertEqual(exported["roles"]["codegen"]["profile"], "cli-codex")
                     self.assertEqual(exported["roles"]["repair"]["profile"], "cli-codex")
+
+                    repo_root = Path(__file__).resolve().parents[1]
+                    req_dir = str(repo_root / "modules/requirements")
+                    if req_dir not in sys.path:
+                        sys.path.insert(0, req_dir)
+                    from ideaflow import cli_agent
+                    from modules import llm_profiles
+                    req_profiles, _ = cli_agent.cli_settings(config_path=str(cli_out), orchestrator=False)
+                    orch_profiles, _ = cli_agent.cli_settings(config_path=str(cli_out), orchestrator=True)
+                    self.assertEqual(req_profiles["synthesizer"].profile_id, "cli-codex")
+                    self.assertEqual(orch_profiles["codegen"].profile_id, "cli-codex")
+
+                    legacy = dict(exported, roles={**exported["roles"], "synth": {"profile": "cli-codex"}})
+                    legacy["roles"].pop("synthesizer", None)
+                    _, legacy_bindings = llm_profiles.import_cli_config_data(legacy)
+                    self.assertEqual(legacy_bindings["requirements"]["synthesizer"], "cli-codex")
 
                     probe_res = post_json(base + "/api/llm/test", {
                         "mode": "cli",

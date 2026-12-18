@@ -98,6 +98,14 @@ def _normalize_profile_commands(profile, entry_file):
     return profile
 
 
+def _compact_profile_spec(spec):
+    """Keep only fields needed to derive the product profile and test plan."""
+    keep = ("spec_id", "version", "architecture", "modules", "acceptance",
+            "non_goals", "open_items", "constraints")
+    compact = {key: spec[key] for key in keep if key in spec}
+    return compact or dict(spec)
+
+
 def product_profile(spec, provider, *, use_paired=True):
     if use_paired:
         paired = _paired_profile(spec)
@@ -105,7 +113,8 @@ def product_profile(spec, provider, *, use_paired=True):
             return paired
     return provider(
         _PROFILE_SYSTEM_PROMPT,
-        json.dumps({**spec, "scaffold_modules": scaffold_contract.build_scaffold_contract(spec)["modules"]},
+        json.dumps({**_compact_profile_spec(spec),
+                    "scaffold_modules": scaffold_contract.build_scaffold_contract(spec)["modules"]},
                    ensure_ascii=False), request_id="profile")
 
 
@@ -145,7 +154,7 @@ def prepare(root, spec, provider, *, use_paired=True):
         if paired is not None:
             raise
         repair_user = json.dumps({
-            "spec": spec,
+            "spec": _compact_profile_spec(spec),
             "scaffold_modules": scaffold_contract.build_scaffold_contract(spec)["modules"],
             "previous_profile": profile,
             "validation_error": f"{type(exc).__name__}: {exc}",

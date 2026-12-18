@@ -34,7 +34,21 @@ assert ("--json" in sys.argv and "-" in sys.argv) if codex else "stream-json" in
 with (root / "calls").open("a", encoding="utf-8") as log:
     print(role, rid, "codex" if codex else "claude", "marked" if "ROLE_MARK" in prompt else "-", file=log)
 data = json.loads((root / "replies.json").read_bytes())[rid]
+if data == "blocked":
+    print(json.dumps(dict(type="turn.started")))
+    print(json.dumps(dict(type="error", message="Reconnecting... stream disconnected (os error 10013) PRIVATE")), flush=True)
+    time.sleep(20)
+if data == "eligibility":
+    if (root / "calls").read_text().count("product_profile ") == 1:
+        print("Print mode: eligibility check failed: Post PRIVATE EOF", file=sys.stderr)
+        sys.exit(7)
+    print(json.dumps(dict(event="result", result=dict(status="SUCCESS", response='{"ok":true}'))))
+    sys.exit()
+if data == "auth":
+    print("Print mode: auth timed out PRIVATE", file=sys.stderr)
+    sys.exit(7)
 if data == "hang":
+    print(json.dumps(dict(type="error", message="Reconnecting 1/5 PRIVATE")), flush=True)
     time.sleep(20)
 if data == "bad-stream":
     print("not jsonl")
@@ -107,6 +121,45 @@ class CliIntegration(unittest.TestCase):
         self.assertIn("impact impact claude", self.calls())
         self.assertIn("repair repair:integration:1 claude", self.calls())
 
+    def test_blocked_socket_stops_without_retry_or_prompt_disclosure(self):
+        from cli_provider import CLIError, OrchestratorCLIProvider
+        self.settings["profiles"]["one"].update(timeout=3, retries=1)
+        self.replies["profile"] = "blocked"
+        self.save_config()
+        with self.assertRaises(CLIError) as caught:
+            OrchestratorCLIProvider().json("PRIVATE", "大" * 18000, request_id="profile")
+        self.assertEqual(caught.exception.code, "CLI_NETWORK_DENIED")
+        self.assertIn("10013", str(caught.exception))
+        self.assertIn("stdin=sent", str(caught.exception))
+        self.assertNotIn("PRIVATE", str(caught.exception))
+        self.assertEqual(len(self.calls().splitlines()), 1)
+
+    def test_agy_retries_network_eof_but_not_auth_timeout(self):
+        from cli_provider import CLIError, OrchestratorCLIProvider
+        self.settings["profiles"]["one"].update(protocol="agy-jsonl", retries=1)
+        self.replies.update(profile="eligibility", codegen="auth")
+        self.save_config()
+        bot = OrchestratorCLIProvider()
+        self.assertEqual(bot.json("system", "user", request_id="profile"), {"ok": True})
+        self.assertEqual(len(self.calls().splitlines()), 2)
+        with self.assertRaises(CLIError) as caught:
+            bot.json("system", "user", request_id="codegen")
+        self.assertEqual(caught.exception.code, "CLI_AUTH_REQUIRED")
+        self.assertIn("exit_code=7", str(caught.exception))
+        self.assertNotIn("PRIVATE", str(caught.exception))
+        self.assertEqual(len(self.calls().splitlines()), 3)
+
+    def test_reconnect_budget_resets_on_model_progress(self):
+        from modules.requirements.ideaflow.cli_process import CliDiagnostics
+        diagnostic = CliDiagnostics()
+        with patch("time.monotonic", side_effect=[1, 42, 73]):
+            diagnostic.observe({"type": "error", "message": "Reconnecting 1/5"})
+            diagnostic.observe({"type": "item.completed", "item": {"type": "agent_message"}})
+            diagnostic.observe({"type": "error", "message": "Reconnecting 1/5"})
+            self.assertIsNone(diagnostic.failure)
+            diagnostic.observe({"type": "error", "message": "Reconnecting 2/5"})
+            self.assertEqual(diagnostic.failure, "CLI_NETWORK_UNAVAILABLE")
+
     def test_errors_and_human_gate(self):
         from cli_provider import CLIError, OrchestratorCLIProvider
         self.settings["profiles"]["one"]["timeout"] = 1
@@ -117,6 +170,9 @@ class CliIntegration(unittest.TestCase):
             with self.assertRaises(CLIError) as caught:
                 plan_adapter.plan_from_spec_llm(self.data, backend="cli")
             self.assertEqual(caught.exception.code, code)
+            if code == "CLI_TIMEOUT":
+                self.assertIn("event=error reconnects=1", str(caught.exception))
+                self.assertNotIn("PRIVATE", str(caught.exception))
         self.settings["profiles"]["one"]["command"] = ["no-ideaflow-executable-here"]
         self.save_config()
         with self.assertRaisesRegex(CLIError, "CLI_NOT_CONFIGURED"):

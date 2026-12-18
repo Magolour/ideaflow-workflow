@@ -1,7 +1,9 @@
 """Single owner of the active runtime and project epoch on 8012."""
+from contextlib import contextmanager
 import re
+import shutil
 import time
-from threading import RLock
+from threading import Condition, RLock
 from uuid import uuid4
 
 from checkpoint_store import CheckpointStore
@@ -23,6 +25,8 @@ class ProjectManager:
         self.agent_class = agent_class
         self.options = options
         self.lock = RLock()
+        self._in_flight = 0
+        self._no_in_flight = Condition(self.lock)
         self.store = ProjectStore(output)
         self.checkpoints = CheckpointStore(self.store)
         self.requirements = requirements_client if requirements_client is not None else RequirementsClient()
@@ -42,7 +46,7 @@ class ProjectManager:
             self.agent = self._open(self.active_project_id)
             try:
                 meta = self.projects[self.active_project_id]
-                if not self.agent.started and meta.get("req_job_id") and meta["lifecycle"] == "running":
+                if not self.agent.started and meta.get("req_job_id") and meta["lifecycle"] in {"running", "pausing", "paused"}:
                     # The previous 8011 worker cannot be reconstructed from a run ID.
                     self.agent.request_pause(include_idle=True)
                     self.agent.interrupted = True
@@ -148,8 +152,55 @@ class ProjectManager:
             self.projects[pid] = meta
             self._persist()
             if switch:
-                return self.switch(pid)
+                try:
+                    return self.switch(pid)
+                except Exception:
+                    if self.active_project_id != pid:
+                        self.projects.pop(pid, None)
+                        shutil.rmtree(self.store.directory(pid), ignore_errors=True)
+                        self._persist()
+                    raise
             return dict(project=dict(meta), **self.context())
+
+    def ensure_agent(self):
+        with self.lock:
+            if self.agent is not None:
+                return self.agent
+            if not self.projects:
+                self.create(name="默认工程")
+                return self.agent
+            target = self.active_project_id
+            if not target or target not in self.projects or self.projects[target]["archived"]:
+                target = next((pid for pid, meta in self.projects.items() if not meta["archived"]), None)
+            if not target:
+                self.create(name="默认工程")
+                return self.agent
+            self.agent = self._open(target)
+            self.active_project_id = target
+            self._persist()
+            return self.agent
+
+    @contextmanager
+    def request_agent(self, headers):
+        with self.lock:
+            conflict = self.conflict(headers)
+            if conflict:
+                yield None, conflict
+                return
+            agent = self.ensure_agent()
+            self._in_flight += 1
+        try:
+            yield agent, None
+        finally:
+            with self.lock:
+                self._in_flight -= 1
+                if self._in_flight == 0:
+                    self._no_in_flight.notify_all()
+
+    def _wait_in_flight(self, timeout=None):
+        wait = self.pause_timeout if timeout is None else timeout
+        if not self._no_in_flight.wait_for(lambda: self._in_flight == 0, timeout=wait):
+            raise RuntimeError("当前工程有请求正在执行，请稍后再操作")
 
     def update(self, pid, changes):
         with self.lock:
@@ -309,6 +360,7 @@ class ProjectManager:
     def rollback(self, pid, cid):
         with self.lock:
             self._active(pid)
+            self._wait_in_flight()
             target = self.checkpoints.find(pid, cid)
             self._drain(self.pause_timeout, switching=True)
             old, epoch, meta = self.agent, self.active_epoch, self.projects[pid]
@@ -337,6 +389,7 @@ class ProjectManager:
     def _stop(self):
         if not self.agent:
             return
+        self._wait_in_flight()
         # An already queued resume must not restart dispatch during the drain.
         self._drain(self.pause_timeout, switching=True)
         self.options["backend"] = self.agent.backend
@@ -358,7 +411,10 @@ class ProjectManager:
                     if self.agent:
                         self.agent.close()
                     self.active_project_id, self.active_epoch = old, epoch
-                    self.agent = self._open(old) if old else None
+                    try:
+                        self.agent = self._open(old) if old else None
+                    except Exception:
+                        self.agent = None
                     raise
             return self._result(pid)
 

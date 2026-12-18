@@ -1904,3 +1904,94 @@ a.btn {
     white-space: normal;
   }
 }
+
+/* ---- 交付退回待返修引导 / 任务长时间无进展（疑似卡住）警告 ---- */
+.delivery-rejected-banner {
+  border-color: #E6A23C;
+  border-left: 3px solid var(--orange);
+  background: #FFF6E8;
+  color: #8A5A00;
+}
+.delivery-rejected-banner .pill.blocked {
+  margin-right: 6px;
+  font-weight: 600;
+}
+.delivery-board-rejected-hint {
+  margin: 12px 14px;
+  border-radius: 8px;
+}
+.change-reopen-box {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+}
+.change-reopen-box h4 {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+  margin: 0 0 8px;
+}
+.change-reopen-list {
+  display: grid;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.change-reopen-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.change-reopen-item:hover {
+  border-color: #BDD1F8;
+}
+.change-reopen-item input[type="checkbox"] {
+  flex: none;
+  accent-color: var(--blue);
+}
+.change-reopen-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stall-banner {
+  border-color: #E6A23C;
+  border-left: 3px solid var(--orange);
+  background: #FFF6E8;
+  color: #8A5A00;
+  font-weight: 500;
+}
+.stall-pill {
+  font-weight: 600;
+  border: 1px solid #F3D7A6;
+  font-variant-numeric: tabular-nums;
+}
+.stall-badge {
+  color: #8A5A00;
+  background: #FFF2CD;
+  border: 1px solid #F0D8AE;
+  border-radius: 8px;
+  padding: 2px 8px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.pending-options {
+  flex-wrap: wrap;
+}
+.pending-options .btn {
+  white-space: normal;
+  text-align: left;
+  height: auto;
+  line-height: 1.45;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}

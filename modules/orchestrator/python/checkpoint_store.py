@@ -13,7 +13,7 @@ from project_store import _child, _read, _write, atomic_write
 
 TREES = ("workspace", "inputs", "workspace-tacc-control")
 KINDS = {"spec_confirmed": "auto", "plan_ready": "auto", "pre_delivery": "auto",
-         "manual": "manual", "pre_rollback": "pre_rollback"}
+         "pre_repair": "auto", "manual": "manual", "pre_rollback": "pre_rollback"}
 EXCLUDE = {".git", "__pycache__", ".llm_config.json", "cli-config.local.json",
            ".ssh", ".aws", ".npmrc", ".netrc", "credentials.json", "secrets.json",
            "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "saves", "archive"}

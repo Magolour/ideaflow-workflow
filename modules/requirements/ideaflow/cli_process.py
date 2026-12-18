@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -14,7 +15,8 @@ from .contracts import ContractError
 
 
 class CliControl:
-    def __init__(self):
+    def __init__(self, *, track_attempt=False):
+        self.diagnostics = CliDiagnostics() if track_attempt else None
         self.cancelled = threading.Event()
         self.failed_cleanup = threading.Event()
         self.lock = threading.Lock()
@@ -135,11 +137,57 @@ _EVENTS = {"thread.started": "会话已建立", "turn.started": "正在生成",
            "turn.completed": "生成完成", "turn.failed": "生成失败"}
 
 
+class CliDiagnostics:
+    def __init__(self):
+        self.summary = ""
+        self.failure = None
+        self.last_event = "none"
+        self.reconnects = 0
+        self.reconnecting_since = None
+
+    def observe(self, obj):
+        kind = obj.get("type") or obj.get("event")
+        if not isinstance(kind, str):
+            return
+        if kind in _EVENTS or kind in {"step_update", "result", "error"}:
+            self.last_event = kind
+        item = obj.get("item")
+        if kind in {"turn.started", "turn.completed", "item.started"} or (
+                kind == "item.completed" and isinstance(item, dict) and item.get("type") != "error"):
+            self.reconnecting_since = None
+        if kind == "result":
+            result = obj.get("result")
+            if isinstance(result, dict) and str(result.get("status")).upper() == "ERROR":
+                self.classify(str(result.get("error")))
+        if kind not in {"error", "turn.failed"}:
+            return
+        message = str(obj.get("message") or obj.get("error") or "")
+        self.classify(message)
+        if message.lower().startswith("reconnecting"):
+            self.reconnects += 1
+            now = time.monotonic()
+            if self.reconnecting_since is None:
+                self.reconnecting_since = now
+            elif now - self.reconnecting_since >= 30 and not self.failure:
+                self.failure = "CLI_NETWORK_UNAVAILABLE"
+
+    def classify(self, message):
+        if re.search(r"(?:os error|winerror) 10013\b|socket in a way forbidden by its access permissions", message, re.I):
+            self.failure = "CLI_NETWORK_DENIED"
+        elif re.search(r"auth(?:entication)? timed out|authentication required|\b(?:HTTP|status)[: ]+(?:401|403)\b", message, re.I):
+            self.failure = "CLI_AUTH_REQUIRED"
+        elif re.search(r"insufficient[_ ]quota|insufficient balance|\b(?:HTTP|status)[: ]+402\b", message, re.I):
+            self.failure = "CLI_QUOTA_EXHAUSTED"
+        elif re.search(r"eligibility check failed[^\n]*\bEOF\b", message, re.I):
+            self.failure = "CLI_NETWORK_UNAVAILABLE"
+
+
 def run_cli(command, request, cwd, profile, stage, role, control):
     control.check()
+    diagnostic = control.diagnostics
     key = uuid.uuid4().hex
     row = dict(role=role, stage=stage, profile=profile.profile_id, model=profile.model,
-               start=time.monotonic(), stdout_bytes=0, stderr_bytes=0, event="正在启动")
+               start=time.monotonic(), stdout_bytes=0, stderr_bytes=0, event="正在启动", stdin="pending")
     output = bytearray()
     errors = bytearray()
     overflow = threading.Event()
@@ -161,7 +209,7 @@ def run_cli(command, request, cwd, profile, stage, role, control):
                 output.extend(chunk)
                 # 不向浏览器转发原始提示、模型推理、错误文本或凭据。
                 event = "正在接收答复"
-                if profile.protocol == "codex-jsonl":
+                if profile.protocol == "codex-jsonl" or (diagnostic and profile.protocol == "agy-jsonl"):
                     *lines, pending = (pending + chunk).split(b"\n")
                     pending = pending[-65536:]
                     for line in lines:
@@ -169,6 +217,8 @@ def run_cli(command, request, cwd, profile, stage, role, control):
                             obj = json.loads(line)
                             if isinstance(obj, dict):
                                 event = _EVENTS.get(str(obj.get("type")), event)
+                                if diagnostic:
+                                    diagnostic.observe(obj)
                         except (ValueError, RecursionError):
                             pass
                 with control.lock:
@@ -178,8 +228,11 @@ def run_cli(command, request, cwd, profile, stage, role, control):
         try:
             with stream:
                 stream.write(data)
+            with control.lock:
+                row["stdin"] = "sent"
         except OSError:
-            pass  # CLI 可能在读取请求前就已经退出
+            with control.lock:
+                row["stdin"] = "broken"
 
     win = os.name == "nt"
     tree = _WindowsJob() if win else None
@@ -206,12 +259,14 @@ def run_cli(command, request, cwd, profile, stage, role, control):
             threads.append(worker)
         while process.poll() is None:
             control.check()
-            if overflow.is_set():
+            if overflow.is_set() or (diagnostic and diagnostic.failure):
                 break
             if time.monotonic() - row["start"] >= profile.timeout:
                 raise subprocess.TimeoutExpired(command, profile.timeout)
             control.cancelled.wait(.05)
     finally:
+        exit_code = process.poll() if process else None
+        stdin_state = row["stdin"]
         try:
             if process is not None:
                 try:
@@ -233,7 +288,17 @@ def run_cli(command, request, cwd, profile, stage, role, control):
                 tree.close()
             with control.lock:
                 control.active.pop(key, None)
+            if diagnostic:
+                if profile.protocol == "agy-jsonl" and exit_code and not diagnostic.failure:
+                    diagnostic.classify(errors.decode("utf-8", "replace"))
+                diagnostic.summary = (
+                    f"{profile.protocol} elapsed={time.monotonic() - row['start']:.1f}s "
+                    f"stdin={stdin_state} stdout_bytes={row['stdout_bytes']} stderr_bytes={row['stderr_bytes']} "
+                    f"event={diagnostic.last_event} reconnects={diagnostic.reconnects}"
+                    + (f" exit_code={exit_code}" if exit_code is not None else ""))
         control.check()
+    if diagnostic and diagnostic.failure:
+        raise ContractError(diagnostic.failure, diagnostic.summary, stage)
     if overflow.is_set():
         raise ContractError("CLI_OUTPUT_LIMIT", f"{role} 输出超过 16 MiB", stage)
     return subprocess.CompletedProcess(command, process.returncode,

@@ -687,6 +687,7 @@ class RealtimeAgent:
         self.decisions: list[dict] = []
         self.delivery: dict | None = None
         self.delivery_checks: dict | None = None
+        self.delivery_seq = 0
         self.paused: set[str] = set()
         self.global_paused = False
         self._auto_wakeup = threading.Event()
@@ -775,12 +776,21 @@ class RealtimeAgent:
         finally:
             self.lock.release()
 
+    def _infer_delivery_seq(self) -> int:
+        if isinstance(self.delivery, dict):
+            match = re.fullmatch(r"DLV-(\d+)", str(self.delivery.get("delivery_id") or ""))
+            if match:
+                return int(match.group(1))
+            return 1
+        return 0
+
     def export_state(self):
         with self.lock:
             fields = {key: getattr(self, key) for key in self._SAVE_FIELDS}
             return deepcopy(dict(fields, paused_tasks=sorted(self.paused),
                                  test_baselines=self._test_baselines,
-                                 delivery_checkpointed=self._delivery_checkpointed))
+                                 delivery_checkpointed=self._delivery_checkpointed,
+                                 delivery_seq=self.delivery_seq))
 
     def persist_session(self):
         with self.lock:
@@ -800,6 +810,7 @@ class RealtimeAgent:
                                     and not self.global_paused)
             self.global_paused = self.started or self.global_paused
             self._delivery_checkpointed = state.get("delivery_checkpointed", False)
+            self.delivery_seq = int(state.get("delivery_seq") or self._infer_delivery_seq())
 
     def close(self):
         with self.lock:
@@ -1536,6 +1547,9 @@ class RealtimeAgent:
         self.list_version = self._bump(self.list_version, "v")
         self.graph_id = self._bump(self.graph_id, "G-v")
 
+        if (impact["impacted_task_ids"] or impact["new_tasks"]) and (
+                self.delivery is not None or self.status in {"blocked", "completed", "delivery_pending"}):
+            self._prepare_rework(save_checkpoint=True)
         reset = []
         for task_id in impact["impacted_task_ids"]:
             task = self.tasks[task_id]
@@ -1554,15 +1568,47 @@ class RealtimeAgent:
                   f"当前 {len(self.tasks)} 个任务、{len(self.layers)} 个并行组")
         self._dispatch_ready()
 
+    def _prepare_rework(self, *, save_checkpoint: bool = True) -> None:
+        """返修/变更重开前保存检查点，清空旧交付并恢复运行态。"""
+        if save_checkpoint and self.checkpoint_store and self._project:
+            self._auto_checkpoint("pre_repair")
+        if self.delivery is not None:
+            self.delivery_seq = max(self.delivery_seq, self._infer_delivery_seq())
+            self.delivery = None
+            self.delivery_checks = None
+            self._delivery_checkpointed = False
+            for row in self.gate_log:
+                if row.get("pending") and row.get("gate_type") == "delivery_confirm":
+                    row.update({"pending": False, "exited_at": now_iso(), "actor": "system"})
+        if not self.pending_gates and not self.global_paused:
+            self.status = "running"
+
+    def _ensure_auto_executor(self) -> None:
+        """在自动执行模式下，确保恢复/重开后的 AI 任务有活跃执行线程消费。"""
+        if (self.started and self.auto_execute and not self.global_paused
+                and not self._waiting_for_plan()
+                and self.status not in TERMINAL_INSTANCE_STATUSES | {"delivery_pending"}):
+            self._start_auto_executor()
+            self._auto_wakeup.set()
+
     def _reopen_tasks(self, task_ids: list[str], change_id: str, summary: str) -> None:
         """把已终态任务重置回 pending，重新进入调度（变更/返工入口）。"""
-        reopened = []
+        targets = []
         for task_id in task_ids:
             task = self.tasks.get(task_id)
             if not task:
                 raise ValueError(f"恢复操作引用了不存在的任务：{task_id}")
             if task["status"] not in {"blocked", "failed", "done", "skipped"}:
                 continue
+            if task_id not in targets:
+                targets.append(task_id)
+        if not targets:
+            raise ValueError("没有可重新打开的任务（blocked / failed / done / skipped）")
+
+        self._prepare_rework(save_checkpoint=True)
+        reopened = []
+        for task_id in targets:
+            task = self.tasks[task_id]
             # Only a manual repair needs a new execution gate. Ordinary retries
             # keep their failure review separate from the delivery confirmation.
             if task.get("suggested_role") == "human" and task_id.startswith("T-ACC-R"):
@@ -1572,8 +1618,6 @@ class RealtimeAgent:
             task["status"] = "pending"
             task["attempts"] = 0
             reopened.append(task_id)
-        if not reopened:
-            raise ValueError("没有可重新打开的任务（blocked / failed / done / skipped）")
 
         self.list_version = self._bump(self.list_version, "v")
         self.graph_id = self._bump(self.graph_id, "G-v")
@@ -1609,6 +1653,9 @@ class RealtimeAgent:
 
         edges = validate_edges(raw_edges, set(merged))
         layers, order = topo_layers(list(merged), edges)
+        if any(row["status"] not in TERMINAL for row in merged.values()) and (
+                self.delivery is not None or self.status in {"blocked", "completed", "delivery_pending"}):
+            self._prepare_rework(save_checkpoint=True)
         self.tasks, self.edges, self.layers, self.order = merged, edges, layers, order
         self.list_version = self._bump(self.list_version, "v")
         self.graph_id = self._bump(self.graph_id, "G-v")
@@ -1752,6 +1799,7 @@ class RealtimeAgent:
                     self._run_task_with_command(task)
                 progressed = True
         self._maybe_complete()
+        self._ensure_auto_executor()
 
     def _gate_start(self, gate_type: str, object_id: str,
                     blocking: bool = True, *, reason: str = "") -> dict:
@@ -2488,8 +2536,9 @@ class RealtimeAgent:
                 if verifier:
                     item["note"] = f"由 {verifier} 的验收命令验证"
             items.append(item)
+        self.delivery_seq = max(self.delivery_seq, self._infer_delivery_seq()) + 1
         delivery = {
-            "delivery_id": "DLV-0001",
+            "delivery_id": f"DLV-{self.delivery_seq:04d}",
             "instance_id": self.instance_id,
             "items": items,
             "status": "draft",
@@ -3103,6 +3152,7 @@ class RealtimeAgent:
             self.log = []
             self.decisions = []
             self.delivery = None
+            self.delivery_seq = 0
             self.paused = set()
             self.global_paused = False
             self.interrupted = False
@@ -3247,7 +3297,8 @@ class RealtimeAgent:
                 meta.update(status=job.get("state", "created"), paused=bool(job.get("paused")),
                             phase=(job.get("live_progress") or {}).get("phase", "discussion"))
             state = {key: getattr(self, key) for key in self._SAVE_FIELDS}
-            state.update(paused_tasks=sorted(self.paused), request_context=context)
+            state.update(paused_tasks=sorted(self.paused), request_context=context,
+                         delivery_seq=self.delivery_seq)
             try:
                 self._copy_run(self.out_dir, staged / "files")
                 for file, data in (("meta.json", meta), ("state.json", state)):
@@ -3329,6 +3380,7 @@ class RealtimeAgent:
             for key, value in state.items():
                 setattr(self, key, value)
             self._delivery_checkpointed = bool(self.delivery_checks)
+            self.delivery_seq = int(data.get("delivery_seq") or self._infer_delivery_seq())
             self._execution_held = False
             self._test_baselines.clear()
             self.interrupted = False
@@ -3427,13 +3479,12 @@ class AgentHandler(BaseHTTPRequestHandler):
         handler = getattr(self, "_legacy_" + method, None)
         if manager is None:
             return handler() if handler else self._send(404, {"error": "not found"})
-        # Bind per request, including subsequent requests on a keep-alive socket.
-        with manager.lock:
-            conflict = manager.conflict(self.headers)
-            if conflict:
-                self.close_connection = True
-                return self._send(409, conflict)
-            if path == "/api/projects" or path.startswith("/api/projects/"):
+        if path == "/api/projects" or path.startswith("/api/projects/"):
+            with manager.lock:
+                conflict = manager.conflict(self.headers)
+                if conflict:
+                    self.close_connection = True
+                    return self._send(409, conflict)
                 try:
                     body = self._body()[0] if method in {"POST", "PATCH"} else {}
                     status, result = manager.route(method, path, body)
@@ -3441,17 +3492,51 @@ class AgentHandler(BaseHTTPRequestHandler):
                     return self._send_error(404, "PROJECT_NOT_FOUND", "工程不存在")
                 except ValueError as exc:
                     return self._send_error(400, "INVALID_PROJECT", str(exc))
+                except CLIError as exc:
+                    return self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc)})
                 except RuntimeError as exc:
                     return self._send_error(409, "PROJECT_BUSY", str(exc))
                 except (OSError, KeyError, TypeError):
                     return self._send_error(500, "PROJECT_IO_ERROR", "读写工程失败")
                 return self._send(status, result)
-            if not handler:
-                return self._send(404, {"error": "not found"})
-            if manager.agent is None:
-                manager.create(name="默认工程")
-            self.agent = manager.agent
-            return handler()
+        if not handler:
+            return self._send(404, {"error": "not found"})
+        # Acquire active agent under short manager.lock so long requests (e.g. POST /api/start)
+        # never block concurrent /api/health, /api/progress, or /api/projects requests.
+        try:
+            with manager.request_agent(self.headers) as (agent, conflict):
+                if conflict:
+                    self.close_connection = True
+                    return self._send(409, conflict)
+                self.agent = agent
+                return handler()
+        except CLIError as exc:
+            if path == "/api/llm/config" and method == "POST":
+                if self.headers.get("Origin"):
+                    return self._send(403, {"error": "ORIGIN_DENIED"})
+                try:
+                    data, _ = self._body()
+                except (ValueError, json.JSONDecodeError) as parse_exc:
+                    return self._send(400, {"error": str(parse_exc)})
+                if isinstance(data, dict) and "backend" not in data:
+                    configure_models(data)
+                    return self._send(200, {"ok": True})
+            if path == "/api/health" and method == "GET":
+                return self._send(200, {
+                    "status": "degraded",
+                    "backend": manager.options.get("backend", "cli"),
+                    "started": False,
+                    "instance_status": "error",
+                    "error": exc.code,
+                    "message": str(exc),
+                })
+            return self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc)})
+        except RuntimeError as exc:
+            return self._send_error(409, "PROJECT_BUSY", str(exc))
+        except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+            return
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            return self._send_error(500, "PROJECT_IO_ERROR", str(exc) or "打开工程失败")
 
     do_GET = do_POST = do_PATCH = do_DELETE = _dispatch
 
@@ -3648,6 +3733,8 @@ class AgentHandler(BaseHTTPRequestHandler):
         except GraphEditError as exc:
             self._send(exc.status, {"error": exc.code, "message": exc.message,
                                     "details": exc.details})
+        except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+            return
         except FileNotFoundError:
             self._send_error(404, "SAVE_NOT_FOUND", "存档不存在")
         except (OSError, KeyError):

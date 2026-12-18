@@ -212,3 +212,152 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(restored["progress"]["waiting_on"]["gate_type"], "plan_approval")
         call("DELETE", "/api/saves?id=" + save["save_id"])
         self.assertEqual(call("GET", "/api/saves")["saves"], [])
+
+    def test_cli_error_on_switch_never_spawns_default_projects_and_recovers(self):
+        from cli_provider import CLIError
+
+        pid = self.manager.create("Existing")["active_project_id"]
+        server = AgentServer(("127.0.0.1", 0), AgentHandler)
+        server.manager = self.manager
+        port = self.serve(server)
+
+        def call(method, path, data=None, status=200):
+            conn = HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.request(method, path, json.dumps(data) if data is not None else None)
+                response = conn.getresponse()
+                body = json.loads(response.read())
+                self.assertEqual(response.status, status, body)
+                return body
+            finally:
+                conn.close()
+
+        broken = CLIError("CLI_NOT_CONFIGURED", "config", "CLI roles 存在未知角色或字段")
+        with patch.object(self.manager, "_open", side_effect=broken):
+            err = call("POST", "/api/projects", {"name": "BrokenNew"}, status=422)
+            self.assertEqual(err["error"], "CLI_NOT_CONFIGURED")
+            self.assertEqual(len(self.manager.projects), 1)
+            self.assertIsNone(self.manager.agent)
+            for _ in range(3):
+                poll_err = call("GET", "/api/progress", status=422)
+                self.assertEqual(poll_err["error"], "CLI_NOT_CONFIGURED")
+            health = call("GET", "/api/health", status=200)
+            self.assertEqual(health["error"], "CLI_NOT_CONFIGURED")
+            sync_res = call("POST", "/api/llm/config", {"default": {}, "roles": {}}, status=200)
+            self.assertTrue(sync_res["ok"])
+            self.assertEqual(len(self.manager.projects), 1)
+
+        # Once the CLI config is fixed, the next poll automatically reopens the existing project.
+        recovered = call("GET", "/api/progress", status=200)
+        self.assertEqual(recovered["project_id"], pid)
+        self.assertEqual(len(self.manager.projects), 1)
+
+    def test_delivery_reject_then_reopen_auto_exec_completes_without_hang(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = ProjectManager(Path(tmp), mock=True, auto_exec=True)
+            try:
+                pid = manager.create("ReworkFlow")["active_project_id"]
+                agent = manager.agent
+                payload = {
+                    "tasks": [
+                        {"task_id": "T1", "name": "Core", "kind": "code", "suggested_role": "ai"},
+                        {"task_id": "T2", "name": "Feature", "kind": "code", "suggested_role": "ai",
+                         "depends_on": ["T1"]},
+                    ]
+                }
+                agent.start(payload, json.dumps(payload).encode())
+                agent.enqueue({"type": "human_op", "action": "approve"})
+
+                deadline = time.monotonic() + 8
+                while agent.status != "delivery_pending" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(agent.status, "delivery_pending")
+                self.assertEqual(agent.delivery["delivery_id"], "DLV-0001")
+
+                # Wait briefly so the auto-executor thread exits on delivery_pending.
+                deadline = time.monotonic() + 3
+                while agent._auto_thread and agent._auto_thread.is_alive() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
+                # Reject delivery -> blocked.
+                agent.enqueue({"type": "human_op", "action": "reject", "reason": "修复除法边界"})
+                self.assertTrue(agent.wait_quiescent(5))
+                self.assertEqual(agent.status, "blocked")
+                self.assertEqual(agent.delivery["status"], "rejected")
+
+                # Submit rework change reopening AI task T2 (no shell command).
+                agent.enqueue({"type": "change", "change_type": "repair",
+                               "summary": "修复除法 OverflowError", "reopen": ["T2"]})
+
+                deadline = time.monotonic() + 8
+                while agent.status != "delivery_pending" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(agent.status, "delivery_pending")
+                self.assertEqual(agent.tasks["T2"]["status"], "done")
+                self.assertEqual(agent.delivery["delivery_id"], "DLV-0002")
+                self.assertEqual(agent.delivery["status"], "draft")
+                stages = [cp["stage"] for cp in manager.checkpoints.listing(pid)["checkpoints"]]
+                self.assertIn("pre_repair", stages)
+            finally:
+                manager.close()
+
+    def test_slow_start_does_not_block_health_or_progress(self):
+        pid = self.manager.create("SlowStart")["active_project_id"]
+        server = AgentServer(("127.0.0.1", 0), AgentHandler)
+        server.manager = self.manager
+        port = self.serve(server)
+        entered = threading.Event()
+        release = threading.Event()
+        orig_build = RealtimeAgent._build_plan_graph
+
+        def slow_build(agent_self, tasks):
+            entered.set()
+            release.wait(5)
+            return orig_build(agent_self, tasks)
+
+        def call(method, path, data=None):
+            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.request(method, path, json.dumps(data) if data is not None else None)
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read())
+            finally:
+                conn.close()
+
+        result = {}
+        with patch.object(RealtimeAgent, "_build_plan_graph", slow_build):
+            worker = threading.Thread(
+                target=lambda: result.update(res=call("POST", "/api/start", {
+                    "tasks": [{"task_id": "T1", "name": "A", "suggested_role": "ai"}]
+                })),
+                daemon=True,
+            )
+            worker.start()
+            self.assertTrue(entered.wait(5))
+            # Health, progress, and project listing must stay responsive while start() runs.
+            h_status, h_body = call("GET", "/api/health")
+            p_status, p_body = call("GET", "/api/progress")
+            l_status, l_body = call("GET", "/api/projects")
+            self.assertEqual(h_status, 200, h_body)
+            self.assertEqual(p_status, 200, p_body)
+            self.assertEqual(l_status, 200, l_body)
+            self.assertEqual(p_body["project_id"], pid)
+            release.set()
+            worker.join(5)
+            self.assertEqual(result["res"][0], 200)
+
+    def test_restart_marks_pausing_req_job_as_interrupted(self):
+        class _DeadReq:
+            def status(self, job_id):
+                return None
+
+        pid = self.manager.create("PausedReq")["active_project_id"]
+        meta = dict(self.manager.projects[pid], lifecycle="pausing", req_job_id="dead-job-1")
+        self.manager.store.write_meta(meta)
+        self.manager.projects[pid] = meta
+        self.manager.store.write_index(self.manager.listing())
+        self.manager.agent.close()
+        self.manager = ProjectManager(self.root, mock=True, requirements_client=_DeadReq())
+        self.assertEqual(self.manager.progress_fields()["lifecycle"], "interrupted")
+        self.assertTrue(self.manager.agent.interrupted)
+        self.assertTrue(self.manager.agent.global_paused)

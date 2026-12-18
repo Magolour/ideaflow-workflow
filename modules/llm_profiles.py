@@ -32,10 +32,10 @@ CLI_PROTOCOLS = (
 
 CLI_REASONING_EFFORTS = ("", "low", "medium", "high", "xhigh")
 
-_REQ_CLI_ROLE_MAP = {
-    "synthesizer": "synth",
+_LEGACY_REQ_CLI_ROLE_MAP = {
+    "synth": "synthesizer",
 }
-_REQ_CLI_ROLES = ("ba", "user", "tech", "innovation", "risk", "skeptic", "synth", "feature", "group-A", "group-B")
+_REQ_CLI_ROLES = ("ba", "user", "tech", "innovation", "risk", "skeptic", "synthesizer", "feature", "group-A", "group-B")
 _ORCH_CLI_ROLES = ("spec_parse", "plan_review", "impact", "product_profile", "codegen", "repair")
 
 
@@ -271,14 +271,13 @@ def export_cli_config(data, existing=None):
     roles_out = {}
     req_default = req_bind.get("default") if req_bind.get("default") in exported_profiles else None
     for role in ROLES["requirements"]:
-        target = _REQ_CLI_ROLE_MAP.get(role, role)
-        if target not in _REQ_CLI_ROLES:
+        if role not in _REQ_CLI_ROLES:
             continue
         pid = req_bind.get(role)
         if pid in exported_profiles:
-            roles_out[target] = {"profile": pid}
+            roles_out[role] = {"profile": pid}
         elif req_default and req_default != default_pid:
-            roles_out[target] = {"profile": req_default}
+            roles_out[role] = {"profile": req_default}
 
     orch_default = orch_bind.get("default") if orch_bind.get("default") in exported_profiles else None
     deps_pid = orch_bind.get("deps") if orch_bind.get("deps") in exported_profiles else None
@@ -347,14 +346,13 @@ def import_cli_config_data(raw):
     bindings["requirements"]["default"] = mapped_default
     bindings["orchestrator"]["default"] = mapped_default
     raw_roles = raw.get("roles") if isinstance(raw.get("roles"), dict) else {}
-    rev_req = {v: k for k, v in _REQ_CLI_ROLE_MAP.items()}
     for rname, rcfg in raw_roles.items():
         if not isinstance(rcfg, dict):
             continue
         rpid = id_map.get(rcfg.get("profile"))
         if not rpid:
             continue
-        req_role = rev_req.get(rname, rname)
+        req_role = _LEGACY_REQ_CLI_ROLE_MAP.get(rname, rname)
         if req_role in ROLES["requirements"]:
             bindings["requirements"][req_role] = rpid
         elif rname in ROLES["orchestrator"]:
