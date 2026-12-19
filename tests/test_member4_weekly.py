@@ -271,6 +271,20 @@ class ExternalErrorGradingTest(unittest.TestCase):
         self.assertEqual(1, sleep.call_count)
         self.assertEqual(model_failure.backoff(0), sleep.call_args[0][0])
 
+    def test_kimi_k3_omits_temperature(self):
+        captured = []
+
+        def fake_urlopen(request, timeout=None):
+            captured.append(json.loads(request.data.decode("utf-8")))
+            return self.Response({"choices": [{"message": {"content": '{"ok": true}'}}]})
+
+        config = {**self.config(), "candidates": ["kimi-k3.1-pro"]}
+        with patch.object(agent.urllib.request, "urlopen", side_effect=fake_urlopen):
+            agent.chat_json("s", "u", config)
+        self.assertNotIn("temperature", captured[0])
+        self.assertFalse(model_failure.supports_temperature("kimi-k3.1-pro"))
+        self.assertTrue(model_failure.supports_temperature("qwen4-max"))
+
     def test_auth_401_is_permanent_and_not_retried(self):
         denied = urllib.error.HTTPError("http://x", 401, "denied", {}, io.BytesIO(b"denied"))
         calls = []

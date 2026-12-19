@@ -45,7 +45,7 @@ import review_gate
 import project_review
 from process_capture import run_command as _capture_process
 from model_failure import (MAX_RETRY_ATTEMPTS, ProviderUnavailable, backoff,
-                           permanent, retryable)
+                           permanent, retryable, supports_temperature)
 import workbench_tacc
 from project_manager import ProjectManager
 from project_store import atomic_write
@@ -333,9 +333,10 @@ def chat_json(system: str, user: str, config=None) -> dict:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "temperature": 0.2,
             "response_format": {"type": "json_object"},
         }
+        if supports_temperature(model):
+            payload["temperature"] = 0.2
         payload.update(config.get("extra_body", {}))
         request = urllib.request.Request(
             f"{base_url}/chat/completions",

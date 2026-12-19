@@ -70,6 +70,11 @@ def classify(error):
     return {'category': category, 'retryable': retryable(error)}
 
 
+def supports_temperature(model: str) -> bool:
+    """部分模型（如 kimi-k3 系列）不接受 temperature 参数，需按模型能力裁剪请求体。"""
+    return not str(model or "").strip().lower().startswith("kimi-k3")
+
+
 def backoff(attempt: int, base: float = RETRY_BACKOFF_SECONDS) -> float:
     return base * (2 ** max(0, int(attempt)))
 
