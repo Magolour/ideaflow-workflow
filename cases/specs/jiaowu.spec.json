@@ -1,29 +1,41 @@
 {
-  "spec_id": "SPEC-JIAOWU-001",
+  "spec_id": "SPEC-JIAOWU-WEB-001",
   "version": 1,
-  "app_type": "cli",
+  "app_type": "web",
   "delivery_contract": {
-    "app_type": "cli",
-    "interaction": "cli",
-    "delivery": "multi_file",
-    "launch": "command",
+    "app_type": "web",
+    "capability": "web_service",
+    "supported": true,
+    "interaction": "web",
+    "delivery": "service",
+    "launch": "http",
     "entry": "main.py",
-    "allows_backend": false,
-    "offline": true,
-    "allows_network": false,
+    "start": "python main.py --host 127.0.0.1 --port 8000",
+    "offline": false,
+    "allows_backend": true,
+    "allows_network": true,
     "allows_external_dependencies": false,
     "required_artifacts": [
       "main.py",
+      "web/index.html",
+      "web/app.js",
+      "web/style.css",
       "README.md"
     ],
-    "capability": "cli",
-    "supported": true,
-    "start": "python main.py [--data <数据文件>] <子命令> [参数...]",
+    "user_io": {
+      "roles": [
+        "admin",
+        "teacher",
+        "student"
+      ],
+      "health_path": "/api/health"
+    },
+    "error_semantics": "400 参数错误 / 403 越权 / 404 不存在 / 409 业务冲突，统一返回 JSON {error: str}",
     "source": "user_requirement",
     "references": {
       "requirements": [
-        "R-06",
-        "R-07"
+        "R-01",
+        "R-02"
       ]
     },
     "reviewed": true,
@@ -33,234 +45,306 @@
     }
   },
   "snapshot_ref": {
-    "snapshot_id": "REQSET-JIAOWU-001",
+    "snapshot_id": "REQSET-JIAOWU-WEB-001",
     "version": 1,
-    "hash": "fe0456244e23f44610e48367ed730bc60162b1dfc7b9c26eac892f8dbd99cec4"
+    "hash": "a047c69714b0a19dde914ed6a2a533d95a57cf04a3a574ea688956e021eb26a3"
   },
   "review_ref": {
     "file": "audit.v1.json",
-    "hash": "f4697a13b9bd6ef6f2984862398dbe2b35e7ab46583ba174187752e806dc658b"
+    "hash": "eb8df785e9447e249433fa6b70284225745f8442198d4834fa67abddb86ba163"
   },
-  "architecture": "纯 Python 3 标准库多文件命令行工程：M-05 errors（异常与格式化，无依赖）为底层；M-01 storage、M-02 registry、M-03 enrollment、M-04 stats 均只依赖 M-05，彼此无环；阶段 3 自动装配生成 main.py，负责 argparse 解析 --data 与子命令、加载数据→调用业务模块→保存数据→输出与退出码映射。复制到干净空目录即可运行，无需安装依赖。",
+  "architecture": "Python 3 标准库 HTTP 后端 + 原生 HTML/CSS/JavaScript 前端（9 模块无环架构 + 自动装配主入口 main.py）：M-01 store 提供多学期示例数据与原子持久化，M-02 auth 提供三角色鉴权，M-03 scheduling 负责排课冲突与选课开关，M-04 enrollment 负责选退课与课表，M-05 grading 负责教师名单、成绩录入与加权 GPA，M-06 api 汇总 REST 分发；M-07/M-08/M-09 构成单页原生 Web 工作台；main.py 托管静态资源并转发 /api/* 请求。",
   "base_draft": "DRAFT-A",
   "requirements": [
     {
       "id": "R-01",
-      "text": "教务员可以登记学生（学号、姓名、班级）并按学号列出全部学生，学号不可重复"
+      "text": "本地一键启动 Web 服务并加载预置多学期示例数据（含未通过与重修记录），管理员可一键重置"
     },
     {
       "id": "R-02",
-      "text": "教务员可以登记课程（课程号、课程名、学分 1-10 整数），课程号不可重复"
+      "text": "单标签页三角色账号切换（管理员/教师/学生），服务端按角色与数据归属校验权限"
     },
     {
       "id": "R-03",
-      "text": "教务员可以为已登记学生选已登记课程，同一学生不可重复选同一课程"
+      "text": "管理员维护课程与当前学期多教学班排课，拦截教师与教室时间冲突，历史学期只读"
     },
     {
       "id": "R-04",
-      "text": "教务员可以为已选课程录入 0-100 整数成绩，重复录入覆盖旧成绩"
+      "text": "管理员开关当前学期选课窗口并查看各班余量，关闭仅拦截选退课不影响录分与查询"
     },
     {
       "id": "R-05",
-      "text": "可以查看学生成绩单（含学分加权平均分）与课程成绩统计（人数、平均、最高、最低、及格率）"
+      "text": "学生浏览当前学期教学班并选退课，拦截重复/满员/冲突/历史已修重选，实时同步课表与名单"
     },
     {
       "id": "R-06",
-      "text": "数据保存在本地 JSON 文件，跨多次命令调用保持；文件损坏时报错且不覆盖原文件"
+      "text": "学生按学期查看当前与历史个人课表，历史课表只读留存"
     },
     {
       "id": "R-07",
-      "text": "所有错误给出明确英文错误文案与非 0 退出码，不出现 traceback；仅用 Python 标准库"
+      "text": "教师按学期查看本人授课班级与有效学生名单（排除退课），历史只读"
+    },
+    {
+      "id": "R-08",
+      "text": "教师仅可为本人当前学期有效学生录 0-100 整数分，即时生效并查看班级成绩分布"
+    },
+    {
+      "id": "R-09",
+      "text": "学生查询历年成绩、累计已修学分与加权 GPA（同课仅最近一次有效、不及格 0 绩点入分母不计学分）"
     }
   ],
   "constraints": [
-    "仅使用 Python 3 标准库",
-    "离线运行，不访问网络",
-    "单次命令行调用，不做交互式会话或图形界面"
+    "仅使用 Python 3 标准库与原生 HTML/CSS/JS",
+    "零外部 CDN/第三方依赖，空目录一键启动",
+    "本地服务型 Web 应用（/api/health + 浏览器端到端可验收）"
   ],
   "decisions": [
     {
       "id": "DEC-01",
-      "scope": "交互方式",
+      "scope": "本地一键启动与多学期示例数据重置",
       "requirement_ids": [
-        "R-01",
-        "R-02",
-        "R-03",
-        "R-04",
-        "R-05"
+        "R-01"
       ],
-      "choice": "单次命令行调用（argv 子命令），每条命令独立进程执行后退出；不做交互式 REPL",
-      "reason": "当前执行器稳定支持 argv 模式；连续会话（stdin_session）作为回归用例 B 单独验证",
+      "choice": "Python 3 标准库 http.server 启动本地 Web 服务（main.py），提供 /api/health 与原生前端，预置多学期（含历史未通过与重修）JSON 示例数据并支持管理员一键重置",
+      "reason": "零第三方依赖，空目录开箱即用，可反复演示与自动化验收",
       "draft_ids": [
         "DRAFT-A"
       ],
       "claim_ids": [],
       "satisfies": "full",
-      "cost_days": 0.2,
+      "cost_days": 0.5,
       "needs_human": false
     },
     {
       "id": "DEC-02",
-      "scope": "持久化",
+      "scope": "单标签页三角色切换与服务端鉴权",
       "requirement_ids": [
-        "R-06"
+        "R-02"
       ],
-      "choice": "全局参数 --data <路径> 指定 JSON 数据文件（默认 ./jiaowu_data.json），UTF-8 + ensure_ascii=False，原子替换写入",
-      "reason": "跨进程保存状态，且测试可用临时文件隔离",
+      "choice": "顶部提供预置管理员/教师/学生账号选择器，请求携带 account_id，服务端按角色与数据归属校验权限（越权返回 403）",
+      "reason": "演示无需重复登出登录，同时保证服务端权限边界真实生效",
       "draft_ids": [
         "DRAFT-A"
       ],
       "claim_ids": [],
       "satisfies": "full",
-      "cost_days": 0.3,
+      "cost_days": 0.5,
       "needs_human": false
     },
     {
       "id": "DEC-03",
-      "scope": "标识与校验",
+      "scope": "课程维护与排课冲突检查",
       "requirement_ids": [
-        "R-01",
-        "R-02",
         "R-03"
       ],
-      "choice": "学号、课程号为非空且不含空白的字符串，区分大小写；姓名/班级/课程名允许中文",
-      "reason": "覆盖中文参数解析（问题 C01 相关回归）",
+      "choice": "支持同课开设多个当前学期教学班，排课时强制检查教师与教室时间槽冲突（冲突返回 409），历史学期数据只读",
+      "reason": "避免排课冲突与历史数据被误改",
       "draft_ids": [
         "DRAFT-A"
       ],
       "claim_ids": [],
       "satisfies": "full",
-      "cost_days": 0.1,
+      "cost_days": 0.5,
       "needs_human": false
     },
     {
       "id": "DEC-04",
-      "scope": "成绩与统计口径",
+      "scope": "选课窗口开关控制",
       "requirement_ids": [
-        "R-04",
-        "R-05"
+        "R-04"
       ],
-      "choice": "成绩为 0-100 整数；加权平均 = Σ(成绩×学分)/Σ学分，四舍五入保留 2 位；及格线 60（含）",
-      "reason": "统计口径可被确定性验证",
+      "choice": "管理员可随时开/关当前学期选课窗口；关闭仅拦截学生选退课（409），不影响教师录分与查询",
+      "reason": "贴合真实教务阶段控制语义",
       "draft_ids": [
         "DRAFT-A"
       ],
       "claim_ids": [],
       "satisfies": "full",
-      "cost_days": 0.2,
+      "cost_days": 0.25,
       "needs_human": false
     },
     {
       "id": "DEC-05",
-      "scope": "错误与退出码",
+      "scope": "选退课业务拦截与实时同步",
       "requirement_ids": [
-        "R-06",
-        "R-07"
+        "R-05"
       ],
-      "choice": "成功退出码 0 且输出到 stdout；业务/数据错误 stderr 输出 error: <英文文案> 退出码 1；用法错误 stderr 以 error: usage 开头退出码 2；不输出 traceback",
-      "reason": "自动化验收可按 stderr 与退出码判定",
+      "choice": "选课依次校验窗口开放、重复选课、容量、时间冲突、历史已修重选并返回明确中文原因；选退课即时更新余量、课表与教师名单",
+      "reason": "保障学生选退课数据一致性与可解释提示",
       "draft_ids": [
         "DRAFT-A"
       ],
       "claim_ids": [],
       "satisfies": "full",
-      "cost_days": 0.2,
+      "cost_days": 0.5,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-06",
+      "scope": "多学期个人课表只读隔离",
+      "requirement_ids": [
+        "R-06"
+      ],
+      "choice": "按学期筛选展示个人课表，当前学期随选退课动态变化，历史学期只读留存",
+      "reason": "隔离当前变更与历史档案",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "satisfies": "full",
+      "cost_days": 0.25,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-07",
+      "scope": "教师授课班级与有效学生名单",
+      "requirement_ids": [
+        "R-07"
+      ],
+      "choice": "教师按学期仅查本人授课班级与有效选课学生，退课学生从有效名单移除，历史只读",
+      "reason": "数据归属清晰，避免误录退课学生成绩",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "satisfies": "full",
+      "cost_days": 0.25,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-08",
+      "scope": "成绩即时录入与班级统计",
+      "requirement_ids": [
+        "R-08"
+      ],
+      "choice": "教师为本人当前学期有效学生录 0-100 整数分后即时生效，无需审核流程，班级展示均分/最值/及格率/分数分布",
+      "reason": "演示链路短且统计可量化验证",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "satisfies": "full",
+      "cost_days": 0.5,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-09",
+      "scope": "跨学期累计学分与加权 GPA 规则",
+      "requirement_ids": [
+        "R-09"
+      ],
+      "choice": "同一课程仅以最近一次有效成绩参与学分加权 GPA 计算（即使更低）；不及格按 0 绩点入分母且不计已修学分；保留历次成绩，排除退课与未录分",
+      "reason": "与教务系统 v1.1 成绩核算规则完全一致，可通过预置未通过与重修记录精确验证",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "satisfies": "full",
+      "cost_days": 0.5,
       "needs_human": false
     }
   ],
   "modules": [
     {
       "id": "M-01",
-      "name": "数据持久化模块",
-      "responsibility": "以 UTF-8 JSON 文件读写教务数据（students/courses/enrollments 三个集合）；文件不存在视为空库；写入采用临时文件 + os.replace 原子替换；文件损坏或结构非法抛 DataError 且不修改原文件",
+      "name": "示例数据种子与持久化模块",
+      "responsibility": "生成并原子持久化多学期教务示例数据（含历史学期、当前学期、预置课程、教学班、历史未通过和重修记录），支持管理员一键重置",
       "requirement_ids": [
-        "R-06",
-        "R-07"
+        "R-01"
       ],
       "decision_ids": [
-        "DEC-02",
-        "DEC-05"
+        "DEC-01"
       ],
       "interfaces": [
         {
-          "name": "load_data",
-          "caller": "main.py",
-          "input": "path: str",
-          "output": "dict[str, dict] | raises DataError"
+          "name": "load_state",
+          "signature": "load_state(path: str) -> dict",
+          "input_contract": "path 为本地 JSON 文件路径",
+          "output_contract": "返回完整教务状态字典；文件不存在时自动初始化预置多学期数据",
+          "errors": [
+            "ValueError"
+          ],
+          "caller": "M-06 / main.py"
         },
         {
-          "name": "save_data",
-          "caller": "main.py",
-          "input": "path: str, data: dict[str, dict]",
-          "output": "None | raises DataError"
+          "name": "save_state",
+          "signature": "save_state(path: str, state: dict) -> None",
+          "input_contract": "state 为合法教务状态字典",
+          "output_contract": "使用临时文件原子替换写入 UTF-8 JSON",
+          "errors": [
+            "OSError"
+          ],
+          "caller": "M-06"
+        },
+        {
+          "name": "reset_state",
+          "signature": "reset_state(path: str) -> dict",
+          "input_contract": "path 为本地 JSON 文件路径",
+          "output_contract": "覆盖恢复初始预置多学期示例数据并返回新状态",
+          "errors": [
+            "OSError"
+          ],
+          "caller": "M-06"
         }
       ],
       "estimate_days": 0.5,
-      "deliverable": "src/jiaowu/storage.py",
+      "deliverable": "src/jiaowu/store.py",
       "acceptance_items": [
-        "ACC-11：一次命令写入后，新进程再次加载可读到同一条学生记录（跨进程持久化）",
-        "ACC-12：数据文件内容为非法 JSON 时 stderr 输出 error: data file corrupted、退出码 1，且文件字节保持不变"
+        "ACC-01：启动自动加载多学期预置数据（含未通过与重修记录），重置后恢复初始状态"
       ],
-      "depends_on": [
-        "M-05"
-      ],
+      "depends_on": [],
       "write_paths": [
-        "src/jiaowu/storage.py"
+        "src/jiaowu/store.py"
       ],
       "suggested_role": "ai"
     },
     {
       "id": "M-02",
-      "name": "学生与课程登记模块",
-      "responsibility": "登记学生（学号、姓名、班级）与课程（课程号、课程名、学分 1-10 整数）；学号/课程号重复时拒绝；按学号升序列出学生",
+      "name": "三角色身份与权限模块",
+      "responsibility": "维护预置管理员、授课教师、学生示例账号，按请求身份与数据归属执行角色鉴权",
       "requirement_ids": [
-        "R-01",
         "R-02"
       ],
       "decision_ids": [
-        "DEC-01",
-        "DEC-03"
+        "DEC-02"
       ],
       "interfaces": [
         {
-          "name": "add_student",
-          "caller": "main.py",
-          "input": "data: dict, student_id: str, name: str, class_name: str",
-          "output": "dict | raises JiaowuError"
+          "name": "list_accounts",
+          "signature": "list_accounts(state: dict) -> list[dict]",
+          "input_contract": "state 为教务状态字典",
+          "output_contract": "返回预置三角色账号列表",
+          "errors": [],
+          "caller": "M-06"
         },
         {
-          "name": "add_course",
-          "caller": "main.py",
-          "input": "data: dict, course_id: str, name: str, credit: str",
-          "output": "dict | raises JiaowuError"
-        },
-        {
-          "name": "list_students",
-          "caller": "main.py",
-          "input": "data: dict",
-          "output": "list[dict]"
+          "name": "require_role",
+          "signature": "require_role(state: dict, account_id: str, allowed_roles: list[str]) -> dict",
+          "input_contract": "account_id 为当前操作账号，allowed_roles 为允许的角色列表",
+          "output_contract": "返回账号对象；无权或账号不存在抛 PermissionError",
+          "errors": [
+            "PermissionError"
+          ],
+          "caller": "M-03 / M-04 / M-05 / M-06"
         }
       ],
       "estimate_days": 0.5,
-      "deliverable": "src/jiaowu/registry.py",
+      "deliverable": "src/jiaowu/auth.py",
       "acceptance_items": [
-        "ACC-01：student add S001 张三 软件2301 输出 ok: student S001 added",
-        "ACC-02：重复学号输出 error: duplicate student S001，退出码 1",
-        "ACC-03：list students 按学号升序逐行输出 <学号> <姓名> <班级>",
-        "ACC-04：course add C101 软件工程 3 输出 ok: course C101 added；学分 0 输出 error: invalid credit 0"
+        "ACC-02：三角色账号可自由切换，越权调用管理或录分接口返回 403"
       ],
       "depends_on": [
-        "M-05"
+        "M-01"
       ],
       "write_paths": [
-        "src/jiaowu/registry.py"
+        "src/jiaowu/auth.py"
       ],
       "suggested_role": "ai"
     },
     {
       "id": "M-03",
-      "name": "选课与成绩录入模块",
-      "responsibility": "学生选课（学生、课程必须存在，不可重复选同一课程）；为已选课程录入 0-100 整数成绩，重复录入覆盖旧值",
+      "name": "课程排课与选课开关模块",
+      "responsibility": "管理员维护课程信息、在当前学期创建多教学班并检查教师/教室时间冲突；控制当前学期选课窗口开关并统计余量；历史学期排课只读",
       "requirement_ids": [
         "R-03",
         "R-04"
@@ -271,28 +355,118 @@
       ],
       "interfaces": [
         {
-          "name": "enroll",
-          "caller": "main.py",
-          "input": "data: dict, student_id: str, course_id: str",
-          "output": "dict | raises JiaowuError"
+          "name": "create_course",
+          "signature": "create_course(state: dict, account_id: str, payload: dict) -> dict",
+          "input_contract": "管理员账号与课程号/课程名/学分",
+          "output_contract": "创建课程并返回记录；重复课程号抛 ValueError",
+          "errors": [
+            "PermissionError",
+            "ValueError"
+          ],
+          "caller": "M-06"
         },
         {
-          "name": "set_grade",
-          "caller": "main.py",
-          "input": "data: dict, student_id: str, course_id: str, score: str",
-          "output": "dict | raises JiaowuError"
+          "name": "create_section",
+          "signature": "create_section(state: dict, account_id: str, payload: dict) -> dict",
+          "input_contract": "管理员账号与课程号/教师/时间槽/教室/容量",
+          "output_contract": "创建当前学期教学班；教师或教室时间冲突抛 ValueError",
+          "errors": [
+            "PermissionError",
+            "ValueError"
+          ],
+          "caller": "M-06"
+        },
+        {
+          "name": "set_enrollment_window",
+          "signature": "set_enrollment_window(state: dict, account_id: str, is_open: bool) -> dict",
+          "input_contract": "管理员账号与开关布尔值",
+          "output_contract": "更新当前学期选课窗口状态并返回",
+          "errors": [
+            "PermissionError"
+          ],
+          "caller": "M-06"
+        },
+        {
+          "name": "list_sections",
+          "signature": "list_sections(state: dict, term: str | None = None) -> list[dict]",
+          "input_contract": "可选学期标识",
+          "output_contract": "返回教学班列表，附带已选人数、容量与剩余名额",
+          "errors": [],
+          "caller": "M-04 / M-06"
         }
       ],
-      "estimate_days": 0.5,
-      "deliverable": "src/jiaowu/enrollment.py",
+      "estimate_days": 0.75,
+      "deliverable": "src/jiaowu/scheduling.py",
       "acceptance_items": [
-        "ACC-05：enroll S001 C101 输出 ok: S001 enrolled in C101；不存在的学生输出 error: unknown student S999",
-        "ACC-06：重复选课输出 error: already enrolled S001 C101",
-        "ACC-07：grade S001 C101 92 输出 ok: grade S001 C101 = 92；未选课输出 error: not enrolled S001 C102",
-        "ACC-08：成绩 101 或 abc 输出 error: invalid score <原值>，退出码 1"
+        "ACC-03：同课多班创建成功，教师或教室同时间槽冲突拦截并返回具体原因",
+        "ACC-04：选课窗口关闭后禁止选退课但不影响录分与查询"
       ],
       "depends_on": [
-        "M-05"
+        "M-01",
+        "M-02"
+      ],
+      "write_paths": [
+        "src/jiaowu/scheduling.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-04",
+      "name": "学生选退课与多学期课表模块",
+      "responsibility": "处理学生在选课开放期间的选课与退课，拦截窗口关闭、重复选课、满员、时间冲突及历史已修课程重选；提供当前动态课表与历史只读课表",
+      "requirement_ids": [
+        "R-05",
+        "R-06"
+      ],
+      "decision_ids": [
+        "DEC-05",
+        "DEC-06"
+      ],
+      "interfaces": [
+        {
+          "name": "enroll_section",
+          "signature": "enroll_section(state: dict, account_id: str, section_id: str) -> dict",
+          "input_contract": "学生账号与目标教学班 ID",
+          "output_contract": "选课成功返回选课记录；违反任一规则抛 ValueError 并给出明确中文原因",
+          "errors": [
+            "PermissionError",
+            "ValueError"
+          ],
+          "caller": "M-06"
+        },
+        {
+          "name": "drop_section",
+          "signature": "drop_section(state: dict, account_id: str, section_id: str) -> dict",
+          "input_contract": "学生账号与已选教学班 ID",
+          "output_contract": "退课成功释放名额并标记退课",
+          "errors": [
+            "PermissionError",
+            "ValueError"
+          ],
+          "caller": "M-06"
+        },
+        {
+          "name": "student_timetable",
+          "signature": "student_timetable(state: dict, account_id: str, term: str | None = None) -> dict",
+          "input_contract": "学生账号与目标学期",
+          "output_contract": "返回该学期有效课表与是否只读标记",
+          "errors": [
+            "PermissionError"
+          ],
+          "caller": "M-06"
+        }
+      ],
+      "estimate_days": 0.75,
+      "deliverable": "src/jiaowu/enrollment.py",
+      "acceptance_items": [
+        "ACC-05：开放期选退课成功，余量、个人课表与教师名单同步更新",
+        "ACC-06：重复选课/满员/时间冲突/历史已修重选均返回 409 与明确原因",
+        "ACC-07：按学期切换查看课表，历史课表只读不受当前排课影响"
+      ],
+      "depends_on": [
+        "M-01",
+        "M-02",
+        "M-03"
       ],
       "write_paths": [
         "src/jiaowu/enrollment.py"
@@ -300,83 +474,218 @@
       "suggested_role": "ai"
     },
     {
-      "id": "M-04",
-      "name": "成绩统计模块",
-      "responsibility": "计算学生学分加权平均分（仅统计已录成绩的课程，保留 2 位小数，无成绩为 N/A）与课程统计（已录成绩人数、平均分、最高分、最低分、及格率 >=60）",
+      "id": "M-05",
+      "name": "教师名单、成绩录入与 GPA 统计模块",
+      "responsibility": "提供教师本人授课班级及有效学生名单（排除退课）；支持教师为本人当前学期有效学生录 0-100 整数分即时生效；计算班级成绩分布及学生跨学期累计已修学分与学分加权 GPA（同课仅最近一次有效成绩入 GPA，不及格 0 绩点入分母不计已修学分，保留历次记录）",
       "requirement_ids": [
-        "R-05"
+        "R-07",
+        "R-08",
+        "R-09"
       ],
       "decision_ids": [
-        "DEC-04"
+        "DEC-07",
+        "DEC-08",
+        "DEC-09"
       ],
       "interfaces": [
         {
-          "name": "student_summary",
-          "caller": "main.py",
-          "input": "data: dict, student_id: str",
-          "output": "dict | raises JiaowuError"
+          "name": "teacher_roster",
+          "signature": "teacher_roster(state: dict, account_id: str, term: str | None = None) -> list[dict]",
+          "input_contract": "教师账号与可选学期",
+          "output_contract": "返回本人授课教学班及有效选课学生名单",
+          "errors": [
+            "PermissionError"
+          ],
+          "caller": "M-06"
         },
         {
-          "name": "course_summary",
-          "caller": "main.py",
-          "input": "data: dict, course_id: str",
-          "output": "dict | raises JiaowuError"
+          "name": "record_grade",
+          "signature": "record_grade(state: dict, account_id: str, section_id: str, student_id: str, score: int) -> dict",
+          "input_contract": "教师账号、本人当前学期教学班、有效学生与 0-100 整数成绩",
+          "output_contract": "即时保存成绩并返回记录；越权抛 PermissionError，越界或未选课抛 ValueError",
+          "errors": [
+            "PermissionError",
+            "ValueError"
+          ],
+          "caller": "M-06"
+        },
+        {
+          "name": "section_stats",
+          "signature": "section_stats(state: dict, account_id: str, section_id: str) -> dict",
+          "input_contract": "教师账号与本人教学班 ID",
+          "output_contract": "返回已录人数、均分、最高/最低、及格率与分数段分布",
+          "errors": [
+            "PermissionError",
+            "ValueError"
+          ],
+          "caller": "M-06"
+        },
+        {
+          "name": "student_transcript",
+          "signature": "student_transcript(state: dict, account_id: str) -> dict",
+          "input_contract": "学生账号",
+          "output_contract": "返回分学期历次成绩、累计已修学分与学分加权 GPA",
+          "errors": [
+            "PermissionError"
+          ],
+          "caller": "M-06"
         }
       ],
-      "estimate_days": 0.5,
-      "deliverable": "src/jiaowu/stats.py",
+      "estimate_days": 0.75,
+      "deliverable": "src/jiaowu/grading.py",
       "acceptance_items": [
-        "ACC-09：S001 修 C101(3 学分,92) 与 C102(2 学分,70) 时 report student S001 末行输出 weighted_avg=83.20",
-        "ACC-10：C101 有 92 与 55 两个成绩时 report course C101 输出 C101 软件工程 count=2 avg=73.50 max=92 min=55 pass_rate=50.00%"
+        "ACC-08：教师仅见本人班级有效名单（不含退课），为非本人班录分返回 403",
+        "ACC-09：录分即时生效且班级统计同步更新，越界分数返回 400",
+        "ACC-10：同课重修以最近一次成绩算 GPA，不及格 0 绩点入分母不计学分，历次成绩留存"
       ],
       "depends_on": [
-        "M-05"
+        "M-01",
+        "M-02",
+        "M-03",
+        "M-04"
       ],
       "write_paths": [
-        "src/jiaowu/stats.py"
+        "src/jiaowu/grading.py"
       ],
       "suggested_role": "ai"
     },
     {
-      "id": "M-05",
-      "name": "错误定义与输出格式化模块",
-      "responsibility": "定义业务异常 JiaowuError（携带英文错误文案）与 DataError；把异常映射为 (stderr 文案, 退出码)；把统计结果渲染为固定文本行",
+      "id": "M-06",
+      "name": "Web REST API 路由分发模块",
+      "responsibility": "汇总 /api/health、/api/bootstrap 与管理员/学生/教师全部 REST API，统一处理 JSON 负载、账号身份解析、持久化落盘与 HTTP 状态码映射（200/201/400/403/404/409）",
       "requirement_ids": [
+        "R-01",
+        "R-02",
+        "R-03",
+        "R-04",
         "R-05",
-        "R-07"
+        "R-06",
+        "R-07",
+        "R-08",
+        "R-09"
       ],
       "decision_ids": [
-        "DEC-05"
+        "DEC-01",
+        "DEC-02"
       ],
       "interfaces": [
         {
-          "name": "format_error",
-          "caller": "main.py",
-          "input": "exc: Exception",
-          "output": "tuple[str, int]"
-        },
-        {
-          "name": "format_student_report",
-          "caller": "main.py",
-          "input": "summary: dict",
-          "output": "list[str]"
-        },
-        {
-          "name": "format_course_report",
-          "caller": "main.py",
-          "input": "summary: dict",
-          "output": "str"
+          "name": "handle_request",
+          "signature": "handle_request(method: str, path: str, payload: dict) -> tuple[int, dict]",
+          "input_contract": "method 为 HTTP 方法，path 为 /api/* 路径（可含查询串），payload 为 JSON 请求体（含可选 account_id）",
+          "output_contract": "返回 (status_code, json_body) 二元组",
+          "errors": [
+            "ValueError"
+          ],
+          "caller": "main.py"
         }
       ],
-      "estimate_days": 0.25,
-      "deliverable": "src/jiaowu/errors.py",
+      "estimate_days": 0.75,
+      "deliverable": "src/jiaowu/api.py",
       "acceptance_items": [
-        "ACC-13：缺少子命令输出以 error: usage 开头的用法提示，退出码 2；业务错误退出码 1；成功退出码 0",
-        "ACC-09/ACC-10：统计输出格式逐字符与规格一致"
+        "ACC-01~ACC-10：所有后端 API 返回规范状态码与可判定的 JSON 错误信息"
+      ],
+      "depends_on": [
+        "M-01",
+        "M-02",
+        "M-03",
+        "M-04",
+        "M-05"
+      ],
+      "write_paths": [
+        "src/jiaowu/api.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-07",
+      "name": "教务工作台页面结构",
+      "responsibility": "提供单标签页三角色切换栏、学期筛选、管理员排课/选课开关/重置面板、学生选退课/课表/历年成绩与 GPA 面板、教师班级名单/录分/统计面板及统一反馈提示区域",
+      "requirement_ids": [
+        "R-01",
+        "R-02",
+        "R-03",
+        "R-04",
+        "R-05",
+        "R-06",
+        "R-07",
+        "R-08",
+        "R-09"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-02"
+      ],
+      "interfaces": [],
+      "estimate_days": 0.5,
+      "deliverable": "web/index.html",
+      "acceptance_items": [
+        "页面包含 #role-select、#term-select、#btn-reset、#status-msg、#error-msg 及三角色核心面板容器"
       ],
       "depends_on": [],
       "write_paths": [
-        "src/jiaowu/errors.py"
+        "web/index.html"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-08",
+      "name": "教务工作台前端交互脚本",
+      "responsibility": "使用原生 fetch 调用 /api/* 接口，实现单页三角色切换、排课与冲突提示、选课开关、选退课与课表同步、教师录分与班级分布、学生历年成绩与 GPA 渲染及示例数据重置",
+      "requirement_ids": [
+        "R-01",
+        "R-02",
+        "R-03",
+        "R-04",
+        "R-05",
+        "R-06",
+        "R-07",
+        "R-08",
+        "R-09"
+      ],
+      "decision_ids": [
+        "DEC-02",
+        "DEC-05",
+        "DEC-08",
+        "DEC-09"
+      ],
+      "interfaces": [],
+      "estimate_days": 0.75,
+      "deliverable": "web/app.js",
+      "acceptance_items": [
+        "在真实浏览器中切换角色、执行排课/选退课/录分/重置均能即时更新页面并清晰展示拦截原因"
+      ],
+      "depends_on": [
+        "M-06",
+        "M-07"
+      ],
+      "write_paths": [
+        "web/app.js"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-09",
+      "name": "教务工作台基础样式",
+      "responsibility": "提供清晰的三角色工作台排版、表格、状态徽章与错误提示样式，零外部 CDN 与字体依赖",
+      "requirement_ids": [
+        "R-01",
+        "R-02"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ],
+      "interfaces": [],
+      "estimate_days": 0.25,
+      "deliverable": "web/style.css",
+      "acceptance_items": [
+        "页面离线加载无外部资源请求，三角色视图与提示条清晰可读"
+      ],
+      "depends_on": [
+        "M-07"
+      ],
+      "write_paths": [
+        "web/style.css"
       ],
       "suggested_role": "ai"
     }
@@ -385,40 +694,50 @@
     {
       "requirement_id": "R-01",
       "module_ids": [
-        "M-02"
+        "M-01",
+        "M-06",
+        "M-07",
+        "M-08",
+        "M-09"
       ],
       "decision_ids": [
-        "DEC-01",
-        "DEC-03"
+        "DEC-01"
       ]
     },
     {
       "requirement_id": "R-02",
       "module_ids": [
-        "M-02"
+        "M-02",
+        "M-06",
+        "M-07",
+        "M-08",
+        "M-09"
       ],
       "decision_ids": [
-        "DEC-01",
-        "DEC-03"
+        "DEC-02"
       ]
     },
     {
       "requirement_id": "R-03",
       "module_ids": [
-        "M-03"
+        "M-03",
+        "M-06",
+        "M-07",
+        "M-08"
       ],
       "decision_ids": [
-        "DEC-01",
         "DEC-03"
       ]
     },
     {
       "requirement_id": "R-04",
       "module_ids": [
-        "M-03"
+        "M-03",
+        "M-06",
+        "M-07",
+        "M-08"
       ],
       "decision_ids": [
-        "DEC-01",
         "DEC-04"
       ]
     },
@@ -426,31 +745,60 @@
       "requirement_id": "R-05",
       "module_ids": [
         "M-04",
-        "M-05"
+        "M-06",
+        "M-07",
+        "M-08"
       ],
       "decision_ids": [
-        "DEC-01",
-        "DEC-04"
+        "DEC-05"
       ]
     },
     {
       "requirement_id": "R-06",
       "module_ids": [
-        "M-01"
+        "M-04",
+        "M-06",
+        "M-07",
+        "M-08"
       ],
       "decision_ids": [
-        "DEC-02",
-        "DEC-05"
+        "DEC-06"
       ]
     },
     {
       "requirement_id": "R-07",
       "module_ids": [
-        "M-01",
-        "M-05"
+        "M-05",
+        "M-06",
+        "M-07",
+        "M-08"
       ],
       "decision_ids": [
-        "DEC-05"
+        "DEC-07"
+      ]
+    },
+    {
+      "requirement_id": "R-08",
+      "module_ids": [
+        "M-05",
+        "M-06",
+        "M-07",
+        "M-08"
+      ],
+      "decision_ids": [
+        "DEC-08"
+      ]
+    },
+    {
+      "requirement_id": "R-09",
+      "module_ids": [
+        "M-05",
+        "M-06",
+        "M-07",
+        "M-08"
+      ],
+      "decision_ids": [
+        "DEC-09"
       ]
     }
   ],
@@ -458,390 +806,330 @@
     {
       "id": "ACC-01",
       "requirement_id": "R-01",
-      "criterion": "登记学生成功（含中文姓名与班级）",
-      "input": "python main.py --data jw.json student add S001 张三 软件2301",
-      "expected": "stdout: ok: student S001 added；退出码 0",
+      "criterion": "本地服务健康检查通过，首页加载预置多学期示例数据（含历史未通过与重修），管理员一键重置恢复初始状态",
+      "input": "访问 GET /api/health 与首页 /；修改数据后以管理员执行 POST /api/admin/reset",
+      "expected": "health 返回 200；页面显示预置多学期数据；重置后恢复初始状态",
       "module_ids": [
-        "M-02"
+        "M-01",
+        "M-06",
+        "M-07",
+        "M-08"
       ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json student add S001 张三 软件2301；比对 stdout/stderr 与退出码",
+      "verify": "启动本地 Web 服务后通过 HTTP API 与真实浏览器端到端执行并校验状态码、响应体与页面展示",
       "categories": [
         "normal"
       ],
       "preconditions": [],
       "errors": [],
-      "state_changes": [
-        "数据文件新增学生 S001"
-      ]
+      "state_changes": []
     },
     {
       "id": "ACC-02",
-      "requirement_id": "R-01",
-      "criterion": "重复学号被拒绝且不覆盖原记录",
-      "input": "python main.py --data jw.json student add S001 张三 软件2301",
-      "expected": "stderr: error: duplicate student S001；退出码 1",
+      "requirement_id": "R-02",
+      "criterion": "单标签页三角色账号可切换且后端严格按角色鉴权",
+      "input": "页面切换管理员/教师/学生；学生调用 POST /api/admin/sections 与 POST /api/teacher/grades",
+      "expected": "页面随角色切换展示对应视图；越权请求返回 403",
       "module_ids": [
         "M-02",
-        "M-05"
+        "M-06",
+        "M-07",
+        "M-08"
       ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json student add S001 张三 软件2301；比对 stdout/stderr 与退出码",
+      "verify": "启动本地 Web 服务后通过 HTTP API 与真实浏览器端到端执行并校验状态码、响应体与页面展示",
       "categories": [
+        "normal",
         "error"
       ],
-      "preconditions": [
-        "python main.py --data jw.json student add S001 张三 软件2301"
-      ],
+      "preconditions": [],
       "errors": [
-        "duplicate student"
+        "403 forbidden"
       ],
       "state_changes": []
     },
     {
       "id": "ACC-03",
-      "requirement_id": "R-01",
-      "criterion": "按学号升序列出学生",
-      "input": "python main.py --data jw.json list students",
-      "expected": "stdout 两行：S001 张三 软件2301 / S002 李四 软件2302；退出码 0",
+      "requirement_id": "R-03",
+      "criterion": "管理员维护课程与创建教学班，排课拦截教师与教室时间冲突",
+      "input": "管理员 POST /api/admin/courses 与 POST /api/admin/sections，再提交同时间槽同教师或同教室的教学班",
+      "expected": "正常创建返回 201；时间冲突返回 409 并说明教师或教室冲突原因",
       "module_ids": [
-        "M-02"
+        "M-03",
+        "M-06",
+        "M-08"
       ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json list students；比对 stdout/stderr 与退出码",
+      "verify": "启动本地 Web 服务后通过 HTTP API 与真实浏览器端到端执行并校验状态码、响应体与页面展示",
       "categories": [
-        "normal"
-      ],
-      "preconditions": [
-        "python main.py --data jw.json student add S002 李四 软件2302",
-        "python main.py --data jw.json student add S001 张三 软件2301"
-      ],
-      "errors": [],
-      "state_changes": []
-    },
-    {
-      "id": "ACC-04",
-      "requirement_id": "R-02",
-      "criterion": "学分必须为 1-10 整数",
-      "input": "python main.py --data jw.json course add C103 体育 0",
-      "expected": "stderr: error: invalid credit 0；退出码 1",
-      "module_ids": [
-        "M-02",
-        "M-05"
-      ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json course add C103 体育 0；比对 stdout/stderr 与退出码",
-      "categories": [
-        "boundary",
+        "normal",
         "error"
       ],
       "preconditions": [],
       "errors": [
-        "invalid credit"
+        "409 conflict"
+      ],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-04",
+      "requirement_id": "R-04",
+      "criterion": "管理员关闭选课窗口后拦截学生选退课，但不影响录分与查询",
+      "input": "管理员 POST /api/admin/enrollment-window {open: false}，随后学生选课、教师录分、查询课表",
+      "expected": "学生选退课返回 409；教师录分与查询返回 200",
+      "module_ids": [
+        "M-03",
+        "M-04",
+        "M-05",
+        "M-06"
+      ],
+      "verify": "启动本地 Web 服务后通过 HTTP API 与真实浏览器端到端执行并校验状态码、响应体与页面展示",
+      "categories": [
+        "normal",
+        "error"
+      ],
+      "preconditions": [],
+      "errors": [
+        "409 window closed"
       ],
       "state_changes": []
     },
     {
       "id": "ACC-05",
-      "requirement_id": "R-03",
-      "criterion": "选课时学生必须存在",
-      "input": "python main.py --data jw.json enroll S999 C101",
-      "expected": "stderr: error: unknown student S999；退出码 1",
+      "requirement_id": "R-05",
+      "criterion": "选课开放时学生选退课成功，余量、个人课表与教师名单实时同步",
+      "input": "学生在页面点击选课，切换教师查看名单；再退课并复查余量与名单",
+      "expected": "选课返回 200 且余量减 1、课表与教师名单同步出现；退课后余量恢复、名单移出",
       "module_ids": [
-        "M-03",
-        "M-05"
+        "M-04",
+        "M-05",
+        "M-06",
+        "M-08"
       ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json enroll S999 C101；比对 stdout/stderr 与退出码",
+      "verify": "启动本地 Web 服务后通过 HTTP API 与真实浏览器端到端执行并校验状态码、响应体与页面展示",
       "categories": [
-        "error"
+        "normal"
       ],
-      "preconditions": [
-        "python main.py --data jw.json course add C101 软件工程 3"
-      ],
-      "errors": [
-        "unknown student"
-      ],
+      "preconditions": [],
+      "errors": [],
       "state_changes": []
     },
     {
       "id": "ACC-06",
-      "requirement_id": "R-03",
-      "criterion": "不可重复选同一门课",
-      "input": "python main.py --data jw.json enroll S001 C101",
-      "expected": "stderr: error: already enrolled S001 C101；退出码 1",
+      "requirement_id": "R-05",
+      "criterion": "选课拦截重复选课、容量不足、时间冲突及历史已修课程重选",
+      "input": "依次尝试重复选课、选满员班、选同时间槽班、选历史已修课程",
+      "expected": "均返回 409 且页面 #error-msg 显示明确拦截原因",
       "module_ids": [
-        "M-03"
+        "M-04",
+        "M-06",
+        "M-08"
       ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json enroll S001 C101；比对 stdout/stderr 与退出码",
+      "verify": "启动本地 Web 服务后通过 HTTP API 与真实浏览器端到端执行并校验状态码、响应体与页面展示",
       "categories": [
+        "boundary",
         "error"
       ],
-      "preconditions": [
-        "python main.py --data jw.json student add S001 张三 软件2301",
-        "python main.py --data jw.json course add C101 软件工程 3",
-        "python main.py --data jw.json enroll S001 C101"
-      ],
+      "preconditions": [],
       "errors": [
-        "already enrolled"
+        "409 enrollment blocked"
       ],
       "state_changes": []
     },
     {
       "id": "ACC-07",
-      "requirement_id": "R-04",
-      "criterion": "已选课程可录入成绩",
-      "input": "python main.py --data jw.json grade S001 C101 92",
-      "expected": "stdout: ok: grade S001 C101 = 92；退出码 0",
+      "requirement_id": "R-06",
+      "criterion": "学生按学期切换查询当前与历史课表，历史课表只读留存",
+      "input": "调用 GET /api/student/timetable?term=历史学期 并在页面切换学期",
+      "expected": "历史课表标记 readonly 且不受当前学期新增排课影响",
       "module_ids": [
-        "M-03"
+        "M-04",
+        "M-06",
+        "M-08"
       ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json grade S001 C101 92；比对 stdout/stderr 与退出码",
+      "verify": "启动本地 Web 服务后通过 HTTP API 与真实浏览器端到端执行并校验状态码、响应体与页面展示",
       "categories": [
         "normal"
       ],
-      "preconditions": [
-        "python main.py --data jw.json student add S001 张三 软件2301",
-        "python main.py --data jw.json course add C101 软件工程 3",
-        "python main.py --data jw.json enroll S001 C101"
-      ],
+      "preconditions": [],
       "errors": [],
-      "state_changes": [
-        "S001-C101 成绩为 92"
-      ]
+      "state_changes": []
     },
     {
       "id": "ACC-08",
-      "requirement_id": "R-04",
-      "criterion": "成绩超出 0-100 被拒绝",
-      "input": "python main.py --data jw.json grade S001 C101 101",
-      "expected": "stderr: error: invalid score 101；退出码 1",
+      "requirement_id": "R-07",
+      "criterion": "教师仅查看本人授课班级与有效学生名单，越权录分被拒绝",
+      "input": "教师调用 GET /api/teacher/sections，再尝试为非本人教学班提交 POST /api/teacher/grades",
+      "expected": "名单仅含未退课学生；为非本人班录分返回 403",
       "module_ids": [
-        "M-03",
-        "M-05"
+        "M-05",
+        "M-06"
       ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json grade S001 C101 101；比对 stdout/stderr 与退出码",
+      "verify": "启动本地 Web 服务后通过 HTTP API 与真实浏览器端到端执行并校验状态码、响应体与页面展示",
       "categories": [
-        "boundary",
+        "normal",
         "error"
       ],
-      "preconditions": [
-        "python main.py --data jw.json student add S001 张三 软件2301",
-        "python main.py --data jw.json course add C101 软件工程 3",
-        "python main.py --data jw.json enroll S001 C101"
-      ],
+      "preconditions": [],
       "errors": [
-        "invalid score"
+        "403 not owner"
       ],
       "state_changes": []
     },
     {
       "id": "ACC-09",
-      "requirement_id": "R-05",
-      "criterion": "学生学分加权平均分",
-      "input": "python main.py --data jw.json report student S001",
-      "expected": "stdout 4 行：S001 张三 软件2301 / C101 软件工程 3 92 / C102 数据库 2 70 / weighted_avg=83.20；退出码 0",
+      "requirement_id": "R-08",
+      "criterion": "教师为本人当前学期有效学生录 0-100 整数分即时生效并更新班级统计，越界分拒绝",
+      "input": "教师提交合法分数 92 与非法分数 101，随后查询班级统计与学生成绩单",
+      "expected": "92 分返回 200 且学生端立即可查、班级统计更新；101 分返回 400",
       "module_ids": [
-        "M-04",
-        "M-05"
+        "M-05",
+        "M-06",
+        "M-08"
       ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json report student S001；比对 stdout/stderr 与退出码",
-      "categories": [
-        "normal"
-      ],
-      "preconditions": [
-        "python main.py --data jw.json student add S001 张三 软件2301",
-        "python main.py --data jw.json course add C101 软件工程 3",
-        "python main.py --data jw.json course add C102 数据库 2",
-        "python main.py --data jw.json enroll S001 C101",
-        "python main.py --data jw.json enroll S001 C102",
-        "python main.py --data jw.json grade S001 C101 92",
-        "python main.py --data jw.json grade S001 C102 70"
-      ],
-      "errors": [],
-      "state_changes": []
-    },
-    {
-      "id": "ACC-10",
-      "requirement_id": "R-05",
-      "criterion": "课程成绩统计",
-      "input": "python main.py --data jw.json report course C101",
-      "expected": "stdout: C101 软件工程 count=2 avg=73.50 max=92 min=55 pass_rate=50.00%；退出码 0",
-      "module_ids": [
-        "M-04",
-        "M-05"
-      ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json report course C101；比对 stdout/stderr 与退出码",
+      "verify": "启动本地 Web 服务后通过 HTTP API 与真实浏览器端到端执行并校验状态码、响应体与页面展示",
       "categories": [
         "normal",
-        "boundary"
-      ],
-      "preconditions": [
-        "python main.py --data jw.json student add S001 张三 软件2301",
-        "python main.py --data jw.json student add S002 李四 软件2302",
-        "python main.py --data jw.json course add C101 软件工程 3",
-        "python main.py --data jw.json enroll S001 C101",
-        "python main.py --data jw.json enroll S002 C101",
-        "python main.py --data jw.json grade S001 C101 92",
-        "python main.py --data jw.json grade S002 C101 55"
-      ],
-      "errors": [],
-      "state_changes": []
-    },
-    {
-      "id": "ACC-11",
-      "requirement_id": "R-06",
-      "criterion": "数据跨进程持久化",
-      "input": "python main.py --data jw.json list students",
-      "expected": "stdout: S001 张三 软件2301；退出码 0（前置命令与本命令为不同进程）",
-      "module_ids": [
-        "M-01",
-        "M-02"
-      ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json list students；比对 stdout/stderr 与退出码",
-      "categories": [
-        "normal"
-      ],
-      "preconditions": [
-        "python main.py --data jw.json student add S001 张三 软件2301"
-      ],
-      "errors": [],
-      "state_changes": []
-    },
-    {
-      "id": "ACC-12",
-      "requirement_id": "R-06",
-      "criterion": "损坏的数据文件不被覆盖",
-      "input": "python main.py --data jw.json list students",
-      "expected": "stderr: error: data file corrupted；退出码 1；jw.json 内容仍为 {broken",
-      "module_ids": [
-        "M-01",
-        "M-05"
-      ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json list students；比对 stdout/stderr 与退出码",
-      "categories": [
-        "error"
-      ],
-      "preconditions": [
-        "向 jw.json 写入文本 {broken"
-      ],
-      "errors": [
-        "data file corrupted"
-      ],
-      "state_changes": []
-    },
-    {
-      "id": "ACC-13",
-      "requirement_id": "R-07",
-      "criterion": "缺少子命令时给出用法提示",
-      "input": "python main.py",
-      "expected": "stderr 以 error: usage 开头；退出码 2；无 traceback",
-      "module_ids": [
-        "M-05"
-      ],
-      "verify": "在干净空目录依次执行前置命令后执行：python main.py；比对 stdout/stderr 与退出码",
-      "categories": [
+        "boundary",
         "error"
       ],
       "preconditions": [],
       "errors": [
-        "usage"
+        "400 invalid score"
       ],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-10",
+      "requirement_id": "R-09",
+      "criterion": "学生历年成绩、累计已修学分与学分加权 GPA 严格遵守重修覆盖与不及格规则",
+      "input": "调用 GET /api/student/transcript 核对预置未通过与重修记录，再录新分复核",
+      "expected": "同课仅最近一次有效成绩入 GPA（即使更低）；不及格按 0 绩点入分母不计学分；历次记录均留存",
+      "module_ids": [
+        "M-05",
+        "M-06",
+        "M-08"
+      ],
+      "verify": "启动本地 Web 服务后通过 HTTP API 与真实浏览器端到端执行并校验状态码、响应体与页面展示",
+      "categories": [
+        "normal",
+        "boundary"
+      ],
+      "preconditions": [],
+      "errors": [],
       "state_changes": []
     }
   ],
   "non_goals": [
     {
-      "item": "登录鉴权与多角色权限",
-      "reason": "首版只面向单个教务员本地使用"
+      "item": "外部关系型数据库（MySQL/PostgreSQL）",
+      "reason": "首版使用本地 JSON 原子持久化以保证空目录零安装运行"
     },
     {
-      "item": "Web/GUI 界面与网络服务",
-      "reason": "首版交付为命令行工具"
+      "item": "生产级密码鉴权与单点登录",
+      "reason": "演示定位为单标签页预置三角色账号切换"
     },
     {
-      "item": "排课、教室冲突检测、学期管理",
-      "reason": "超出首版范围"
-    },
-    {
-      "item": "删除/修改学生与课程",
-      "reason": "首版只做新增与查询，降低数据一致性风险"
+      "item": "自动排课优化算法",
+      "reason": "首版仅做人工排课时的教师与教室时间冲突检测"
     }
   ],
   "open_items": [],
   "not_adopted": [
     {
-      "item": "使用 SQLite 存储",
-      "reason": "JSON 文件更便于验收时直接核对数据内容"
+      "item": "纯命令行 CLI 交付",
+      "reason": "教务系统 v1.1 明确要求浏览器三角色可视化操作与本地 Web 服务"
     },
     {
-      "item": "交互式 REPL 会话",
-      "reason": "连续会话执行模型（stdin_session）尚在补齐，另设回归用例 B"
+      "item": "引入前端构建工具或第三方 UI 框架",
+      "reason": "违反零第三方依赖与离线开箱即用约束"
     }
   ],
   "effort": {
     "rows": [
       {
-        "name": "M-01 数据持久化模块",
+        "name": "M-01 示例数据种子与持久化模块",
         "expected": 0.5,
         "deviation": 0.1
       },
       {
-        "name": "M-02 学生与课程登记模块",
+        "name": "M-02 三角色身份与权限模块",
         "expected": 0.5,
         "deviation": 0.1
       },
       {
-        "name": "M-03 选课与成绩录入模块",
+        "name": "M-03 课程排课与选课开关模块",
+        "expected": 0.75,
+        "deviation": 0.1
+      },
+      {
+        "name": "M-04 学生选退课与多学期课表模块",
+        "expected": 0.75,
+        "deviation": 0.1
+      },
+      {
+        "name": "M-05 教师名单、成绩录入与 GPA 统计模块",
+        "expected": 0.75,
+        "deviation": 0.1
+      },
+      {
+        "name": "M-06 Web REST API 路由分发模块",
+        "expected": 0.75,
+        "deviation": 0.1
+      },
+      {
+        "name": "M-07 教务工作台页面结构",
         "expected": 0.5,
         "deviation": 0.1
       },
       {
-        "name": "M-04 成绩统计模块",
-        "expected": 0.5,
+        "name": "M-08 教务工作台前端交互脚本",
+        "expected": 0.75,
         "deviation": 0.1
       },
       {
-        "name": "M-05 错误定义与输出格式化模块",
+        "name": "M-09 教务工作台基础样式",
         "expected": 0.25,
         "deviation": 0.1
       }
     ],
-    "expected_total": 2.25,
-    "deviation_total": 0.22,
-    "commit_days": 2.5,
-    "buffer_low": 2.25,
-    "buffer_high": 3.0
+    "expected_total": 5.5,
+    "deviation_total": 0.3,
+    "commit_days": 5.5,
+    "buffer_low": 5.0,
+    "buffer_high": 6.5
   },
   "status": "confirmed",
-  "created_at": "2026-12-19T15:00:00+08:00",
+  "created_at": "2026-12-19T19:35:00+08:00",
   "revisions": [
     {
       "version": 1,
-      "at": "2026-12-19T15:00:00+08:00",
+      "at": "2026-12-19T19:35:00+08:00",
       "by": "human:member1",
-      "reason": "本周教务系统标准测试规格（入口 2）"
+      "reason": "对齐教务系统 v1.1 完整版重写为服务型 Web 规格（SPEC-JIAOWU-WEB-001）"
     }
   ],
   "escalation": null,
-  "hash": "6fb06703db6238180f294f0e8729860f3c7555c6719c2be9954eb1605d06b551",
+  "hash": "03b96ac2ef513f9f9dcdba410df44340cf54c0d2737cba56c213947934a1373a",
   "review": {
     "status": "approved",
     "spec_ref": {
-      "spec_id": "SPEC-JIAOWU-001",
+      "spec_id": "SPEC-JIAOWU-WEB-001",
       "version": 1,
-      "hash": "6fb06703db6238180f294f0e8729860f3c7555c6719c2be9954eb1605d06b551"
+      "hash": "03b96ac2ef513f9f9dcdba410df44340cf54c0d2737cba56c213947934a1373a"
     },
     "snapshot_ref": {
-      "snapshot_id": "REQSET-JIAOWU-001",
+      "snapshot_id": "REQSET-JIAOWU-WEB-001",
       "version": 1,
-      "hash": "fe0456244e23f44610e48367ed730bc60162b1dfc7b9c26eac892f8dbd99cec4"
+      "hash": "a047c69714b0a19dde914ed6a2a533d95a57cf04a3a574ea688956e021eb26a3"
     },
     "audit": {
       "spec_ref": {
-        "spec_id": "SPEC-JIAOWU-001",
+        "spec_id": "SPEC-JIAOWU-WEB-001",
         "version": 1,
-        "hash": "6fb06703db6238180f294f0e8729860f3c7555c6719c2be9954eb1605d06b551"
+        "hash": "03b96ac2ef513f9f9dcdba410df44340cf54c0d2737cba56c213947934a1373a"
       },
       "snapshot_ref": {
-        "snapshot_id": "REQSET-JIAOWU-001",
+        "snapshot_id": "REQSET-JIAOWU-WEB-001",
         "version": 1,
-        "hash": "fe0456244e23f44610e48367ed730bc60162b1dfc7b9c26eac892f8dbd99cec4"
+        "hash": "a047c69714b0a19dde914ed6a2a533d95a57cf04a3a574ea688956e021eb26a3"
       },
       "issues": [],
       "counts": {
@@ -853,21 +1141,21 @@
       "passed": true,
       "checks": {
         "coverage": {
-          "requirements": 7,
-          "with_decision": 7,
-          "with_module": 7,
-          "with_acceptance": 7
+          "requirements": 9,
+          "with_decision": 9,
+          "with_module": 9,
+          "with_acceptance": 9
         },
         "constraints": {
           "total": 3,
           "verified": 3
         },
         "acceptance": {
-          "total": 13,
-          "measurable": 13
+          "total": 10,
+          "measurable": 10
         }
       },
-      "hash": "8bcf37c177bd8bee533f314449eadc15ff56007e5fba6c62d52d0843b98e0cb7"
+      "hash": "b705579823ddb84064b936c38dafa7f4caeb3642701ccede86f32370a175968b"
     },
     "question": null
   }
