@@ -102,6 +102,7 @@ class Blackboard:
         self.decision_serial = 0
         self.clarification_loop: dict[str, Any] = {}
         self.history: list[dict[str, Any]] = []
+        self.baseline: dict[str, Any] | None = None
 
     # ---------- 写入 ----------
 
@@ -235,7 +236,8 @@ class Blackboard:
                                   "argument": row["argument"],
                                   "evidence": row["evidence"]}
             if row["position"] in ("accept", "refute"):
-                target["status"] = "resolved"
+                # 接受或反驳不等于已落实修改或已复核：进入待复核，不直接关闭。
+                target["status"] = "pending_verification"
                 target["outcome"] = row["position"]
                 target["resolution"] = row["argument"]
             self.responses.append({
@@ -393,6 +395,7 @@ class Blackboard:
             "round": self.round,
             "version": self.version,
             "clarification_loop": deepcopy(self.clarification_loop),
+            "baseline": deepcopy(self.baseline),
             "decision_serial": self.decision_serial,
             "consensus": {
                 "state": self.consensus_state(),
@@ -410,7 +413,8 @@ class Blackboard:
         for attr in ("assumptions", "claims", "objections", "options", "stances",
                      "decisions", "non_goals", "not_adopted", "open_questions",
                      "work_packages", "narrative", "stance_changes", "divergence",
-                     "responses", "reviews", "termination", "pseudo_check", "history", "clarification_loop"):
+                     "responses", "reviews", "termination", "pseudo_check", "history", "clarification_loop",
+                     "baseline"):
             if attr in data:
                 setattr(board, attr, deepcopy(data[attr]))
         board.stage = str(data.get("stage") or "guard")

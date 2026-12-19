@@ -29,6 +29,12 @@ class FakeDraftAgent:
 
     def respond(self, stage: str, role, context: dict) -> dict:
         self.calls.append((stage, role.id))
+        if stage == "critique" and context.get("review_task") == "constraint_candidates":
+            return {"role": role.id, "constraint_checks": [{
+                "candidate_id": row["id"], "verdict": "consistent",
+                "evidence": "候选为本版不做在线支付，模型方案文本不构成支付功能",
+                "suggested_target": row.get("suggested_target", ""),
+            } for row in context.get("constraint_candidates") or []]}
         if stage != "draft":
             raise AssertionError(f"unexpected stage {stage}")
         items = context["snapshot"]["items"]
@@ -118,7 +124,8 @@ class DraftAgentTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             result = run(CASE.read_text(encoding="utf-8"), out_dir=folder, agent=agent, confirm="测试确认人")
             self.assertTrue(result.out_dir.exists())
-            self.assertEqual(len(agent.calls), 2)
+            self.assertEqual(len([row for row in agent.calls if row[0] == "draft"]), 2)
+            self.assertTrue(all(row[0] in {"draft", "critique"} for row in agent.calls))
             self.assertEqual(agent.bound, result.out_dir)
             self.assertTrue((result.out_dir / "spec.v1.json").exists())
 

@@ -83,18 +83,81 @@ REVIEW_LABEL = {
 STAGES = ("intake", "clarify", "diverge", "critique", "synthesize", "proposal")
 
 
-class ContractError(ValueError):
-    """结构化错误：错误码 + 可定位路径，供接口和前端直接展示。"""
+def _short_value(value: Any, limit: int = 240) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, (list, tuple, dict)):
+        try:
+            text = json.dumps(value, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            text = repr(value)
+        return text if len(text) <= limit else text[:limit] + "…"
+    text = str(value)
+    return text if len(text) <= limit else text[:limit] + "…"
 
-    def __init__(self, code: str, message: str, path: str = "") -> None:
+
+class ContractError(ValueError):
+    """结构化错误：错误码 + 可定位路径 + 可修复字段信息。"""
+
+    def __init__(self, code: str, message: str, path: str = "", *,
+                 expected: Any = None, actual_type: str | None = None,
+                 value: Any = None, stage: str = "",
+                 source_version: int | str | None = None,
+                 detail: Any = None,
+                 cause: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.path = path
+        self.expected = expected
+        self.actual_type = actual_type
+        self.value = _short_value(value)
+        self.stage = stage
+        self.source_version = source_version
+        self.detail = detail
+        self.cause = cause
+        self.raw_output: Any = None
+        self.parse_result: Any = None
+
+    def with_context(self, *, stage: str = "", source_version: int | str | None = None,
+                     detail: Any = None, raw_output: Any = None,
+                     cause: dict[str, Any] | None = None) -> "ContractError":
+        if stage and not self.stage:
+            self.stage = stage
+        if source_version is not None and self.source_version is None:
+            self.source_version = source_version
+        if detail is not None and self.detail is None:
+            self.detail = detail
+        if cause is not None and self.cause is None:
+            self.cause = cause
+        if raw_output is not None and self.raw_output is None:
+            self.raw_output = raw_output
+        return self
+
+    def payload(self) -> dict[str, Any]:
+        payload = {
+            "code": self.code,
+            "message": self.message,
+            "field_path": self.path,
+            "expected": _short_value(self.expected),
+            "actual_type": self.actual_type,
+            "value": self.value,
+            "stage": self.stage,
+            "source_version": self.source_version,
+            "detail": _short_value(self.detail, 500),
+        }
+        if self.cause:
+            payload["cause"] = self.cause
+        return payload
 
     def as_dict(self) -> dict[str, Any]:
         return {"error": {"code": self.code, "message": self.message,
-                          "details": {"path": self.path}}}
+                          "details": {"path": self.path, **{
+                              key: value for key, value in self.payload().items()
+                              if key not in {"code", "message"} and value is not None
+                          }}}}
 
 
 def new_id(prefix: str, rows: Iterable[dict], width: int = 3) -> str:
@@ -108,17 +171,20 @@ def new_id(prefix: str, rows: Iterable[dict], width: int = 3) -> str:
 
 def _text(value: Any, path: str, *, allow_empty: bool = False) -> str:
     if not isinstance(value, str):
-        raise ContractError("INVALID_FIELD", "必须是文本", path)
+        raise ContractError("INVALID_FIELD", "必须是文本", path,
+                            expected="string", actual_type=type(value).__name__, value=value)
     text = value.strip()
     if not text and not allow_empty:
-        raise ContractError("INVALID_FIELD", "不能为空", path)
+        raise ContractError("INVALID_FIELD", "不能为空", path,
+                            expected="non-empty string", actual_type=type(value).__name__, value=value)
     return text
 
 
 def _enum(value: Any, allowed: tuple[str, ...], path: str) -> str:
     text = _text(value, path)
     if text not in allowed:
-        raise ContractError("INVALID_ENUM", f"取值必须是 {'/'.join(allowed)} 之一", path)
+        raise ContractError("INVALID_ENUM", f"取值必须是 {'/'.join(allowed)} 之一", path,
+                            expected=list(allowed), actual_type=type(value).__name__, value=value)
     return text
 
 

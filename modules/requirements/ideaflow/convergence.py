@@ -46,7 +46,10 @@ def classify_objection(board: Blackboard, objection: dict[str, Any]) -> str:
     先看措辞，再看被质疑论点本身的依据类型。分类结果允许人工覆盖，
     因为语义判断不能完全交给规则。
     """
-    claim = board.claim_by_id(objection["target"])
+    try:
+        claim = board.claim_by_id(objection["target"])
+    except Exception:
+        claim = {"evidence": "rule"}
     text = objection["text"] + objection.get("consequence", "")
     # 先看异议本身的措辞，再看被质疑论点的依据类型
     if any(word in text for word in VALUE_HINTS):
@@ -142,6 +145,9 @@ def evaluate_termination(board: Blackboard, *, max_rounds: int,
     if fact_open:
         return {**base, "stop": True, "reason": "insufficient_info",
                 "label": f"存在 {len(fact_open)} 条事实性异议缺少证据"}
+    if threshold > 0 and (not board.options or not any(board.stances.values())):
+        return {**base, "stop": False, "reason": "awaiting_candidates",
+                "label": "尚未生成候选方案与角色签署，不能判定收敛"}
     if support >= threshold:
         return {**base, "stop": True, "reason": "consensus",
                 "label": f"无阻断项且最高支持度 {support:.0%} 达到阈值"}
@@ -167,6 +173,9 @@ def consensus_from(board: Blackboard, termination: dict[str, Any]) -> dict[str, 
     if reason == "insufficient_info":
         return {"state": "pending_verification",
                 "reason": "关键事实缺少证据，需先验证或访谈后再定"}
+    if reason == "awaiting_candidates":
+        return {"state": "no_consensus",
+                "reason": "尚未生成候选方案与角色签署，不能判定收敛"}
     if reason == "conditional":
         return {"state": "conditional",
                 "reason": "方向可接受，条件与前提必须写入确认书"}

@@ -35,13 +35,40 @@ class CliControl:
 
 # 先等待一个字节。父进程把启动器加入 Job Object 后才允许它创建实际 CLI。
 # os.read 不预读后面的 JSON，子进程直接继承余下的标准输入。
+# 启动器自身以 CREATE_NO_WINDOW 运行；若它再启动子进程时不隐藏窗口，
+# Windows 会为该子进程新建一个可见控制台，表现为每次调用弹出一堆终端。
 _GATE = """
 import os, subprocess, sys
 if os.read(0, 1) != b'+':
     sys.exit(1)
 command = sys.argv[2] if sys.argv[1:2] == ['--ideaflow-raw-command'] else sys.argv[1:]
-sys.exit(subprocess.call(command, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr))
+options = {}
+if os.name == 'nt':
+    options['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    options['startupinfo'] = info
+sys.exit(subprocess.call(command, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, **options))
 """
+
+
+def _hidden_startupinfo():
+    if os.name != "nt":
+        return None
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return info
+
+
+def hidden_process_kwargs(*, new_group: bool = False) -> dict:
+    if os.name != "nt":
+        return {"start_new_session": True} if new_group else {}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if new_group:
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    return {"creationflags": flags, "startupinfo": _hidden_startupinfo()}
 
 
 class _WindowsJob:
@@ -100,7 +127,7 @@ def start_windows_tree(command, **kwargs):
             command = ['--ideaflow-raw-command', command]
         process = subprocess.Popen([sys.executable, "-I", "-S", "-c", _GATE, *command],
                                    stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
-                                   **kwargs)
+                                   startupinfo=_hidden_startupinfo(), **kwargs)
         tree.assign(process)
         with process.stdin:
             process.stdin.write(b"+")
@@ -195,7 +222,10 @@ def run_cli(command, request, cwd, profile, stage, role, control):
         argv = [sys.executable, "-I", "-S", "-c", _GATE, *command] if win else command
         process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=not win,
-                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                   startupinfo=_hidden_startupinfo(),
+                                   env={**os.environ, "PYTHONIOENCODING": "utf-8",
+                                        "PYTHONUTF8": "1"})
         if tree:
             tree.assign(process)
         control.check()

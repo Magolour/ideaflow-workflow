@@ -92,13 +92,16 @@ class SpecFlowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             result = run(load_case("campus-books"), out_dir=folder,
                          agent=agent, discuss=True, confirm="测试确认人")
-            for stage in ("clarify", "diverge", "critique", "synthesize", "sign", "review"):
+            for stage in ("clarify", "diverge", "baseline", "critique", "revise_draft", "verify_fix"):
                 self.assertIn(stage, agent.stages)
+            self.assertNotIn("synthesize", agent.stages)
             self.assertTrue((result.out_dir / "discussion").exists())
             self.assertTrue(list((result.out_dir / "discussion").glob("*/proposal.md")))
-            self.assertTrue(any(item["source"]["section"] == "讨论补充"
-                                and item["text"].startswith("推断假设：")
-                                for item in result.snapshot.items))
+            baseline = json.loads((result.out_dir / "baseline.json").read_text(encoding="utf-8"))
+            self.assertEqual(baseline["status"], "published")
+            self.assertTrue(baseline["gate"]["passed"])
+            self.assertTrue(any(item["type"] == "requirement" and item.get("normal_flow")
+                                and item.get("acceptance") for item in result.snapshot.items))
 
     def test_discussion_is_off_by_default(self) -> None:
         agent = RecordingAgent()

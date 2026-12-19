@@ -40,19 +40,34 @@ class SpecPrdTest(unittest.TestCase):
             self.assertTrue(trace["acceptance"])
             self.assertTrue(trace["verification"])
             self.assertFalse(trace["stale"])
-            unlinked_id = result.snapshot.requirements[0]["id"]
-            unlinked = trace_requirement(result.spec, result.snapshot, unlinked_id)
-            self.assertNotIn(unlinked_id, linked_ids)
-            for key in ("decisions", "modules", "mapping", "acceptance"):
-                self.assertEqual(unlinked[key], [])
+            for row in result.snapshot.requirements:
+                if row["id"] in linked_ids:
+                    continue
+                unlinked = trace_requirement(result.spec, result.snapshot, row["id"])
+                for key in ("decisions", "modules", "mapping", "acceptance"):
+                    self.assertEqual(unlinked[key], [])
 
-    def test_no_default_signature(self) -> None:
-        from ideaflow.contracts import ContractError
+    def test_web_idea_freezes_app_type_and_adds_web_modules(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaises(ContractError) as caught:
-                run("做一个校园二手书交易小程序", out_dir=folder,
-                    agent=MockAgent(), discuss=True)
-            self.assertEqual(caught.exception.code, "SNAPSHOT_NOT_CONFIRMED")
+            result = run("做一个浏览器便签网页，可以提交内容并查看列表", out_dir=folder,
+                         agent=MockAgent(), discuss=True, confirm="测试确认人")
+            self.assertEqual(result.spec.app_type, "web")
+            modules = {m["id"]: m for m in result.spec.modules}
+            paths = {path for m in modules.values() for path in m.get("write_paths") or []}
+            self.assertIn("web_backend.py", paths)
+            self.assertIn("web/index.html", paths)
+            self.assertIn("web/app.js", paths)
+            backend = next(m for m in modules.values() if "web_backend.py" in (m.get("write_paths") or []))
+            self.assertIn("handle_request", [row["name"] for row in backend["interfaces"]])
+
+    def test_ai_gate_auto_publishes_without_human_signature(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            result = run("做一个校园二手书交易小程序", out_dir=folder,
+                         agent=MockAgent(), discuss=True)
+            self.assertEqual(result.snapshot.status, "confirmed")
+            self.assertEqual(result.snapshot.confirmed_by, "agent_consensus")
+            self.assertEqual(result.snapshot.publication["source"], "agent_consensus")
+            self.assertTrue((result.out_dir / "prd.md").exists())
 
 
 if __name__ == "__main__":

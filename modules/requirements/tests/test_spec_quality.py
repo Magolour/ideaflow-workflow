@@ -75,11 +75,14 @@ class FeatureSpecQualityTest(unittest.TestCase):
         ]}
         spec = build_spec(self.snapshot, drafts, review_all(self.snapshot, drafts), features=features)
         api, cli, fallback = [module["interfaces"][0] for module in spec.modules]
-        self.assertEqual(api, {"name": "transform", "input": "x, y", "output": "Record",
-                               "caller": "应用层"})
-        self.assertEqual(cli, {"name": "verify", "input": "--file <path>", "output": "报告",
-                               "caller": "命令行"})
-        self.assertEqual((fallback["name"], fallback["input"]), ("handle03", "{payload}"))
+        self.assertEqual((api["name"], api["signature"], api["caller"]),
+                         ("transform", "transform(x: str, y: str) -> Record", "应用层"))
+        self.assertEqual((cli["name"], cli["signature"], cli["caller"]),
+                         ("verify", "verify(argv: str) -> str", "命令行"))
+        self.assertEqual((fallback["name"], fallback["signature"]),
+                         ("handle03", "handle03(payload: str) -> str"))
+        self.assertTrue(api["input_contract"] and api["output_contract"])
+        self.assertEqual(api["errors"], [])
 
     def test_modules_resolve_claims_to_requirements(self) -> None:
         for module in self.spec.modules:
@@ -89,11 +92,17 @@ class FeatureSpecQualityTest(unittest.TestCase):
 
     def test_acceptance_has_owner_and_specific_criterion(self) -> None:
         criteria = [row["criterion"] for row in self.spec.acceptance]
-        self.assertEqual(len(criteria), len(self.spec.modules))
+        self.assertTrue(criteria)
         self.assertTrue(all(row["requirement_id"] for row in self.spec.acceptance))
-        self.assertEqual(len(criteria), len(set(criteria)))
-        for name in NAMES:
-            self.assertIn(name, " ".join(criteria))
+        self.assertTrue(all(row["id"].startswith("ACC-") for row in self.spec.acceptance))
+        self.assertEqual(len({row["id"] for row in self.spec.acceptance}),
+                         len(self.spec.acceptance))
+        self.assertTrue(all(row["acceptance_items"] for row in self.spec.modules))
+        covered = {row["requirement_id"] for row in self.spec.acceptance}
+        for module in self.spec.modules:
+            refs = [ref for ref in module["requirement_ids"] if ref.startswith("R-")]
+            if refs:
+                self.assertTrue(set(refs) & covered, module["name"])
 
     def test_audit_counts_features_not_zero(self) -> None:
         audit = audit_spec(self.spec, self.snapshot)

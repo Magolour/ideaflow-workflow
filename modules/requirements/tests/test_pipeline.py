@@ -50,7 +50,8 @@ class PipelineTest(unittest.TestCase):
         self.assertTrue((result.out_dir / "events.jsonl").exists())
         snapshot = json.loads((result.out_dir / "blackboard.json").read_text(encoding="utf-8"))
         json.dumps(snapshot, ensure_ascii=False)  # 必须可序列化
-        self.assertEqual(len(snapshot["options"]), 3)
+        self.assertEqual(snapshot["options"], [])
+        self.assertEqual(snapshot["baseline"]["status"], "published")
 
     def test_ids_are_unique_and_sequential(self) -> None:
         result = run(IDEA, out_dir=self.out)
@@ -90,7 +91,7 @@ class PipelineTest(unittest.TestCase):
         rows = key_opinions(result.board)
         self.assertEqual(len(rows), len(result.board.claims))
         self.assertTrue(all(row["status"] for row in rows))
-        self.assertTrue(any(row["status"] == "adopted" for row in rows))
+        self.assertTrue(any(row["status"] in {"adopted", "deferred", "rejected"} for row in rows))
 
     def test_events_are_sequential(self) -> None:
         result = run(IDEA, out_dir=self.out)
@@ -143,22 +144,27 @@ class ConvergenceTest(unittest.TestCase):
         self.assertEqual(consensus_from(self.board, result)["state"], "no_consensus")
 
     def test_all_agree_triggers_counterexample(self) -> None:
-        for role in self.board.stances:
-            for option_id in self.board.stances[role]:
-                self.board.stances[role][option_id] = "agree"
-        self.assertTrue(needs_counterexample(self.board))
+        board = Blackboard("测试")
+        board.add_option(key="A", name="方案 A", scope=["范围"], cost_days="1",
+                         risk="低", tradeoffs="无", based_on=[])
+        board.record_stance("ba", "OPT-A", "agree")
+        board.record_stance("tech", "OPT-A", "agree")
+        self.assertTrue(needs_counterexample(board))
 
     def test_integrity_issue_blocks_cited_claim(self) -> None:
-        cited = next(row["based_on"][0] for row in self.board.decisions
-                     if row.get("based_on"))
-        self.board.reviews = [{"role": "ba", "claim": cited, "verdict": "omitted",
-                               "note": "决策改写了原意", "round": 2}]
-        issues = integrity_issues(self.board)
+        board = Blackboard("测试")
+        board.claims.append({"id": "CLM-001", "text": "原始主张", "role": "ba",
+                             "evidence": "rule"})
+        board.decisions.append({"id": "DEC-001", "scope": "范围", "choice": "选择",
+                                "reason": "理由", "based_on": ["CLM-001"], "decider": "AI"})
+        board.reviews = [{"role": "ba", "claim": "CLM-001", "verdict": "omitted",
+                          "note": "决策改写了原意", "round": 2}]
+        issues = integrity_issues(board)
         self.assertEqual(len(issues), 1)
-        self.assertEqual(issues[0]["claim"], cited)
-        self.board.reviews.append({"role": "pm", "claim": cited, "verdict": "omitted",
-                                   "note": "同一主张的重复复核", "round": 2})
-        self.assertEqual(len(integrity_issues(self.board)), 1)
+        self.assertEqual(issues[0]["claim"], "CLM-001")
+        board.reviews.append({"role": "pm", "claim": "CLM-001", "verdict": "omitted",
+                              "note": "同一主张的重复复核", "round": 2})
+        self.assertEqual(len(integrity_issues(board)), 1)
 
 
 class ContractTest(unittest.TestCase):
