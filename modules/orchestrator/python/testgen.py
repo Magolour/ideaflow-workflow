@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import hashlib
 import inspect
 import json
 import re
@@ -29,6 +30,141 @@ CONTRACT_RULE = (
     "按 description 和验收约定断言，不添加额外空白；raises 只填已导出异常或内置异常名。"
 )
 REQUIRED_CATEGORIES = ("normal", "boundary", "error")
+
+
+def acceptance_categories(row: dict | None) -> tuple[str, ...]:
+    """Applicable categories for one frozen acceptance row.
+
+    Defaults to all three categories.  A narrowed set must carry an explicit
+    reason for every excluded category so coverage cannot demand behavior the
+    requirements never specified.
+    """
+    row = row if isinstance(row, dict) else {}
+    acc_id = str(row.get("id") or "?")
+    reasons = row.get("category_reasons")
+    reasons = reasons if isinstance(reasons, dict) else {}
+
+    def reason_for(category: str) -> str:
+        for key in (category, f"{category}:reason"):
+            value = str(reasons.get(key) or "").strip()
+            if value:
+                return value
+        applicability = row.get("category_applicability")
+        if isinstance(applicability, dict):
+            nested = applicability.get("reasons")
+            if isinstance(nested, dict):
+                value = str(nested.get(category) or "").strip()
+                if value:
+                    return value
+        return ""
+
+    explicit: list[str] | None = None
+    raw_list = row.get("required_categories")
+    if raw_list is None:
+        raw_list = row.get("categories")
+    if raw_list is not None:
+        if not isinstance(raw_list, list) or not raw_list:
+            raise TestgenError("BAD_CATEGORY_APPLICABILITY",
+                               f"验收 {acc_id} 的 required_categories 必须是非空数组")
+        explicit = []
+        for item in raw_list:
+            category = str(item or "").strip()
+            if category not in REQUIRED_CATEGORIES:
+                raise TestgenError("BAD_CATEGORY_APPLICABILITY",
+                                   f"验收 {acc_id} 包含不支持的类别 {category!r}")
+            if category not in explicit:
+                explicit.append(category)
+
+    applicability = row.get("category_applicability")
+    if applicability is not None:
+        if not isinstance(applicability, dict):
+            raise TestgenError("BAD_CATEGORY_APPLICABILITY",
+                               f"验收 {acc_id} 的 category_applicability 必须是对象")
+        nested_categories = None
+        if isinstance(applicability.get("categories"), list):
+            nested_categories = applicability.get("categories")
+            if not nested_categories or any(
+                    str(item) not in REQUIRED_CATEGORIES for item in nested_categories):
+                raise TestgenError("BAD_CATEGORY_APPLICABILITY",
+                                   f"验收 {acc_id} 的适用类别非法")
+        if nested_categories is not None:
+            explicit = list(dict.fromkeys(str(item) for item in nested_categories))
+        for category, value in applicability.items():
+            if category in {"categories", "reasons", "note", "basis"}:
+                continue
+            if category not in REQUIRED_CATEGORIES:
+                continue
+            if value is False or (isinstance(value, str) and value.strip().lower() in {
+                    "not_applicable", "not-applicable", "not applicable", "na", "n/a",
+                    "不适用", "无", "none"}):
+                if not reason_for(category):
+                    raise TestgenError(
+                        "CATEGORY_REASON_MISSING",
+                        f"验收 {acc_id} 将 {category} 标为不适用但缺少明确依据")
+                if explicit is None:
+                    explicit = [item for item in REQUIRED_CATEGORIES if item != category]
+                elif category in explicit:
+                    explicit = [item for item in explicit if item != category]
+            elif isinstance(value, str) and value.strip().lower() in {
+                    "required", "applicable", "必须", "适用"}:
+                if explicit is None:
+                    explicit = list(REQUIRED_CATEGORIES)
+                if category not in explicit:
+                    explicit.append(category)
+
+    waived: dict[str, str] = {}
+    for key in ("waived_categories", "not_applicable_categories", "category_waivers"):
+        rows = row.get(key)
+        if rows is None:
+            continue
+        if not isinstance(rows, list):
+            raise TestgenError("BAD_CATEGORY_APPLICABILITY",
+                               f"验收 {acc_id} 的 {key} 必须是数组")
+        for item in rows:
+            if isinstance(item, str):
+                category, reason = item.strip(), ""
+            elif isinstance(item, dict):
+                category = str(item.get("category") or "").strip()
+                reason = str(item.get("reason") or "").strip()
+            else:
+                continue
+            if category not in REQUIRED_CATEGORIES:
+                raise TestgenError("BAD_CATEGORY_APPLICABILITY",
+                                   f"验收 {acc_id} 的豁免类别非法：{category!r}")
+            if not reason:
+                reason = reason_for(category)
+            if not reason:
+                raise TestgenError("CATEGORY_REASON_MISSING",
+                                   f"验收 {acc_id} 的 {category} 豁免缺少明确依据")
+            waived[category] = reason
+
+    if not waived and not explicit and not isinstance(applicability, dict):
+        return REQUIRED_CATEGORIES
+    categories = explicit if explicit is not None else list(REQUIRED_CATEGORIES)
+    for category in REQUIRED_CATEGORIES:
+        if category not in categories and not (reason_for(category) or waived.get(category)):
+            raise TestgenError(
+                "CATEGORY_REASON_MISSING",
+                f"验收 {acc_id} 排除了 {category} 类别但缺少明确依据；"
+                "请提供 category_reasons/waived_categories 或补齐该场景")
+    if not categories:
+        raise TestgenError("BAD_CATEGORY_APPLICABILITY",
+                           f"验收 {acc_id} 没有任何适用类别")
+    return tuple(category for category in REQUIRED_CATEGORIES if category in categories)
+
+
+def acceptance_categories_map(spec: dict, acceptance_ids: list[str] | None = None
+                              ) -> dict[str, tuple[str, ...]]:
+    rows = [row for row in spec.get("acceptance") or [] if isinstance(row, dict)]
+    result: dict[str, tuple[str, ...]] = {}
+    for row in rows:
+        identifier = str(row.get("id") or "")
+        if not identifier:
+            continue
+        if acceptance_ids is not None and identifier not in acceptance_ids:
+            continue
+        result[identifier] = acceptance_categories(row)
+    return result
 _ACCEPTANCE_ID = re.compile(r"^ACC-[A-Za-z0-9_-]+$")
 _IDENTIFIER = re.compile(r"^[A-Za-z_]\w*$")
 _LITERAL_TRUE = {True, 1, "1", "true", "True"}
@@ -269,7 +405,8 @@ def source_problems(source, tree, module):
 
 
 def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | None,
-                 acceptance_ids: list[str], *, revision: int = 1) -> dict:
+                 acceptance_ids: list[str], *, revision: int = 1,
+                 required_categories: tuple[str, ...] = REQUIRED_CATEGORIES) -> dict:
     profile_modules = (profile or {}).get("modules") or {}
     entry = profile_modules.get(spec_module_id)
     if not isinstance(entry, dict):
@@ -399,7 +536,7 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
     waived = {(item["export"], item["category"]) for item in waivers}
     gaps = []
     for export_name in exports:
-        for category in REQUIRED_CATEGORIES:
+        for category in required_categories:
             if coverage[export_name][category] == 0 and (export_name, category) not in waived:
                 gaps.append(f"{export_name}/{category}")
     if gaps:
@@ -436,12 +573,30 @@ def plan_unit_tests(spec: dict, scaffold: dict, profile: dict | None, *,
     spec_modules = {str(module.get("id")): module for module in spec.get("modules") or []}
     plan: dict[str, dict] = {}
     for module in scaffold.get("modules") or []:
+        if str(module.get("language") or "python") != "python":
+            continue
         source_id = spec_module_id(module["module_id"])
         if source_id not in spec_modules:
             raise TestgenError(
                 "MODULE_MISMATCH", f"骨架模块 {module['module_id']} 找不到对应规格模块 {source_id}")
+        module_row = next((row for row in spec.get("modules") or []
+                           if str(row.get("id")) == source_id), {})
+        module_req_ids = {str(item) for item in module_row.get("requirement_ids") or []}
+        applicable: set[str] = set()
+        for row in spec.get("acceptance") or []:
+            if not isinstance(row, dict):
+                continue
+            mapped = {str(item) for item in row.get("module_ids") or []}
+            linked = source_id in mapped or str(row.get("requirement_id") or "") in module_req_ids
+            if linked:
+                applicable.update(acceptance_categories(row))
+        if not applicable:
+            applicable.update(REQUIRED_CATEGORIES)
+        module_categories = tuple(cat for cat in REQUIRED_CATEGORIES if cat in applicable)
         plan[module["module_id"]] = _module_plan(
-            source_id, module, profile, acceptance_ids, revision=int(scaffold.get("revision") or 1))
+            source_id, module, profile, acceptance_ids,
+            revision=int(scaffold.get("revision") or 1),
+            required_categories=module_categories)
     return plan
 
 
@@ -671,6 +826,102 @@ def _core_acceptance_ids(spec: dict, policy: dict | None) -> list[str]:
     return core
 
 
+HTTP_ASSERTION_KEYS = {
+    "expect_status": "status", "expect_json_contains": "json_contains",
+    "expect_json_equals": "json_equals", "expect_list_contains": "list_contains",
+    "expect_header": "header_contains", "expect_body_contains": "body_contains",
+}
+ALLOWED_EXPECTED = {
+    "cli": {"stdout", "stderr", "stdout_contains", "stderr_contains",
+            "stderr_nonempty", "exit_code", "exit_code_nonzero"},
+    "http": {"status", "json_contains", "json_equals", "list_contains",
+             "header_contains", "body_contains"},
+    "page": {"status", "contains", "not_contains"},
+    "browser": {"status"},
+}
+
+
+def web_check_external_cases(spec: dict, profile: dict) -> list[dict]:
+    """把 Web 产品画像的 checks 映射为统一 external 执行用例（不改写验收含义）。"""
+    valid_ids = {str(row.get("id")) for row in spec.get("acceptance") or []
+                 if isinstance(row, dict) and row.get("id")}
+    acceptance_hash = hashlib.sha256(json.dumps(
+        spec.get("acceptance") or [], ensure_ascii=False, sort_keys=True
+    ).encode("utf-8")).hexdigest()
+    rows: list[dict] = []
+    for check in (profile.get("web") or {}).get("checks") or []:
+        if not isinstance(check, dict):
+            continue
+        check_id = str(check.get("id") or "")
+        acc_ids = check.get("acceptance_ids") or ([check["acc"]] if check.get("acc") else [])
+        if not isinstance(acc_ids, list) or not acc_ids:
+            raise TestgenError("BAD_CASE", f"Web 检查 {check_id} 缺少 acceptance_ids")
+        for acc in acc_ids:
+            if str(acc) not in valid_ids:
+                raise TestgenError("BAD_ACCEPTANCE", f"Web 检查 {check_id} 引用了规格外 ACC：{acc}")
+        category = str(check.get("category") or "normal")
+        if category not in REQUIRED_CATEGORIES:
+            raise TestgenError("BAD_CASE", f"Web 检查 {check_id} 的 category 非法：{category}")
+        kind = str(check.get("type") or "")
+        if kind == "http":
+            expected = {}
+            for source_key, target_key in HTTP_ASSERTION_KEYS.items():
+                if source_key in check:
+                    expected[target_key] = check[source_key]
+            if not expected:
+                raise TestgenError("BAD_CASE", f"Web HTTP 检查 {check_id} 缺少可观察断言")
+            execution = {"method": str(check.get("method") or "GET").upper(),
+                         "path": str(check.get("path") or "/")}
+            for key in ("json", "headers", "timeout"):
+                if key in check:
+                    execution[key] = check[key]
+            row = {"executor": "http", "execution": execution, "expected": expected}
+        elif kind == "page":
+            expected = {"status": int(check.get("expect_status") or 200)}
+            if check.get("must_contain"):
+                expected["contains"] = list(check["must_contain"])
+            if check.get("must_not_contain"):
+                expected["not_contains"] = list(check["must_not_contain"])
+            if "contains" not in expected and "not_contains" not in expected:
+                raise TestgenError("BAD_CASE", f"Web 页面检查 {check_id} 缺少可观察断言")
+            contract = spec.get("delivery_contract") if isinstance(
+                spec.get("delivery_contract"), dict) else {}
+            static_web = (str(contract.get("capability") or "") == "static_web"
+                          or (contract.get("app_type") == "web"
+                              and contract.get("allows_backend") is False))
+            page_path = str(check.get("path") or "/")
+            if static_web:
+                if page_path in {"", "."}:
+                    page_path = "/"
+                elif not page_path.startswith("/") and not page_path.startswith(("file:", "http")):
+                    page_path = "/" + page_path.lstrip("./")
+            row = {"executor": "page", "execution": {"path": page_path},
+                   "expected": expected}
+        elif kind == "browser":
+            from project_adapters import _browser_steps_problem, normalize_browser_steps
+            steps = normalize_browser_steps(check)
+            problem = _browser_steps_problem(steps)
+            if problem:
+                raise TestgenError("BAD_CASE", f"Web 浏览器检查 {check_id} 不合法：{problem}")
+            execution = {"steps": steps, "timeout_ms": int(check.get("timeout_ms") or 15000)}
+            if "fail_on_console_error" in check:
+                execution["fail_on_console_error"] = bool(check["fail_on_console_error"])
+            row = {"executor": "browser", "execution": execution,
+                   "expected": {"status": "passed"}}
+        else:
+            raise TestgenError("BAD_CASE", f"不支持的 Web 检查类型：{kind}")
+        rows.append({
+            "check_id": check_id, "acceptance_ids": [str(acc) for acc in acc_ids],
+            "category": category, "test_ref": f"web:{check_id}",
+            "oracle_ref": f"profile.web.checks.{check_id}",
+            "timeout_seconds": float(check.get("timeout_seconds") or 60),
+            "source_ref": f"profile.web.checks.{check_id}",
+            "source_hash": acceptance_hash,
+            **row,
+        })
+    return rows
+
+
 def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
                          external_cases: list[dict] | None = None,
                          policy: dict | None = None) -> list[dict]:
@@ -685,10 +936,14 @@ def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
     spec_ids = {str(row.get("id")) for row in spec.get("acceptance") or []
                 if isinstance(row, dict)}
     categories = _required_categories(policy)
+    categories_by_acc = acceptance_categories_map(spec, list(spec_ids))
     core = _core_acceptance_ids(spec, policy)
     counters: dict[tuple[str, str], int] = {}
     test_owners: dict[tuple[str, str], str] = {}
     entries: list[dict] = []
+    acceptance_hash = hashlib.sha256(json.dumps(
+        spec.get("acceptance") or [], ensure_ascii=False, sort_keys=True
+    ).encode("utf-8")).hexdigest()
     for module in scaffold.get("modules") or []:
         module_plan = plan.get(module["module_id"])
         if not module_plan:
@@ -722,45 +977,93 @@ def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
                     "timeout_seconds": float(case.get("timeout_seconds") or 30),
                     "module_ids": [module["module_id"]],
                     "export_refs": [case["export"]],
+                    "source_ref": f"spec.json#{acc}",
+                    "source_hash": acceptance_hash,
                 })
     for raw in external_cases or []:
-        acc = str(raw.get("acc") or "")
-        if acc not in spec_ids:
-            raise TestgenError("BAD_ACCEPTANCE", f"外部用例引用了规格外 ACC：{acc!r}")
+        if raw.get("executor"):
+            accs = raw.get("acceptance_ids") or ([raw.get("acc")] if raw.get("acc") else [])
+        else:
+            accs = [raw.get("acc")] if raw.get("acc") else []
+        accs = [str(acc or "") for acc in accs]
+        if not accs or any(acc not in spec_ids for acc in accs):
+            raise TestgenError("BAD_ACCEPTANCE", f"外部用例引用了规格外 ACC：{accs!r}")
+        acc = accs[0]
         category = str(raw.get("category") or "normal")
         if category not in categories:
             raise TestgenError("BAD_CASE", f"外部用例 category 非法：{category!r}")
+        applicable_union: set[str] = set()
+        for item in accs:
+            applicable_union.update(categories_by_acc.get(item, categories))
+        if category not in applicable_union:
+            raise TestgenError(
+                "CATEGORY_NOT_APPLICABLE",
+                f"外部用例 {acc} 使用了验收已明确排除的类别 {category}")
+        executor = str(raw.get("executor") or "cli").lower()
+        if executor not in ALLOWED_EXPECTED:
+            raise TestgenError("BAD_CASE", f"外部用例 executor 非法：{executor!r}")
         expected = raw.get("expected") or {}
         if not isinstance(expected, dict) or not expected:
             raise TestgenError("BAD_CASE", f"外部用例 {acc} 缺少结构化 expected")
-        unsupported = sorted(set(expected) - {"stdout", "stderr", "exit_code"})
+        unsupported = sorted(set(expected) - ALLOWED_EXPECTED[executor])
         if unsupported:
             raise TestgenError(
                 "BAD_CASE",
                 f"外部用例 {acc} 含执行器不支持的断言字段：{', '.join(unsupported)}",
             )
         execution = raw.get("execution")
-        if not isinstance(execution, dict) or not isinstance(execution.get("command"), list) \
-                or not execution["command"]:
-            raise TestgenError(
-                "BAD_CASE",
-                f"外部用例 {acc} 缺少 execution.command；成员 6 的 T-ACC 必须能独立执行该命令",
-            )
+        if not isinstance(execution, dict):
+            raise TestgenError("BAD_CASE", f"外部用例 {acc} 缺少 execution.command 描述")
+        if executor == "cli":
+            if not isinstance(execution.get("command"), list) or not execution["command"]:
+                raise TestgenError(
+                    "BAD_CASE",
+                    f"外部用例 {acc} 缺少 execution.command；成员 6 的 T-ACC 必须能独立执行该命令",
+                )
+            normalized_execution = {
+                "command": list(execution["command"]),
+                **({"stdin": str(execution["stdin"])} if "stdin" in execution else {}),
+            }
+        elif executor == "http":
+            if str(execution.get("method") or "") not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+                raise TestgenError("BAD_CASE", f"HTTP 用例 {acc} 的 method 非法")
+            if not str(execution.get("path") or "").startswith("/"):
+                raise TestgenError("BAD_CASE", f"HTTP 用例 {acc} 的 path 必须以 / 开头")
+            if not {"json_contains", "json_equals", "list_contains",
+                    "body_contains", "header_contains"} & set(expected) and "status" not in expected:
+                raise TestgenError("BAD_CASE", f"HTTP 用例 {acc} 缺少可观察断言")
+            normalized_execution = dict(execution)
+        elif executor == "page":
+            if not str(execution.get("path") or "/").startswith("/"):
+                raise TestgenError("BAD_CASE", f"页面用例 {acc} 的 path 必须以 / 开头")
+            if not {"contains", "not_contains"} & set(expected):
+                raise TestgenError("BAD_CASE", f"页面用例 {acc} 缺少可观察断言")
+            normalized_execution = {"path": str(execution.get("path") or "/")}
+        else:
+            steps = execution.get("steps")
+            if not isinstance(steps, list) or not steps:
+                raise TestgenError("BAD_CASE", f"浏览器用例 {acc} 缺少 steps")
+            from project_adapters import _browser_steps_problem
+            problem = _browser_steps_problem(steps)
+            if problem:
+                raise TestgenError("BAD_CASE", f"浏览器用例 {acc} 不合法：{problem}")
+            normalized_execution = dict(execution)
         test_ref = str(raw.get("test_ref") or "")
         if len(test_ref) < 3:
             raise TestgenError("BAD_CASE", f"外部用例 {acc} 缺少可追溯的 test_ref")
-        previous = test_owners.get((acc, test_ref))
-        if previous is not None and previous != category:
-            raise TestgenError(
-                "SCENARIO_REUSED",
-                f"外部用例 {test_ref} 同时冒充 {acc} 的 {previous}/{category} 场景",
-            )
-        test_owners[(acc, test_ref)] = category
+        for item in accs:
+            previous = test_owners.get((item, test_ref))
+            if previous is not None and previous != category:
+                raise TestgenError(
+                    "SCENARIO_REUSED",
+                    f"外部用例 {test_ref} 同时冒充 {item} 的 {previous}/{category} 场景",
+                )
+            test_owners[(item, test_ref)] = category
         key = (acc, category)
         counters[key] = counters.get(key, 0) + 1
         entry = {
             "case_id": f"CASE-{acc}-{category.upper()}-{counters[key]:02d}",
-            "acceptance_ids": [acc],
+            "acceptance_ids": list(dict.fromkeys(accs)),
             "category": category,
             "level": "external",
             "framework": "unittest",
@@ -768,11 +1071,15 @@ def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
             "expected": expected,
             "oracle_ref": raw.get("oracle_ref", f"spec.json#{acc}"),
             "timeout_seconds": float(raw.get("timeout_seconds") or 120),
-            "execution": {
-                "command": list(execution["command"]),
-                **({"stdin": str(execution["stdin"])} if "stdin" in execution else {}),
-            },
+            "execution": normalized_execution,
         }
+        if executor != "cli":
+            entry["executor"] = executor
+        entry.setdefault("source_ref", f"spec.json#{acc}")
+        entry.setdefault("source_hash", acceptance_hash)
+        for optional in ("source_ref", "source_hash"):
+            if raw.get(optional):
+                entry[optional] = str(raw[optional])
         entries.append(entry)
 
     missing_acc = [acc for acc in core
@@ -781,8 +1088,12 @@ def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
         raise TestgenError("ACC_GAP", "以下核心 ACC 没有任何可执行用例：" + "、".join(missing_acc))
     planned = {(acc, entry["category"]) for entry in entries
                for acc in entry["acceptance_ids"] if acc in core}
-    missing_scenarios = [f"{acc}:{category}" for acc in core for category in categories
-                         if (acc, category) not in planned]
+    missing_scenarios = [
+        f"{acc}:{category}"
+        for acc in core
+        for category in categories_by_acc.get(acc, categories)
+        if (acc, category) not in planned
+    ]
     if missing_scenarios:
         raise TestgenError(
             "COVERAGE_GAP",

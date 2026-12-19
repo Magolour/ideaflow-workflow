@@ -31,9 +31,11 @@ from pathlib import Path
 
 import assembly
 import codegen
+import project_adapters
 import repair
 import scaffold_contract
 import testgen
+import web_project
 
 ROOT = Path(__file__).resolve().parents[3]
 POLICY_PATH = ROOT / "docs" / "testing_policy.json"
@@ -60,6 +62,58 @@ def _load_json(path: str | Path, label: str) -> dict:
     if not isinstance(data, dict):
         raise BuildError("BAD_INPUT", f"{label}必须是 JSON 对象")
     return data
+
+
+class RecordingProvider:
+    """Wrap a provider and persist traceable model-call metadata."""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+        self.name = getattr(inner, "name", type(inner).__name__)
+        self.model = getattr(inner, "model", "")
+        self.calls: list[dict] = []
+
+    def __call__(self, system: str, user: str, request_id: str | None = None):
+        import cli_provider
+        sequence = len(self.calls) + 1
+        stage = str(request_id or "codegen").split(":", 1)[0]
+        role = cli_provider.request_role(request_id)
+        input_hash = hashlib.sha256(
+            (str(system) + "\x00" + str(user)).encode("utf-8")).hexdigest()
+        started_at = _now()
+        started = time.perf_counter()
+        try:
+            reply = self.inner(system, user, request_id=request_id)
+        except Exception as exc:  # noqa: BLE001 - 失败调用同样留证
+            self.calls.append({
+                "call_id": f"CALL-{sequence:04d}", "request_id": request_id,
+                "stage": stage, "role": role,
+                "task_id": str(request_id or "").split(":", 1)[1]
+                if ":" in str(request_id or "") else "",
+                "provider": self.name, "model": self.model or "",
+                "cli_session": str(getattr(self.inner, "session_id", "") or ""),
+                "input_sha256": input_hash, "output_sha256": "", "output_chars": 0,
+                "status": "error", "error": f"{type(exc).__name__}: {exc}"[:300],
+                "started_at": started_at,
+                "duration_ms": max(0, int((time.perf_counter() - started) * 1000)),
+            })
+            raise
+        rendered = reply if isinstance(reply, str) else json.dumps(
+            reply, ensure_ascii=False, sort_keys=True)
+        self.calls.append({
+            "call_id": f"CALL-{sequence:04d}", "request_id": request_id,
+            "stage": stage, "role": role,
+            "task_id": str(request_id or "").split(":", 1)[1]
+            if ":" in str(request_id or "") else "",
+            "provider": self.name, "model": self.model or "",
+            "cli_session": str(getattr(self.inner, "session_id", "") or ""),
+            "input_sha256": input_hash,
+            "output_sha256": hashlib.sha256(str(rendered).encode("utf-8")).hexdigest(),
+            "output_chars": len(str(rendered)), "status": "ok", "error": "",
+            "started_at": started_at,
+            "duration_ms": max(0, int((time.perf_counter() - started) * 1000)),
+        })
+        return reply
 
 
 class TranscriptProvider:
@@ -142,6 +196,30 @@ def _write_json(path: Path, payload) -> None:
     _write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
+def _refresh_generated_hashes(project: Path, generated: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Return (initial, final) module records; final hashes reflect repaired files on disk."""
+    initial = copy.deepcopy(generated)
+    final = copy.deepcopy(generated)
+    for item in final:
+        file_path = project / str(item.get("file_path") or "")
+        if file_path.is_file():
+            item["content_hash"] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+            item["lines"] = len(file_path.read_text(encoding="utf-8", errors="replace").splitlines())
+        test_path = project / str(item.get("test_file") or "")
+        if item.get("test_file") and test_path.is_file():
+            item["test_hash"] = hashlib.sha256(test_path.read_bytes()).hexdigest()
+    return initial, final
+
+
+def _final_file_hashes(project: Path) -> dict[str, str]:
+    rows: dict[str, str] = {}
+    for path in sorted(project.rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        rows[path.relative_to(project).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return rows
+
+
 def _failing_module_ids(scaffold: dict, failure: dict) -> list[str]:
     """只从失败用例引用/报错文件定位要返修的模块，避免把“通过”的模块也返修一遍。"""
     modules = scaffold.get("modules") or []
@@ -164,6 +242,34 @@ def _failing_module_ids(scaffold: dict, failure: dict) -> list[str]:
     return matched or [module["module_id"] for module in modules]
 
 
+def _web_repair_targets(checks: dict, scaffold: dict, profile: dict) -> list[str]:
+    targets: list[str] = []
+    backend = ((profile or {}).get("web") or {}).get("backend") or {}
+    backend_id = f"MOD-{backend['module']}" if backend.get("module") else ""
+    if checks.get("unit", {}).get("exit_code") not in (None, 0) and backend_id:
+        targets.append(backend_id)
+    if checks.get("integration", {}).get("exit_code") not in (None, 0):
+        for candidate in (backend_id, "entry"):
+            if candidate and candidate not in targets:
+                targets.append(candidate)
+    web_result = checks.get("checks") or {}
+    for row in web_result.get("checks") or []:
+        if row.get("status") != "failed":
+            continue
+        target = str(row.get("target") or "")
+        if not target:
+            continue
+        try:
+            module = web_project.repair_target_module(target, row, scaffold, profile)
+        except Exception:  # noqa: BLE001 - 无法定位的目标不猜
+            continue
+        if module not in targets:
+            targets.append(module)
+    if not (checks.get("health") or {}).get("passed") and not targets:
+        targets.append("entry")
+    return targets
+
+
 def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Path,
           provider, project_subdir: str = "project", evidence_subdir: str = "evidence",
           package: str | None = None, max_unit_rounds: int = 2,
@@ -172,8 +278,12 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
           transcript_path: str | Path | None = None) -> dict:
     """跑完整条总装流水线；任何阶段失败都会写证据并抛出 BuildError。"""
     started = time.perf_counter()
+    provider = provider if isinstance(provider, RecordingProvider) else RecordingProvider(provider)
     spec = _load_json(spec_path, "设计规格")
     profile = _load_json(profile_path, "产品画像")
+    adapter = project_adapters.adapter_for(spec, profile, require_explicit=True)
+    app_type = adapter.name
+    is_web = app_type in {"web", "static_web"}
     out = Path(out_dir).resolve()
     project = out / project_subdir
     evidence = out / evidence_subdir
@@ -205,18 +315,57 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
         policy = _load_json(POLICY_PATH, "测试考纲") if POLICY_PATH.is_file() else None
         if policy is not None and policy.get("schema_version") != "1.0":
             raise BuildError("POLICY_MISMATCH", "docs/testing_policy.json 不是 v1 考纲")
-        test_plan = testgen.plan_unit_tests(spec, scaffold, profile, policy=policy)
+        if is_web:
+            test_plan, case_mapping = web_project.build_case_mapping(
+                spec, scaffold, profile, policy)
+            case_entries = case_mapping.get("cases") or []
+        else:
+            test_plan = testgen.plan_unit_tests(spec, scaffold, profile, policy=policy)
         spec_modules = {str(item.get("id")): item for item in spec.get("modules") or []}
         generated: list[dict] = []
         for module in scaffold["modules"]:
-            task = _task_for(module, spec_modules.get(module["module_id"][4:]))
+            spec_module = spec_modules.get(module["module_id"][4:])
+            task = _task_for(module, spec_module)
+            related_ids = set(module.get("requirement_ids") or [])
+            for row in spec.get("acceptance") or []:
+                if not isinstance(row, dict):
+                    continue
+                linked = module["module_id"] in (row.get("module_ids") or [])
+                if not linked and row.get("requirement_id") in related_ids:
+                    linked = True
+                if linked and row.get("expected"):
+                    task["acceptance_items"].append(
+                        f"{row.get('id')} 输入：{row.get('input') or '见验收'} → 预期：{row.get('expected')}")
             request_id = f"codegen:{module['module_id']}"
+            if str(module.get("language") or "python") != "python":
+                result = codegen.generate_asset(
+                    task, project,
+                    chat=lambda system, user, _rid=request_id: provider(
+                        system, user, request_id=_rid),
+                    module=module, scaffold=scaffold,
+                    web_contract=profile.get("web"),
+                    model=getattr(provider, "name", ""), spec=spec, profile=profile)
+                generated.append({
+                    "module_id": module["module_id"],
+                    "file_path": result["path"],
+                    "content_hash": result["content_hash"],
+                    "lines": result["lines"],
+                    "test_file": "",
+                    "test_hash": "",
+                    "notes": result["notes"],
+                    "language": module.get("language"),
+                })
+                continue
+            codegen_module = {**module, "approved_cases": test_plan[module["module_id"]]["cases"]}
+            if is_web:
+                codegen_module["web_contract"] = profile.get("web")
             result = codegen.generate_scaffolded(
                 task, project,
                 chat=lambda system, user, _rid=request_id: provider(
                     system, user, request_id=_rid),
-                module=module, scaffold=scaffold,
-                model=getattr(provider, "name", ""), require_test=False, write_test=False)
+                module=codegen_module, scaffold=scaffold,
+                model=getattr(provider, "name", ""), require_test=False, write_test=False,
+                spec=spec, profile=profile)
             module_plan = test_plan[module["module_id"]]
             test_source = testgen.build_unit_test_source(module, module_plan)
             testgen.require_unit_test_quality(test_source, module, module_plan)
@@ -231,10 +380,11 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
                 "test_hash": repair.sha256_text(test_source),
                 "notes": result["notes"],
             })
-        case_entries = testgen.case_mapping_entries(
-            spec, scaffold, test_plan, external_cases=profile.get("external_cases"),
-            policy=policy)
-        case_mapping = testgen.build_case_mapping_document(case_entries)
+        if not is_web:
+            case_entries = testgen.case_mapping_entries(
+                spec, scaffold, test_plan, external_cases=profile.get("external_cases"),
+                policy=policy)
+            case_mapping = testgen.build_case_mapping_document(case_entries)
         stage("stage2_encode", "passed",
               f"modules={len(generated)} cases={len(case_entries)}",
               {"generated": generated,
@@ -247,8 +397,33 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
 
         # ---- 阶段 3：显式自动装配 ----
         stage_started = time.perf_counter()
-        assembled = assembly.assemble(project, spec, scaffold, profile,
-                                      case_mapping=case_mapping, created_at=created_at)
+        asset_rounds = 0
+        while True:
+            try:
+                assembled = adapter.assemble(
+                    project, spec, scaffold, profile,
+                    case_mapping=case_mapping, created_at=created_at)
+                break
+            except web_project.WebProjectError as error:
+                if not is_web or asset_rounds >= max_integration_rounds:
+                    raise
+                asset_rounds += 1
+                target = web_project.repair_target_for_error(error, scaffold, profile)
+                request_id = f"repair:web:{asset_rounds}:{target}"
+                stage(f"web_asset_repair_round_{asset_rounds}", "started",
+                      f"target={target} error={error.code}")
+
+                def asset_chat(system, user, _rid=request_id):
+                    return provider(system, user, request_id=_rid)
+
+                outcome = web_project.repair_target(
+                    project, spec, scaffold, profile, target,
+                    {"error_code": getattr(error, "code", ""), "error": str(error)},
+                    asset_chat, round_no=asset_rounds)
+                repair_log.append({"level": "web_asset", "round": asset_rounds,
+                                   "target": target, **outcome})
+                stage(f"web_asset_repair_round_{asset_rounds}", "passed",
+                      f"target={target} path={outcome.get('path')}")
         testgen.write_case_mapping(project / "tests" / "t_acc_cases.json", case_mapping)
         manifest = assembled["manifest"]
         stage("stage3_assemble", "passed",
@@ -257,6 +432,128 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
                "duration_ms": int((time.perf_counter() - stage_started) * 1000)})
 
         # ---- 自检 + 两层定向返修 ----
+        if is_web:
+            checks = adapter.run_checks(project, manifest, scaffold, profile)
+            unit_rounds = 0
+            integration_rounds = 0
+            while checks["problems"] and integration_rounds < max_integration_rounds:
+                targets = _web_repair_targets(checks, scaffold, profile)
+                if not targets:
+                    break
+                target = targets[0]
+                integration_rounds += 1
+                failed_rows = [
+                    row for row in (checks.get("checks") or {}).get("checks") or []
+                    if row.get("status") == "failed"
+                ]
+                request_id = f"repair:web:{integration_rounds}:{target}"
+                failure_brief = {"problems": list(checks["problems"]),
+                                 "unit": checks["unit"].get("stderr", "")[-1500:],
+                                 "integration": checks["integration"].get("stderr", "")[-1500:],
+                                 "checks": [
+                                     {key: row.get(key) for key in
+                                      ("id", "type", "status", "detail", "target", "status_code")}
+                                     for row in failed_rows
+                                 ]}
+                stage(f"web_repair_round_{integration_rounds}", "started",
+                      f"target={target}")
+
+                def chat(system, user, _rid=request_id):
+                    return provider(system, user, request_id=_rid)
+
+                try:
+                    outcome = web_project.repair_target(
+                        project, spec, scaffold, profile, target, failure_brief,
+                        chat, round_no=integration_rounds)
+                    repair_log.append({"level": "web", "round": integration_rounds,
+                                       "target": target, **outcome})
+                except Exception as error:  # noqa: BLE001 - 返修失败保留证据并停止
+                    repair_log.append({"level": "web", "round": integration_rounds,
+                                       "target": target, "result": "failed",
+                                       "error": f"{type(error).__name__}: {error}"})
+                    stage(f"web_repair_round_{integration_rounds}", "failed",
+                          f"{type(error).__name__}: {error}")
+                    break
+                checks = adapter.run_checks(project, manifest, scaffold, profile)
+                stage(f"web_repair_round_{integration_rounds}",
+                      "passed" if not checks["problems"] else "failed",
+                      "；".join(checks["problems"]) or "Web 自检通过")
+            stage("self_check", "passed" if not checks["problems"] else "failed",
+                  "；".join(checks["problems"]) or "单元/集成/Web 探活与功能检查全部通过",
+                  {"unit_exit": checks["unit"]["exit_code"],
+                   "integration_exit": checks["integration"]["exit_code"],
+                   "health_passed": bool((checks.get("health") or {}).get("passed")),
+                   "web_status": (checks.get("checks") or {}).get("status"),
+                   "examples": [],
+                   "duration_ms": 0})
+            final = assembly.finalize_manifest(
+                project, scaffold, manifest, results=checks,
+                acceptance_report_path=acceptance_report_path, verified_at=created_at)
+            if not final["passed"]:
+                raise BuildError(
+                    "ASSEMBLY_NOT_VERIFIED",
+                    "；".join(checks["problems"] + final["file_problems"]))
+            stage("finalize_manifest", "passed",
+                  f"stage={final['stage']} files_checked={final['checks'].get('files_checked', True)}")
+            _write_json(evidence / "stage_log.json", {"stages": stage_log})
+            _write_text(evidence / "unit_tests.txt", _format_run(checks["unit"]))
+            _write_text(evidence / "integration_tests.txt", _format_run(checks["integration"]))
+            health = checks.get("health")
+            _write_text(evidence / "health_check.txt", _format_run(health) if health else "未配置探活")
+            _write_json(evidence / "checks.json", {
+                "problems": checks["problems"],
+                "examples": [],
+                "unit": {key: checks["unit"][key] for key in ("command", "exit_code", "duration_ms")},
+                "integration": {key: checks["integration"][key]
+                                for key in ("command", "exit_code", "duration_ms")},
+                "health": None if not health else {
+                    key: health.get(key) for key in ("command", "exit_code", "passed")},
+                "web": checks.get("web_evidence") or checks.get("checks"),
+            })
+            _write_json(evidence / "repair_log.json", {"repairs": repair_log})
+            _write_model_calls(evidence, provider.calls)
+            initial_modules, final_modules = _refresh_generated_hashes(project, generated)
+            _write_json(evidence / "build_summary.json", {
+                "spec_id": spec.get("spec_id"),
+                "spec_version": spec.get("version"),
+                "app_type": "web" if is_web else app_type,
+                "scaffold_id": scaffold["scaffold_id"],
+                "scaffold_revision": scaffold.get("revision"),
+                "manifest_id": final["manifest"]["manifest_id"],
+                "manifest_stage": final["stage"],
+                "entry": scaffold["assembly"]["entry_file"],
+                "initial_modules": initial_modules,
+                "modules": final_modules,
+                "repairs": repair_log,
+                "final_files": _final_file_hashes(project),
+                "unit_rounds": unit_rounds,
+                "integration_rounds": integration_rounds,
+                "provider_calls": getattr(provider, "calls", []),
+                "created_at": _now(),
+            })
+            source_dir = evidence / "source"
+            source_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(spec_path, source_dir / "spec.json")
+            shutil.copyfile(profile_path, source_dir / "profile.json")
+            if transcript_path:
+                shutil.copyfile(transcript_path, source_dir / "transcript.json")
+            stage("evidence", "passed", "阶段日志/测试输出/返修记录/自检结果已落盘")
+            _write_evidence_readme(
+                evidence, manifest=final["manifest"], spec=spec, scaffold=scaffold,
+                generated=generated, repair_log=repair_log,
+                provider_name=getattr(provider, "name", type(provider).__name__))
+            _write_json(evidence / "stage_log.json", {"stages": stage_log})
+            return {
+                "status": "passed",
+                "project": str(project),
+                "evidence": str(evidence),
+                "scaffold": scaffold,
+                "manifest": final["manifest"],
+                "checks": checks,
+                "repairs": repair_log,
+                "stages": stage_log,
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+            }
         checks = assembly.run_checks(project, manifest, scaffold, profile)
         unit_rounds = 0
         while checks["unit"]["exit_code"] != 0 and unit_rounds < max_unit_rounds:
@@ -275,7 +572,8 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
                     return provider(system, user, request_id=_rid)
 
                 outcome = repair.apply_module_repair(
-                    project, module, scaffold, failure, chat, round_no=unit_rounds)
+                    project, module, scaffold, failure, chat, round_no=unit_rounds,
+                    spec=spec, profile=profile)
                 repair_log.append({"level": "unit", "round": unit_rounds,
                                    "module_id": module["module_id"], **outcome})
                 if outcome.get("proposal"):
@@ -299,7 +597,8 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
                 return provider(system, user, request_id=_rid)
 
             outcome = repair.apply_integration_repair(
-                project, scaffold, failure, chat, round_no=integration_rounds)
+                project, scaffold, failure, chat, round_no=integration_rounds,
+                spec=spec, profile=profile)
             repair_log.append({"level": "integration", "round": integration_rounds, **outcome})
             if outcome.get("proposal"):
                 scaffold = repair.propose_revision(scaffold, outcome["proposal"])
@@ -342,6 +641,8 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
                 key: health[key] for key in ("command", "exit_code", "passed")},
         })
         _write_json(evidence / "repair_log.json", {"repairs": repair_log})
+        _write_model_calls(evidence, provider.calls)
+        initial_modules, final_modules = _refresh_generated_hashes(project, generated)
         _write_json(evidence / "build_summary.json", {
             "spec_id": spec.get("spec_id"),
             "spec_version": spec.get("version"),
@@ -355,7 +656,10 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
                 "version": policy.get("version"),
                 "sha256": hashlib.sha256(POLICY_PATH.read_bytes()).hexdigest(),
             },
-            "modules": generated,
+            "initial_modules": initial_modules,
+            "modules": final_modules,
+            "repairs": repair_log,
+            "final_files": _final_file_hashes(project),
             "unit_rounds": unit_rounds,
             "integration_rounds": integration_rounds,
             "provider_calls": getattr(provider, "calls", []),
@@ -385,12 +689,28 @@ def build(*, spec_path: str | Path, profile_path: str | Path, out_dir: str | Pat
             "duration_ms": int((time.perf_counter() - started) * 1000),
         }
     except Exception as error:  # noqa: BLE001 - 失败也要留证据再抛出
+        raw_output = str(getattr(error, "raw_output", "") or "")
+        raw_file = None
+        if raw_output:
+            raw_path = evidence / "failed_raw_output.txt"
+            _write_text(raw_path, raw_output)
+            raw_file = str(raw_path)
         stage("failed", "failed", f"{type(error).__name__}: {error}",
-              {"traceback": traceback.format_exc()[-4000:]})
+              {"traceback": traceback.format_exc()[-4000:],
+               **({"raw_output_file": raw_file} if raw_file else {})})
+        _write_model_calls(evidence, provider.calls)
         _write_json(evidence / "stage_log.json", {"stages": stage_log})
         if isinstance(error, BuildError):
             raise
         raise BuildError("STAGE_FAILED", f"{type(error).__name__}: {error}") from error
+
+
+def _write_model_calls(evidence: Path, calls: list[dict]) -> None:
+    target = evidence / "model_calls.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(row, ensure_ascii=False) for row in calls]
+    target.write_text("\n".join(lines) + ("\n" if lines else ""),
+                      encoding="utf-8", newline="\n")
 
 
 def _format_run(result: dict | None) -> str:

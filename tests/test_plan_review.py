@@ -11,6 +11,7 @@ from plan_adapter import plan_from_spec  # noqa: E402
 SPEC = {
     "spec_id": "SPEC-REVIEW",
     "version": 1,
+    "hash": "a" * 64,
     "modules": [
         {"id": "M-01", "name": "图书列表", "responsibility": "对外提供列表",
          "requirement_ids": ["R-01"], "decision_ids": [], "interfaces": ["GET /api/books"],

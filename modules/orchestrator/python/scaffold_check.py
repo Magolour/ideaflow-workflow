@@ -13,8 +13,9 @@ def test_files(contract: dict) -> list[str]:
         if isinstance(item, dict) and isinstance(item.get("test_file"), str):
             rows.append(item["test_file"])
     assembly = contract.get("assembly") if isinstance(contract.get("assembly"), dict) else {}
-    if isinstance(assembly.get("integration_test_file"), str):
-        rows.append(assembly["integration_test_file"])
+    for key in ("integration_test_file", "integration_test", "test_file"):
+        if isinstance(assembly.get(key), str):
+            rows.append(assembly[key])
     return sorted({row for row in rows if row})
 
 
@@ -58,16 +59,34 @@ def load_contract(out_dir) -> dict | None:
     return data
 
 
-def _module_files(contract: dict) -> list[tuple[str, str]]:
-    rows = []
-    for item in contract.get("modules") or []:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("id") or item.get("name") or "")
-        path = item.get("file") or item.get("path") or item.get("module")
-        if name and isinstance(path, str) and path:
-            rows.append((name, path))
-    return rows
+def _module_identity(item: dict, index: int) -> str:
+    return str(item.get("module_id") or item.get("id") or item.get("name")
+               or f"模块#{index + 1}")
+
+
+def _module_path(item: dict) -> str:
+    for key in ("file_path", "file", "path", "module"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _module_tokens(item: dict) -> set[str]:
+    """把模块编号、实现路径和导入路径统一成可比对的标识。"""
+    tokens: set[str] = set()
+    for key in ("module_id", "id", "name"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            tokens.add(value.strip())
+    relative = _module_path(item)
+    if relative:
+        path = Path(relative)
+        tokens.update({relative, path.as_posix(), path.stem})
+    import_path = item.get("import_path")
+    if isinstance(import_path, str) and import_path.strip():
+        tokens.add(import_path.strip())
+    return {token for token in tokens if token}
 
 
 def _imported_names(path: Path) -> set[str]:
@@ -75,9 +94,16 @@ def _imported_names(path: Path) -> set[str]:
     names = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            names.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            names.add(node.module.split(".")[0])
+            for alias in node.names:
+                names.add(alias.name)
+                names.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                names.add(node.module)
+                names.add(node.module.split(".")[0])
+            elif node.level:
+                for alias in node.names:
+                    names.add(alias.name)
         elif isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name):
@@ -85,6 +111,41 @@ def _imported_names(path: Path) -> set[str]:
             elif isinstance(func, ast.Attribute):
                 names.add(func.attr)
     return names
+
+
+def _allowed_tokens(item: dict, raw_allowed, modules: list[dict], *,
+                    legacy_map=None) -> set[str]:
+    """兼容旧版顶层 allowed_imports 映射与新版逐模块 module_id 列表。"""
+    if raw_allowed is None and isinstance(legacy_map, dict):
+        key = str(item.get("module_id") or item.get("id") or item.get("name") or "")
+        permitted = legacy_map.get(key)
+        if permitted is None:
+            permitted = legacy_map.get(Path(_module_path(item)).stem)
+        raw_allowed = permitted
+    if isinstance(raw_allowed, dict):
+        key = str(item.get("module_id") or item.get("id") or item.get("name") or "")
+        permitted = raw_allowed.get(key)
+        if permitted is None:
+            permitted = raw_allowed.get(Path(_module_path(item)).stem)
+        raw_allowed = permitted if isinstance(permitted, list) else []
+    if not isinstance(raw_allowed, list):
+        return set()
+    by_identity: dict[str, dict] = {}
+    for module in modules:
+        for token in _module_tokens(module):
+            by_identity[token] = module
+    tokens: set[str] = set()
+    for entry in raw_allowed:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        value = entry.strip()
+        target = by_identity.get(value)
+        if target is not None:
+            tokens.update(_module_tokens(target))
+        else:
+            tokens.add(value)
+            tokens.add(Path(value).stem)
+    return tokens
 
 
 def check_scaffold(out_dir) -> dict:
@@ -97,57 +158,113 @@ def check_scaffold(out_dir) -> dict:
     if contract is None:
         return {"status": "missing", "issues": ["未找到 scaffold_contract.json"]}
 
-    issues = []
-    files = _module_files(contract)
-    module_names = []
-    for name, relative in files:
-        module_names.append(Path(relative).stem)
+    issues: list[str] = []
+    raw_modules = contract.get("modules") if isinstance(contract.get("modules"), list) else []
+    declared = len(raw_modules)
+    modules = [item for item in raw_modules if isinstance(item, dict)]
+    files: list[tuple[str, str, dict]] = []
+    for index, item in enumerate(raw_modules):
+        if not isinstance(item, dict):
+            issues.append(f"模块声明 #{index + 1} 不是对象")
+            continue
+        name = _module_identity(item, index)
+        relative = _module_path(item)
+        if not relative:
+            issues.append(f"模块 {name} 缺少文件路径（支持 file_path/file/path）")
+            continue
+        files.append((name, relative, item))
+
+    if declared and not files:
+        issues.append(f"骨架声明了 {declared} 个模块，但没有识别到任何模块文件（字段不兼容或路径为空）")
+    if declared != len(files) and files:
+        issues.append(f"声明模块数 {declared} 与实际可检查模块数 {len(files)} 不一致")
+
+    checked = 0
+    python_files: set[int] = set()
+    for name, relative, item in files:
         target = out_dir / relative
         if not target.is_file():
             issues.append(f"模块 {name} 的文件不存在：{relative}")
             continue
+        checked += 1
+        language = str(item.get("language") or "").lower()
+        if language and language != "python":
+            continue
+        if target.suffix.lower() != ".py":
+            continue
+        python_files.add(id(item))
         try:
             _imported_names(target)
         except SyntaxError as exc:
             issues.append(f"模块 {name} 语法错误：{relative}:{exc.lineno} {exc.msg}")
 
-    allowed = contract.get("allowed_imports")
-    if isinstance(allowed, dict):
-        siblings = set(module_names)
-        for name, relative in files:
-            target = out_dir / relative
-            stem = Path(relative).stem
-            permitted = allowed.get(name, allowed.get(stem))
-            if not isinstance(permitted, list) or not target.is_file():
+    if declared and checked == 0:
+        issues.append(f"声明了 {declared} 个模块，但实际检查到 0 个模块文件")
+
+    module_by_token: dict[str, dict] = {}
+    for _name, _relative, item in files:
+        for token in _module_tokens(item):
+            module_by_token[token] = item
+    sibling_tokens_by_module: dict[int, set[str]] = {}
+    all_sibling_tokens: set[str] = set()
+    for _name, _relative, item in files:
+        tokens = _module_tokens(item)
+        sibling_tokens_by_module[id(item)] = tokens
+        all_sibling_tokens.update(tokens)
+
+    for name, relative, item in files:
+        target = out_dir / relative
+        if not target.is_file() or id(item) not in python_files:
+            continue
+        try:
+            imported = _imported_names(target)
+        except SyntaxError:
+            continue
+        allowed = _allowed_tokens(item, item.get("allowed_imports"), modules,
+                                   legacy_map=contract.get("allowed_imports"))
+        own = sibling_tokens_by_module.get(id(item), _module_tokens(item))
+        for other_name, _other_relative, other in files:
+            if other is item:
                 continue
-            known = {Path(item).stem for item in permitted if isinstance(item, str)}
-            try:
-                imported = _imported_names(target)
-            except SyntaxError:
-                continue
-            for imported_name in sorted((imported & siblings) - known - {stem}):
-                issues.append(f"模块 {name} 引用了未授权的兄弟模块：{imported_name}")
+            other_tokens = sibling_tokens_by_module.get(id(other), _module_tokens(other))
+            if imported & other_tokens and not (other_tokens & allowed):
+                issues.append(f"模块 {name} 引用了未授权的兄弟模块：{other_name}")
 
     assembly = contract.get("assembly") if isinstance(contract.get("assembly"), dict) else {}
-    entry = contract.get("entrypoint") or assembly.get("entrypoint")
+    entry = (contract.get("entrypoint") or assembly.get("entry_file")
+             or assembly.get("entrypoint"))
     must_import = [str(item) for item in assembly.get("must_import_modules") or []]
     if entry:
         entry_path = out_dir / str(entry)
         if not entry_path.is_file():
             issues.append(f"入口文件不存在：{entry}")
-        elif must_import:
+        elif must_import and entry_path.suffix.lower() == ".py":
             try:
                 names = _imported_names(entry_path)
             except SyntaxError as exc:
                 issues.append(f"入口文件语法错误：{entry}:{exc.lineno} {exc.msg}")
                 names = set()
             for module in must_import:
-                if Path(module).stem not in names:
+                target_module = module_by_token.get(module)
+                candidates = {module, Path(module).stem}
+                if target_module is not None:
+                    candidates.update(_module_tokens(target_module))
+                if not (names & candidates):
                     issues.append(f"入口 {entry} 未真实引用模块：{module}")
+
+    try:
+        from delivery_files import unexpected_product_files
+        extras = unexpected_product_files(out_dir, contract)
+    except Exception:
+        extras = []
+    if extras:
+        issues.append("发现未登记文件：" + "、".join(extras[:8])
+                      + ("…" if len(extras) > 8 else ""))
 
     return {
         "status": "passed" if not issues else "failed",
-        "modules": len(files),
+        "modules": checked,
+        "declared_modules": declared,
         "entrypoint": str(entry) if entry else None,
         "issues": issues,
     }

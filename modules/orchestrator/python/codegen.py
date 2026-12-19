@@ -18,6 +18,7 @@ import textwrap
 import time
 from pathlib import Path
 
+import stage_context
 import style_gate
 import testgen
 
@@ -50,6 +51,7 @@ PAIR_SYSTEM_PROMPT = (
     "6. 边界与异常：按规格将非法输入、除零、溢出、非有限值等统一映射为规格声明的异常或错误输出，"
     "不得泄漏未处理 traceback；"
     "7. 模块职责：编排/高层模块必须调用 allowed_imports 声明的上游模块，不得重复实现上游已经提供的解析、计算、格式化等能力；"
+    "8. 禁止调用任何工具、读取文件或执行命令：所有上下文已直接提供；"
     + style_gate.STYLE_RULES_TEXT
 )
 
@@ -110,6 +112,159 @@ def _clean_code(raw, label: str = "") -> str:
         line = exc.lineno or 0
         raise CodegenError("SYNTAX_ERROR", f"{label}第 {line} 行：{exc.msg}") from None
     return code
+
+
+ASSET_SYSTEM_PROMPT = (
+    "你是前端资源编码执行器。按任务信息和 Web 契约生成指定语言的完整文件内容。"
+    "只输出 JSON 对象：{\"code\":\"完整文件内容\",\"notes\":\"一句话说明\"}。"
+    "硬性要求：内容必须可直接运行，不得包含 TODO、占位符或省略号；"
+    "HTML 必须包含页面结构并正确引用同目录或 / 路径下的 CSS/JS 文件；"
+    "JavaScript 使用浏览器原生 fetch 调用 Web 契约中的 API 路径，不得引用第三方库；"
+    "浏览器检查里用到的选择器（如 #note-input、#note-submit）必须在 HTML/JS 中有对应实现；"
+    "不得把验收断言写死成常量返回。"
+    "禁止调用任何工具、读取文件或执行命令：所需上下文已全部提供在本提示中。"
+    "生成 HTML 时不要内联 JavaScript 逻辑或大段内联样式，必须用 <script src=\"/...\"></script> "
+    "与 <link rel=\"stylesheet\" href=\"/...\"> 引用 asset_files 中同批生成的 JS/CSS 文件路径。"
+)
+
+ASSET_LANGUAGES = {"html": "html", "css": "css", "javascript": "javascript"}
+
+
+def parse_asset_reply(reply) -> tuple[str, str]:
+    if not isinstance(reply, dict):
+        raise CodegenError("BAD_REPLY", f"期望 JSON 对象，实际 {type(reply).__name__}")
+    raw = reply.get("code")
+    if not isinstance(raw, str) or not raw.strip():
+        raise CodegenError("EMPTY_CODE", "前端资源内容为空")
+    code = _strip_one_fence(raw)
+    code = code.strip("\r\n") + "\n"
+    if len(code) > CODEGEN_MAX_CHARS:
+        raise CodegenError("CODE_TOO_LONG", f"资源文件 {len(code)} 字符，上限 {CODEGEN_MAX_CHARS}")
+    lowered = code.lower()
+    if "todo" in lowered or "占位" in code:
+        raise CodegenError("PLACEHOLDER", "资源文件包含 TODO 或占位内容")
+    return code, str(reply.get("notes") or "").strip()
+
+
+def validate_asset_source(code: str, language: str) -> list[str]:
+    problems: list[str] = []
+    if language == "html":
+        lowered = code.lower()
+        if "<html" not in lowered and "<body" not in lowered and "<!doctype" not in lowered:
+            problems.append("HTML 资源缺少页面结构（html/body/doctype）")
+    elif language == "javascript":
+        if "def " in code and "function" not in code and "=>" not in code:
+            problems.append("JavaScript 资源疑似不是有效脚本")
+    return problems
+
+
+def generate_asset(task: dict, out_dir: str | Path, chat, module: dict,
+                   scaffold: dict, web_contract: dict | None = None,
+                   model: str | None = None, *, spec: dict | None = None,
+                   profile: dict | None = None,
+                   context: dict | None = None) -> dict:
+    """生成 HTML/CSS/JS 资源模块并落盘；不参与 Python 单测与 import 约定。"""
+    started = time.perf_counter()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    language = str(module.get("language") or "")
+    if language not in ASSET_LANGUAGES:
+        raise CodegenError("UNSUPPORTED_LANGUAGE", f"不支持的资源语言：{language}")
+    context = context or stage_context.build_task_context(
+        spec, task, module, scaffold, profile=profile, workspace=out_dir)
+    if spec is not None:
+        try:
+            stage_context.validate_task_context(context)
+        except stage_context.ContextError as exc:
+            raise CodegenError(exc.code, exc.detail) from None
+    relative = str(module["file_path"])
+    existing_assets: dict[str, str] = {}
+    for path in sorted(out_dir.rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        if path.suffix.lower() not in {".html", ".css", ".js"}:
+            continue
+        relative_path = path.relative_to(out_dir).as_posix()
+        try:
+            existing_assets[relative_path] = path.read_text(encoding="utf-8")[:8000]
+        except OSError:
+            continue
+    asset_files = [
+        {"file_path": item["file_path"], "language": item.get("language")}
+        for item in (scaffold or {}).get("modules") or []
+        if item.get("language") in {"html", "css", "javascript"}
+    ]
+    contract = context.get("delivery_contract") or {}
+    single_file = contract.get("delivery") == "single_file"
+    payload = {
+        "task": context["task"],
+        "module": module,
+        "language": language,
+        "web_contract": context.get("web_contract") or web_contract or {},
+        "asset_files": asset_files,
+        "existing_assets": existing_assets,
+        "requirements": context.get("requirements") or [],
+        "acceptance": context.get("acceptance") or [],
+        "design_decisions": context.get("design_decisions") or [],
+        "delivery_contract": contract,
+        "constraints": context.get("constraints") or [],
+        "non_goals": context.get("non_goals") or [],
+        "not_adopted": context.get("not_adopted") or [],
+        "architecture": context.get("architecture") or "",
+        "allowed_write_paths": (context.get("task") or {}).get("write_paths") or [],
+        "single_file": single_file,
+    }
+    user = (
+        "任务与 Web 契约（JSON）：\n"
+        + json.dumps(payload, ensure_ascii=False, indent=2)
+        + ("\n\n这是单文件离线 Web 交付：HTML 必须内嵌脚本与样式，不依赖外部 JS/CSS 文件、"
+           "构建步骤、后端或网络请求。" if single_file else "")
+        + "\n\n请生成该文件的完整内容，只输出 JSON。"
+    )
+    system_prompt = ASSET_SYSTEM_PROMPT
+    if single_file:
+        system_prompt = ASSET_SYSTEM_PROMPT.replace(
+            "生成 HTML 时不要内联 JavaScript 逻辑或大段内联样式，必须用 <script src=\"/...\"></script> "
+            "与 <link rel=\"stylesheet\" href=\"/...\"> 引用 asset_files 中同批生成的 JS/CSS 文件路径。",
+            "单文件离线交付时，HTML 必须内联脚本与样式，不得引用外部 JS/CSS 文件、后端接口或网络资源。")
+    code = ""
+    notes = ""
+    problems = ["未生成"]
+    for attempt in range(2):
+        try:
+            reply = chat(system_prompt, user)
+        except Exception as exc:  # noqa: BLE001 - 只对 JSON 格式故障做有限重试
+            if getattr(exc, "code", "") == "CLI_BAD_JSON" and attempt == 0:
+                user = (
+                    user
+                    + "\n\n上次输出不是合法 JSON 对象（可能包含工具调用文本）。"
+                    "禁止调用工具、读取文件或执行命令；已有文件内容已直接提供在 JSON 上下文中。"
+                    "请只输出一个 JSON 对象，顶层只包含 code 与 notes 字段；"
+                    "code 的完整文件内容必须作为 JSON 字符串正确转义，不要输出 Markdown 或解释。"
+                )
+                continue
+            raise
+        code, notes = parse_asset_reply(reply)
+        problems = validate_asset_source(code, language)
+        if not problems:
+            break
+        if attempt == 0:
+            user = (user + "\n\n上一轮输出存在以下问题，请修复后重新输出完整 JSON：\n"
+                    + "\n".join(f"- {item}" for item in problems)
+                    + "\n上一轮内容：\n" + code[:4000])
+    if problems:
+        raise CodegenError("ASSET_INVALID", "；".join(problems[:5]))
+    target = _resolve_in_root(out_dir, relative)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(code, encoding="utf-8", newline="\n")
+    return {
+        "path": target.relative_to(out_dir.resolve()).as_posix(),
+        "lines": len(code.splitlines()),
+        "content_hash": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        "model": model or "",
+        "notes": notes,
+        "duration_ms": max(0, int((time.perf_counter() - started) * 1000)),
+    }
 
 
 def parse_reply(reply) -> tuple[str, str]:
@@ -189,17 +344,37 @@ def _resolve_in_root(out_dir: Path, relative: str) -> Path:
     return target
 
 
-def generate(task: dict, out_dir: Path, chat, model: str | None = None) -> dict:
+def generate(task: dict, out_dir: Path, chat, model: str | None = None, *,
+             controlled: bool = False, spec: dict | None = None,
+             profile: dict | None = None) -> dict:
     """调用模型生成代码并落盘。
 
-    工程目录里有 `scaffold_contract.json` 且任务能对上某个模块时走骨架模式
-    （模块 + 配对单测，落盘前做签名/依赖关系校验）；否则保持旧单文件行为。
+    工程目录里有 `scaffold_contract.json` 时属于受控骨架工程：必须匹配到模块，
+    否则拒绝生成；只有目录里完全没有骨架契约的历史独立任务才允许单文件路径。
     """
+    out_dir = Path(out_dir)
+    scaffold_path = out_dir / SCAFFOLD_FILENAME
     scaffold = load_scaffold(out_dir)
-    module = match_module(scaffold, task) if scaffold else None
-    if scaffold is not None and module is not None:
+    if scaffold_path.is_file() and scaffold is None:
+        raise CodegenError("BAD_SCAFFOLD", "scaffold_contract.json 无法解析，拒绝退回旧生成路径")
+    if scaffold is not None:
+        module = match_module(scaffold, task)
+        if module is None:
+            raise CodegenError(
+                "MODULE_NOT_FOUND",
+                "受控工程的编码任务找不到对应骨架模块，禁止静默退回旧单文件生成")
         return generate_scaffolded(task, out_dir, chat, module, scaffold,
-                                   model=model, require_test=False)
+                                   model=model, require_test=False,
+                                   spec=spec, profile=profile)
+    if controlled:
+        raise CodegenError("MODULE_NOT_FOUND", "受控运行缺少骨架契约，禁止退回旧单文件生成")
+    if spec is not None:
+        context = stage_context.build_task_context(
+            spec, task, {}, {"modules": []}, profile=profile, workspace=out_dir)
+        try:
+            stage_context.validate_task_context(context)
+        except stage_context.ContextError as exc:
+            raise CodegenError(exc.code, exc.detail) from None
     started = time.perf_counter()
     system, user = build_prompt(task)
     reply = chat(system, user)
@@ -313,9 +488,14 @@ def sibling_context(scaffold: dict, module: dict, workspace: Path | None) -> lis
 
 
 def build_pair_prompt(task: dict, module: dict, scaffold: dict, *,
-                      workspace: Path | None = None) -> tuple[str, str]:
+                      workspace: Path | None = None,
+                      spec: dict | None = None,
+                      profile: dict | None = None,
+                      context: dict | None = None) -> tuple[str, str]:
+    context = context or stage_context.build_task_context(
+        spec, task, module, scaffold, profile=profile, workspace=workspace)
     payload = {
-        "task": _task_brief(task),
+        "task": context["task"],
         "module": module,
         "testing": scaffold.get("testing"),
         "sibling_modules": sibling_context(scaffold, module, workspace),
@@ -323,10 +503,20 @@ def build_pair_prompt(task: dict, module: dict, scaffold: dict, *,
         "existing_source": (_resolve_in_root(workspace, module['file_path']).read_text(encoding='utf-8')[:40000]
                             if workspace and _resolve_in_root(workspace, module['file_path']).is_file() else None),
     }
+    for key in ("requirements", "design_decisions", "acceptance", "delivery_contract",
+                "app_type", "approved_cases", "dependencies", "frozen_tests",
+                "constraints", "non_goals", "not_adopted", "architecture"):
+        if context.get(key) not in (None, [], {}, ""):
+            payload[key] = context[key]
+    if isinstance((context.get("web_contract") or module.get("web_contract")), dict):
+        payload["web_contract"] = context.get("web_contract") or module["web_contract"]
     user = (
         "工程骨架契约（JSON）：\n"
         f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
         "请按图纸生成这个模块的源码与配对单测。"
+        "必须实现 requirements/acceptance/design_decisions 描述的业务行为，"
+        "接口、参数、返回、错误语义和交付方式不得偏离冻结上下文；"
+        "若存在 web_contract，后端实现必须严格匹配其中 checks 的 API 路径、JSON 字段、状态码与错误文案。"
         "单测文件路径固定为 module.test_file，class 名自拟，方法名以 test_ 开头。"
         "只返回 JSON：{\"code\":\"模块源码\",\"test_code\":\"单测源码\",\"notes\":\"说明\"}。"
     )
@@ -336,6 +526,100 @@ def build_pair_prompt(task: dict, module: dict, scaffold: dict, *,
 def _stdlib_root(name: str) -> bool:
     root = name.split(".")[0]
     return root == "__future__" or root in getattr(sys, "stdlib_module_names", set())
+
+
+def _signature_ast(signature: str, name: str | None = None):
+    raw = str(signature or "").strip()
+    text = raw.removeprefix("async def ").removeprefix("def ")
+    prefix = "async def " if raw.startswith("async def ") else "def "
+    if not text:
+        return None
+    try:
+        tree = ast.parse(prefix + text + ":\n    pass\n")
+    except SyntaxError:
+        return None
+    node = tree.body[0]
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    if name and node.name != name:
+        return None
+    return node
+
+
+def _argument_contract(function) -> dict:
+    args = function.args
+    positional = list(args.posonlyargs) + list(args.args)
+    defaults = list(args.defaults)
+    offset = len(positional) - len(defaults)
+    params = []
+    for index, arg in enumerate(positional):
+        kind = "posonly" if index < len(args.posonlyargs) else "pos_or_kw"
+        default = defaults[index - offset] if index >= offset else None
+        params.append({
+            "name": arg.arg, "kind": kind,
+            "default": ast.unparse(default) if default is not None else None,
+            "annotation": ast.unparse(arg.annotation) if arg.annotation is not None else None,
+        })
+    if args.vararg:
+        params.append({"name": args.vararg.arg, "kind": "vararg", "default": None,
+                       "annotation": ast.unparse(args.vararg.annotation)
+                       if args.vararg.annotation is not None else None})
+    for index, arg in enumerate(args.kwonlyargs):
+        default = args.kw_defaults[index]
+        params.append({
+            "name": arg.arg, "kind": "kwonly",
+            "default": ast.unparse(default) if default is not None else None,
+            "annotation": ast.unparse(arg.annotation) if arg.annotation is not None else None,
+        })
+    if args.kwarg:
+        params.append({"name": args.kwarg.arg, "kind": "kwarg", "default": None,
+                       "annotation": ast.unparse(args.kwarg.annotation)
+                       if args.kwarg.annotation is not None else None})
+    return {
+        "async": isinstance(function, ast.AsyncFunctionDef),
+        "params": params,
+        "return": ast.unparse(function.returns) if function.returns is not None else None,
+    }
+
+
+def _normalized_annotation(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return " ".join(str(value).replace("typing.", "").split())
+
+
+def _signature_problems(export: dict, function) -> list[str]:
+    expected = _signature_ast(str(export.get("signature") or ""), str(export.get("name") or ""))
+    if expected is None:
+        return []
+    want = _argument_contract(expected)
+    got = _argument_contract(function)
+    problems: list[str] = []
+    if want["async"] != got["async"]:
+        problems.append("同步/异步声明不符")
+    if len(want["params"]) != len(got["params"]):
+        problems.append("参数数量不符")
+    else:
+        for index, (need, have) in enumerate(zip(want["params"], got["params"]), 1):
+            label = f"第 {index} 个参数"
+            if need["name"] != have["name"]:
+                problems.append(f"{label}名称应为 {need['name']}，实际 {have['name']}")
+            if need["kind"] != have["kind"]:
+                problems.append(
+                    f"{label}（{need['name']}）参数种类应为 {need['kind']}，实际 {have['kind']}")
+            if need["default"] != have["default"]:
+                problems.append(
+                    f"{label}（{need['name']}）默认值应为 {need['default']}，实际 {have['default']}")
+            if need["annotation"] is not None and (
+                    _normalized_annotation(need["annotation"])
+                    != _normalized_annotation(have["annotation"])):
+                problems.append(
+                    f"{label}（{need['name']}）声明类型应为 {need['annotation']}，实际 {have['annotation']}")
+    if want["return"] is not None and (
+            _normalized_annotation(want["return"])
+            != _normalized_annotation(got["return"])):
+        problems.append(f"返回类型应为 {want['return']}，实际 {got['return']}")
+    return problems
 
 
 def validate_module_source(code: str, module: dict, scaffold: dict) -> list[str]:
@@ -355,15 +639,12 @@ def validate_module_source(code: str, module: dict, scaffold: dict) -> list[str]
     problems: list[str] = []
     functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     for export in module.get("exports") or []:
-        expected = testgen.signature_of(export)
         function = functions.get(export["name"])
-        if not expected or not function:
+        if not function:
             continue
-        actual = testgen.signature_of({"name": function.name,
-                                       "signature": f"{function.name}({ast.unparse(function.args)})"})
-        if actual and [(arg.kind, arg.default) for arg in actual.parameters.values()] != [
-                (arg.kind, arg.default) for arg in expected.parameters.values()]:
-            problems.append(f"实现参数不符合骨架：{export['signature']}")
+        details = _signature_problems(export, function)
+        if details:
+            problems.append(f"实现参数不符合骨架：{export['signature']}：{'；'.join(details)}")
     missing = [export["name"] for export in module.get("exports") or []
                if export["name"] not in defined]
     if missing:
@@ -433,14 +714,35 @@ def _write_source(out_dir: Path, relative: str, code: str) -> Path:
 
 def generate_scaffolded(task: dict, out_dir: str | Path, chat, module: dict,
                         scaffold: dict, model: str | None = None,
-                        require_test: bool = True, write_test: bool = True) -> dict:
+                        require_test: bool = True, write_test: bool = True, *,
+                        spec: dict | None = None, profile: dict | None = None,
+                        context: dict | None = None) -> dict:
     """按图纸生成一个兄弟模块（可选配对单测），全部校验通过才落盘。"""
     started = time.perf_counter()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    system, user = build_pair_prompt(task, module, scaffold, workspace=out_dir)
+    context = context or stage_context.build_task_context(
+        spec, task, module, scaffold, profile=profile, workspace=out_dir)
+    if spec is not None:
+        try:
+            stage_context.validate_task_context(context)
+        except stage_context.ContextError as exc:
+            raise CodegenError(exc.code, exc.detail) from None
+    system, user = build_pair_prompt(task, module, scaffold, workspace=out_dir,
+                                     spec=spec, profile=profile, context=context)
     for style_attempt in range(2):
-        reply = chat(system, user)
+        try:
+            reply = chat(system, user)
+        except Exception as exc:  # noqa: BLE001 - 只对 JSON 格式故障做有限重试
+            if getattr(exc, "code", "") == "CLI_BAD_JSON" and style_attempt == 0:
+                user = (
+                    user
+                    + "\n\n上次模型输出无法解析为合法 JSON 对象。请只输出一个 JSON 对象，"
+                    "包含 code、notes（以及必要时 test_code）字段，code 按 JSON 字符串正确转义，"
+                    "不要输出 Markdown 或解释。"
+                )
+                continue
+            raise
         code, test_code, notes = parse_pair_reply(reply, include_test=require_test or write_test)
         problems = validate_module_source(code, module, scaffold)
         if problems:

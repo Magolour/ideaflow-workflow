@@ -35,6 +35,21 @@ class ResetKeepsWorkerTest(unittest.TestCase):
             result = agent.reset()
             self.assertFalse(result["reset"])
 
+    def test_reset_archives_stale_generated_files(self):
+        from agent import RealtimeAgent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "arith_check.py").write_text("print('old')\n", encoding="utf-8")
+            (out / ".llm_config.json").write_text("{}", encoding="utf-8")
+            agent = RealtimeAgent(out_dir=out, mock=True)
+            result = agent.reset()
+            self.assertTrue(result["reset"])
+            self.assertFalse((out / "arith_check.py").exists())
+            self.assertTrue((out / ".llm_config.json").exists())
+            archived = Path(result["archived_to"])
+            self.assertTrue((archived / "arith_check.py").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

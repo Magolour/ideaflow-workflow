@@ -31,7 +31,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from delivery_files import excluded
+from delivery_files import (canonical_product_files, excluded,
+                            unexpected_product_files)
+from win_process import hidden_process_kwargs
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 from scaffold_contract import write_json
@@ -522,11 +524,24 @@ def _apply_profile_artifacts(root: Path, profile: dict) -> None:
                 f"验收命令未通过：{' '.join(display)}（exit={result['exit_code']}，日志 {log_rel}）")
 
 
+def _command_text(command) -> str:
+    if isinstance(command, (list, tuple)):
+        return " ".join('"' + str(item) + '"' if " " in str(item) else str(item)
+                        for item in command)
+    return str(command or "")
+
+
 def generate_readme(manifest: dict, scaffold: dict, files: list[str],
                     profile: dict | None = None) -> str:
     """面向外部用户的 README：只看这一页就能在空目录里跑起来。"""
     entry = manifest["entrypoint"]
     test_dir = scaffold["testing"]["test_dir"]
+    entry_path = str(entry.get("path") or "")
+    static_web = (str(manifest.get("app_type") or "").lower() == "web"
+                  and entry_path.lower().endswith((".html", ".htm")))
+    has_tests = bool((scaffold.get("testing") or {}).get("test_dir") and any(
+        isinstance(module, dict) and module.get("test_file")
+        for module in scaffold.get("modules") or []))
     lines = [
         f"# {manifest['app_name']}",
         "",
@@ -538,36 +553,57 @@ def generate_readme(manifest: dict, scaffold: dict, files: list[str],
         "## 环境要求",
         "",
         f"- {manifest.get('dependencies', {}).get('runtime', 'python>=3.11')}",
-        "- 无第三方依赖，标准库即可运行",
+        "- 无第三方依赖，标准库即可运行" if not static_web else "- 仅需支持 HTML/CSS/JavaScript 的现代浏览器",
         "",
         "## 运行",
         "",
-        "```bash",
-        f"python {entry['path']} <参数>",
-        "```",
-        "",
-        "## 使用示例",
-        "",
-        "| 命令 | 期望输出 | 退出码 |",
-        "| --- | --- | --- |",
     ]
-    for example in (profile or {}).get("usage_examples") or []:
-        if not isinstance(example, dict) or not isinstance(example.get("argv"), list):
-            continue
-        command = _usage_command(entry["path"], example["argv"])
-        output = str(example.get("stdout") or example.get("stderr") or "").strip() or "（无输出）"
-        lines.append(f"| `{command}` | `{output}` | {int(example.get('exit_code', 0))} |")
-    lines.extend([
-        "",
-        "## 测试",
-        "",
-        "```bash",
-        f"python -m unittest discover -s {test_dir} -p \"test_*.py\" -v",
-        "```",
-        "",
-        "单测按模块配对生成（`tests/test_<module>.py`），集成测试覆盖入口对全部上游模块的调用链。",
-        "",
-    ])
+    if static_web:
+        lines.extend([
+            f"用浏览器直接打开 `{entry_path}`（`file://` 离线即可运行），"
+            f"或执行 `{_command_text(entry.get('start_command'))}`。",
+            "",
+            "## 使用示例",
+            "",
+        ])
+        for item in entry.get("usage_examples") or []:
+            lines.append(f"- {item}")
+        lines.append("")
+    else:
+        lines.extend([
+            "```bash",
+            f"python {entry['path']} <参数>",
+            "```",
+            "",
+            "## 使用示例",
+            "",
+            "| 命令 | 期望输出 | 退出码 |",
+            "| --- | --- | --- |",
+        ])
+        for example in (profile or {}).get("usage_examples") or []:
+            if not isinstance(example, dict) or not isinstance(example.get("argv"), list):
+                continue
+            command = _usage_command(entry["path"], example["argv"])
+            output = str(example.get("stdout") or example.get("stderr") or "").strip() or "（无输出）"
+            lines.append(f"| `{command}` | `{output}` | {int(example.get('exit_code', 0))} |")
+        lines.extend([
+            "",
+            "## 测试",
+            "",
+            "```bash",
+            f"python -m unittest discover -s {test_dir} -p \"test_*.py\" -v",
+            "```",
+            "",
+            "单测按模块配对生成（`tests/test_<module>.py`），集成测试覆盖入口对全部上游模块的调用链。",
+            "",
+        ])
+    if static_web and not has_tests:
+        lines.extend([
+            "## 测试",
+            "",
+            "本工程为静态 Web 页面，验收以 `tests/t_acc_cases.json` 对应的独立浏览器用例与 T-ACC 报告为准。",
+            "",
+        ])
     verify_rows = [row for row in (profile or {}).get("verify_commands") or []
                    if isinstance(row, dict) and isinstance(row.get("command"), list)]
     if verify_rows:
@@ -611,7 +647,8 @@ def _run(command: list[str], cwd: Path, timeout: float = 180.0) -> dict:
     try:
         proc = subprocess.run(command, cwd=str(cwd), capture_output=True, text=True,
                               env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
-                              encoding="utf-8", errors="replace", timeout=timeout)
+                              encoding="utf-8", errors="replace", timeout=timeout,
+                              **hidden_process_kwargs())
         return {
             "command": command,
             "exit_code": proc.returncode,
@@ -705,12 +742,23 @@ def run_checks(workspace: str | Path, manifest: dict, scaffold: dict,
 def write_g1_manifest(workspace: str | Path, manifest: dict) -> dict:
     """生成成员 3 既有 G1 口径的 `manifest.json`（逐文件哈希 + 启动/冒烟命令）。"""
     root = Path(workspace).resolve()
+    tracked = None
+    sidecar = root / "project_files.json"
+    if sidecar.is_file():
+        try:
+            data = json.loads(sidecar.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("files"), list):
+                tracked = {Path(str(item)).as_posix() for item in data["files"]}
+        except (OSError, ValueError):
+            tracked = None
     files = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
         relative = path.relative_to(root).as_posix()
         if relative == "manifest.json" or excluded(Path(relative)):
+            continue
+        if tracked is not None and relative not in tracked and relative != "app_manifest.json":
             continue
         files.append({
             "path": relative,
@@ -719,12 +767,15 @@ def write_g1_manifest(workspace: str | Path, manifest: dict) -> dict:
         })
     entry = str(manifest["entrypoint"]["path"])
     health = manifest.get("health_check") or {}
-    smoke = list(health.get("command") or ["python", entry])
+    start_cmd = manifest["entrypoint"].get("start_command")
+    run_cmd = _command_text(start_cmd if isinstance(start_cmd, list) and start_cmd
+                            else ["python", entry]).replace("python", "{python}", 1)
+    smoke = list(health.get("command") or start_cmd or ["python", entry])
     payload = {
         "artifact_type": str(manifest.get("app_type") or "cli"),
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
         "entry": entry,
-        "run_cmd": f"{{python}} {entry}",
+        "run_cmd": run_cmd,
         "smoke_cmd": " ".join('"' + str(item) + '"' if " " in str(item) else str(item)
                               for item in smoke).replace("python", "{python}", 1),
         "smoke_expect_stdout": str(health.get("expected_stdout_contains") or ""),
@@ -833,16 +884,24 @@ def assemble(workspace: str | Path, spec: dict, scaffold: dict, profile: dict, *
     if case_mapping:
         write_json(root / "tests" / "t_acc_cases.json", case_mapping)
     _apply_profile_artifacts(root, profile)
-    files = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or "__pycache__" in path.parts:
-            continue
-        relative = path.relative_to(root)
-        if relative.as_posix() in {"README.md", "manifest.json"} or excluded(relative):
-            continue
-        if relative.name.startswith(".env"):
-            continue
-        files.append(relative.as_posix())
+    extra_allowed: set[str] = set()
+    for row in profile.get("support_files") or []:
+        if isinstance(row, dict) and isinstance(row.get("path"), str):
+            extra_allowed.add(Path(row["path"]).as_posix())
+    for row in profile.get("verify_commands") or []:
+        if isinstance(row, dict) and isinstance(row.get("log"), str):
+            extra_allowed.add(Path(row["log"]).as_posix())
+    unknown = [path for path in unexpected_product_files(root, scaffold)
+               if path not in extra_allowed]
+    if unknown:
+        raise AssemblyError("UNKNOWN_FILE",
+                            "发现不属于本次骨架的未登记文件：" + "、".join(unknown[:8]))
+    files = canonical_product_files(root, scaffold)
+    files.extend(sorted(path for path in extra_allowed
+                        if (root / path).is_file() and path not in files))
+    if "README.md" not in files:
+        files.append("README.md")
+    write_json(root / "project_files.json", {"files": sorted(set(files))})
     _write_text(root / "README.md", generate_readme(manifest, scaffold, files, profile))
     write_g1_manifest(root, manifest)
     return {

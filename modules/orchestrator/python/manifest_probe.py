@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from delivery_files import snapshot_ignore
+from win_process import hidden_process_kwargs
 
 
 def load_manifest(out_dir) -> dict | None:
@@ -110,7 +111,8 @@ def probe_manifest(out_dir, timeout: int = 30) -> dict:
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
         completed = subprocess.run(
             argv, cwd=str(sandbox), capture_output=True, encoding="utf-8", errors="replace",
-            stdin=subprocess.DEVNULL, timeout=timeout, env=env)
+            stdin=subprocess.DEVNULL, timeout=timeout, env=env,
+            **hidden_process_kwargs())
         exit_code = int(completed.returncode)
         stdout = completed.stdout
         stderr = completed.stderr

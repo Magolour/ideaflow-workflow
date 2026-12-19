@@ -1,0 +1,206 @@
+{
+  "package": "webnotes",
+  "app_name": "便签 Web",
+  "app_type": "web",
+  "summary": "Python 标准库 HTTP 后端 + 原生 HTML/CSS/JS 前端的便签提交与列表页面。",
+  "dependencies": {
+    "runtime": "python>=3.11",
+    "packages": []
+  },
+  "web": {
+    "start_command": [
+      "python",
+      "main.py"
+    ],
+    "workdir": ".",
+    "env": {},
+    "host": "127.0.0.1",
+    "port": 0,
+    "url": "http://127.0.0.1:{port}",
+    "ready_pattern": "READY (?P<url>http://\\S+)",
+    "ready_timeout": 15,
+    "health_path": "/health",
+    "health_expect": {
+      "status": 200,
+      "json": {
+        "ok": true
+      }
+    },
+    "stop_command": [],
+    "max_log_lines": 2000,
+    "backend": {
+      "module": "M-01",
+      "function": "handle_request"
+    },
+    "static_dir": "web",
+    "checks": [
+      {
+        "id": "page-home",
+        "type": "page",
+        "path": "/",
+        "must_contain": [
+          "id=\"note-form\"",
+          "id=\"note-input\"",
+          "id=\"note-submit\"",
+          "id=\"note-list\""
+        ],
+        "acceptance_ids": [
+          "ACC-01"
+        ],
+        "category": "normal"
+      },
+      {
+        "id": "api-create",
+        "type": "http",
+        "method": "POST",
+        "path": "/api/notes",
+        "json": {
+          "content": "hello"
+        },
+        "expect_status": 201,
+        "expect_json_contains": {
+          "content": "hello"
+        },
+        "acceptance_ids": [
+          "ACC-01"
+        ],
+        "category": "normal"
+      },
+      {
+        "id": "api-list",
+        "type": "http",
+        "method": "GET",
+        "path": "/api/notes",
+        "expect_status": 200,
+        "expect_list_contains": {
+          "items": {
+            "content": "hello"
+          }
+        },
+        "acceptance_ids": [
+          "ACC-01"
+        ],
+        "category": "normal"
+      },
+      {
+        "id": "api-reject-empty",
+        "type": "http",
+        "method": "POST",
+        "path": "/api/notes",
+        "json": {
+          "content": "   "
+        },
+        "expect_status": 400,
+        "expect_json_contains": {
+          "error": "内容不能为空"
+        },
+        "acceptance_ids": [
+          "ACC-01"
+        ],
+        "category": "error"
+      },
+      {
+        "id": "ui-submit",
+        "type": "browser",
+        "path": "/",
+        "fill": {
+          "#note-input": "hello"
+        },
+        "click": "#note-submit",
+        "expect_text": "hello",
+        "screenshot": "after-submit",
+        "acceptance_ids": [
+          "ACC-01"
+        ],
+        "category": "normal"
+      },
+      {
+        "id": "ui-reject-empty",
+        "type": "browser",
+        "path": "/",
+        "fill": {
+          "#note-input": "   "
+        },
+        "click": "#note-submit",
+        "expect_text": "内容不能为空",
+        "screenshot": "after-reject",
+        "acceptance_ids": [
+          "ACC-01"
+        ],
+        "category": "boundary"
+      }
+    ]
+  },
+  "modules": {
+    "M-01": {
+      "unit_tests": [
+        {
+          "category": "error",
+          "name": "a_error_missing",
+          "export": "handle_request",
+          "call": "handle_request('POST', '/api/notes', {})",
+          "expect": [
+            400,
+            {
+              "error": "内容不能为空"
+            }
+          ],
+          "acc": [
+            "ACC-01"
+          ]
+        },
+        {
+          "category": "boundary",
+          "name": "b_boundary_blank",
+          "export": "handle_request",
+          "call": "handle_request('POST', '/api/notes', {'content': '   '})",
+          "expect": [
+            400,
+            {
+              "error": "内容不能为空"
+            }
+          ],
+          "acc": [
+            "ACC-01"
+          ]
+        },
+        {
+          "category": "normal",
+          "name": "c_normal_create",
+          "export": "handle_request",
+          "call": "handle_request('POST', '/api/notes', {'content': 'hello'})",
+          "expect": [
+            201,
+            {
+              "id": 1,
+              "content": "hello"
+            }
+          ],
+          "acc": [
+            "ACC-01"
+          ]
+        }
+      ]
+    }
+  },
+  "health_check": {
+    "mode": "http_get",
+    "url": "http://127.0.0.1/health",
+    "expected_exit_codes": [
+      0
+    ],
+    "timeout_seconds": 15
+  },
+  "user_journeys": [
+    {
+      "journey_id": "UJ-01",
+      "title": "提交便签并查看列表",
+      "steps": [
+        "启动服务",
+        "在页面输入 hello 并提交",
+        "提交空白内容"
+      ],
+      "expected_outcome": "列表显示 hello；空白内容提示内容不能为空"
+    }
+  ]
+}

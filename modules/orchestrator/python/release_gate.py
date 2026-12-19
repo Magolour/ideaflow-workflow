@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from delivery_files import excluded, snapshot_ignore
+from win_process import hidden_process_kwargs
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_EVIDENCE_ROOT = ROOT / "artifacts"
@@ -218,7 +219,8 @@ def _terminate(proc):
     if os.name == "nt":
         if proc.poll() is None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                           capture_output=True, timeout=15, check=False)
+                           capture_output=True, timeout=15, check=False,
+                           **hidden_process_kwargs())
     else:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -243,8 +245,7 @@ def _spawn(argv, cwd, env, log, *, stderr=subprocess.STDOUT):
         proc, tree = start_windows_tree(argv, cwd=cwd, env=env, stdout=log, stderr=stderr)
         proc._windows_tree = tree
         return proc
-    kwargs = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-              if os.name == "nt" else {"start_new_session": True})
+    kwargs = hidden_process_kwargs(new_group=True)
     return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             stdout=log, stderr=stderr, **kwargs)
 
@@ -416,8 +417,44 @@ def _runtime(project, manifest, evidence, timeout, port=None, probe_path=None,
         return checks
 
 
+def _static_web_body(project, manifest, evidence):
+    """离线静态 Web 的 G1 工程检查：入口、离线约束与必需产物。"""
+    entry = str(manifest.get("entry") or "")
+    entry_path = project / entry if entry else None
+    problems = []
+    detail_parts = []
+    if entry_path is None or not entry_path.is_file():
+        problems.append(f"入口不存在：{entry}")
+    elif not entry.lower().endswith(".html"):
+        problems.append(f"静态 Web 入口不是 HTML：{entry}")
+    text = entry_path.read_text(encoding="utf-8", errors="replace") if problems == [] else ""
+    if text.strip() == "" and problems == []:
+        problems.append("入口文件为空")
+    network = re.search(
+        r"""(?:src|href|action)\s*=\s*["']https?://|fetch\s*\(\s*["']https?://|"""
+        r"""new\s+WebSocket|XMLHttpRequest""", text, re.I)
+    if network:
+        problems.append(f"存在网络依赖：{network.group(0)[:60]}")
+    if str(manifest.get("delivery_mode") or "").lower() == "single_file":
+        external = re.search(
+            r"""<script[^>]+\bsrc\s*=|"""
+            r"""<link[^>]+rel\s*=\s*["']stylesheet["'][^>]*\bhref\s*=""", text, re.I)
+        if external:
+            problems.append(f"单文件交付不能引用外部资源：{external.group(0)[:60]}")
+    for relative in manifest.get("required_artifacts") or []:
+        if not (project / str(relative)).is_file():
+            problems.append(f"必需产物缺失：{relative}")
+    detail_parts.append("离线静态入口与必需产物通过" if not problems else "；".join(problems))
+    screenshot = "g1-static-web.txt"
+    _write_text(evidence / screenshot, "; ".join(detail_parts))
+    return [_check("static_web", "离线静态入口与资源约束",
+                   "passed" if not problems else "failed", "；".join(detail_parts), screenshot)]
+
+
 def _runtime_body(project, manifest, evidence, timeout, port, probe_path, release, python, env):
     checks = []
+    if str(manifest.get("artifact_type") or "").lower() == "static_web":
+        return _static_web_body(project, manifest, evidence)
     base = project / "src" if (project / "src").is_dir() else project
     targets = []
     for file in sorted(base.rglob("*.py")):
@@ -678,7 +715,8 @@ def _check_git_bundle(zf, prefix, manifest, evidence):
         outputs = []
         for cmd in commands:
             proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=60)
+                                  encoding="utf-8", errors="replace", timeout=60,
+                                  **hidden_process_kwargs())
             outputs.append(f"$ {cmd}\nexit={proc.returncode}\n{proc.stdout}\n{proc.stderr}")
             _write_text(evidence, "\n".join(outputs))
             if proc.returncode or (cmd == commands[-1] and proc.stdout.strip() != "commit"):
@@ -686,7 +724,8 @@ def _check_git_bundle(zf, prefix, manifest, evidence):
         refs = subprocess.run(["git", "--git-dir=" + str(root / "repo.git"), "for-each-ref",
                                "--points-at", commit, "--format=%(refname)"],
                               cwd=root, env=env, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=30)
+                              encoding="utf-8", errors="replace", timeout=30,
+                              **hidden_process_kwargs())
         outputs.append(f"$ git for-each-ref --points-at {commit}" + chr(10)
                        + f"exit={refs.returncode}" + chr(10) + refs.stdout + refs.stderr)
         _write_text(evidence, chr(10).join(outputs))
@@ -699,7 +738,8 @@ def _check_git_bundle(zf, prefix, manifest, evidence):
                 return "failed", "manifest.release_tag 不是合法 tag 名称", evidence.name
             proc = subprocess.run(["git", "--git-dir=" + str(root / "repo.git"), "rev-parse",
                                    "refs/tags/" + tag + "^{commit}"], cwd=root, env=env, capture_output=True,
-                                  text=True, encoding="utf-8", errors="replace", timeout=30)
+                                  text=True, encoding="utf-8", errors="replace", timeout=30,
+                                  **hidden_process_kwargs())
             outputs.append(f"$ git rev-parse refs/tags/{tag}" + chr(10)
                            + f"exit={proc.returncode}" + chr(10) + proc.stdout + proc.stderr)
             _write_text(evidence, chr(10).join(outputs))
@@ -710,7 +750,8 @@ def _check_git_bundle(zf, prefix, manifest, evidence):
             if name in {"project.bundle", "manifest.json"}:
                 continue
             proc = subprocess.run(["git", "--git-dir=" + str(root / "repo.git"), "show", f"{commit}:{name}"],
-                                  capture_output=True, timeout=30, env=env)
+                                  capture_output=True, timeout=30, env=env,
+                                  **hidden_process_kwargs())
             if proc.returncode or sha256_bytes(proc.stdout) != item["sha256"]:
                 return "failed", f"Git 提交与包内文件不一致：{name}", evidence.name
     return "passed", "bundle 可独立克隆，完整历史和提交文件与清单一致", evidence.name

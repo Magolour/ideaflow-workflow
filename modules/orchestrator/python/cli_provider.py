@@ -9,9 +9,10 @@ import sys
 
 
 class CLIError(RuntimeError):
-    def __init__(self, code, role, detail):
+    def __init__(self, code, role, detail, raw_output=""):
         self.code = code
         self.role = role
+        self.raw_output = str(raw_output or "")
         super().__init__(f"{code} [{role}] {detail}")
 
 
@@ -47,7 +48,9 @@ class OrchestratorCLIProvider:
         if role not in self.transport.ORCHESTRATOR_ROLES:
             raise CLIError("CLI_UNKNOWN_ROLE", role, "未知编排角色")
         profile = self.profiles[role]
-        header = f"role={role} request_id={request_id or role}\n"
+        header = (f"role={role} request_id={request_id or role}\n"
+                  "这是纯文本结构化输出任务：禁止调用工具、读写文件或执行命令，"
+                  "只返回要求的 JSON 对象。\n")
         messages = [{"role": "system", "content": header + system},
                     {"role": "user", "content": user}]
         for attempt in range(profile.retries + 1):
@@ -93,14 +96,25 @@ class OrchestratorCLIProvider:
 
     def json(self, system, user, *, request_id=None, role=None):
         role = role or request_role(request_id)
-        for attempt in range(self.profiles[role].retries + 1):
-            text = self(system, user, role=role, request_id=request_id).strip()
+        profile = self.profiles.get(role) or self.profiles["default"]
+        prompt = user
+        last_text = ""
+        for attempt in range(profile.retries + 1):
+            text = self(system, prompt, role=role, request_id=request_id).strip()
+            last_text = text
             try:
                 return self._extract_json_object(text)
             except (ValueError, RecursionError):
-                if attempt >= self.profiles[role].retries:
+                if attempt >= profile.retries:
                     break
-        raise CLIError("CLI_BAD_JSON", role, "模型答复必须是 JSON 对象") from None
+                prompt = (
+                    user
+                    + f"\n\n上次回答无法解析为合法 JSON 对象（收到 {len(text)} 个字符）。"
+                    "请只返回一个 JSON 对象，不要 Markdown、代码围栏或解释，"
+                    "并严格满足上述字段要求。"
+                )
+        raise CLIError("CLI_BAD_JSON", role, "模型答复必须是 JSON 对象",
+                       raw_output=last_text[:4000]) from None
 
 
 def json_provider(config_path=None):

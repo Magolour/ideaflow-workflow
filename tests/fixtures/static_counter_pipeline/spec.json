@@ -1,0 +1,150 @@
+{
+  "spec_id": "SPEC-STATIC-COUNTER-001",
+  "version": 1,
+  "status": "confirmed",
+  "app_type": "web",
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-STATIC-COUNTER-001",
+    "version": 1,
+    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "review_ref": {
+    "file": "review.json",
+    "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "delivery_contract": {
+    "app_type": "web",
+    "capability": "static_web",
+    "supported": true,
+    "interaction": "web",
+    "delivery": "single_file",
+    "entry": "index.html",
+    "launch": "file",
+    "offline": true,
+    "allows_backend": false,
+    "allows_network": false,
+    "allows_external_dependencies": false,
+    "required_artifacts": [
+      "index.html"
+    ],
+    "source": "user_requirement",
+    "references": {
+      "requirements": [
+        "R-01"
+      ]
+    },
+    "reviewed": false,
+    "review_status": "not_required",
+    "review": {}
+  },
+  "architecture": "单文件静态 HTML，无 HTTP 后端。",
+  "base_draft": "DRAFT-A",
+  "requirements": [
+    {
+      "id": "R-01",
+      "text": "点击按钮计数加一，页面显示当前计数"
+    }
+  ],
+  "constraints": [
+    "无网络请求"
+  ],
+  "non_goals": [],
+  "not_adopted": [],
+  "decisions": [
+    {
+      "id": "DEC-01",
+      "scope": "点击计数",
+      "choice": "点击加一按钮后显示 1",
+      "reason": "核心功能",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "origin": "features",
+      "satisfies": "full",
+      "cost_days": 0.5,
+      "needs_human": false
+    }
+  ],
+  "modules": [
+    {
+      "id": "M-01",
+      "name": "计数器页面",
+      "responsibility": "单文件 HTML 内嵌样式与脚本实现点击计数",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ],
+      "interfaces": [],
+      "estimate_days": 0.5,
+      "deliverable": "index.html",
+      "acceptance_items": [
+        "点击后页面显示 1"
+      ],
+      "depends_on": [],
+      "write_paths": [
+        "index.html"
+      ],
+      "suggested_role": "ai"
+    }
+  ],
+  "mapping": [
+    {
+      "requirement_id": "R-01",
+      "module_ids": [
+        "M-01"
+      ],
+      "decision_ids": [
+        "DEC-01"
+      ]
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "ACC-01",
+      "requirement_id": "R-01",
+      "criterion": "点击按钮计数加一，页面显示 1",
+      "input": "点击 #inc 一次",
+      "expected": "页面文本出现 1",
+      "module_ids": [
+        "M-01"
+      ],
+      "category_applicability": {
+        "normal": "required",
+        "boundary": "not_applicable",
+        "error": "not_applicable"
+      },
+      "category_reasons": {
+        "boundary": "无边界输入",
+        "error": "无错误分支"
+      }
+    }
+  ],
+  "open_items": [],
+  "effort": {
+    "rows": [
+      {
+        "name": "计数器页面",
+        "optimistic": 0.5,
+        "likely": 0.5,
+        "pessimistic": 1,
+        "expected": 0.5,
+        "deviation": 0.1
+      }
+    ],
+    "expected_total": 0.5,
+    "deviation_total": 0.1,
+    "commit_days": 1,
+    "buffer_low": 0.1,
+    "buffer_high": 0.2
+  },
+  "hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "created_at": "2026-12-18T10:00:00+08:00",
+  "revisions": [],
+  "escalation": null
+}
