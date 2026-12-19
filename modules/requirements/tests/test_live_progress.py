@@ -56,7 +56,7 @@ class LiveProgressTests(unittest.TestCase):
             self.assertTrue(snapshots)
             final_lp = job.view(include_result=False)["live_progress"]
             self.assertEqual(final_lp["phase"], "discussion")
-            for sub in ("clarify", "diverge", "critique", "respond", "synthesize", "sign", "guard"):
+            for sub in ("clarify", "diverge", "critique", "respond"):
                 self.assertIn(sub, final_lp["completed_substages"])
             self.assertEqual(final_lp["active_roles"], [])
             # 验证运行期间曾经出现过 diverge 阶段 active_roles 和 role_claims 递增

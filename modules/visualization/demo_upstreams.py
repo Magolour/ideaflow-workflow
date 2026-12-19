@@ -18,6 +18,7 @@ import argparse
 import copy
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -948,10 +949,17 @@ def make_handler(role: str):
                     cmd = [sys.executable, "main.py"] + ([text] if text else [])
                     started = time.monotonic()
                     try:
-                        env = dict(__import__("os").environ)
+                        env = dict(os.environ)
                         env["PYTHONIOENCODING"] = "utf-8"
+                        hidden = {}
+                        if os.name == "nt":
+                            info = subprocess.STARTUPINFO()
+                            info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                            info.wShowWindow = subprocess.SW_HIDE
+                            hidden = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                      "startupinfo": info}
                         done = subprocess.run(cmd, cwd=str(_FIXTURE_WORKSPACE), capture_output=True, timeout=10,
-                                              stdin=subprocess.DEVNULL, env=env)
+                                              stdin=subprocess.DEVNULL, env=env, **hidden)
                         return self._send(200, {"ok": done.returncode == 0, "kind": "cli", "command": cmd,
                                                 "exit_code": done.returncode,
                                                 "stdout": done.stdout.decode("utf-8", "replace"),

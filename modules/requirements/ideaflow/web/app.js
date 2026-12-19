@@ -432,16 +432,38 @@ function showError(error) {
   setBusy(false);
   const code = error.code || "ERROR";
   const path = error.path ? `（位置：${error.path}）` : "";
-  els.errorMsg.textContent = `${code} · ${error.message}${path}`;
+  const lines = [`${code} · ${error.message}${path}`];
+  if (error.stop_reason) lines.push(`停止原因：${error.stop_reason}`);
+  if (error.current_action) lines.push(`当前动作：${error.current_action}`);
+  if (error.repair_count != null) lines.push(`已修复次数：${error.repair_count}`);
+  if (error.elapsed_ms) lines.push(`已耗时：${Math.round(error.elapsed_ms / 1000)} 秒`);
+  const remaining = Array.isArray(error.remaining_issues) ? error.remaining_issues : [];
+  if (remaining.length) lines.push(`剩余核心问题 ${remaining.length} 项：${remaining.slice(0, 3).map((row) => row.text || row.id).join("；")}`);
+  const conflicts = Array.isArray(error.conflicts) ? error.conflicts : [];
+  if (conflicts.length) lines.push(`冲突双方：${conflicts.slice(0, 2).map((row) => `${row.left || row.constraint || ""} ↔ ${row.right || ""}`).join("；")}`);
+  els.errorMsg.textContent = lines.join("\n");
   const hints = {
-    LLM_NOT_CONFIGURED: "在服务端设置 AI_API_KEY 与 AI_MODEL 后重试；或取消勾选“使用真实模型”。",
-    LLM_UNAVAILABLE: "真实模型调用失败，可查看 run.json 与 ai_calls.jsonl，或改用离线模式。",
-    LLM_BAD_OUTPUT: "模型输出未通过契约校验，可降低温度、换模型后重试；其余角色会继续。",
+    LLM_NOT_CONFIGURED: "在服务端设置 AI_API_KEY 与 AI_MODEL 后重试；仅在明确需要演示时才使用离线模板。",
+    LLM_UNAVAILABLE: "真实模型调用失败，可查看 run.json 与 ai_calls.jsonl；认证、余额或环境故障修复后再恢复。",
+    LLM_BAD_OUTPUT: "模型输出未通过契约校验，可具体检查字段错误后重试；其余角色会继续。",
   };
-  els.errorHint.textContent = hints[code]
-    || (code === "NETWORK"
+  let hint = hints[code];
+  if (!hint && error.failure_class === "internal_error") {
+    hint = `这是内部检查或接线异常（${code}），不是普通需求冲突；请保留错误编号并修复后恢复。`;
+  } else if (!hint && error.failure_class === "provider_error") {
+    hint = "模型认证、余额或配置故障，应立即修复配置后从检查点继续，不应反复重试同一请求。";
+  } else if (!hint && error.failure_class === "external_blocked") {
+    hint = "必要外部条件尚未落实；请先取得外部条件后再恢复。";
+  } else if (!hint && error.offline_template) {
+    hint = "当前是离线模板演示，不能算真实模型运行成功。";
+  } else if (!hint && error.recoverable) {
+    hint = "可从最近检查点继续，只补齐失败或失效部分，不重新执行已完成步骤。";
+  } else if (!hint) {
+    hint = code === "NETWORK"
       ? "请确认本地服务已启动，且端口未被占用。"
-      : "可以调整输入后重试；如果是配置问题，检查运行目录权限。");
+      : "请根据停止原因处理；若没有可恢复检查点，再重新发起需求分析。";
+  }
+  els.errorHint.textContent = hint;
   showOnly(els.errorPanel);
 }
 

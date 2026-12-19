@@ -44,6 +44,17 @@ from pathlib import Path
 # 只影响本模块与两个上游之间的请求，不改系统设置、也不影响页面访问外网。
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+
+def _hidden_windows_kwargs() -> dict:
+    if os.name != "nt":
+        return {}
+    import subprocess
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return {"creationflags": flags, "startupinfo": info}
+
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 
@@ -185,6 +196,7 @@ def _list_cli_models(raw_cfg: dict) -> dict:
                 errors="replace",
                 timeout=12,
                 stdin=subprocess.DEVNULL,
+                **_hidden_windows_kwargs(),
             )
             found: list[str] = []
             for line in (proc.stdout or "").splitlines():
@@ -305,6 +317,7 @@ def _probe_cli(raw_cfg: dict) -> dict:
             errors="replace",
             timeout=8,
             stdin=subprocess.DEVNULL,
+            **_hidden_windows_kwargs(),
         )
         out = (proc.stdout or proc.stderr or "").strip()
         match = re.search(r"\d+\.\d+(?:\.\d+)?", out)

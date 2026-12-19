@@ -243,6 +243,7 @@ const S = {
   runDetail: null,         // /api/run 的历史运行（?run= 时使用）
   events: [],              // 累计事件
   cursor: 0,
+  progressRun: "",         // 当前事件流所属运行标识；变化时清空旧运行事件
   summary: null,           // /api/summary
   summaryState: "",        // "" | "pending"（409 NOT_TERMINAL）| "error"
   replay: null,            // 回放快照 {state, edges, at, seq}
@@ -722,6 +723,15 @@ async function pollProgress() {
     const data = await getJson(`/api/progress?since=${S.cursor}&limit=200`);
     if (generation !== workspaceGeneration) return;
     if (S.mode === "replay") return;
+    const incomingRun = String(data.run_id || data.instance_id || "");
+    if (incomingRun && S.progressRun && incomingRun !== S.progressRun) {
+      /* 新运行复用同一工作区时序号会从头开始：清空旧运行事件并从 seq 0 重新拉取 */
+      S.events = [];
+      S.cursor = 0;
+      S.progressRun = incomingRun;
+      return pollProgress();
+    }
+    if (incomingRun && !S.progressRun) S.progressRun = incomingRun;
     if (S.progress?.status !== data.status || S.progress?.done !== data.done) {
       S.betaLoaded = false;
       S.beta = null;
@@ -752,18 +762,37 @@ async function pollProgress() {
     if (S.view === "records" && !S.recordsLoading && Date.now() - (S.recordsAt || 0) > 3000) {
       void loadRecords(true);
     }
-    render();
+    renderAuto();
   } catch (error) {
     if (generation !== workspaceGeneration) return;
     setError("progress", error);
-    render();
+    renderAuto();
   }
 }
 
 let jobLoading = false;
+/* 需求 job 的 live_progress.phase 上一次观察值：只在阶段真正推进时跟随，不抢用户手动打开的页面 */
+let reqPhaseWatch = { jobId: "", stage: "" };
+function advanceReqPhaseWatch(job, view, stage) {
+  const livePhaseStage = {
+    discussion: "discussion", snapshot: "snapshot", draft: "draft", review: "review", spec: "spec",
+  }[(job && job.live_progress && job.live_progress.phase) || ""];
+  if (!job || !livePhaseStage) return "";
+  if (reqPhaseWatch.jobId !== job.id) {
+    reqPhaseWatch = { jobId: job.id, stage: livePhaseStage };
+    return "";
+  }
+  if (job.state === "running" && reqPhaseWatch.stage !== livePhaseStage) {
+    const previousStage = reqPhaseWatch.stage;
+    reqPhaseWatch.stage = livePhaseStage;
+    if (view === "process" && stage === previousStage) return livePhaseStage;
+  }
+  return "";
+}
 async function loadJob(force = true) {
   if (S.mode === "replay" || switchingSave || (jobLoading && !force)) return;
   const generation = workspaceGeneration;
+  const paint = force ? () => render() : renderAuto;
   const runId = runIdFromUrl();
   const jobId = jobIdFromUrl();
   if (runId) {
@@ -790,10 +819,10 @@ async function loadJob(force = true) {
     } finally {
       if (generation === workspaceGeneration) jobLoading = false;
     }
-    render();
+    paint();
     return;
   }
-  if (!jobId) { S.job = null; S.jobResult = null; render(); return; }
+  if (!jobId) { S.job = null; S.jobResult = null; paint(); return; }
   /* Job 终态且运行详情已就绪后停止重复读取。 */
   const alreadyTerminal = S.job && S.job.id === jobId
     && ["done", "error"].includes(S.job.state)
@@ -809,18 +838,19 @@ async function loadJob(force = true) {
     S.job = (data && data.job) || null;
     S.jobResult = (S.job && S.job.result) || null;
     setError("job", null);
-    /* 需求分析进行中随 live_progress.phase 自动切到当前阶段，避免讨论结束后仍停在旧实时面板 */
-    const livePhaseStage = { discussion: "discussion", snapshot: "snapshot", draft: "draft", review: "review", spec: "spec" }[(S.job && S.job.live_progress && S.job.live_progress.phase) || ""];
-    if (S.job && S.job.state === "running" && livePhaseStage && S.mode === "live" && S.view !== "panorama"
-        && ["discussion", "snapshot", "draft", "review", "spec"].includes(S.stage) && S.stage !== livePhaseStage) {
-      selectStage(livePhaseStage);
+    /* 需求分析进行中随 live_progress.phase 自动切到当前阶段，避免讨论结束后仍停在旧实时面板。
+       只在阶段真正推进、且用户仍停在上一阶段页面时跟随；用户主动翻到其他阶段、总览或记录页时
+       不把页面拽回去，否则需求运行期间其他页面会打不开或被弹走。 */
+    const followedStage = advanceReqPhaseWatch(S.job, S.view, S.stage);
+    if (followedStage) {
+      selectStage(followedStage);
       return;
     }
     /* 刚进入暂停就把页面切到讨论页，否则答复入口不在当前视图里；只在状态跳变那一次切，
-       之后用户自己翻到别的阶段不会被每秒的轮询拽回来。 */
+       且不打断正在看总览/记录/全景的用户。 */
     if (!wasPaused && S.job && S.job.state === "awaiting_human"
         && pendingHumanItems().length && S.mode === "live"
-        && S.stage !== "discussion" && S.view !== "panorama") {
+        && S.stage !== "discussion" && S.view === "process") {
       selectStage("discussion");
       return;
     }
@@ -834,9 +864,10 @@ async function loadJob(force = true) {
       } catch (error) {
         setError("run", error);
       }
-      if (!wasDone && S.job.state === "done" && !S.progress?.total &&
-          S.mode === "live" && S.view !== "panorama") selectStage("spec");
-      else render();
+      if (!wasDone && S.job.state === "done" && !S.progress?.total
+          && S.mode === "live" && S.view === "process"
+          && ["discussion", "snapshot", "draft", "review"].includes(S.stage)) selectStage("spec");
+      else paint();
       return;
     }
   } catch (error) {
@@ -858,7 +889,7 @@ async function loadJob(force = true) {
   } finally {
     if (generation === workspaceGeneration) jobLoading = false;
   }
-  render();
+  paint();
 }
 
 function confirmSpecAndSubmit() {
@@ -896,7 +927,6 @@ function confirmSpecAndSubmit() {
           const sec = Math.max(0, Math.round((Date.now() - handoffTrack.startedAt) / 1000));
           el.textContent = `${sec}s${sec > 90 ? " · 较慢，请稍候" : ""}`;
         }
-        render(true);
       }, 1000);
       try {
         const confirmed = await postJson("/api/spec/confirm", {
@@ -966,7 +996,6 @@ async function submitConfirmedSpecToOrchestrator() {
       const sec = Math.max(0, Math.round((Date.now() - handoffTrack.startedAt) / 1000));
       el.textContent = `${sec}s${sec > 90 ? " · 较慢，请稍候" : ""}`;
     }
-    render(true);
   }, 1000);
   try {
     const useLiveModel = orchBackend === "cli" ||
@@ -1085,7 +1114,7 @@ async function loadSummary() {
   } finally {
     if (summaryRequestGeneration === generation) summaryRequestGeneration = null;
   }
-  render();
+  renderAuto();
 }
 
 async function enterReplay(seq = null, fallback = null) {
@@ -1867,7 +1896,10 @@ async function loadRecords(force = false) {
     changed = true;
   } finally {
     S.recordsLoading = false;
-    if (changed && S.view === "records") render(true);
+    if (changed) {
+      S.recordsVersion = (S.recordsVersion || 0) + 1;
+      if (S.view === "records") renderAuto();
+    }
   }
 }
 function pageRecords() {
@@ -2000,7 +2032,7 @@ function renderTopbar() {
   if (stageEl) {
     const viewLabel = S.view === "overview" ? "运行总览" : S.view === "records" ? "运行记录" : (currentStage.name || S.stage || "工作台");
     const statusLabel = S.view === "overview" || S.view === "records" ? (INSTANCE_LABEL[p.status] || p.status || "未开始") : (STAGE_STATE_LABEL[currentStage.state] || currentStage.state || "");
-    stageEl.innerHTML = `<span class="ts-name">${esc(viewLabel)}</span><span class="ts-status">${esc(statusLabel)}</span>`;
+    setHTMLIfChanged(stageEl, `<span class="ts-name">${esc(viewLabel)}</span><span class="ts-status">${esc(statusLabel)}</span>`);
   }
   const primary = $("#primaryAction");
   if (primary) {
@@ -2042,10 +2074,10 @@ function renderRail() {
   const percent = applicableCount ? Math.round((doneCount / applicableCount) * 100) : 0;
   const rp = $("#railProgress");
   if (rp) {
-    rp.innerHTML = `
+    setHTMLIfChanged(rp, `
       <div class="rp-head"><span class="rp-title">整体进度</span><span class="rp-value">${percent}<small>%</small></span></div>
       <div class="rp-bar"><i style="width:${percent}%"></i></div>
-      <div class="rp-meta"><span><b>${doneCount}</b> / ${applicableCount} 阶段完成</span>${skippedCount ? `<span>· <b>${skippedCount}</b> 已跳过</span>` : ""}${activeCount ? `<span>· <b>${activeCount}</b> 项进行中</span>` : ""}</div>`;
+      <div class="rp-meta"><span><b>${doneCount}</b> / ${applicableCount} 阶段完成</span>${skippedCount ? `<span>· <b>${skippedCount}</b> 已跳过</span>` : ""}${activeCount ? `<span>· <b>${activeCount}</b> 项进行中</span>` : ""}</div>`);
   }
   const overviewBtn = $("#navOverview");
   if (overviewBtn) overviewBtn.setAttribute("aria-current", S.view === "overview" ? "true" : "false");
@@ -2054,7 +2086,7 @@ function renderRail() {
   const list = $("#stageList");
   const currentPhase = S.view === "overview" || S.view === "records" || S.view === "panorama" ? null : phaseOfStage(S.stage);
   const labels = { done: "已完成", running: "进行中", waiting: "待处理", failed: "失败", blocked: "阻塞", pending: "待开始", skipped: "已跳过" };
-  list.innerHTML = BUSINESS_PHASES.map((phase) => {
+  setHTMLIfChanged(list, BUSINESS_PHASES.map((phase) => {
     const rows = phase.stages.map((key) => byKey[key]).filter(Boolean);
     if (!rows.length) return "";
     const state = combineStageState(rows.map((row) => row.state));
@@ -2068,7 +2100,7 @@ function renderRail() {
         <span class="stage-meta">${esc(detail)}</span></span>
       <span class="phase-state ${esc(state)}">${esc(labels[state] || state)}</span>
     </button></li>`;
-  }).join("");
+  }).join(""));
 
   const gates = gateSummary();
   const pending = gates.filter((g) => g.state === "warn").length + gates.filter((g) => g.state === "unknown").length;
@@ -2097,7 +2129,7 @@ function renderFlowBar() {
   const percent = applicableCount ? Math.round((doneCount / applicableCount) * 100) : 0;
   const activePhase = FLOW_PHASES.find((phase) => phase.stages.includes(S.stage));
   const labels = { done: "已完成", running: "进行中", waiting: "待处理", failed: "失败", blocked: "阻塞", pending: "待开始", skipped: "已跳过" };
-  host.innerHTML = `<div class="flow-steps" role="tablist" aria-label="流程阶段">
+  setHTMLIfChanged(host, `<div class="flow-steps" role="tablist" aria-label="流程阶段">
     ${FLOW_PHASES.map((phase, index) => {
       const state = combineStageState(phase.stages.map((key) => (byKey[key] || {}).state || "pending"));
       const current = activePhase && activePhase.key === phase.key && S.view !== "panorama";
@@ -2114,18 +2146,18 @@ function renderFlowBar() {
   <div class="flow-overall" title="整体流程完成度">
     <div class="flow-overall-bar"><i style="width:${percent}%"></i></div>
     <span><b>${percent}%</b><small>${doneCount}/${applicableCount} 阶段${skippedCount ? ` · ${skippedCount} 跳过` : ""}</small></span>
-  </div>`;
+  </div>`);
 }
 function renderMainHead() {
   renderFlowBar();
   $("#btnLive").classList.toggle("on", S.mode === "live");
   $("#btnReplayMode").classList.toggle("on", S.mode === "replay");
   const gates = gateSummary();
-  $("#gatesMini").innerHTML = `<span>${icon("shield")} 质量门禁</span>` + gates.map((g) => {
+  setHTMLIfChanged($("#gatesMini"), `<span>${icon("shield")} 质量门禁</span>` + gates.map((g) => {
     const cls = g.state === "ok" ? "ok" : (g.state === "warn" ? "warn" : "");
     const mark = g.state === "ok" ? "✓" : (g.state === "warn" ? "△" : "?");
     return `<span class="gate-pill ${cls}" title="${esc(g.detail)}">${esc(g.label)} ${mark}${g.state === "warn" ? " " + esc(g.detail) : ""}</span>`;
-  }).join("");
+  }).join(""));
 }
 
 function renderSignature() {
@@ -2169,7 +2201,131 @@ function renderSignature() {
     p.delivery ? p.delivery.status : "", rows,
     S.editing ? S.editing.mode : "", S.onlyCritical, S.statusFilter, S.zoom,
     S.selected ? `${S.selected.type}:${S.selected.id}` : "", S.events.length,
-    jobSig, resSig, wsSig, errSig, healthSig, S.summary ? "1" : "0"].join("|");
+    jobSig, resSig, wsSig, errSig, healthSig, S.summary ? "1" : "0",
+    S.recordsVersion || 0].join("|");
+}
+
+function _cssEscape(value) {
+  if (typeof CSS !== "undefined" && CSS.escape) return CSS.escape(String(value));
+  return String(value).replace(/[^a-zA-Z0-9_-]/g, (ch) => `\\${ch}`);
+}
+
+function _elementKey(el) {
+  if (!el || el.nodeType !== 1) return "";
+  if (el.id) return `#${_cssEscape(el.id)}`;
+  const parts = [];
+  let node = el;
+  while (node && node.nodeType === 1 && node !== document.body && node !== document.documentElement) {
+    if (node.id) { parts.unshift(`#${_cssEscape(node.id)}`); break; }
+    let index = 1;
+    let sib = node;
+    while ((sib = sib.previousElementSibling)) index += 1;
+    const cls = node.classList && node.classList.length
+      ? "." + Array.from(node.classList).map(_cssEscape).join(".") : "";
+    const detail = node.dataset && node.dataset.detailKey
+      ? `[data-detail-key="${_cssEscape(node.dataset.detailKey)}"]` : "";
+    parts.unshift(`${node.tagName.toLowerCase()}${cls}${detail}:nth-child(${index})`);
+    node = node.parentElement;
+  }
+  return parts.join(" > ");
+}
+
+function captureUiState() {
+  const scrolls = [];
+  document.querySelectorAll("body *").forEach((el) => {
+    if (el === document.documentElement || el === document.body) return;
+    if (!el.scrollTop && !el.scrollLeft) return;
+    const key = _elementKey(el);
+    if (key) scrolls.push({ key, top: el.scrollTop, left: el.scrollLeft });
+  });
+  const active = document.activeElement;
+  let focus = null;
+  if (active && active !== document.body && active.matches
+      && active.matches("button,a,input,select,textarea,[tabindex]")) {
+    focus = { key: _elementKey(active), start: null, end: null };
+    if (typeof active.selectionStart === "number") {
+      focus.start = active.selectionStart;
+      focus.end = active.selectionEnd;
+    }
+  }
+  return {
+    winX: typeof window.scrollX === "number" ? window.scrollX : 0,
+    winY: typeof window.scrollY === "number" ? window.scrollY : 0,
+    scrolls, focus,
+  };
+}
+
+function restoreUiState(state) {
+  if (!state) return;
+  uiStateRestoring = true;
+  try {
+    for (const row of state.scrolls) {
+      let el = null;
+      try { el = document.querySelector(row.key); } catch { el = null; }
+      if (!el) continue;
+      if (row.top) el.scrollTop = row.top;
+      if (row.left) el.scrollLeft = row.left;
+    }
+    if ((state.winX || state.winY) && typeof window.scrollTo === "function") {
+      window.scrollTo(state.winX, state.winY);
+    }
+    if (state.focus) {
+      try {
+        const el = document.querySelector(state.focus.key);
+        const current = document.activeElement;
+        if (el && (!current || current === document.body)) {
+          el.focus({ preventScroll: true });
+          if (state.focus.start != null && typeof el.setSelectionRange === "function") {
+            el.setSelectionRange(state.focus.start, state.focus.end ?? state.focus.start);
+          }
+        }
+      } catch { /* 目标元素已不存在时忽略焦点恢复 */ }
+    }
+  } finally {
+    uiStateRestoring = false;
+  }
+}
+
+function setHTMLIfChanged(el, html) {
+  if (!el) return false;
+  if (el.__lastRenderedHTML === html) return false;
+  el.innerHTML = html;
+  el.__lastRenderedHTML = html;
+  return true;
+}
+
+const INTERACTION_QUIET_MS = 400;
+let uiStateRestoring = false;
+function markUserInteraction(ev) {
+  if (uiStateRestoring) return;
+  if (ev && ev.isTrusted === false) return;
+  S.interactingUntil = Date.now() + INTERACTION_QUIET_MS;
+}
+
+/* 轮询触发的渲染不能打断点击、滚轮或输入：交互期间只记录待刷新，交互结束后合并渲染一次。 */
+function renderAuto() {
+  S.autoRenderPending = true;
+  if (S.autoRenderTimer) return;
+  const schedule = () => {
+    const wait = Math.max(60, (S.interactingUntil || 0) - Date.now() + 60);
+    S.autoRenderTimer = setTimeout(() => {
+      S.autoRenderTimer = null;
+      if ((S.interactingUntil || 0) > Date.now()) { schedule(); return; }
+      if (!S.autoRenderPending) return;
+      S.autoRenderPending = false;
+      S.lastAutoRender = Date.now();
+      render();
+    }, wait);
+  };
+  schedule();
+}
+
+function bindInteractionGuards() {
+  if (typeof window === "undefined" || !window.addEventListener) return;
+  ["pointerdown", "mousedown", "touchstart", "touchmove", "keydown", "wheel"].forEach((type) => {
+    window.addEventListener(type, markUserInteraction, { capture: true, passive: true });
+  });
+  window.addEventListener("scroll", markUserInteraction, { capture: true, passive: true });
 }
 
 function render(force) {
@@ -2177,9 +2333,11 @@ function render(force) {
   if (!force && active && ["SELECT", "INPUT", "TEXTAREA"].includes(active.tagName)) return;
   const signature = renderSignature();
   if (!force && signature === S.lastRenderSig) return;
+  const pageKey = [S.mode, S.view, S.stage, S.execView || "", S.planView || "", S.deliveryTab || ""].join(":");
+  const samePage = S.lastRenderedPage === pageKey;
+  const uiState = samePage ? captureUiState() : null;
   S.lastRenderSig = signature;
-  const scrollHost = document.querySelector("#view-process");
-  const savedScroll = scrollHost ? scrollHost.scrollTop : 0;
+  S.lastRenderedPage = pageKey;
   renderTopbar();
   renderRail();
   renderMainHead();
@@ -2188,7 +2346,14 @@ function render(force) {
   renderInspector();
   renderStatusbar();
   renderReplayBar();
-  if (scrollHost && S.view !== "overview" && S.view !== "records") scrollHost.scrollTop = savedScroll;
+  if (samePage) restoreUiState(uiState);
+  else {
+    ["#view-process", "#view-board", "#view-graph", "#inspector"].forEach((selector) => {
+      const host = document.querySelector(selector);
+      if (host) host.scrollTop = 0;
+    });
+    if (typeof window.scrollTo === "function") window.scrollTo(0, 0);
+  }
 }
 
 /* ---------- 图标（内联 SVG，页面保持自包含） ---------- */
@@ -2293,7 +2458,7 @@ function renderView() {
     $("#view-graph").hidden = $("#view-board").hidden = true;
     const host = $("#view-process");
     host.hidden = false;
-    host.innerHTML = S.view === "overview" ? pageOverview() : pageRecords();
+    setHTMLIfChanged(host, S.view === "overview" ? pageOverview() : pageRecords());
     if (S.importing && S.mode === "live") renderOverlay();
     else $("#overlay").hidden = true;
     return;
@@ -2303,8 +2468,7 @@ function renderView() {
     const host = $("#view-process");
     host.hidden = false;
     capturePanScroll(host);
-    host.innerHTML = panorama();
-    bindPanorama(host);
+    if (setHTMLIfChanged(host, panorama())) bindPanorama(host);
     return;
   }
   if (S.stage === "execution" && (!S.execView || S.execView === "board")) {
@@ -2327,8 +2491,9 @@ function renderView() {
   } else {
     const opened = new Set(Array.from(stageHost.querySelectorAll("details[open][data-detail-key]"),
       el => el.dataset.detailKey));
-    stageHost.innerHTML = stagePage(S.stage);
-    stageHost.querySelectorAll("details[data-detail-key]").forEach(el => { el.open = opened.has(el.dataset.detailKey); });
+    if (setHTMLIfChanged(stageHost, stagePage(S.stage))) {
+      stageHost.querySelectorAll("details[data-detail-key]").forEach(el => { el.open = opened.has(el.dataset.detailKey); });
+    }
   }
   renderOverlay();
 }
@@ -2377,48 +2542,47 @@ function gateBanner(wait) {
 }
 
 function renderStageHead() {
+  const host = $("#stageHead");
+  let html = "";
   if (S.view === "overview" || S.view === "records") {
     const title = S.view === "overview" ? "运行总览" : "运行记录";
     const lead = S.view === "overview" ? "先看当前进度、阻塞、下一步和需要处理的问题；完整明细进入各业务页面。" : "需求模块历史运行与工作流存档分开列出，当前运行状态单独显示。";
-    $("#stageHead").innerHTML = `<div class="sh-main"><span class="sh-icon">${icon(S.view === "overview" ? "flag" : "list")}</span>
+    html = `<div class="sh-main"><span class="sh-icon">${icon(S.view === "overview" ? "flag" : "list")}</span>
       <div class="sh-text"><h2>${esc(title)}</h2><p>${esc(lead)}</p></div></div>
       <div class="sh-actions"><button class="btn ghost small" data-refresh-records="1" ${S.view === "records" ? "" : "hidden"}>刷新</button></div>`;
-    return;
-  }
-  if (S.view === "panorama") {
+  } else if (S.view === "panorama") {
     const modeLabel = S.overviewMode === "expanded"
       ? "全部展开 · 9 阶段子图同屏"
       : (S.overviewMode.startsWith("drill:")
         ? `阶段子图 · ${(STAGES.find((s) => s.key === S.overviewMode.slice(6)) || {}).name || S.overviewMode.slice(6)}`
         : "精简总览 · 双泳道全景与人工门");
     const banner = gateBanner(stageWaitingGate());
-    $("#stageHead").innerHTML = `
+    html = `
       <div class="sh-main">
         <span class="sh-icon">${icon("layers")}</span>
         <div class="sh-text"><h2>全景流程图</h2><p>${esc(modeLabel)}${S.mode === "replay" && S.replay ? ` · 回放 seq ${S.replay.seq}` : ""}</p></div>
       </div>
       ${handoffStrip()}
       ${banner || specGateBanner(true)}`;
-    const go = $("#stageHead [data-goto-wait]");
-    if (go) go.addEventListener("click", () => selectStage(go.dataset.gotoWait));
-    return;
+  } else {
+    const stages = displayStages();
+    const stage = stages.find((row) => row.key === S.stage) || stages[0];
+    const labels = { done: "已完成", running: "进行中", waiting: "等待人工",
+      failed: "失败", blocked: "阻塞", pending: "未开始", skipped: "跳过" };
+    const banner = gateBanner(stageWaitingGate());
+    const logic = STAGE_LOGIC[stage.key];
+    const logicTitle = logic ? `输入：${logic.input} → 处理：${logic.process} → 产出：${logic.output}` : "";
+    html = `
+      <div class="sh-main">
+        <span class="sh-icon">${icon(STAGE_ICON[stage.key] || "file")}</span>
+        <div class="sh-text"><h2>${esc(stage.name)}<span class="stage-logic-chip" title="${esc(logicTitle)}">${icon("book")}本页说明</span></h2><p>${esc(stage.meta || "")}${S.editing ? " · 编辑中：只能改未开始的任务，已开始的任务请用变更重新入队" : ""}</p></div>
+        <span class="pill ${stage.state}">${labels[stage.state] || stage.state}</span>
+      </div>
+      <div class="sh-actions">${stageActions(stage.key)}</div>
+      ${handoffStrip()}
+      ${banner || specGateBanner()}`;
   }
-  const stages = displayStages();
-  const stage = stages.find((row) => row.key === S.stage) || stages[0];
-  const labels = { done: "已完成", running: "进行中", waiting: "等待人工",
-    failed: "失败", blocked: "阻塞", pending: "未开始", skipped: "跳过" };
-  const banner = gateBanner(stageWaitingGate());
-  const logic = STAGE_LOGIC[stage.key];
-  const logicTitle = logic ? `输入：${logic.input} → 处理：${logic.process} → 产出：${logic.output}` : "";
-  $("#stageHead").innerHTML = `
-    <div class="sh-main">
-      <span class="sh-icon">${icon(STAGE_ICON[stage.key] || "file")}</span>
-      <div class="sh-text"><h2>${esc(stage.name)}<span class="stage-logic-chip" title="${esc(logicTitle)}">${icon("book")}本页说明</span></h2><p>${esc(stage.meta || "")}${S.editing ? " · 编辑中：只能改未开始的任务，已开始的任务请用变更重新入队" : ""}</p></div>
-      <span class="pill ${stage.state}">${labels[stage.state] || stage.state}</span>
-    </div>
-    <div class="sh-actions">${stageActions(stage.key)}</div>
-    ${handoffStrip()}
-    ${banner || specGateBanner()}`;
+  if (!setHTMLIfChanged(host, html)) return;
   const go = $("#stageHead [data-goto-wait]");
   if (go) go.addEventListener("click", () => selectStage(go.dataset.gotoWait));
 }
@@ -2680,20 +2844,86 @@ function stageRunning(title, extraHtml = "") {
     </div>${extraHtml || ""}</div>`;
 }
 
+function jobFailureInfo(job) {
+  const err = (job && job.error) || {};
+  const cls = String(err.failure_class || "");
+  const code = String(err.code || "REQUIREMENT_ERROR");
+  const legacy = !cls && err.recoverable === undefined;
+  const recoverable = err.recoverable === true || legacy;
+  const remaining = Array.isArray(err.remaining_issues) ? err.remaining_issues : [];
+  const conflicts = Array.isArray(err.conflicts) ? err.conflicts : [];
+  const stopReason = String(err.stop_reason || cls || code);
+  const action = String(err.current_action || err.message || "需求模块执行失败");
+  let title = "需求分析失败";
+  if (cls === "internal_error") title = `内部错误（${code}）`;
+  else if (cls === "provider_error") title = `模型/认证故障（${code}）`;
+  else if (cls === "external_blocked") title = "外部条件未落实";
+  else if (conflicts.length) title = "需求约束/行为冲突";
+  else if (cls === "candidate_pending") title = "候选复核未完成";
+  else if (cls === "verification_failed") title = "复核未通过";
+  else if (cls === "budget_exhausted") title = "预算已耗尽";
+  else if (cls === "review_pending") title = "当前版本审查未补齐";
+  else if (cls === "round_limit") title = "达到轮次上限";
+  if (legacy) title = "需求分析失败";
+  return {
+    title, cls, code, recoverable, remaining, conflicts, stopReason, action,
+    legacy,
+    message: String(err.message || "需求模块执行失败"),
+    repairCount: Number(err.repair_count || 0),
+    totalCalls: Number(err.total_calls || 0),
+    attempt: Number(err.attempt || 0),
+    elapsedMs: Number(err.active_seconds != null
+      ? Number(err.active_seconds) * 1000
+      : (err.elapsed_ms || (job && job.elapsed_ms) || 0)),
+    offlineTemplate: err.offline_template === true || (job && job.backend === "mock"),
+  };
+}
+
+function jobFailureDetailsHtml(info) {
+  const rows = [];
+  rows.push(`<div class="kv"><span>停止原因</span><b>${esc(info.stopReason || "—")}</b></div>`);
+  rows.push(`<div class="kv"><span>当前动作</span><b>${esc(info.action || "—")}</b></div>`);
+  rows.push(`<div class="kv"><span>已修复次数</span><b>${esc(String(info.repairCount || 0))}</b></div>`);
+  if (info.totalCalls) rows.push(`<div class="kv"><span>累计模型调用</span><b>${esc(String(info.totalCalls))}</b></div>`);
+  if (info.attempt) rows.push(`<div class="kv"><span>执行 attempt</span><b>${esc(String(info.attempt))}</b></div>`);
+  if (info.elapsedMs) rows.push(`<div class="kv"><span>本次耗时</span><b>${Math.round(info.elapsedMs / 1000)} 秒</b></div>`);
+  const issues = info.remaining.length
+    ? `<h5>剩余核心问题（${info.remaining.length}）</h5><ul class="claim-list">${info.remaining.map((row) => `<li><span class="mono">${esc(row.id || "")}</span> <span>${esc(row.text || "")}${row.fix_attempts ? ` · 已尝试 ${esc(String(row.fix_attempts))} 次` : ""}</span></li>`).join("")}</ul>`
+    : "";
+  const conflicts = info.conflicts.length
+    ? `<h5>冲突双方</h5><ul class="claim-list">${info.conflicts.map((row) => `<li><span class="mono">${esc(row.id || "")}</span><span>${esc(row.left || row.constraint || "")} ${row.right ? `↔ ${esc(row.right)}` : ""}${row.evidence ? ` · 证据：${esc(row.evidence)}` : ""}</span></li>`).join("")}</ul>`
+    : "";
+  return `<div class="stage-kv">${rows.join("")}</div>${issues}${conflicts}`;
+}
+
+function jobFailureFooter(info) {
+  if (info.cls === "internal_error") {
+    return `这是内部检查或接线异常（${esc(info.code)}），不是需要继续业务讨论的需求冲突；请保留错误编号并修复后恢复。`;
+  }
+  if (info.offlineTemplate) {
+    return "当前是离线模板演示，结果不能算真实模型运行成功；可在配置真实模型后重新运行。";
+  }
+  if (info.recoverable) {
+    return "可从最近检查点继续：只补齐失败或失效的部分，不重新执行已完成的澄清与发散。";
+  }
+  return "该错误没有可恢复检查点；请根据上面的停止原因修复后重新发起需求运行。";
+}
+
 function stageJobError(title, job, extraHtml = "") {
-  const reason = (job && job.error && job.error.message) || "需求模块执行失败";
-  const retryBtn = S.mode === "live"
-    ? `<button class="btn primary" data-retry-job>重试需求分析</button>`
+  const info = jobFailureInfo(job);
+  const retryBtn = S.mode === "live" && info.recoverable
+    ? `<button class="btn primary" data-retry-job>从检查点继续</button>`
     : "";
   const newRunBtn = S.mode === "live"
-    ? `<button class="btn ghost" data-nr="idea">用需求文本运行</button>`
+    ? `<button class="btn ghost" data-nr="idea">重新发起需求分析</button>`
     : "";
   return `<div class="page">
     ${pageHero(title, "需求分析失败", "")}
     <div class="card">
-      <h4>${icon("alert")}失败原因</h4>
-      <p style="white-space:pre-wrap">${esc(reason)}</p>
-      <p class="muted">可以点击重试继续复用已完成步骤，或重新发起一次需求分析。</p>
+      <h4>${icon("alert")}${esc(info.title)}</h4>
+      <p style="white-space:pre-wrap">${esc(info.message)}</p>
+      ${jobFailureDetailsHtml(info)}
+      <p class="muted">${jobFailureFooter(info)}</p>
       ${retryBtn || newRunBtn ? `<div class="row-actions">${retryBtn}${newRunBtn}</div>` : ""}
     </div>
     ${extraHtml || ""}
@@ -2706,7 +2936,7 @@ async function retryFailedJob() {
       const response = await fetch("/api/job/retry", {
         method: "POST",
         headers: { "Content-Type": "application/json; charset=utf-8" },
-        body: JSON.stringify({ job_id: S.job.id }),
+        body: JSON.stringify({ job_id: S.job.id, expected_state_version: S.job.state_version }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
@@ -2957,11 +3187,14 @@ function auditDetails({ collapsible = true, hasEscalation = (typeof escalationOf
 }
 
 const DISC_STAGE_LABELS = {
-  clarify: "需求澄清", diverge: "独立发散", critique: "交叉质疑", respond: "回应异议",
+  clarify: "需求澄清", diverge: "独立发散", baseline: "需求初稿",
+  critique: "审查需求稿", respond: "修订与复核", gate: "门禁与发布",
   synthesize: "方案综合", sign: "立场签署", guard: "共识守卫", integrate: "方案整合",
   review: "复核", intake: "输入理解", spec: "规格整理",
 };
-const DISC_DEFAULT_STAGES = ["clarify", "diverge", "critique", "respond", "synthesize", "sign", "guard"];
+const DISC_STAGE_ORDER = ["clarify", "diverge", "baseline", "critique", "respond", "gate"];
+const DISC_DEFAULT_STAGES = [...DISC_STAGE_ORDER];
+const DISC_LEGACY_STAGES = ["synthesize", "sign", "guard"];
 const DISC_KIND_LABEL = {
   claim: "主张", objection: "异议", response: "回应", option: "候选方案",
   decision: "综合决策", assumption: "关键假设", question: "未决问题", event: "讨论动态",
@@ -2976,20 +3209,39 @@ function liveProgressOf() {
   return (job && job.live_progress) ? job.live_progress : null;
 }
 
+const POST_DISCUSSION_STEPS = ["snapshot", "features", "drafts", "review", "spec", "audit", "done"];
+function discussionLiveFinished(lp) {
+  const doneSteps = (lp && lp.completed_spec_steps) || [];
+  const step = (lp && lp.spec_step) || "";
+  return doneSteps.includes("discussion") || POST_DISCUSSION_STEPS.includes(step);
+}
 function discussionStagesFor(disc, lp) {
   const doneSubs = new Set((lp && lp.completed_substages) || []);
   const current = lp && lp.substage ? lp.substage : "";
+  const finished = discussionLiveFinished(lp);
+  const rank = (key) => {
+    const index = DISC_STAGE_ORDER.indexOf(key);
+    return index >= 0 ? index : (DISC_LEGACY_STAGES.includes(key) ? 20 : 10);
+  };
   const explicit = Array.isArray(disc && disc.stages) ? disc.stages : [];
   if (explicit.length) {
-    return explicit.map((row) => {
+    return [...explicit].sort((a, b) => rank(a.key) - rank(b.key)).map((row) => {
       const key = row.key === "review" ? "guard" : row.key;
-      const done = Boolean(row.done) || doneSubs.has(key);
-      return { key, label: row.label || DISC_STAGE_LABELS[key] || key, done, active: !done && (current === key || current === row.key) };
+      const active = !finished && (current === key || current === row.key);
+      const passed = current && rank(key) < rank(current);
+      const afterActive = Boolean(current) && rank(key) > rank(current);
+      const done = finished || ((Boolean(row.done) || doneSubs.has(key) || passed) && !active && !afterActive);
+      return { key, label: row.label || DISC_STAGE_LABELS[key] || key, done, active };
     });
   }
-  return DISC_DEFAULT_STAGES.map((key) => {
-    const done = doneSubs.has(key);
-    return { key, label: DISC_STAGE_LABELS[key] || key, done, active: !done && current === key };
+  const dynamic = [...doneSubs].filter((key) => !DISC_DEFAULT_STAGES.includes(key));
+  const keys = [...DISC_DEFAULT_STAGES, ...dynamic];
+  return keys.map((key) => {
+    const active = !finished && current === key;
+    const passed = current && rank(key) < rank(current);
+    const afterActive = Boolean(current) && rank(key) > rank(current);
+    const done = finished || ((doneSubs.has(key) || passed) && !active && !afterActive);
+    return { key, label: DISC_STAGE_LABELS[key] || key, done, active };
   });
 }
 
@@ -3238,9 +3490,45 @@ function liveDiscussionPhase(logs) {
   return phase;
 }
 
+function stageLivePostDiscussion(lp, logs, extraHtml) {
+  const running = jobRunning();
+  const step = (lp && lp.spec_step) || "snapshot";
+  const labels = {
+    snapshot: "解析需求快照", features: "归纳功能清单", drafts: "生成候选方案草案",
+    review: "多角色评审方案", spec: "整合设计规格", audit: "规格自审查", done: "需求分析完成",
+  };
+  const label = labels[step] || "后续阶段";
+  const stages = discussionStagesFor(null, lp);
+  const rows = logs.slice(-40).reverse().map((row) => `<div class="disc-msg" style="grid-template-columns:30px minmax(0,1fr);gap:9px">
+    <span class="disc-avatar" style="background:#EEF2FF;color:#4F46E5;width:30px;height:30px;border-radius:9px">${icon("activity")}</span>
+    <div class="disc-bubble" style="border-radius:4px 11px 11px 11px;padding:9px 11px">
+      <div class="disc-head" style="margin-bottom:3px"><span class="disc-role-name">运行日志</span><span class="disc-time">${row.at != null ? esc(Math.round(row.at)) + "s" : ""}</span></div>
+      <div class="disc-text" style="font-size:12.5px">${esc(row.text || "")}</div>
+    </div></div>`).join("");
+  return `<div class="page">
+    ${pageHero("六角色讨论", `讨论已完成 · 当前：${label}${running ? "" : "（已结束）"}`, "")}
+    ${extraHtml || ""}
+    <section class="live-panel${running ? " is-running" : ""}">
+      <div class="live-head">
+        <span class="live-badge ${running ? "is-live" : "is-done"}"><span class="pulse"></span>${running ? "LIVE" : "已结束"}</span>
+        <strong class="live-title">讨论与发布门禁已完成 · 正在${esc(label)}</strong>
+        <span class="live-meta">结果生成后会在这里自动切换为完整讨论记录${running ? " · 页面每 2 秒刷新" : ""}</span>
+      </div>
+      <div class="live-progress-line"><i style="width:100%"></i></div>
+      <div class="stage-track">${stages.map((row) => `<span class="stage-pill done">${icon("check")}${esc(row.label)}</span>`).join("")}</div>
+    </section>
+    <section class="card">
+      <h4>${icon("activity")}实时动态<span class="count">${logs.length} 条</span></h4>
+      ${rows ? `<div class="disc-feed" style="gap:9px">${rows}</div>` : '<p class="muted">正在处理后续阶段，完成后自动显示完整讨论记录。</p>'}
+    </section>
+  </div>`;
+}
+
 function stageLiveDiscussion(extraHtml = "") {
   const lp = liveProgressOf();
   const logs = jobLogs();
+  if (discussionLiveFinished(lp)) return stageLivePostDiscussion(lp, logs, extraHtml);
+  const running = jobRunning();
   const stages = discussionStagesFor(null, lp);
   const activeIds = (lp && lp.active_roles) || [];
   const doneIds = (lp && lp.done_roles) || [];
@@ -3249,7 +3537,7 @@ function stageLiveDiscussion(extraHtml = "") {
   const postActive = postPhase === "convergence" || postPhase === "question_audit";
   const postLabel = postPhase === "question_audit" ? "人工问题独立复核" : "问题收敛";
   const roleIds = [...new Set([...activeIds, ...failedIds, ...doneIds, ...BEFORE_ROLE_IDS])];
-  const roleFocus = { ba: "识别用户、场景与需求缺口", user: "真实使用场景与迁移成本", tech: "技术可行性与实现风险", innovation: "替代方案与差异化能力", risk: "成本、进度与实施风险", skeptic: "攻击关键假设与证据", synthesizer: "整合主张并产出候选方案" };
+  const roleFocus = { ba: "识别用户、场景与需求缺口", user: "真实使用场景与迁移成本", tech: "技术可行性与实现风险", innovation: "替代方案与差异化能力", risk: "成本、进度与实施风险", skeptic: "攻击关键假设与证据", synthesizer: "整合需求稿并自动裁决修订" };
   const rolesHtml = roleIds.map((id) => {
     const active = activeIds.includes(id);
     const failed = failedIds.includes(id);
@@ -3270,21 +3558,29 @@ function stageLiveDiscussion(extraHtml = "") {
       <div class="disc-text" style="font-size:12.5px">${esc(row.text || "")}</div>
     </div></div>`).join("");
   const doneCount = stages.filter((row) => row.done).length;
+  const allDone = stages.length > 0 && doneCount === stages.length;
   const percent = stages.length ? Math.round((doneCount / stages.length) * 100) : 0;
   const current = stages.find((row) => row.active);
   const title = postActive
     ? (postPhase === "question_audit" ? "讨论已完成 · 正在独立复核人工问题" : "讨论已完成 · 正在收敛问题")
-    : (current ? `六角色正在协作 · ${current.label}` : "六角色讨论进行中");
-  const leadPhase = postActive ? `${postLabel}中` : "正在实时生成";
+    : (!running ? "六角色讨论已结束"
+      : (current ? `六角色正在协作 · ${current.label}`
+        : (allDone ? "阶段已完成 · 正在检查发布门禁" : "六角色讨论进行中")));
+  const leadPhase = postActive ? `${postLabel}中`
+    : (!running ? "已结束"
+      : (current ? `${current.label}中`
+        : (allDone ? "正在检查发布门禁" : "正在实时生成")));
   const metaText = postActive
-    ? `讨论 <b>${doneCount}/${stages.length}</b> 个子阶段已完成 · 正在${postLabel} · 页面每 2 秒刷新`
-    : `已完成 <b>${doneCount}/${stages.length}</b> 个子阶段 · 页面每 2 秒刷新`;
+    ? `讨论 <b>${doneCount}/${stages.length}</b> 个子阶段已完成 · 正在${postLabel}${running ? " · 页面每 2 秒刷新" : ""}`
+    : (allDone && running
+      ? `已完成 <b>${doneCount}/${stages.length}</b> 个子阶段 · 正在检查质量门禁 · 页面每 2 秒刷新`
+      : `已完成 <b>${doneCount}/${stages.length}</b> 个子阶段${running ? " · 页面每 2 秒刷新" : ""}`);
   return `<div class="page">
-    ${pageHero("六角色讨论", `需求分析进行中 · 第 ${lp && lp.round != null ? esc(lp.round) : "—"} 轮 · ${leadPhase}`, "")}
+    ${pageHero("六角色讨论", `需求分析${running ? "进行中" : "已结束"} · 第 ${lp && lp.round != null ? esc(lp.round) : "—"} 轮 · ${esc(leadPhase)}`, "")}
     ${extraHtml || ""}
-    <section class="live-panel is-running">
+    <section class="live-panel${running ? " is-running" : ""}">
       <div class="live-head">
-        <span class="live-badge is-live"><span class="pulse"></span>LIVE</span>
+        <span class="live-badge ${running ? "is-live" : "is-done"}"><span class="pulse"></span>${running ? "LIVE" : "已结束"}</span>
         <strong class="live-title">${esc(title)}</strong>
         <span class="live-meta">${metaText}</span>
       </div>
@@ -3313,6 +3609,59 @@ function discussionStatStrip(disc, data) {
   return `<div class="stat-strip">${rows.map(([label, value, iconName]) => `<span class="stat-chip">${icon(iconName)}${esc(label)} <b>${esc(value)}</b></span>`).join("")}</div>`;
 }
 
+function baselineLoopCard(baseline) {
+  if (!baseline || !Array.isArray(baseline.requirements)) return "";
+  const gate = baseline.gate || {};
+  const passed = Boolean(gate.passed);
+  const statusLabel = baseline.status === "published" ? "已发布"
+    : baseline.status === "stopped" ? "已停止" : "审查中";
+  const product = baseline.product || {};
+  const reqRows = baseline.requirements.map((req) => {
+    const acceptance = (req.acceptance || []).map((item) => `<li>${esc(item)}</li>`).join("") || "<li>缺少可判定验收条件</li>";
+    const exceptions = (req.exceptions || []).map((item) => `<li>${esc(item)}</li>`).join("");
+    return `<details style="margin-top:8px">
+      <summary style="cursor:pointer;font-weight:600">${esc(req.id)} · ${esc(req.name || "")}
+        <span class="badge ${req.priority === "must" ? "failed" : "tone-slate"}">${esc(req.priority || "should")}</span>
+      </summary>
+      <p>${esc(req.text || "")}</p>
+      <p class="muted">参与者：${esc((req.actors || []).join("、") || "未指定")} ｜ 触发：${esc(req.trigger || "未指定")}</p>
+      ${exceptions ? `<p class="muted">异常与边界：</p><ul>${exceptions}</ul>` : ""}
+      <p class="muted">验收条件：</p><ul>${acceptance}</ul>
+    </details>`;
+  }).join("");
+  const issues = baseline.issues || [];
+  const issueRows = issues.slice(-12).map((row) => `<tr>
+    <td class="mono">${esc(row.id)}</td><td>${esc(row.role || "")}</td>
+    <td class="mono">${esc(row.requirement_id || "")}</td><td>${esc(row.field || "")}</td>
+    <td>${esc(row.text || "")}</td><td>${esc(row.status || "")}</td>
+  </tr>`).join("");
+  const revisions = baseline.revisions || [];
+  const revisionRows = revisions.slice(-12).map((row) => `<tr>
+    <td class="mono">${esc(row.id)}</td><td class="mono">${esc(row.issue_id || "")}</td>
+    <td>${esc(row.action || "")}</td><td class="mono">${esc(row.requirement_id || "")}</td>
+    <td>${esc((row.changed_fields || []).join("、"))}</td>
+    <td>${row.verified ? "已复核" : "待复核"}</td>
+  </tr>`).join("");
+  const reasons = (gate.reasons || []).map((item) => `<li>${esc(item)}</li>`).join("");
+  const budget = baseline.budget || {};
+  return `<div class="card" style="margin-bottom:16px">
+    <h4>${icon("shield")}需求基线 ${esc(baseline.baseline_id || "BL-001")} v${esc(baseline.version || 1)}
+      <span class="badge ${passed ? "passed" : baseline.status === "stopped" ? "failed" : "blocked"}">${esc(statusLabel)}</span>
+      <span class="badge ${passed ? "passed" : "failed"}">${passed ? "门禁通过" : "门禁未通过"}</span>
+    </h4>
+    <p class="muted">产品目标：${esc(product.goal || baseline.idea || "")} ｜ 目标用户：${esc((product.target_users || []).join("、") || "未指定")}
+      ｜ 场景：${esc((product.scenarios || []).join("、") || "未指定")} ｜ 预算：审查 ${esc(budget.review_rounds ?? 0)} · 修订 ${esc(budget.revision_calls ?? 0)} · 复核 ${esc(budget.verification_calls ?? 0)}</p>
+    ${reasons ? `<p class="muted">未通过原因：</p><ul>${reasons}</ul>` : ""}
+    ${reqRows}
+    ${issues.length ? `<details style="margin-top:10px"><summary style="cursor:pointer">审查问题（${issues.length} 项）</summary>
+      <div class="stage-table-scroll"><table class="grid"><thead><tr><th>问题</th><th>角色</th><th>需求</th><th>字段</th><th>说明</th><th>状态</th></tr></thead><tbody>${issueRows}</tbody></table></div>
+    </details>` : ""}
+    ${revisions.length ? `<details style="margin-top:8px"><summary style="cursor:pointer">修订与复核记录（${revisions.length} 条）</summary>
+      <div class="stage-table-scroll"><table class="grid"><thead><tr><th>修订</th><th>问题</th><th>动作</th><th>需求</th><th>变更字段</th><th>复核</th></tr></thead><tbody>${revisionRows}</tbody></table></div>
+    </details>` : ""}
+  </div>`;
+}
+
 function pageDiscussion() {
   const pendingCard = pendingHumanCard();
   const answeredCard = answeredHumanCard();
@@ -3326,11 +3675,11 @@ function pageDiscussion() {
         ? stageDataCard("约束", `<ul>${res.constraints.map(text => `<li>${esc(text)}</li>`).join("")}</ul>`)
         : ""}</div>`;
   }
+  const jobNow = viewJob();
+  if (!fullReplay() && jobNow && jobNow.state === "error") {
+    return stageJobError("六角色讨论", jobNow, answeredCard);
+  }
   if (!disc) {
-    const job = viewJob();
-    if (job && job.state === "error") {
-      return stageJobError("六角色讨论", job, answeredCard);
-    }
     if (pendingCard) {
       return `<div class="page">
         ${pageHero("六角色讨论", "已暂停，等待人工处理", "")}
@@ -3342,6 +3691,7 @@ function pageDiscussion() {
     return stageEmpty("讨论数据没有被保存", "这次运行可能是在旧版本需求模块上跑的；重新跑一次入口 1 即可看到角色发言。", runNewIdeaBtn());
   }
   const data = discussionData();
+  const baselineCard = baselineLoopCard(res.baseline || data.baseline || disc.baseline);
   const lp = liveProgressOf();
   const activeIds = new Set((lp && lp.active_roles) || []);
   const doneIds = new Set((lp && lp.done_roles) || []);
@@ -3437,6 +3787,7 @@ function pageDiscussion() {
   const events = data.events || res.events || disc.events || [];
   return `<div class="page">
     ${pageHero("六角色讨论", `第 ${detailText(disc.round)} 轮 · ${disc.stage ? (DISC_STAGE_LABELS[disc.stage] || disc.stage) : "讨论记录"}`, `<div class="steps">${steps}</div>`)}
+    ${baselineCard}
     ${pendingCard}
     ${answeredCard}
     ${discussionLivePanel(disc, data, res)}
@@ -4591,7 +4942,7 @@ function renderExecutionBoard() {
     { key: "attention", title: "需要处理", hint: "失败、阻塞、待复核或等待人工", match: (t) => ["failed", "blocked", "review"].includes(t.status) || ((viewState()?.waiting_on?.object_id === t.task_id)) },
     { key: "done", title: "已完成", hint: "已完成或已跳过", match: (t) => ["done", "skipped"].includes(t.status) },
   ];
-  host.innerHTML = `<div class="page execution-board-page">
+  const html = `<div class="page execution-board-page">
     ${executionViewTabs("board")}
     ${executionFocusCard(deliveryWorkspaceFiles(), taskStatusCounts(), all.filter((t) => t.evidence?.length && evidenceState(t.evidence) === "passed").length)}
     <div class="task-board">
@@ -4609,6 +4960,7 @@ function renderExecutionBoard() {
       }).join("")}
     </div>
   </div>`;
+  if (!setHTMLIfChanged(host, html)) return;
   host.querySelectorAll("[data-board-task]").forEach((card) => card.addEventListener("click", () => selectTask(card.dataset.boardTask)));
 }
 function pageExecutionEvents() {
@@ -5150,16 +5502,21 @@ function renderOverlay() {
   } else if (job && job.state === "error") {
     show = true;
     kind = "error";
-    title = "需求分析失败";
-    const rawReason = typeof job.error === "string"
-      ? job.error
-      : (job.error && (job.error.message || job.error.detail)) || "需求模块报错";
-    const reason = String(rawReason).trim() || "需求模块报错";
-    const suffix = /[。！？.!?]$/.test(reason) ? "" : "。";
-    text = reason.includes("重试")
-      ? reason
-      : `${reason}${suffix}可以点重试重新跑；也可以取消勾选「走真实模型」用离线模板。`;
-    retry = true;
+    const info = jobFailureInfo(job);
+    title = info.title;
+    if (info.legacy) {
+      const reason = String(info.message || "需求模块报错").trim() || "需求模块报错";
+      const suffix = /[。！？.!?]$/.test(reason) ? "" : "。";
+      text = reason.includes("重试") ? reason : `${reason}${suffix}可以点重试`;
+      retry = true;
+    } else {
+      const parts = [info.message, `停止原因：${info.stopReason || "—"}`, `当前动作：${info.action || "—"}`];
+      if (info.remaining.length) parts.push(`剩余核心问题 ${info.remaining.length} 项：${info.remaining.slice(0, 3).map((row) => row.text).join("；")}`);
+      if (info.conflicts.length) parts.push(`冲突双方：${info.conflicts.slice(0, 2).map((row) => `${row.left || row.constraint || ""} ↔ ${row.right || ""}`).join("；")}`);
+      parts.push(jobFailureFooter(info));
+      text = parts.join("\n");
+      retry = info.recoverable;
+    }
   } else if (S.importing && S.mode === "live") {
     show = true;
     kind = "loading";
@@ -5269,7 +5626,7 @@ const NODE_W = 152, NODE_H = 64, GAP_X = 96, GAP_Y = 22, PAD = 24;
 
 function renderGraph() {
   const host = $("#view-graph");
-  if (!graphEdges().length && !graphTasks().length) { host.innerHTML = ""; return; }
+  if (!graphEdges().length && !graphTasks().length) { setHTMLIfChanged(host, ""); return; }
   const L = graphLayers();
   const crit = criticalPath();
   const editing = S.editing;
@@ -5383,7 +5740,7 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
 
   const svgW = Math.round(width * zoom);
   const svgH = Math.round(height * zoom);
-  host.innerHTML = `
+  const html = `
     <div class="graph-shell">
       <div class="graph-view-switch">${arrangeTabs("graph")}</div>
       <div class="graph-toolbar">
@@ -5425,6 +5782,7 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
         <span class="legend-item"><span class="legend-dot" style="background:#E08A00"></span>blocked</span>
       </div>
     </div>`;
+  if (!setHTMLIfChanged(host, html)) return;
 
   /* 交互：节点 / 边 / 工具 */
   $$("#view-graph .node-card").forEach((node) => {
@@ -6658,7 +7016,7 @@ function renderStatusbar() {
   const backend = orch && orch.ok
     ? `<span class="ok">●</span> 编排器 ${esc(orch.upstream)}`
     : `<span class="bad">●</span> 编排器不可用`;
-  $("#sbBackend").innerHTML = `后端 ${backend} · 需求模块 ${req && req.ok ? '<span class="ok">●</span> 在线' : '<span class="bad">●</span> 不可用'}`;
+  setHTMLIfChanged($("#sbBackend"), `后端 ${backend} · 需求模块 ${req && req.ok ? '<span class="ok">●</span> 在线' : '<span class="bad">●</span> 不可用'}`);
 
   const storage = p.storage || (!fullReplay() && S.summary?.storage);
   $("#sbStorage").textContent = `存储 ${storage || "未启用"}`;
@@ -6678,15 +7036,15 @@ function renderStatusbar() {
   const ok = gates.filter((g) => g.state === "ok").length;
   const warn = gates.filter((g) => g.state === "warn").length;
   const unknown = gates.filter((g) => g.state === "unknown").length;
-  $("#sbGates").innerHTML = `质量门禁：<span class="${warn ? "warn" : "ok"}">${ok} 通过</span>`
+  setHTMLIfChanged($("#sbGates"), `质量门禁：<span class="${warn ? "warn" : "ok"}">${ok} 通过</span>`
     + (warn ? ` · <span class="warn">${warn} 待处理</span>` : "")
-    + (unknown ? ` · <span class="muted">${unknown} 未提供</span>` : "");
+    + (unknown ? ` · <span class="muted">${unknown} 未提供</span>` : ""));
 
   const stale = S.lastSync ? (Date.now() - S.lastSync) / 1000 : null;
-  $("#sbSync").innerHTML = S.mode === "replay"
+  setHTMLIfChanged($("#sbSync"), S.mode === "replay"
     ? `回放位置 seq ${esc(S.replay ? S.replay.seq : "—")} / ${replayMax()}`
     : (stale == null ? "同步 —"
-      : `<span class="${stale > 15 ? "bad" : stale > 5 ? "warn" : "ok"}">同步 ${stale.toFixed(1)}s 前</span>`);
+      : `<span class="${stale > 15 ? "bad" : stale > 5 ? "warn" : "ok"}">同步 ${stale.toFixed(1)}s 前</span>`));
 }
 
 function renderReplayBar() {
@@ -7395,6 +7753,7 @@ async function resetPreviousRun(status) {
   S.runPreview = null;
   S.events = [];
   S.cursor = 0;
+  S.progressRun = "";
   S.cursorForReplay = 0;
   S.replay = null;
   S.job = null;
@@ -7457,15 +7816,12 @@ async function startNewRun() {
     }
     if (!idea) throw new Error("请输入需求文本，或切到入口 2 粘贴规格");
     const confirmedBy = $("#nrConfirmedBy").value.trim();
-    if (!confirmedBy) {
-      $("#nrConfirmedBy").focus();
-      throw new Error("请填写需求确认人姓名");
-    }
     if (live && !models.bindings.requirements?.default && !serverHasLlmConfig() && !reqHasCliConfig())
       throw new Error("请在模型配置中心绑定需求模块的默认模型");
     await resetPreviousRun(status);
-    status.textContent = "需求分析中：讨论 → 快照 → 草案 → 评审 → 规格…";
-    const payload = { idea, flow: "spec", live, await_answers: true, confirmed_by: confirmedBy };
+    status.textContent = "需求基线闭环中：审查 → 修订 → 复核 → 门禁 → 快照/PRD/规格…";
+    const payload = { idea, flow: "spec", live, await_answers: false };
+    if (confirmedBy) payload.confirmed_by = confirmedBy;
     if (useReqCliBackend(live)) payload.backend = "cli";
     const created = await postJson("/api/generate", payload);
     const jobId = created && created.job_id;
@@ -7516,7 +7872,9 @@ async function startNewRun() {
 }
 
 async function refreshAfterStart() {
+  S.events = [];
   S.cursor = 0;
+  S.progressRun = "";
   await pollProgress();
   await loadHealth();
   render();
@@ -7911,6 +8269,7 @@ function exportReport() {
 async function init() {
   const pageTitle = new URLSearchParams(location.search).get("title");
   if (pageTitle) document.title = `IdeaFlow · ${pageTitle}`;
+  bindInteractionGuards();
   bindStaticEvents();
   bindModelControls();
   await refreshModels();
