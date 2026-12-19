@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Thread
 
 from ideaflow.demo import run_case
-from ideaflow.server import load_run, make_server, scan_runs
+from ideaflow.server import load_run, make_server, resolve_history_run, scan_local_runs, scan_runs
 
 
 class ConsoleDataTest(unittest.TestCase):
@@ -91,6 +91,69 @@ class ConsoleDataTest(unittest.TestCase):
     def test_unknown_or_unsafe_run_is_rejected(self) -> None:
         self.assertIsNone(load_run(self.base, "missing"))
         self.assertIsNone(load_run(self.base, "../etc"))
+
+
+class LocalHistoryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name)
+        self.base = self.repo / "output" / "current" / "requirements"
+        self.base.mkdir(parents=True)
+
+    @staticmethod
+    def make_run(root: Path, name: str, idea: str) -> Path:
+        folder = root / name
+        folder.mkdir(parents=True)
+        (folder / "spec.json").write_text(json.dumps({
+            "spec_id": "SPEC-" + name, "version": 1, "status": "confirmed", "modules": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        (folder / "snapshot.json").write_text(json.dumps({
+            "source": {"raw_text": idea}, "items": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        return folder
+
+    def test_lists_runs_from_all_local_stores_and_opens_remote_run(self) -> None:
+        current = self.make_run(self.base, "20261219-100000-spec-current", "当前工程运行")
+        old_root = self.repo / "output" / "old-demo" / "requirements"
+        old = self.make_run(old_root, "20261219-090000-spec-old", "旧输出目录运行")
+        module_root = self.repo / "modules" / "requirements" / "runs"
+        module_run = self.make_run(module_root, "20261219-080000-spec-module", "默认运行目录")
+        rows = scan_local_runs(self.base, repo_root=self.repo)
+        self.assertEqual({row["id"] for row in rows}, {current.name, old.name, module_run.name})
+        by_id = {row["id"]: row for row in rows}
+        self.assertEqual(by_id[old.name]["root"], "output/old-demo/requirements")
+        self.assertEqual(by_id[old.name]["idea"], "旧输出目录运行")
+        self.assertEqual(resolve_history_run(self.base, old.name, repo_root=self.repo), old.resolve())
+        self.assertIsNone(resolve_history_run(self.base, "../etc", repo_root=self.repo))
+
+        with make_server("127.0.0.1", 0, self.base, quiet=True,
+                         history_repo_root=self.repo) as server:
+            thread = Thread(target=server.serve_forever, args=(0.02,))
+            thread.start()
+            client = HTTPConnection(*server.server_address, timeout=5)
+            try:
+                client.request("GET", "/api/runs")
+                response = client.getresponse()
+                body = json.loads(response.read())
+                self.assertEqual(response.status, 200)
+                self.assertEqual({row["id"] for row in body["runs"]},
+                                 {current.name, old.name, module_run.name})
+                client.request("GET", "/api/run?id=" + old.name)
+                response = client.getresponse()
+                payload = json.loads(response.read())
+                self.assertEqual(response.status, 200)
+                self.assertEqual(payload["id"], old.name)
+                self.assertEqual(payload["spec"]["spec_id"], "SPEC-" + old.name)
+                client.request("DELETE", "/api/run?id=" + old.name)
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                response.read()
+                self.assertFalse(old.exists())
+            finally:
+                client.close()
+                server.shutdown()
+                thread.join()
 
 
 if __name__ == "__main__":

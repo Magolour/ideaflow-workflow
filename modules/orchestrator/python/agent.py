@@ -69,6 +69,85 @@ UPLOAD_PATH = ROOT / "json" / "uploaded_tasks.json"
 WEB_PAGE = ROOT / "web" / "index.html"
 DEFAULT_BASE_URL = "https://ws-381dxklyh659xv9g.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
 DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
+_REPO_ROOT = ROOT.parents[1]
+_SAVE_SCAN_SKIP = {".git", ".venv", "venv", "node_modules", "__pycache__",
+                   ".pytest_cache", ".mypy_cache", "archive"}
+
+
+def _under_repo_output(path: str | Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        return Path(path).resolve().is_relative_to((_REPO_ROOT / "output").resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _local_save_roots(active_out: str | Path | None = None, *, include_local: bool = False) -> list[Path]:
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(path: Path) -> None:
+        try:
+            resolved = Path(path).resolve()
+        except OSError:
+            return
+        if resolved in seen or resolved.is_symlink() or not resolved.is_dir():
+            return
+        seen.add(resolved)
+        roots.append(resolved)
+
+    if active_out is not None:
+        add(Path(active_out) / "saves")
+    if include_local:
+        output = _REPO_ROOT / "output"
+        if output.is_dir():
+            for dirpath, dirnames, _filenames in os.walk(output):
+                current = Path(dirpath)
+                try:
+                    depth = len(current.relative_to(output).parts)
+                except ValueError:
+                    continue
+                if depth > 7:
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [name for name in dirnames
+                               if not name.startswith(".") and name not in _SAVE_SCAN_SKIP]
+                if current.name == "saves" and not current.is_symlink():
+                    add(current)
+                    dirnames[:] = []
+    return roots
+
+
+def _collect_local_saves(active_out: str | Path | None = None, *,
+                         include_local: bool | None = None) -> list[dict]:
+    if include_local is None:
+        include_local = _under_repo_output(active_out) if active_out is not None else False
+    roots = _local_save_roots(active_out, include_local=include_local)
+    by_id: dict[str, dict] = {}
+    for root in roots:
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            continue
+        for path in children:
+            if path.name.startswith(".") or path.is_symlink() or not path.is_dir():
+                continue
+            try:
+                meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            save_id = str(meta.get("save_id") or path.name)
+            if save_id in by_id:
+                continue
+            item = dict(meta)
+            item["save_id"] = save_id
+            by_id[save_id] = item
+    return sorted(by_id.values(),
+                  key=lambda row: (str(row.get("saved_at") or ""), str(row.get("save_id") or "")),
+                  reverse=True)
 EDGE_TYPES = {"force", "data", "resource"}
 BLOCKING_EDGE_TYPES = {"force", "data"}  # resource 只表示共享资源，不参与调度阻塞
 GRAPH_EDIT_OPS = {"add_edge", "del_edge", "set_edge_type"}
@@ -4453,32 +4532,36 @@ class RealtimeAgent:
                     self._remove_save_tree(staged)
             return meta
 
+    def _resolve_save_dir(self, save_id):
+        if not isinstance(save_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}", save_id):
+            raise ValueError("无效存档 ID")
+        for root in _local_save_roots(self.out_dir, include_local=_under_repo_output(self.out_dir)):
+            try:
+                if root.is_symlink() or not root.is_dir():
+                    continue
+                path = root / save_id
+                if path.is_symlink() or not path.is_dir():
+                    continue
+                if path.resolve().parent != root.resolve():
+                    continue
+                if (path / "meta.json").is_file():
+                    return path
+            except OSError:
+                continue
+        raise FileNotFoundError("存档不存在")
+
     def list_saves(self):
         with self.lock:
-            root = self.out_dir / "saves"
-            if not root.is_dir() or root.is_symlink():
-                return []
-            rows = []
-            for path in root.iterdir():
-                if path.name.startswith(".") or path.is_symlink():
-                    continue
-                try:
-                    file = self._save_path(path.name) / "meta.json"
-                    rows.append(json.loads(file.read_text(encoding="utf-8")))
-                except (OSError, ValueError):
-                    continue
-            return sorted(rows, key=lambda row: (row["saved_at"], row["save_id"]), reverse=True)
+            return _collect_local_saves(self.out_dir)
 
     def delete_save(self, save_id):
         with self.lock:
-            path = self._save_path(save_id)
-            if not (path / "meta.json").is_file():
-                raise FileNotFoundError("存档不存在")
+            path = self._resolve_save_dir(save_id)
             self._remove_save_tree(path)
 
     def load_save(self, save_id):
         with self._checkpoint_boundary():
-            path = self._save_path(save_id)
+            path = self._resolve_save_dir(save_id)
             meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
             data = json.loads((path / "state.json").read_text(encoding="utf-8"))
             state = self._saved_fields(data)
@@ -4639,6 +4722,11 @@ class AgentHandler(BaseHTTPRequestHandler):
         handler = getattr(self, "_legacy_" + method, None)
         if manager is None:
             return handler() if handler else self._send(404, {"error": "not found"})
+        if method == "GET" and path == "/api/saves":
+            active_out = manager.agent.out_dir if manager.agent is not None else None
+            include_local = _under_repo_output(getattr(manager.store, "output", None))
+            self._send(200, {"saves": _collect_local_saves(active_out, include_local=include_local)})
+            return
         if path == "/api/projects" or path.startswith("/api/projects/"):
             with manager.lock:
                 conflict = manager.conflict(self.headers)

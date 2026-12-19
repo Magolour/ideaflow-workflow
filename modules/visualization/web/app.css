@@ -3070,7 +3070,8 @@ body.inspector-open .inspector { display: block; }
 .quick-link span { display: flex; flex-direction: column; min-width: 0; }
 .quick-link b { font-size: 12.5px; color: #1E293B; }
 .quick-link small { font-size: 10.5px; color: #94A3B8; }
-.records-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; }
+.records-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; align-items: start; }
+.records-grid > .card { min-width: 0; }
 
 /* ----- 执行看板 / 事件日志 ----- */
 .execution-board-page { gap: 10px; }
@@ -3105,6 +3106,8 @@ body.inspector-open .inspector { display: block; }
   .inspector { position: fixed; top: var(--topbar); right: 0; bottom: var(--statusbar); width: min(360px, 92vw); z-index: 75; box-shadow: -18px 0 44px -24px rgba(15,23,42,.45); }
   .overview-grid { grid-template-columns: minmax(0,1fr); }
   .task-board { grid-template-columns: repeat(2, minmax(0,1fr)); }
+}
+@media (max-width: 760px) {
   .records-grid { grid-template-columns: minmax(0,1fr); }
 }
 @media (max-width: 900px) {

@@ -1271,6 +1271,119 @@ def scan_runs(base: Path, *, limit: int = 60) -> list[dict[str, Any]]:
     return rows
 
 
+_HISTORY_SKIP_DIRS = {
+    ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache",
+    "discussion", "saves", "attempts", "evidence", "files", "workspace", "archive",
+}
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _is_history_run_dir(folder: Path) -> bool:
+    if not folder.is_dir() or folder.name.startswith("."):
+        return False
+    try:
+        names = {child.name for child in folder.iterdir() if child.is_file()}
+    except OSError:
+        return False
+    if names & {"app_manifest.json", "scaffold_contract.json", "plan.json"}:
+        return False
+    if not names & {"spec.json", "snapshot.json", "proposal.md", "flow.json"}:
+        return False
+    return bool(names & {"proposal.md", "snapshot.json", "flow.json", "baseline.json"}) or (
+        folder / "discussion").is_dir()
+
+
+def local_history_roots(base: Path, *, repo_root: str | Path | None = None) -> list[Path]:
+    """Collect the current runs_dir plus local requirement run stores under the repo."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(path: Path) -> None:
+        try:
+            resolved = Path(path).resolve()
+        except OSError:
+            return
+        if resolved in seen or not resolved.is_dir():
+            return
+        seen.add(resolved)
+        roots.append(resolved)
+
+    add(base)
+    repo = Path(repo_root).resolve() if repo_root is not None else _REPO_ROOT
+    add(repo / "modules" / "requirements" / "runs")
+    output = repo / "output"
+    if output.is_dir():
+        for dirpath, dirnames, _filenames in os.walk(output):
+            current = Path(dirpath)
+            try:
+                depth = len(current.relative_to(output).parts)
+            except ValueError:
+                continue
+            if depth > 3:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                name for name in dirnames
+                if not name.startswith(".") and name not in _HISTORY_SKIP_DIRS
+            ]
+            try:
+                runs = [child for child in current.iterdir()
+                        if child.is_dir() and _is_history_run_dir(child)]
+            except OSError:
+                continue
+            if runs:
+                add(current)
+                run_names = {child.name for child in runs}
+                dirnames[:] = [name for name in dirnames if name not in run_names]
+    return roots
+
+
+def scan_local_runs(base: Path, *, limit: int = 500,
+                    repo_root: str | Path | None = None,
+                    roots: list[Path] | None = None) -> list[dict[str, Any]]:
+    """List runs from the current store and all local historical stores, newest first."""
+    root_list = roots if roots is not None else local_history_roots(base, repo_root=repo_root)
+    repo = Path(repo_root).resolve() if repo_root is not None else _REPO_ROOT
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for root in root_list:
+        try:
+            scanned = scan_runs(root, limit=limit)
+        except OSError:
+            continue
+        for row in scanned:
+            run_id = str(row.get("id") or "")
+            if not run_id or run_id in seen:
+                continue
+            seen.add(run_id)
+            item = dict(row)
+            try:
+                item["root"] = root.resolve().relative_to(repo).as_posix()
+            except (OSError, ValueError):
+                item["root"] = str(root)
+            rows.append(item)
+    rows.sort(key=lambda row: str(row.get("updated") or ""), reverse=True)
+    return rows[:limit]
+
+
+def resolve_history_run(base: Path, run_id: str, *,
+                        repo_root: str | Path | None = None) -> Path | None:
+    """Find a run directory in the current store or any local historical store."""
+    direct = _safe_run_dir(base, run_id)
+    if direct is not None:
+        return direct
+    if not run_id or run_id.startswith(".") or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
+        return None
+    base_resolved = base.resolve()
+    for root in local_history_roots(base, repo_root=repo_root):
+        if root == base_resolved:
+            continue
+        target = _safe_run_dir(root, run_id)
+        if target is not None:
+            return target
+    return None
+
+
 def _discussion_view(board: dict[str, Any] | None, events: list[dict[str, Any]]) -> dict[str, Any] | None:
     """把黑板与讨论事件折成前端要的 discussion 结构（历史运行也能回看讨论）。"""
     if not board:
@@ -1462,7 +1575,8 @@ def _resume_run(store, target, body, runtime):
 
 
 def make_server(host: str, port: int, runs_dir: str | Path, *,
-                quiet: bool = False, answer_timeout: float = 0.0) -> ThreadingHTTPServer:
+                quiet: bool = False, answer_timeout: float = 0.0,
+                history_repo_root: str | Path | None = None) -> ThreadingHTTPServer:
     base = Path(runs_dir).resolve()
     base.mkdir(parents=True, exist_ok=True)
     store = JobStore(base)
@@ -1511,7 +1625,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 elif route.path == "/api/spec/trace":
                     self._handle_spec_trace(parse_qs(route.query))
                 elif route.path == "/api/runs":
-                    self._send_json(HTTPStatus.OK, {"runs": scan_runs(base)})
+                    self._send_json(HTTPStatus.OK, {
+                        "runs": scan_local_runs(base, repo_root=history_repo_root)})
                 elif route.path == "/api/req/checkpoints":
                     self._requirements(route.path, {"run_id": parse_qs(route.query).get("run_id", [None])[0]})
                 elif route.path == "/api/req/replay":
@@ -1521,7 +1636,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                         run_id = (parse_qs(route.query).get("id") or [""])[0]
                     else:
                         run_id = unquote(route.path[len("/api/run/"):])
-                    payload = load_run(base, run_id)
+                    run_dir = resolve_history_run(base, run_id, repo_root=history_repo_root)
+                    payload = load_run(run_dir.parent, run_id) if run_dir is not None else None
                     if payload is None:
                         raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
                     self._send_json(HTTPStatus.OK, payload)
@@ -1685,7 +1801,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
                 query = parse_qs(route.query)
                 run_id = (query.get("id") or [""])[0]
-                target = _safe_run_dir(base, run_id)
+                target = resolve_history_run(base, run_id, repo_root=history_repo_root)
                 if target is None:
                     raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
                 shutil.rmtree(target)
@@ -1901,7 +2017,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             run_id = query.get("run_id", [""])[0]
             if not run_id:
                 raise ApiError(400, "MISSING_RUN_ID", "需要 run_id")
-            directory = _safe_run_dir(base, run_id)
+            directory = resolve_history_run(base, run_id, repo_root=history_repo_root)
             if directory is None:
                 raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
             try:
@@ -1991,7 +2107,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
         def _handle_download(self, query: dict[str, list[str]]) -> None:
             run_id = (query.get("run_id") or [""])[0]
             artifact = (query.get("artifact") or [""])[0]
-            run_dir = store.run_dir(run_id)
+            run_dir = store.run_dir(run_id) or resolve_history_run(
+                base, run_id, repo_root=history_repo_root)
             if run_dir is None:
                 raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行，请先生成文档")
 
@@ -2004,7 +2121,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 raise ApiError(400, "INVALID_FORMAT", "format 只支持 md 或 html")
 
             target = (run_dir / "proposal.md").resolve()
-            if not target.is_relative_to(base) or not target.exists():
+            if not target.is_relative_to(run_dir.resolve()) or not target.exists():
                 raise ApiError(404, "UNKNOWN_RUN", "运行目录不在允许范围内")
 
             markdown = target.read_text(encoding="utf-8")
@@ -2057,7 +2174,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 fallback, suffix = (("design-spec.md", "spec.md") if artifact == "spec-md"
                                     else ("design-spec.json", "spec.json"))
 
-            if not target.is_relative_to(base) or not target.exists():
+            if not target.is_relative_to(run_dir.resolve()) or not target.exists():
                 raise ApiError(404, "UNKNOWN_RUN", "运行目录不在允许范围内")
             self._send_file(target.read_bytes(), content_type,
                             f"{run_id}-{suffix}", fallback)

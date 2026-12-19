@@ -375,6 +375,49 @@ class ProjectsTest(unittest.TestCase):
             worker.join(5)
             self.assertEqual(result["res"][0], 200)
 
+    def test_local_workflow_saves_are_listed_across_output_stores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            manager = ProjectManager(repo / "output", mock=True)
+            manager.create("Current")
+            save_id = "20261203-082248-3cc95129aa3d"
+            old = repo / "output" / "old-demo" / "saves" / save_id
+            old.mkdir(parents=True)
+            (old / "meta.json").write_text(json.dumps({
+                "name": "旧工程存档", "saved_at": "2026-12-03T08:22:48+08:00",
+                "save_id": save_id, "status": "waiting_human", "done": 1, "total": 3,
+            }, ensure_ascii=False), encoding="utf-8")
+            server = AgentServer(("127.0.0.1", 0), AgentHandler)
+            server.manager = manager
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            try:
+                port = server.server_port
+
+                def call(method, path, status=200):
+                    conn = HTTPConnection("127.0.0.1", port, timeout=10)
+                    try:
+                        conn.request(method, path)
+                        response = conn.getresponse()
+                        body = json.loads(response.read())
+                        self.assertEqual(response.status, status, body)
+                        return body
+                    finally:
+                        conn.close()
+
+                with patch("agent._REPO_ROOT", repo):
+                    saves = call("GET", "/api/saves")["saves"]
+                    self.assertIn(save_id, [row["save_id"] for row in saves])
+                    call("DELETE", "/api/saves?id=" + save_id)
+                    self.assertFalse(old.exists())
+                    self.assertNotIn(
+                        save_id, [row["save_id"] for row in call("GET", "/api/saves")["saves"]])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                manager.close()
+
     def test_restart_marks_pausing_req_job_as_interrupted(self):
         class _DeadReq:
             def status(self, job_id):
