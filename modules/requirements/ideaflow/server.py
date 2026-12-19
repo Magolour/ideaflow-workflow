@@ -42,6 +42,7 @@ from .spec import load_spec
 from .spec_edit import edit_spec_item
 from .spec_reconcile import reconcile_spec
 from .prd import trace_requirement
+from .req_checkpoints import ReqCheckpointStore
 from .resume import resume_final_gate
 from .drafts import Draft
 from .snapshot import Snapshot, load as load_snapshot
@@ -112,6 +113,10 @@ def _copy_live_progress(lp: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+class _JobCancelled(BaseException):
+    pass
+
+
 @dataclass
 class Job:
     id: str
@@ -155,6 +160,28 @@ class Job:
     _lock: threading.Lock | None = field(default=None, repr=False, compare=False)
     cli_control: CliControl = field(default_factory=CliControl, repr=False, compare=False)
 
+    _cancelled: bool = False
+    _worker: threading.Thread | None = field(default=None, repr=False)
+    _store: ReqCheckpointStore | None = field(default=None, repr=False)
+    resume_artifacts: bool = False
+
+    def persist(self):
+        if self._store and self.run_dir and not self._cancelled:
+            self._store.write_job_meta(self.run_dir.name, self)
+
+    def milestone(self, stage, name):
+        self.wait_if_paused()
+        if self._store and self.run_dir:
+            self.persist()
+            self._store.create(self.run_dir.name, stage, name)
+
+    def cancel(self):
+        with self._answer_lock:
+            self._cancelled = True
+            self.pause_event.set()
+            self._answer_event.set()
+            self.cli_control.cancelled.set()
+
     def __post_init__(self):
         self.pause_event.set()
 
@@ -169,6 +196,7 @@ class Job:
             else:
                 self._paused_seconds += time.monotonic() - self._paused_at
                 self.pause_event.set()
+            self.persist()
             self._answer_event.set()
 
     @property
@@ -188,6 +216,8 @@ class Job:
     def wait_if_paused(self):
         while True:
             with self._answer_lock:
+                if self._cancelled:
+                    raise _JobCancelled
                 self._parked = self.paused
                 if not self.paused:
                     return
@@ -212,11 +242,14 @@ class Job:
             self.state_version += 1
             self._continue_requested = False
             self._answer_event.clear()
+            self.persist()
         self.log(f"等待人工处理：{len(items)} 项（阻断 {len(blocking)} 项）")
         with self._answer_lock:
             deadline = self._active_time() + self.answer_timeout if self.answer_timeout > 0 else None
         while True:
             with self._answer_lock:
+                if self._cancelled:
+                    raise _JobCancelled
                 wait = None if self.paused or deadline is None else max(0, deadline - self._active_time())
                 answered = set(self.received_answers)
                 left = [key for key in optional if key not in answered]
@@ -317,6 +350,8 @@ class Job:
                     raise ContractError("REPLAY_WRITE_FAILED", "暂无法保存答复回放，请重试", "question_id") from error
             self.received_answers[question_id] = record
             self.answered_questions.append(record)
+            self.answers[question_id] = answer
+            self.persist()
             self.state_version += 1
             self._answer_event.set()
             return record
@@ -398,7 +433,10 @@ class Job:
             _apply()
             return
         with lock:
+            before = (self.live_progress["phase"], self.live_progress["spec_step"], self.live_progress["round"])
             _apply()
+            if before != (self.live_progress["phase"], self.live_progress["spec_step"], self.live_progress["round"]):
+                self.persist()
 
     def view(self, *, include_result: bool = True, store: "JobStore | None" = None) -> dict[str, Any]:
         lock = store.lock if store is not None else self._lock
@@ -443,13 +481,16 @@ class JobStore:
 
     def __init__(self, runs_dir: Path, *, keep: int = 40) -> None:
         self.runs_dir = runs_dir
+        self.checkpoints = ReqCheckpointStore(runs_dir)
+        self.checkpoints.recover_all()
+        self.operations = threading.RLock()
         self.keep = keep
         self.lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
         self._runs: dict[str, Path] = {}
 
     def create(self, **kwargs: Any) -> Job:
-        job = Job(id=uuid.uuid4().hex[:12], _lock=self.lock, **kwargs)
+        job = Job(id=uuid.uuid4().hex[:12], _lock=self.lock, _store=self.checkpoints, **kwargs)
         with self.lock:
             self._jobs[job.id] = job
             if len(self._jobs) > self.keep:
@@ -533,6 +574,7 @@ class JobStore:
         with self.lock:
             self._runs[run_id] = path
             job.run_dir = path
+            job.persist()
 
     def run_dir(self, run_id: str) -> Path | None:
         with self.lock:
@@ -545,7 +587,38 @@ class JobStore:
         return None
 
     def submit(self, job: Job) -> None:
-        threading.Thread(target=self._execute, args=(job,), daemon=True).start()
+        self._start(job, self._execute)
+
+    def _start(self, job, execute):
+        def work():
+            try:
+                execute(job)
+            except _JobCancelled:
+                pass
+            finally:
+                if job._cancelled:
+                    job.state = "cancelled"
+                    job.finished_at = time.time()
+
+        job._worker = threading.Thread(target=work, daemon=True)
+        job._worker.start()
+
+    def jobs_for(self, target):
+        with self.lock:
+            return [job for job in self._jobs.values() if job.run_dir == target]
+
+    def rollback(self, target, cid):
+        self.checkpoints.find(target.name, cid)
+        for job in self.jobs_for(target):
+            job.cancel()
+            if job._worker:
+                job._worker.join(10)
+                if job._worker.is_alive() or job.cli_control.failed_cleanup.is_set():
+                    raise ApiError(409, "JOB_BUSY", "需求任务仍在收尾，暂时无法回退")
+            job.checkpoint = None
+        result = self.checkpoints.restore(target.name, cid)
+        result.update(run=load_run(self.runs_dir, target.name), resumable=not _finished(target))
+        return result
 
     # ---------- 后台执行 ----------
 
@@ -576,6 +649,7 @@ class JobStore:
                          threshold=job.threshold, progress=progress, agent=agent,
                          on_progress_event=on_progress_event, wait_if_paused=job.wait_if_paused,
                          await_answers=job.await_answers,
+                         on_checkpoint=job.milestone,
                          answer_gate=job.wait_for_answers,
                          on_run_dir=lambda path: self.attach_run(job, path.name, path))
         except ContractError as error:
@@ -597,6 +671,7 @@ class JobStore:
         job.finished_at = time.time()
         job.result = payload
         job.state = "done"
+        job.persist()
 
     def _execute_spec(self, job: Job, progress: Any,
                       on_progress_event: Any = None) -> None:
@@ -611,10 +686,13 @@ class JobStore:
             raw = load_case(job.case) if job.case else job.idea
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
                               target_dir=job.run_dir, case_name=job.case, progress=progress, agent=agent,
+                              resume_artifacts=job.resume_artifacts, checkpoint=job.checkpoint,
+                              cache_path=self._retry_cache(job), discuss_rounds=job.max_rounds,
                               confirm=job.confirmed_by,
                               discuss=True, answers=job.answers,
                               on_progress_event=on_progress_event, wait_if_paused=job.wait_if_paused,
                               await_answers=job.await_answers,
+                              on_checkpoint=job.milestone,
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path))
         except ContractError as error:
@@ -630,6 +708,7 @@ class JobStore:
         job.finished_at = time.time()
         job.result = result.payload
         job.state = "done"
+        job.persist()
 
     @staticmethod
     def _agent(job: Job):
@@ -645,6 +724,8 @@ class JobStore:
         return LLMAgent(**config)
 
     def _fail(self, job: Job, code: str, message: str, path: str) -> None:
+        if job._cancelled:
+            raise _JobCancelled
         job.log(f"失败：{code} {message}", self)
         job.error = {"code": code, "message": message, "path": path}
         checkpoint = job.run_dir / "checkpoint.json" if job.run_dir else None
@@ -656,10 +737,11 @@ class JobStore:
         job.checkpoint = checkpoint if checkpoint and checkpoint.is_file() else None
         job.finished_at = time.time()
         job.state = "error"
+        job.persist()
 
     def retry(self, job: Job) -> None:
         """优先从最终门恢复；没有检查点的规格任务才重放模型缓存。"""
-        if job.state != "error":
+        if job._cancelled or job.state != "error":
             raise ContractError("NOT_FAILED", "该任务当前不在失败状态", "job_id")
         recoverable = job.checkpoint is not None or (job.flow == "spec" and self._retry_cache(job) is not None)
         if not recoverable:
@@ -669,7 +751,7 @@ class JobStore:
             job.error = None
             job.finished_at = None
             job.state_version += 1
-        threading.Thread(target=self._retry_execute, args=(job,), daemon=True).start()
+        self._start(job, self._retry_execute)
 
     @staticmethod
     def _retry_cache(job: Job) -> Path | None:
@@ -692,6 +774,7 @@ class JobStore:
         try:
             result = resume_final_gate(job.checkpoint, agent=agent, answers=job.answers,
                                        await_answers=job.await_answers,
+                                       on_checkpoint=job.milestone, answer_gate=job.wait_for_answers,
                                        progress=lambda message: job.log(message, self))
             payload = _result_payload(result)
         except ContractError as error:
@@ -706,6 +789,7 @@ class JobStore:
         job.finished_at = time.time()
         job.result = payload
         job.state = "done"
+        job.persist()
 
     def _retry_spec(self, job: Job, agent: Any) -> None:
         """在原规格目录继续，检查点和账本分别位于讨论子目录和规格根目录。"""
@@ -716,6 +800,7 @@ class JobStore:
                               case_name=job.case, progress=lambda message: job.log(message, self),
                               agent=agent, confirm=job.confirmed_by, discuss=True, answers=job.answers,
                               await_answers=job.await_answers,
+                              on_checkpoint=job.milestone,
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path),
                               on_progress_event=lambda event: job.apply_progress_event(event, self),
@@ -734,6 +819,7 @@ class JobStore:
         job.finished_at = time.time()
         job.result = payload
         job.state = "done"
+        job.persist()
 
 
 
@@ -991,7 +1077,7 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
 
 
 def _safe_run_dir(base: Path, run_id: str) -> Path | None:
-    if not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
+    if not run_id or run_id.startswith(".") or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
         return None
     target = (base / run_id).resolve()
     if target.parent != base.resolve() or not target.is_dir():
@@ -1122,7 +1208,9 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
         return None
     board = features = spec = events = None
     discussion_dir = None
-    for candidate in sorted(folder.glob("discussion/*")):
+    for candidate in sorted(folder.glob("discussion/*"),
+                            key=lambda path: ((path / "run.json").exists(), path.stat().st_mtime_ns),
+                            reverse=True):
         if candidate.is_dir() and (candidate / "blackboard.json").is_file():
             discussion_dir = candidate
             break
@@ -1176,6 +1264,66 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
     }
 
 
+def _finished(target):
+    return ((target / "flow.json").is_file() and (target / "spec.json").is_file()
+            or (target / "run.json").is_file() and (target / "proposal.md").is_file())
+
+
+def _legacy_options(target, checkpoint):
+    data = read_json(checkpoint) if checkpoint else {}
+    total = requirement_replay.index(target)["total"]
+    if total:
+        frame = requirement_replay.frame(target, total - 1)["state"]
+        data.update({key: frame[key] for key in ("idea", "constraints", "answered_questions") if key in frame})
+    elif (target / "replay.jsonl").is_file():
+        for event in _read_events(target / "replay.jsonl"):
+            state = event.get("state", event)
+            data.update({key: state[key] for key in ("idea", "constraints", "answered_questions") if key in state})
+    snapshot = _read_json(target / "snapshot.json") or {}
+    data.update(flow="spec", confirmed_by=snapshot.get("confirmed_by"), await_answers=True,
+                live=data.get("agent_name", "mock") != "mock")
+    return data
+
+
+def _resume_run(store, target, body, runtime):
+    rid = target.name
+    for job in store.jobs_for(target):
+        if job.state in {"queued", "running", "awaiting_human"}:
+            if job._cancelled:
+                raise ApiError(409, "JOB_BUSY", "任务正在停止")
+            job.set_paused(False)
+            return 200, dict(job_id=job.id, state=job.state, resumed=True, existing=True, run_id=rid)
+    if _finished(target):
+        return 200, dict(already_done=True, run_id=rid, run=load_run(store.runs_dir, rid))
+    checkpoint = max(target.glob("discussion/*/checkpoint.json"),
+                     key=lambda path: path.stat().st_mtime_ns, default=None)
+    data = store.checkpoints.read_job_meta(rid) or _legacy_options(target, checkpoint)
+    options = {key: data[key] for key in ("idea", "case", "constraints", "max_rounds", "threshold", "flow",
+                                         "live", "backend", "confirmed_by", "await_answers", "answer_timeout")
+               if key in data}
+    options.update({key: body[key] for key in ("live", "backend", "confirmed_by") if key in body})
+    options = _parse_generate(options, runtime)
+    records = {row["question_id"]: row for row in data.get("answered_questions", [])}
+    answers = dict(data.get("answers", {}))
+    answers.update({key: row["answer"] for key, row in records.items()})
+    supplied = body.get("answers", {})
+    if not isinstance(supplied, dict):
+        raise ApiError(400, "INVALID_FIELD", "answers 必须是对象")
+    for key, value in supplied.items():
+        if not re.fullmatch(r"[\w-]{1,100}", key):
+            raise ApiError(400, "INVALID_FIELD", "非法问题编号")
+        answer = _clean_text(value, field="答复", limit=300)
+        if answer:
+            answers[key] = answer
+            records[key] = dict(question_id=key, answer=answer, actor="human", option="")
+    options.update(answers=answers, answered_questions=list(records.values()), received_answers=records,
+                   run_dir=target, checkpoint=checkpoint, resume_artifacts=True)
+    job = store.create(**options)
+    store.attach_run(job, rid, target)
+    store.submit(job)
+    return 202, dict(job_id=job.id, state=job.state, run_id=rid, resumed=True)
+
+
 def make_server(host: str, port: int, runs_dir: str | Path, *,
                 quiet: bool = False, answer_timeout: float = 0.0) -> ThreadingHTTPServer:
     base = Path(runs_dir).resolve()
@@ -1227,6 +1375,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     self._handle_spec_trace(parse_qs(route.query))
                 elif route.path == "/api/runs":
                     self._send_json(HTTPStatus.OK, {"runs": scan_runs(base)})
+                elif route.path == "/api/req/checkpoints":
+                    self._requirements(route.path, {"run_id": parse_qs(route.query).get("run_id", [None])[0]})
                 elif route.path == "/api/req/replay":
                     self._handle_replay(parse_qs(route.query, keep_blank_values=True))
                 elif route.path == "/api/run" or route.path.startswith("/api/run/"):
@@ -1245,6 +1395,31 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             except ApiError as error:
                 self._send_error(error)
 
+        def _requirements(self, path, body):
+            if not isinstance(body, dict):
+                raise ApiError(400, "INVALID_BODY", "请求体必须是对象")
+            try:
+                with store.operations:
+                    target = store.checkpoints.target(body.get("run_id"))
+                    if not target.is_dir():
+                        raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
+                    if self.command == "GET":
+                        status, result = 200, store.checkpoints.listing(target.name)
+                    elif path == "/api/req/checkpoints":
+                        meta = store.checkpoints.create(target.name, body.get("stage", "manual"), body.get("name"))
+                        status, result = 201, {"checkpoint": meta}
+                    elif path == "/api/req/rollback":
+                        status, result = 200, store.rollback(target, body.get("checkpoint_id"))
+                    else:
+                        status, result = _resume_run(store, target, body, runtime)
+            except FileNotFoundError as exc:
+                raise ApiError(404, "NOT_FOUND", "找不到运行或检查点") from exc
+            except ValueError as exc:
+                raise ApiError(400, "INVALID_FIELD", str(exc)) from exc
+            except OSError as exc:
+                raise ApiError(500, "CHECKPOINT_IO", "检查点读写失败") from exc
+            self._send_json(status, result)
+
         def do_POST(self) -> None:  # noqa: N802
             nonlocal runtime
             route = urlparse(self.path)
@@ -1253,9 +1428,13 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                                       "/api/spec/reconcile",
                                       "/api/spec/confirm", "/api/llm/config", "/api/llm/test",
                                       "/api/job/pause", "/api/job/resume", "/api/job/answer",
-                                      "/api/job/retry"):
+                                      "/api/job/retry", "/api/job/resume_run",
+                                      "/api/req/checkpoints", "/api/req/rollback"):
                     raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
                 payload = self._read_json()
+                if route.path in ("/api/req/checkpoints", "/api/req/rollback", "/api/job/resume_run"):
+                    self._requirements(route.path, payload)
+                    return
                 if route.path == "/api/job/answer":
                     self._handle_job_answer(payload)
                     return
@@ -1265,7 +1444,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     if job is None:
                         raise ApiError(404, "UNKNOWN_JOB", "找不到需求任务")
                     try:
-                        store.retry(job)
+                        with store.operations:
+                            store.retry(job)
                     except ContractError as error:
                         raise ApiError(409, error.code, error.message) from error
                     self._send_json(200, {"job_id": job.id, "state": job.state})
@@ -1380,6 +1560,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             requirement_replay.record_spec(directory, "spec_updated")
             store.refresh_spec_status(run_id, status=result["status"],
                                       version=result["version"], hash_value=result["hash"])
+            store.checkpoints.create(run_id, "req_spec_ready", f"规格修订 v{result['version']}")
             self._send_json(HTTPStatus.OK, result)
 
         # ---------- 处理函数 ----------
@@ -1456,6 +1637,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 requirement_replay.record_spec(directory, "spec_updated")
                 store.refresh_spec_status(run_id, status=result["status"],
                                           version=result["version"], hash_value=result["hash"])
+                store.checkpoints.create(run_id, "req_spec_ready", f"规格修订 v{result['version']}")
             self._send_json(HTTPStatus.OK, result)
 
         def _handle_spec_confirm(self, payload: Any) -> None:
@@ -1475,6 +1657,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 raise ApiError(status, error.code, error.message) from error
             store.refresh_spec_status(run_id, status=result["status"],
                                       version=result["version"], hash_value=result["hash"])
+            store.checkpoints.create(run_id, "req_spec_ready", "规格已确认")
             self._send_json(HTTPStatus.OK, result)
 
         def _handle_llm_test(self, payload: Any) -> None:
@@ -1539,6 +1722,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             store.refresh_spec_status(run_id, status=result["status"],
                                       version=spec.get("version", 0),
                                       hash_value=spec.get("hash", ""))
+            store.checkpoints.create(run_id, "req_spec_ready", f"规格修订 v{spec.get('version', 0)}")
             self._send_json(HTTPStatus.OK, result)
 
         def _handle_replay(self, query: dict[str, list[str]]) -> None:
@@ -1774,6 +1958,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] {fmt % args}", flush=True)
 
     server = ThreadingHTTPServer((host, port), Handler)
+    server.job_store = store
     server.daemon_threads = True
     return server
 

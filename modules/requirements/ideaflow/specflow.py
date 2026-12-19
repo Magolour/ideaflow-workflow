@@ -5,6 +5,7 @@ Web 工作台和命令行都调用这里，保证两条入口产出同一套文�
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,11 +18,12 @@ from .audit import audit_spec, save_audit
 from .contracts import CONSENSUS_LABEL, ContractError
 from .convergence import key_opinions
 from .features import claim_requirements, synthesize
-from .pipeline import require_resolved_blockers, run as run_discussion
+from .blackboard import Blackboard, EventLog
+from .pipeline import RunResult, require_resolved_blockers, run as run_discussion
 from .proposal import render_proposal
 from .prd import prd_ref, save_prd
 from .pipeline import slugify
-from .race import run_race, save_race
+from .race import load_drafts, load_race, run_race, save_race
 from .resume import resume_final_gate
 from .reviews import review_all
 from .replay import append as append_replay, record_spec
@@ -74,6 +76,22 @@ def load_case(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _completed_discussion(target):
+    reports = sorted(target.glob("discussion/*/run.json"), key=lambda path: path.stat().st_mtime_ns,
+                     reverse=True)
+    for report in reports:
+        folder = report.parent
+        if not (folder / "blackboard.json").is_file():
+            continue
+        board = Blackboard.from_snapshot(read_json(folder / "blackboard.json"))
+        events = EventLog()
+        path = folder / "events.jsonl"
+        if path.exists():
+            events.events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                             if line.strip()]
+        return RunResult(folder.name, folder, board, events, folder / "proposal.md", read_json(report))
+
+
 def run(raw_text: str, constraints: list[str] | None = None, *,
         out_dir: str | Path = "runs", confirm: str | None = None,
         case_name: str | None = None, progress: Progress | None = None,
@@ -86,6 +104,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         on_run_dir: Callable[[Path], None] | None = None,
         cache_path: str | Path | None = None,
         target_dir: str | Path | None = None,
+        on_checkpoint: Callable[[str, str], None] | None = None,
+        resume_artifacts: bool = False,
         checkpoint: Path | None = None,
         gate_ledger_path: str | Path | None = None) -> SpecFlowResult:
     say = progress or (lambda message: None)
@@ -141,9 +161,18 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         emit_progress({"type": "spec_step_start", "phase": "discussion", "spec_step": "discussion"})
         # 离线模板保留原有演示习惯；真实规格必须裁决所有阻断后才能收敛。
         needs_resolution = await_answers or (agent is not None and not isinstance(agent, MockAgent))
-        if checkpoint is not None:
+        if resume_artifacts:
+            discussion = _completed_discussion(target)
+            if not discussion and checkpoint is None:
+                checkpoint = max(target.glob("discussion/*/checkpoint.json"),
+                                 key=lambda path: path.stat().st_mtime_ns, default=None)
+        reused = discussion is not None
+        if reused:
+            say("复用已完成的讨论")
+        elif checkpoint is not None:
             say("从最终门检查点恢复，复用已完成的讨论和答复")
             discussion = resume_final_gate(checkpoint, agent=agent, progress=progress,
+                                           on_checkpoint=on_checkpoint,
                                            answers=answers, await_answers=needs_resolution,
                                            answer_gate=answer_gate if await_answers else None,
                                            gate_ledger_path=gate_ledger_path, handoff_to_spec=True)
@@ -152,6 +181,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             discussion = run_discussion(raw_text, constraints=constraints,
                                         out_dir=target / "discussion", agent=agent,
                                         max_rounds=discuss_rounds, progress=progress,
+                                        on_checkpoint=on_checkpoint,
                                         answers=answers, on_progress_event=on_progress_event,
                                         wait_if_paused=wait_if_paused,
                                         await_answers=needs_resolution,
@@ -161,34 +191,46 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         board = discussion.board
         if not discussion.report.get("direct_spec_handoff"):
             require_resolved_blockers(board)
-        _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")
+        if not reused:
+            _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")
         if agent is not None and hasattr(agent, "bind_run"):
             agent.bind_run(target)
         say("整理需求快照：合并已完成的讨论与人工答复，人工答复优先于候选方案")
-        proposal_markdown = render_proposal(
-            board, run_id=run_id, created_at=now_iso(),
-            agent_name=getattr(agent, "name", "mock") if agent else "mock")
-        (target / "proposal.md").write_text(proposal_markdown, encoding="utf-8")
+        if reused and (target / "proposal.md").is_file():
+            proposal_markdown = (target / "proposal.md").read_text(encoding="utf-8")
+        else:
+            proposal_markdown = render_proposal(
+                board, run_id=run_id, created_at=now_iso(),
+                agent_name=getattr(agent, "name", "mock") if agent else "mock")
+            (target / "proposal.md").write_text(proposal_markdown, encoding="utf-8")
+            if on_checkpoint:
+                on_checkpoint("req_discussion_done", "讨论完成")
         emit_progress({"type": "spec_step_end", "phase": "discussion", "spec_step": "discussion"})
 
     emit_progress({"type": "spec_step_start", "phase": "snapshot", "spec_step": "snapshot"})
-    snapshot = build(raw_text, constraints=constraints, board=board)
-    if confirm is not None and confirm.strip():
-        snapshot = snapshot.confirm(confirm)
-        previous = target / f"snapshot.v{snapshot.version}.json"
-        if previous.is_file() and (target / f"prd.v{snapshot.version}.md").is_file():
-            signed = load(previous)
-            if (signed.status == "confirmed" and signed.confirmed_by == snapshot.confirmed_by
-                    and signed.snapshot_id == snapshot.snapshot_id and signed.version == snapshot.version
-                    and signed.hash == snapshot.hash):
-                snapshot.confirmed_at = signed.confirmed_at
-                snapshot.history = signed.history
-                snapshot.created_at = signed.created_at
-        save_prd(snapshot, target)
-    save(snapshot, target)
-    counts = snapshot.counts()
-    append_replay(target, "snapshot", "snapshot_created", f"快照 {snapshot.snapshot_id} v{snapshot.version}",
-                  snapshot={**snapshot.to_json(), "id": snapshot.snapshot_id, "counts": counts})
+    reuse_snapshot = (resume_artifacts and (target / "snapshot.json").is_file()
+                      and (not discuss or (target / "features.json").is_file()))
+    if reuse_snapshot:
+        snapshot = load(target / "snapshot.json")
+        counts = snapshot.counts()
+    else:
+        snapshot = build(raw_text, constraints=constraints, board=board)
+        if confirm is not None and confirm.strip():
+            snapshot = snapshot.confirm(confirm)
+            previous = target / f"snapshot.v{snapshot.version}.json"
+            if previous.is_file() and (target / f"prd.v{snapshot.version}.md").is_file():
+                signed = load(previous)
+                if (signed.status == "confirmed" and signed.confirmed_by == snapshot.confirmed_by
+                        and signed.snapshot_id == snapshot.snapshot_id and signed.version == snapshot.version
+                        and signed.hash == snapshot.hash):
+                    snapshot.confirmed_at = signed.confirmed_at
+                    snapshot.history = signed.history
+                    snapshot.created_at = signed.created_at
+            save_prd(snapshot, target)
+        save(snapshot, target)
+        counts = snapshot.counts()
+        append_replay(target, "snapshot", "snapshot_created", f"快照 {snapshot.snapshot_id} v{snapshot.version}",
+                      snapshot={**snapshot.to_json(), "id": snapshot.snapshot_id, "counts": counts})
     say(f"快照 {snapshot.snapshot_id} v{snapshot.version}："
         f"{counts['requirement']} 条要求、{counts['constraint']} 条约束、"
         f"{counts['open']} 个待澄清")
@@ -199,34 +241,48 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     if discuss:
         emit_progress({"type": "spec_step_start", "phase": "snapshot", "spec_step": "features"})
         feature_agent = agent or MockAgent()
-        feature_payload = synthesize(raw_text, snapshot, board, pausable(feature_agent), target)
+        feature_payload = (read_json(target / "features.json") if reuse_snapshot else
+                           synthesize(raw_text, snapshot, board, pausable(feature_agent), target))
         claim_refs = claim_requirements(snapshot, board)
         say(f"功能清单：{len(feature_payload['features'])} 条功能")
         emit_progress({"type": "spec_step_end", "phase": "snapshot", "spec_step": "features"})
 
-    emit_progress({"type": "spec_step_start", "phase": "draft", "spec_step": "drafts"})
-    draft_agent = None if isinstance(agent, MockAgent) else agent
-    race = run_race(snapshot, max_attempts=2, agent=pausable(draft_agent))
-    if race.failed_groups:
-        details = []
-        for group in race.failed_groups:
-            error = race.groups[group].error or {}
-            details.append(f"{group} {error.get('code', '')} {error.get('message', '')}".strip())
-        raise ContractError("GROUP_FAILED",
-                            "方案组未能完成：" + "；".join(details), "groups")
-    save_race(race, target)
-    append_replay(target, "draft", "draft_created", f"{len(race.drafts)} 组草案已生成",
-                  drafts=[{**draft.to_json(), "attempts": race.groups[group].attempts}
-                          for group, draft in sorted(race.drafts.items())],
-                  tradeoffs=build_tradeoffs(snapshot, race.drafts), features=feature_payload)
-    say("两组草案：" + " ｜ ".join(
-        f"{group} {draft.commit_days} 天" for group, draft in sorted(race.drafts.items())))
-    emit_progress({"type": "spec_step_end", "phase": "draft", "spec_step": "drafts"})
+    if on_checkpoint and not reuse_snapshot:
+        on_checkpoint("req_snapshot_ready", "需求快照已生成")
 
-    emit_progress({"type": "spec_step_start", "phase": "review", "spec_step": "review"})
-    reviews = review_all(snapshot, race.drafts)
-    append_replay(target, "review", "review_completed", "多角色评审已完成", reviews=reviews)
-    emit_progress({"type": "spec_step_end", "phase": "review", "spec_step": "review"})
+    reuse_drafts = reuse_snapshot and all((target / name).is_file() for name in
+                                          ("race.json", "review.json", "drafts/DRAFT-A.json", "drafts/DRAFT-B.json"))
+    if reuse_drafts:
+        race = load_race(target)
+        load_drafts(race, target)
+        reviews = read_json(target / "review.json")
+    else:
+        emit_progress({"type": "spec_step_start", "phase": "draft", "spec_step": "drafts"})
+        draft_agent = None if isinstance(agent, MockAgent) else agent
+        race = run_race(snapshot, max_attempts=2, agent=pausable(draft_agent))
+        if race.failed_groups:
+            details = []
+            for group in race.failed_groups:
+                error = race.groups[group].error or {}
+                details.append(f"{group} {error.get('code', '')} {error.get('message', '')}".strip())
+            raise ContractError("GROUP_FAILED",
+                                "方案组未能完成：" + "；".join(details), "groups")
+        save_race(race, target)
+        append_replay(target, "draft", "draft_created", f"{len(race.drafts)} 组草案已生成",
+                      drafts=[{**draft.to_json(), "attempts": race.groups[group].attempts}
+                              for group, draft in sorted(race.drafts.items())],
+                      tradeoffs=build_tradeoffs(snapshot, race.drafts), features=feature_payload)
+        say("两组草案：" + " ｜ ".join(
+            f"{group} {draft.commit_days} 天" for group, draft in sorted(race.drafts.items())))
+        emit_progress({"type": "spec_step_end", "phase": "draft", "spec_step": "drafts"})
+
+        emit_progress({"type": "spec_step_start", "phase": "review", "spec_step": "review"})
+        reviews = review_all(snapshot, race.drafts)
+        append_replay(target, "review", "review_completed", "多角色评审已完成", reviews=reviews)
+        emit_progress({"type": "spec_step_end", "phase": "review", "spec_step": "review"})
+        write_json(target / "review.json", reviews)
+        if on_checkpoint:
+            on_checkpoint("req_drafts_ready", "草案评审完成")
 
     emit_progress({"type": "spec_step_start", "phase": "spec", "spec_step": "spec"})
     spec = build_spec(snapshot, race.drafts, reviews, features=feature_payload,
@@ -245,7 +301,6 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             })
         if spec.blocking_open_items:
             spec.status = "blocked"
-    write_json(target / "review.json", reviews)
     save_spec(spec, target)
     say(f"评审整合：以 {spec.base_draft} 为基线，{len(spec.decisions)} 条决策、"
         f"{len(spec.modules)} 个模块")
@@ -337,6 +392,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             texts[f"prd.v{snapshot.version}.md"] = prd_markdown
     deliver(target, snapshot, race.drafts, extras=extras, texts=texts)
     record_spec(target, "spec_generated")
+    if on_checkpoint:
+        on_checkpoint("req_spec_ready", f"规格已生成 v{spec.version}")
     emit_progress({"type": "spec_step_end", "phase": "spec", "spec_step": "audit"})
     emit_progress({"type": "spec_step_start", "phase": "done", "spec_step": "done"})
     emit_progress({"type": "spec_step_end", "phase": "done", "spec_step": "done"})

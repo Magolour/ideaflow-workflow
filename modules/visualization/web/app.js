@@ -238,6 +238,7 @@ function kpi(title, value, sub, tone) {
 /* ---------------------------------------------------------------- 2. 状态 */
 const S = {
   progress: null,          // /api/progress 快照
+  jobId: "",               // 当前绑定的需求任务 ID
   job: null,               // /api/job 的 job 对象
   jobResult: null,         // job.result
   runDetail: null,         // /api/run 的历史运行（?run= 时使用）
@@ -287,6 +288,7 @@ const S = {
   reqRuns: [],
   checkpoints: [],
   activeCheckpointId: "",
+  checkpointScopeFilter: "all",
   liveSpec: null,
   liveSpecKey: "",
   liveSpecLoading: "",
@@ -327,6 +329,7 @@ function loadRunContext() {
 }
 
 function clearRunContext({ clearUrl = true, clearJob = true, clearRun = false } = {}) {
+  if (clearJob) S.jobId = "";
   try {
     const ctx = loadRunContext();
     if (ctx) {
@@ -807,8 +810,9 @@ let jobLoading = false;
 async function loadJob(force = true) {
   if (S.mode === "replay" || switchingSave || (jobLoading && !force)) return;
   const generation = workspaceGeneration;
-  const runId = runIdFromUrl();
+  const urlRunId = runIdFromUrl();
   const jobId = jobIdFromUrl();
+  const runId = S.jobId ? "" : urlRunId;
   if (runId) {
     if (!force && S.runDetail && S.runDetail.id === runId) return;
     /* 历史运行：/api/run 返回 {id, flow, board, consensus_matrix, spec, audit, snapshot, features, events} */
@@ -826,6 +830,8 @@ async function loadJob(force = true) {
           clearRunContext({ clearUrl: true, clearJob: false, clearRun: true });
           S.runDetail = null;
           setError("job", null);
+        } else if (error.status === 404 && S.runDetail && S.runDetail.id === runId) {
+          setError("job", null);
         } else {
           setError("job", error);
         }
@@ -836,7 +842,7 @@ async function loadJob(force = true) {
     render();
     return;
   }
-  if (!jobId) { S.job = null; S.jobResult = null; render(); return; }
+  if (!jobId) { S.jobId = ""; S.job = null; S.jobResult = null; render(); return; }
   /* Job 终态且运行详情已就绪后停止重复读取。 */
   const alreadyTerminal = S.job && S.job.id === jobId
     && ["done", "error"].includes(S.job.state)
@@ -850,6 +856,7 @@ async function loadJob(force = true) {
     if (generation !== workspaceGeneration || S.mode === "replay") return;
     restoredFromStorage = false;
     S.job = (data && data.job) || null;
+    S.jobId = (S.job && S.job.id) || jobId;
     S.jobResult = (S.job && S.job.result) || null;
     setError("job", null);
     /* 需求分析进行中随 live_progress.phase 自动切到当前阶段，避免讨论结束后仍停在旧实时面板 */
@@ -891,6 +898,13 @@ async function loadJob(force = true) {
       } else if (error.status === 404 && restoredFromStorage) {
         restoredFromStorage = false;
         clearRunContext({ clearUrl: true, clearJob: true, clearRun: false });
+        S.jobId = "";
+        S.job = null;
+        S.jobResult = null;
+        setError("job", null);
+      } else if (error.status === 404 && ["interrupted", "paused"].includes(projectLifecycleOf())) {
+        clearRunContext({ clearUrl: true, clearJob: true, clearRun: false });
+        S.jobId = "";
         S.job = null;
         S.jobResult = null;
         setError("job", null);
@@ -1394,6 +1408,11 @@ const PROJECT_LIFECYCLE_LABEL = {
 };
 
 const CHECKPOINT_STAGE_LABEL = {
+  req_discussion_gate: "讨论待答复",
+  req_discussion_done: "需求讨论完成",
+  req_snapshot_ready: "需求快照就绪",
+  req_drafts_ready: "草案评审完成",
+  req_spec_ready: "需求规格就绪",
   spec_confirmed: "规格确认",
   plan_ready: "计划待审",
   pre_delivery: "交付验收前",
@@ -1402,12 +1421,53 @@ const CHECKPOINT_STAGE_LABEL = {
   pre_repair: "返修前保护点",
 };
 
+const CHECKPOINT_SCOPE_LABEL = {
+  requirements: "需求阶段",
+  combined: "全链路",
+  orchestrator: "编排阶段",
+};
+
 const CHECKPOINT_KIND_LABEL = {
   auto: "自动节点",
   manual: "手动存档",
   pre_rollback: "保护点",
   pre_repair: "返修前保护",
 };
+
+function checkpointScopeOf(cp) {
+  if (!cp) return "orchestrator";
+  if (cp.scope && CHECKPOINT_SCOPE_LABEL[cp.scope]) return cp.scope;
+  if (cp.source === "requirements" || String(cp.checkpoint_id || "").startsWith("rcp_")) return "requirements";
+  if (cp.req_checkpoint_id) return "combined";
+  return "orchestrator";
+}
+
+function checkpointSummaryText(cp) {
+  const sum = cp && cp.summary;
+  if (!sum || typeof sum !== "object") return "";
+  const parts = [];
+  if (sum.round != null && Number(sum.round) > 0) parts.push(`第 ${sum.round} 轮`);
+  if (sum.answered_count != null && Number(sum.answered_count) > 0) parts.push(`已答 ${sum.answered_count} 项`);
+  if (sum.spec_version != null && sum.spec_version !== "") parts.push(`规格 v${sum.spec_version}`);
+  else if (sum.has_spec) parts.push("已生成规格");
+  else if (sum.has_drafts) parts.push("已有草案");
+  else if (sum.has_snapshot) parts.push("已有快照");
+  return parts.join(" · ");
+}
+
+function filterCheckpointsByScope(checkpoints, filter = "all") {
+  const rows = Array.isArray(checkpoints) ? checkpoints : [];
+  if (filter === "requirements") {
+    return rows.filter((cp) => checkpointScopeOf(cp) === "requirements");
+  }
+  if (filter === "orchestrator") {
+    return rows.filter((cp) => {
+      const scope = checkpointScopeOf(cp);
+      return scope === "orchestrator" || scope === "combined";
+    });
+  }
+  return rows;
+}
 
 function activeProject() {
   return (S.projects || []).find((p) => p.project_id === S.activeProjectId) || null;
@@ -1459,26 +1519,126 @@ async function pollUntilPaused(projectId) {
   }
 }
 
+function isOrchestratorStarted(progress) {
+  const p = progress || {};
+  return Boolean(
+    p.started
+    || p.plan_id
+    || (Number(p.total) > 0)
+    || (Array.isArray(p.tasks) && p.tasks.length > 0)
+  );
+}
+
+async function resumeProject() {
+  if (pauseBusy || S.mode !== "live" || !S.activeProjectId) return null;
+  pauseBusy = true;
+  renderTopbar();
+  try {
+    const endpoint = `/api/projects/${encodeURIComponent(S.activeProjectId)}/resume`;
+    const res = await postJson(endpoint, {});
+    if (res && res.active_epoch != null) S.activeEpoch = res.active_epoch;
+    if (res && res.lifecycle) S.projectLifecycle = res.lifecycle;
+    if (res && res.progress) S.progress = res.progress;
+    const cur = activeProject();
+    if (cur && res && res.lifecycle) cur.lifecycle = res.lifecycle;
+    if (cur && res && res.project && typeof res.project === "object") Object.assign(cur, res.project);
+    const orchStarted = isOrchestratorStarted(res?.progress) || isOrchestratorStarted(S.progress);
+    if (res && (res.req_job_id || res.resumed_from_disk)) {
+      const nextJobId = res.req_job_id || res.project?.req_job_id || "";
+      S.jobId = nextJobId;
+      S.job = nextJobId ? { id: nextJobId, state: "running" } : null;
+      S.jobResult = null;
+      S.runDetail = null;
+      S.jobLoadedAt = 0;
+      if (nextJobId) {
+        if (typeof location !== "undefined" && typeof history !== "undefined" && typeof history.replaceState === "function") {
+          try {
+            const url = new URL(location.href);
+            url.searchParams.set("job", nextJobId);
+            url.searchParams.delete("job_id");
+            url.searchParams.delete("run");
+            url.searchParams.delete("run_id");
+            history.replaceState(null, "", url);
+          } catch {}
+        }
+        if (typeof saveRunContext === "function") saveRunContext("idea");
+      }
+      if (!orchStarted && (S.view === "overview" || ["overview", "execution", "delivery"].includes(S.stage))) {
+        if (typeof selectStage === "function") selectStage("discussion");
+      }
+      toast("已从检查点/缓存恢复需求任务并继续执行", "ok");
+      await Promise.all([
+        pollProgress(),
+        loadJob(true),
+        refreshProjects(),
+        typeof refreshReqRuns === "function" ? refreshReqRuns() : Promise.resolve(),
+      ]);
+      return res;
+    }
+    if (res && res.already_done) {
+      S.jobId = "";
+      S.job = null;
+      S.jobResult = null;
+      const boundRunId = res.project?.req_run_id || res.run_id || cur?.req_run_id || "";
+      if (boundRunId && typeof location !== "undefined" && typeof history !== "undefined" && typeof history.replaceState === "function") {
+        try {
+          const url = new URL(location.href);
+          url.searchParams.delete("job");
+          url.searchParams.delete("job_id");
+          url.searchParams.set("run", boundRunId);
+          history.replaceState(null, "", url);
+        } catch {}
+      }
+      if (typeof saveRunContext === "function" && boundRunId) saveRunContext("idea");
+      toast("该需求运行已完成，已加载最新规格产物", "ok");
+      await Promise.all([
+        pollProgress(),
+        loadJob(true),
+        refreshProjects(),
+        typeof refreshReqRuns === "function" ? refreshReqRuns() : Promise.resolve(),
+      ]);
+      if (boundRunId && (!S.runDetail || S.runDetail.id !== boundRunId) && typeof getJson === "function") {
+        try { S.runDetail = await getJson(`/api/run?id=${encodeURIComponent(boundRunId)}`); } catch {}
+      }
+      if (!orchStarted && typeof selectStage === "function" && (S.runDetail?.spec || (typeof currentSpecOf === "function" && currentSpecOf()))) {
+        selectStage("spec");
+      }
+      return res;
+    }
+    if (res?.progress?.execution_held && !res.progress.waiting_on) {
+      await postJson("/api/events", { type: "human_op", action: "resume_all", operator: "web" });
+    }
+    toast(res?.progress?.waiting_on ? "已恢复工程（等待人工门确认）" : "已继续运行", "ok");
+    await Promise.all([pollProgress(), loadJob(false), refreshProjects()]);
+    return res;
+  } catch (error) {
+    toast(errorMessage(error), "error");
+    return null;
+  } finally {
+    pauseBusy = false;
+    render(true);
+  }
+}
+
 async function toggleGlobalPause() {
   if (pauseBusy || S.mode !== "live") return;
   const { project, job, orch } = pauseTargets();
   if (!project && !job && !orch) return;
   const resume = isPaused() && !isPausing();
+  if (S.activeProjectId && resume) {
+    await resumeProject();
+    return;
+  }
   pauseBusy = true;
   renderTopbar();
   try {
     if (S.activeProjectId) {
-      const endpoint = `/api/projects/${encodeURIComponent(S.activeProjectId)}/${resume ? "resume" : "pause"}`;
+      const endpoint = `/api/projects/${encodeURIComponent(S.activeProjectId)}/pause`;
       const res = await postJson(endpoint, {});
       if (res && res.active_epoch != null) S.activeEpoch = res.active_epoch;
       if (res && res.lifecycle) S.projectLifecycle = res.lifecycle;
       if (res && res.progress) S.progress = res.progress;
-      if (resume) {
-        if (res?.progress?.execution_held && !res.progress.waiting_on) {
-          await postJson("/api/events", { type: "human_op", action: "resume_all", operator: "web" });
-        }
-        toast(res?.progress?.waiting_on ? "已恢复工程（等待人工门确认）" : "已继续运行", "ok");
-      } else if (res && res.quiescent === false) {
+      if (res && res.quiescent === false) {
         toast("正在等待当前步骤安全收尾后暂停…", "ok");
         void pollUntilPaused(S.activeProjectId);
       } else {
@@ -1958,8 +2118,50 @@ function phaseProgressHtml() {
       </button>`;
   }).join("")}</div>`;
 }
+function canResumeRequirementRun() {
+  if (S.mode === "replay" || fullReplay()) return false;
+  const p = viewState() || {};
+  if (isOrchestratorStarted(p) || isOrchestratorStarted(S.progress)) return false;
+  const proj = activeProject();
+  if (!proj || !proj.req_run_id) return false;
+  const lifecycle = projectLifecycleOf();
+  if (lifecycle === "interrupted") return true;
+  if (lifecycle === "paused" && !S.jobId
+      && !(S.job && !S.job.detached && ["queued", "running", "awaiting_human"].includes(S.job.state))) {
+    return true;
+  }
+  return false;
+}
+
+function reqResumeBanner() {
+  if (!canResumeRequirementRun()) return "";
+  const proj = activeProject();
+  const lifecycle = projectLifecycleOf();
+  const isInterrupted = lifecycle === "interrupted";
+  const title = isInterrupted
+    ? "需求阶段任务上次中断，可从断点继续运行"
+    : "当前已停留在需求阶段检查点，可从断点继续运行";
+  const detail = isInterrupted
+    ? `已保留需求运行 ${proj.req_run_id} 的已落盘缓存（讨论/快照/草案进度不会丢失），点击「从断点继续运行」即可续跑，或打开检查点选择历史回退点。`
+    : `已恢复需求运行 ${proj.req_run_id} 的历史检查点状态并保持暂停；可先核对当前内容，再点击「从断点继续运行」继续执行后续阶段。`;
+  return `<section class="req-resume-banner" role="region" aria-label="需求断点恢复提示">
+    <div class="req-resume-copy">
+      <span class="badge ${isInterrupted ? "blocked" : "review"}">${isInterrupted ? "上次中断" : "需求断点"}</span>
+      <div>
+        <strong>${esc(title)}</strong>
+        <p class="muted">${esc(detail)}</p>
+      </div>
+    </div>
+    <div class="req-resume-actions">
+      <button class="btn primary small" type="button" data-resume-project="1" ${pauseBusy ? "disabled" : ""}>从断点继续运行</button>
+      <button class="btn ghost small" type="button" data-open-checkpoints="1">查看检查点</button>
+    </div>
+  </section>`;
+}
+
 function pageOverview() {
   const p = viewState() || {};
+  const resumeBanner = reqResumeBanner();
   const stages = displayStages();
   const skippedStages = stages.filter((row) => row.state === "skipped").length;
   const doneStages = stages.filter((row) => row.state === "done").length;
@@ -1968,6 +2170,7 @@ function pageOverview() {
   const hasAny = Boolean(S.progress?.total || p.plan_id || S.job || S.runDetail || p.spec);
   if (!hasAny) {
     return `<div class="page overview-page">
+      ${resumeBanner}
       <section class="card empty-note">${icon("flag")}<b>还没有运行数据</b>
         <p>从需求文本或已审定的规格开始，工作台会按流程展示进度、阻塞与下一步操作。</p>
         <div class="row-actions"><button class="btn primary" data-nr="idea">用需求文本运行</button><button class="btn ghost" data-nr="spec">导入规格</button></div>
@@ -1986,6 +2189,7 @@ function pageOverview() {
     return `<div class="dist-row"><span class="dist-label">${esc(label)}</span><div class="dist-track"><i class="dist-${esc(key)}" style="width:${width}%"></i></div><b>${n}</b></div>`;
   }).join("");
   return `<div class="page overview-page">
+    ${resumeBanner}
     <section class="focus-card overview-hero">
       <div class="focus-head">
         <div><p class="focus-eyebrow">当前运行</p>
@@ -3650,9 +3854,19 @@ function discussionStatStrip(disc, data) {
 }
 
 function pageDiscussion() {
+  const resumeBanner = reqResumeBanner();
   const pendingCard = pendingHumanCard();
   const answeredCard = answeredHumanCard();
-  if (reqMissing()) return stageEmpty("本次没有走需求分析", "从规格入口进入时，讨论、快照、草案、评审这四步不参与；用需求文本运行入口 1 才能看到六角色讨论。", runNewIdeaBtn() + runNewSpecBtn());
+  if (reqMissing()) {
+    if (resumeBanner) {
+      return `<div class="page">
+        ${pageHero("六角色讨论", "当前停留在需求阶段断点，等待恢复继续执行", "")}
+        ${resumeBanner}
+        ${answeredCard}
+      </div>`;
+    }
+    return stageEmpty("本次没有走需求分析", "从规格入口进入时，讨论、快照、草案、评审这四步不参与；用需求文本运行入口 1 才能看到六角色讨论。", runNewIdeaBtn() + runNewSpecBtn());
+  }
   const res = getResult() || {};
   const disc = res.discussion;
   if (fullReplay() && !disc && res.idea) {
@@ -3670,11 +3884,19 @@ function pageDiscussion() {
     if (pendingCard) {
       return `<div class="page">
         ${pageHero("六角色讨论", "已暂停，等待人工处理", "")}
+        ${resumeBanner}
         ${pendingCard}
         ${answeredCard}
       </div>`;
     }
     if (jobRunning()) return stageLiveDiscussion(answeredCard);
+    if (resumeBanner) {
+      return `<div class="page">
+        ${pageHero("六角色讨论", "当前停留在需求阶段断点，等待恢复继续执行", "")}
+        ${resumeBanner}
+        ${answeredCard}
+      </div>`;
+    }
     return stageEmpty("讨论数据没有被保存", "这次运行可能是在旧版本需求模块上跑的；重新跑一次入口 1 即可看到角色发言。", runNewIdeaBtn());
   }
   const data = discussionData();
@@ -3773,6 +3995,7 @@ function pageDiscussion() {
   const events = data.events || res.events || disc.events || [];
   return `<div class="page">
     ${pageHero("六角色讨论", `第 ${detailText(disc.round)} 轮 · ${disc.stage ? (DISC_STAGE_LABELS[disc.stage] || disc.stage) : "讨论记录"}`, `<div class="steps">${steps}</div>`)}
+    ${resumeBanner}
     ${pendingCard}
     ${answeredCard}
     ${discussionLivePanel(disc, data, res)}
@@ -4550,8 +4773,18 @@ function pageReview() {
 }
 
 function pageSpec() {
+  const resumeBanner = reqResumeBanner();
   const spec = currentSpecOf();
-  if (!spec) return jobRunning() ? stageRunning("设计规格") : stageEmpty("还没有设计规格", "先跑需求分析拿到规格，或从入口 2 导入一份已审定的规格。", runNewIdeaBtn() + runNewSpecBtn());
+  if (!spec) {
+    if (jobRunning()) return stageRunning("设计规格");
+    if (resumeBanner) {
+      return `<div class="page">
+        ${pageHero("设计规格", "当前尚未生成最终规格，可从需求断点继续执行", "")}
+        ${resumeBanner}
+      </div>`;
+    }
+    return stageEmpty("还没有设计规格", "先跑需求分析拿到规格，或从入口 2 导入一份已审定的规格。", runNewIdeaBtn() + runNewSpecBtn());
+  }
   const escalation = escalationOf();
   const affectedReqs = (escalation && escalation.affected && Array.isArray(escalation.affected.requirements))
     ? escalation.affected.requirements
@@ -4663,6 +4896,7 @@ function pageSpec() {
       ${!scheduleConflict ? `<p class="muted">这是范围/价值冲突：A/B/C 选项不能直接提交，请点「自定义修订需求 ${esc(affectedReqs[0] || "")}」修改需求原文，保存后系统会升版并重新审查。</p>` : ""}</div>` : "";
   return `<div class="page">
     ${pageHero("设计规格", `${spec.spec_id || spec.id || ""} v${spec.version || ""} · ${modules.length} 个模块 · ${specStatusText}${versionsText}`, exports)}
+    ${resumeBanner}
     ${specGateBanner(true, { showConfirmed: true })}
     <div class="stage-layout">
       <div class="stage-main">
@@ -7651,7 +7885,7 @@ function toast(message, tone) {
 /* ---------------------------------------------------------------- 11. 启动 */
 function jobIdFromUrl() {
   const params = new URLSearchParams(location.search);
-  return params.get("job") || params.get("job_id") || "";
+  return params.get("job") || params.get("job_id") || S.jobId || "";
 }
 function runIdFromUrl() {
   const params = new URLSearchParams(location.search);
@@ -7914,6 +8148,7 @@ async function startNewRun() {
       } catch { /* 不阻塞需求启动 */ }
     }
     NR.jobId = jobId;
+    S.jobId = jobId;
     S.job = { id: jobId, state: "queued", live, logs: [] };
     S.jobResult = null;
     S.runDetail = null;
@@ -8039,6 +8274,7 @@ function bindStaticEvents() {
         url.searchParams.delete("job_id");
         url.searchParams.set("run", rid);
         history.replaceState(null, "", url);
+        S.jobId = "";
         S.job = null;
         S.jobResult = null;
         S.runDetail = null;
@@ -8127,6 +8363,8 @@ function bindStaticEvents() {
     const boardTask = event.target.closest("[data-board-task]");
     if (boardTask) { selectTask(boardTask.dataset.boardTask); return; }
     if (event.target.closest("[data-run-primary]")) { runPrimaryAction(); return; }
+    if (event.target.closest("[data-resume-project]")) { void resumeProject(); return; }
+    if (event.target.closest("[data-open-checkpoints]")) { const target = $("#btnSaves"); if (target) target.click(); return; }
     if (event.target.closest("[data-refresh-records]")) { S.records = null; void loadRecords(true); return; }
     if (event.target.closest("[data-open-saves]")) { const target = $("#btnSaves"); if (target) target.click(); return; }
     if (event.target.closest("[data-view-panorama]")) { selectView("panorama"); return; }
@@ -10872,28 +11110,34 @@ async function refreshReqRuns() {
 
 async function applyProjectSnapshot(payload, { toastMsg = "", keepUrl = false } = {}) {
   const { project, progress } = payload || {};
+  const hasReqRollback = Boolean(payload?.req_rollback || payload?.scope === "requirements");
+  const orchResetToReq = hasReqRollback && !isOrchestratorStarted(progress);
   if (payload && payload.active_project_id) S.activeProjectId = payload.active_project_id;
   if (payload && payload.active_epoch != null) S.activeEpoch = payload.active_epoch;
   if (project && project.lifecycle) S.projectLifecycle = project.lifecycle;
+  else if (progress && progress.lifecycle) S.projectLifecycle = progress.lifecycle;
   workspaceGeneration++;
   jobLoading = false;
   exitReplay();
-  if (!keepUrl) {
+  const reqRunId = payload?.req_rollback?.run_id || project?.req_run_id || "";
+  const reqJobId = hasReqRollback ? "" : (project?.req_job_id || "");
+  if (!keepUrl && typeof location !== "undefined" && typeof history !== "undefined" && typeof history.replaceState === "function") {
     const url = new URL(location.href);
     for (const key of ["job", "job_id", "run", "run_id"]) url.searchParams.delete(key);
-    const reqRunId = project?.req_run_id || "";
-    const reqJobId = project?.req_job_id || "";
-    const runExists = reqRunId && (S.reqRuns || []).some((r) => (r.id || r.run_id) === reqRunId);
+    const runExists = reqRunId && (hasReqRollback || (S.reqRuns || []).some((r) => (r.id || r.run_id) === reqRunId));
     if (reqJobId) url.searchParams.set("job", reqJobId);
     else if (runExists) url.searchParams.set("run", reqRunId);
     url.hash = "";
     history.replaceState(null, "", url);
+    if (reqJobId || runExists) saveRunContext("idea");
+    else clearRunContext({ clearUrl: false, clearJob: true, clearRun: true });
   }
   Object.assign(S, {
     progress: progress || createEmptyProgress(),
+    jobId: reqJobId,
     job: null,
     jobResult: null,
-    runDetail: null,
+    runDetail: payload?.req_rollback?.run || null,
     events: [],
     cursor: 0,
     cursorForReplay: 0,
@@ -10930,10 +11174,29 @@ async function applyProjectSnapshot(payload, { toastMsg = "", keepUrl = false } 
   const fileModal = $("#fileModal");
   if (fileModal) fileModal.hidden = true;
   const p = S.progress || {};
-  selectStage(p.waiting_on?.gate_type === "plan_approval" ? "plan"
-    : p.status === "created" ? "discussion" : p.phase || "plan");
+  if (orchResetToReq) {
+    selectStage(payload?.req_rollback?.run?.spec ? "spec" : "discussion");
+  } else {
+    selectStage(p.waiting_on?.gate_type === "plan_approval" ? "plan"
+      : p.status === "created" ? "discussion" : p.phase || "plan");
+  }
   await Promise.all([refreshProjects(), refreshReqRuns()]);
+  if (!keepUrl && !reqJobId && reqRunId && !runIdFromUrl()
+      && (hasReqRollback || (S.reqRuns || []).some((r) => (r.id || r.run_id) === reqRunId))
+      && typeof location !== "undefined" && typeof history !== "undefined" && typeof history.replaceState === "function") {
+    const url = new URL(location.href);
+    url.searchParams.delete("job");
+    url.searchParams.delete("job_id");
+    url.searchParams.set("run", reqRunId);
+    history.replaceState(null, "", url);
+  }
   await Promise.all([pollProgress(), loadJob(true)]);
+  if (hasReqRollback && reqRunId && (!S.runDetail || S.runDetail.id !== reqRunId) && typeof getJson === "function") {
+    try { S.runDetail = await getJson(`/api/run?id=${encodeURIComponent(reqRunId)}`); } catch {}
+  }
+  if (orchResetToReq) {
+    selectStage(S.runDetail?.spec ? "spec" : "discussion");
+  }
   render(true);
   if (toastMsg) toast(toastMsg, "ok");
 }
@@ -10980,17 +11243,99 @@ async function switchProject(projectId) {
   }
 }
 
+function rollbackConfirmMessage(checkpointId, cpName = "", cp = null) {
+  const target = cp || (S.checkpoints || []).find((row) => row && row.checkpoint_id === checkpointId) || null;
+  const label = cpName || target?.name || CHECKPOINT_STAGE_LABEL[target?.stage] || checkpointId;
+  const isReqCp = checkpointScopeOf(target) === "requirements" || String(checkpointId || "").startsWith("rcp_");
+  const orchStarted = isOrchestratorStarted(S.progress);
+  if (isReqCp && orchStarted) {
+    return `确认将已进入编排阶段的工程回退到需求阶段检查点「${label}」？\n\n系统会先自动创建一份“回退前保护点”（同时保存当前编排状态与需求状态），随后重置编排阶段状态并恢复该需求里程碑；回退完成后可点击「继续运行」从该需求断点继续执行。`;
+  }
+  if (isReqCp) {
+    return `确认回退到需求阶段检查点「${label}」？\n\n系统会先自动创建一份“回退前保护点”防误操作；回退完成后保持暂停态供核对，点击「继续运行」即可从该需求断点继续执行。`;
+  }
+  return `确认回退当前工程到「${label}」？\n\n系统会自动先创建一份“回退前保护点”防误操作，回退完成后保持暂停态供检查。`;
+}
+
+function renderCheckpointPanelHtml(cps, activeCheckpointId = "", scopeFilter = "all") {
+  const all = Array.isArray(cps) ? cps : [];
+  const reqCount = all.filter((cp) => checkpointScopeOf(cp) === "requirements").length;
+  const orchCount = all.filter((cp) => {
+    const scope = checkpointScopeOf(cp);
+    return scope === "orchestrator" || scope === "combined";
+  }).length;
+  const filterBar = `<div class="cp-filter-bar" role="tablist" aria-label="检查点阶段筛选">
+    <button type="button" class="cp-filter-chip${scopeFilter === "all" ? " on" : ""}" data-cp-filter="all" role="tab" aria-selected="${scopeFilter === "all"}">全部 (${all.length})</button>
+    <button type="button" class="cp-filter-chip${scopeFilter === "requirements" ? " on" : ""}" data-cp-filter="requirements" role="tab" aria-selected="${scopeFilter === "requirements"}">需求阶段 (${reqCount})</button>
+    <button type="button" class="cp-filter-chip${scopeFilter === "orchestrator" ? " on" : ""}" data-cp-filter="orchestrator" role="tab" aria-selected="${scopeFilter === "orchestrator"}">编排阶段 (${orchCount})</button>
+  </div>`;
+  const filtered = filterCheckpointsByScope(all, scopeFilter);
+  if (!all.length) {
+    return filterBar + "<p class='muted'>当前工程还没有检查点。系统会在需求阶段里程碑、规格确认、计划待审和交付前自动打点，也可以在上方手动保存。</p>";
+  }
+  if (!filtered.length) {
+    const emptyLabel = scopeFilter === "requirements" ? "需求阶段" : "编排阶段";
+    return filterBar + `<p class='muted'>当前筛选（${emptyLabel}）下还没有检查点。</p>`;
+  }
+  const rowsHtml = filtered.map((cp) => {
+    const scope = checkpointScopeOf(cp);
+    const scopeLabel = CHECKPOINT_SCOPE_LABEL[scope] || scope;
+    const kindLabel = CHECKPOINT_KIND_LABEL[cp.kind] || cp.kind || "存档";
+    const stageLabel = CHECKPOINT_STAGE_LABEL[cp.stage] || cp.stage || "";
+    const ts = String(cp.created_at || "").slice(0, 19).replace("T", " ");
+    const isCurrent = cp.checkpoint_id === activeCheckpointId;
+    const summaryText = checkpointSummaryText(cp);
+    const boundRunId = cp.req_run_id || cp.run_id || "";
+    const metaParts = [
+      ts,
+      stageLabel ? `阶段：${stageLabel}` : "",
+      summaryText,
+      boundRunId ? `绑定需求 ${boundRunId.slice(0, 16)}` : "",
+    ].filter(Boolean);
+    return `<div class="save-entry" data-cp-scope="${esc(scope)}" data-cp-id="${esc(cp.checkpoint_id)}">
+      <div>
+        <span class="cp-scope ${esc(scope)}">${esc(scopeLabel)}</span>
+        <span class="cp-kind ${esc(cp.kind || "manual")}">${esc(kindLabel)}</span>
+        <strong>${esc(cp.name || stageLabel)}</strong>
+        ${isCurrent ? '<span class="pill done">最新点</span>' : ""}
+        <p class="muted">${esc(metaParts.join(" · "))}</p>
+      </div>
+      <div class="save-entry-actions">
+        <button class="btn" type="button" data-rollback-cp="${esc(cp.checkpoint_id)}" data-rollback-name="${esc(cp.name || stageLabel)}">回退到此</button>
+      </div>
+    </div>`;
+  }).join("");
+  return filterBar + rowsHtml;
+}
+
 async function rollbackToCheckpoint(projectId, checkpointId) {
   switchingSave = true;
+  let res;
   try {
-    const res = await postJson(`/api/projects/${encodeURIComponent(projectId)}/rollback`, { checkpoint_id: checkpointId });
-    await applyProjectSnapshot(res, {
-      toastMsg: `已回退到检查点「${res.checkpoint?.name || checkpointId}」（已自动创建回退前保护点，当前保持暂停）`,
-    });
-    return res;
+    res = await postJson(`/api/projects/${encodeURIComponent(projectId)}/rollback`, { checkpoint_id: checkpointId });
   } finally {
     switchingSave = false;
   }
+  const isReqRollback = Boolean((res?.req_rollback || res?.scope === "requirements" || String(checkpointId || "").startsWith("rcp_")) && !isOrchestratorStarted(res?.progress));
+  const cpTitle = res?.checkpoint?.name || CHECKPOINT_STAGE_LABEL[res?.checkpoint?.stage] || checkpointId;
+  let toastMsg;
+  if (isReqRollback) {
+    toastMsg = res?.resumable
+      ? `已回退到需求检查点「${cpTitle}」（已自动创建回退前保护点），可点击「继续运行」从该断点恢复执行`
+      : `已回退到需求检查点「${cpTitle}」（已自动创建回退前保护点），已加载恢复后的规格产物`;
+  } else {
+    toastMsg = `已回退到检查点「${cpTitle}」（已自动创建回退前保护点，当前保持暂停）`;
+  }
+  await applyProjectSnapshot(res, { toastMsg });
+  if (S.activeProjectId && typeof getJson === "function") {
+    try {
+      const cpData = await getJson(`/api/projects/${encodeURIComponent(S.activeProjectId)}/checkpoints`);
+      S.checkpoints = Array.isArray(cpData?.checkpoints) ? [...cpData.checkpoints].reverse() : [];
+      S.activeCheckpointId = cpData?.active_checkpoint_id || "";
+    } catch { /* 检查点刷新失败不阻塞主流程 */ }
+  }
+  render(true);
+  return res;
 }
 
 function saveStatus(meta) {
@@ -11014,7 +11359,7 @@ async function loadSavedWorkspace(id) {
     url.hash = "";
     history.replaceState(null, "", url);
     exitReplay();
-    Object.assign(S, {progress, job: meta.req_job ? {...meta.req_job, restored_snapshot: true} : null, jobResult: null, runDetail: null,
+    Object.assign(S, {progress, jobId: meta.req_run_id ? "" : (meta.req_job_id || ""), job: meta.req_job ? {...meta.req_job, restored_snapshot: true} : null, jobResult: null, runDetail: null,
       events: [], cursor: 0, workspace: null, workspaceRoot: "", workspaceLoaded: false, lastDoneCount: 0,
       betaLoaded: false, beta: null, verifyLogs: null, importing: null,
       records: null, recordsAt: 0,
@@ -11090,6 +11435,14 @@ function bindSaveControls() {
     ].join("");
   };
 
+  const renderCheckpointsPane = () => {
+    list.innerHTML = renderCheckpointPanelHtml(
+      S.checkpoints,
+      S.activeCheckpointId,
+      S.checkpointScopeFilter || "all"
+    );
+  };
+
   const refresh = async () => {
     await refreshProjects();
     const cur = activeProject();
@@ -11104,23 +11457,7 @@ function bindSaveControls() {
       const cps = Array.isArray(data?.checkpoints) ? [...data.checkpoints].reverse() : [];
       S.checkpoints = cps;
       S.activeCheckpointId = data?.active_checkpoint_id || "";
-      list.innerHTML = cps.map((cp) => {
-        const kindLabel = CHECKPOINT_KIND_LABEL[cp.kind] || cp.kind || "存档";
-        const stageLabel = CHECKPOINT_STAGE_LABEL[cp.stage] || cp.stage || "";
-        const ts = String(cp.created_at || "").slice(0, 19).replace("T", " ");
-        const isCurrent = cp.checkpoint_id === S.activeCheckpointId;
-        return `<div class="save-entry">
-          <div>
-            <span class="cp-kind ${esc(cp.kind || "manual")}">${esc(kindLabel)}</span>
-            <strong>${esc(cp.name || stageLabel)}</strong>
-            ${isCurrent ? '<span class="pill done">最新点</span>' : ""}
-            <p class="muted">${esc(ts)} · 阶段：${esc(stageLabel)}${cp.req_run_id ? " · 绑定需求 " + esc(cp.req_run_id.slice(0, 16)) : ""}</p>
-          </div>
-          <div class="save-entry-actions">
-            <button class="btn" type="button" data-rollback-cp="${esc(cp.checkpoint_id)}" data-rollback-name="${esc(cp.name || stageLabel)}">回退到此</button>
-          </div>
-        </div>`;
-      }).join("") || "<p class='muted'>当前工程还没有检查点。系统会在规格确认、计划待审和交付前自动打点，也可以在上方手动保存。</p>";
+      renderCheckpointsPane();
       return;
     }
     const { saves } = await getJson("/api/saves");
@@ -11152,6 +11489,7 @@ function bindSaveControls() {
     const stage = p.waiting_on?.gate_type === "plan_approval" ? "计划待审" : saveStatus(p) || "需求分析";
     name.value = (title + " · " + stage).slice(0, 160);
     canSave = S.mode !== "replay" && Boolean(S.activeProjectId || p.total || S.job || runIdOf());
+    S.checkpointScopeFilter = "all";
     list.replaceChildren();
     setTab("checkpoints");
     setFeedback("");
@@ -11164,8 +11502,8 @@ function bindSaveControls() {
     void act(async () => {
       const payload = {
         name: name.value.trim(),
-        req_run_id: runIdOf() || undefined,
-        req_job_id: S.job?.id || undefined,
+        req_run_id: runIdOf() || activeProject()?.req_run_id || undefined,
+        req_job_id: S.job?.id || S.jobId || undefined,
         idea: S.job?.idea || S.runDetail?.idea || S.runDetail?.snapshot?.idea || activeProject()?.idea || "",
         req_job: runIdOf() ? null : S.job,
       };
@@ -11192,11 +11530,18 @@ function bindSaveControls() {
     };
   }
   list.onclick = (event) => {
+    const filterBtn = event.target.closest("[data-cp-filter]");
+    if (filterBtn && S.activeProjectId) {
+      S.checkpointScopeFilter = filterBtn.dataset.cpFilter || "all";
+      renderCheckpointsPane();
+      return;
+    }
     const rollbackBtn = event.target.closest("[data-rollback-cp]");
     if (rollbackBtn && S.activeProjectId) {
       const cpId = rollbackBtn.dataset.rollbackCp;
       const cpName = rollbackBtn.dataset.rollbackName || cpId;
-      if (window.confirm(`确认回退当前工程到「${cpName}」？\n\n系统会自动先创建一份“回退前保护点”防误操作，回退完成后保持暂停态供检查。`)) {
+      const cp = (S.checkpoints || []).find((row) => row && row.checkpoint_id === cpId) || null;
+      if (window.confirm(rollbackConfirmMessage(cpId, cpName, cp))) {
         void act(async () => {
           await rollbackToCheckpoint(S.activeProjectId, cpId);
           dialog.close();

@@ -37,6 +37,7 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
 def resume_final_gate(path: str | Path, *, agent: Agent | None = None,
                       answers: dict[str, str] | None = None,
                       await_answers: bool = False,
+                      on_checkpoint: Callable[[str, str], None] | None = None,
                       answer_gate: AnswerGate | None = None,
                       gate_ledger_path: str | Path | None = None,
                       handoff_to_spec: bool = False,
@@ -122,6 +123,9 @@ def resume_final_gate(path: str | Path, *, agent: Agent | None = None,
             review_gate()
             apply_confirmed_discussion_answers()
             if await_answers and answer_gate:
+                if on_checkpoint:
+                    persist()
+                    on_checkpoint("req_discussion_gate", "收尾澄清")
                 direct_handoff = ask() and handoff_to_spec
                 if direct_handoff:
                     board.stage = "clarified"
@@ -192,5 +196,7 @@ def resume_final_gate(path: str | Path, *, agent: Agent | None = None,
         json.dumps({**report, "idea": data.get("idea"), "constraints": board.constraints,
                     "created_at": data.get("created_at"), "agent": agent.name},
                    ensure_ascii=False, indent=2), encoding="utf-8")
+    if on_checkpoint and not handoff_to_spec:
+        on_checkpoint("req_discussion_done", "讨论完成")
     return RunResult(run_id=target.name, out_dir=target, board=board, events=events,
                      proposal_path=proposal_path, report=report)

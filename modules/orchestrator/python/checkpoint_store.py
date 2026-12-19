@@ -84,14 +84,15 @@ class CheckpointStore:
             raise ValueError("检查点与工程不匹配")
         return meta
 
-    def create(self, pid, state, stage, name=None):
+    def create(self, pid, state, stage, name=None, *, req_checkpoint_id=None, scope=None):
         root = self.root(pid)
         root.mkdir(exist_ok=True)
         cid = "cp_" + uuid4().hex
         folder = _child(root, cid)
         folder.mkdir()
         meta = dict(project_id=pid, checkpoint_id=cid, name=name or stage,
-                    stage=stage, kind=KINDS[stage],
+                    stage=stage, kind=KINDS[stage], req_checkpoint_id=req_checkpoint_id,
+                    scope=scope or "orchestrator", source="orchestrator",
                     created_at=datetime.now(timezone.utc).isoformat(),
                     req_run_id=state["request_context"].get("req_run_id"))
         try:
@@ -154,10 +155,6 @@ class CheckpointStore:
     @contextmanager
     def restore(self, pid, cid):
         self.find(pid, cid)
-        base = self.store.directory(pid)
-        marker = _child(base, "rollback.json")
-        if marker.exists():
-            raise RuntimeError("检测到未完成的回退事务，请重启恢复")
         folder = _child(self.root(pid), cid)
         state = _read(_child(folder, "state.json"))
         ref = _read(_child(folder, "tacc_ref.json"))
@@ -171,12 +168,28 @@ class CheckpointStore:
         if not frozen or ref["baseline_scope"]:
             state["_build"] = dict(state["_build"] or {},
                                    baseline_scope=ref["baseline_scope"] if frozen else uuid4().hex)
+        with self._replace(pid, cid, state, _child(folder, "files"), not frozen):
+            yield state
+
+    def reset_project_runtime(self, pid, state, cid=None):
+        return self._replace(pid, cid, state)
+
+    @contextmanager
+    def _replace(self, pid, cid, state, source=None, unfrozen=False):
+        base = self.store.directory(pid)
+        marker = _child(base, "rollback.json")
+        if marker.exists():
+            raise RuntimeError("检测到未完成的回退事务，请重启恢复")
         txn = _child(base, "txn_" + uuid4().hex)
         old, new = txn / "old", txn / "new"
         txn.mkdir()
         try:
             old.mkdir()
-            _copy(_child(folder, "files"), new, unfrozen=not frozen)
+            if source is None:
+                for name in TREES:
+                    (new / name).mkdir(parents=True)
+            else:
+                _copy(source, new, unfrozen=unfrozen)
             for key, dest in self._metadata(pid).items():
                 shutil.copyfile(dest, old / (key + ".json"))
             _write(marker, {"transaction": txn.name, "checkpoint_id": cid})

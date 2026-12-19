@@ -3260,6 +3260,390 @@ const postJson = (path, payload) => api(path, { method: "POST", headers: { "Cont
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证需求阶段检查点、回退与断点续跑前端逻辑")
+    def test_req_stage_checkpoints_rollback_and_resume_ui(self):
+        """需求阶段检查点标签/作用域徽标/筛选、rcp_ 统一回退、跨重启/回退后断点续跑与恢复横幅。"""
+        web_dir = Path(__file__).resolve().parents[1] / "modules" / "visualization" / "web"
+        js = (web_dir / "app.js").read_text(encoding="utf-8")
+        css = (web_dir / "app.css").read_text(encoding="utf-8")
+
+        for token in (
+            'req_discussion_gate: "讨论待答复"',
+            'req_discussion_done: "需求讨论完成"',
+            'req_snapshot_ready: "需求快照就绪"',
+            'req_drafts_ready: "草案评审完成"',
+            'req_spec_ready: "需求规格就绪"',
+            "CHECKPOINT_SCOPE_LABEL",
+            "checkpointScopeOf",
+            "checkpointSummaryText",
+            "filterCheckpointsByScope",
+            "renderCheckpointPanelHtml",
+            "rollbackConfirmMessage",
+            "resumeProject",
+            "canResumeRequirementRun",
+            "reqResumeBanner",
+            "resumed_from_disk",
+            "already_done",
+            "req_rollback",
+            'startsWith("rcp_")',
+            "已从检查点/缓存恢复需求任务并继续执行",
+            "该需求运行已完成，已加载最新规格产物",
+            "从断点继续运行",
+            "查看检查点",
+        ):
+            self.assertIn(token, js, f"app.js 缺少需求检查点/续跑逻辑 {token}")
+
+        for token in (
+            ".cp-scope.requirements",
+            ".cp-scope.combined",
+            ".cp-scope.orchestrator",
+            ".cp-filter-bar",
+            ".cp-filter-chip",
+            ".req-resume-banner",
+        ):
+            self.assertIn(token, css, f"app.css 缺少样式 {token}")
+
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {
+  body: { dataset: {} },
+  querySelector: key => nodes[key] ||= {
+    dataset: {}, options: [], hidden: false,
+    classList: { toggle() {}, add() {}, remove() {} },
+    addEventListener() {}, replaceChildren() {},
+  },
+  querySelectorAll: () => [],
+};
+let currentUrl = new URL("http://localhost/?job=stale_job_1");
+const location = {
+  get href() { return currentUrl.toString(); },
+  set href(v) { currentUrl = new URL(v); },
+  get search() { return currentUrl.search; },
+  get hash() { return currentUrl.hash; },
+};
+const history = {
+  replaceState(_s, _t, u) {
+    if (typeof u === "string") currentUrl = new URL(u, currentUrl);
+    else if (u instanceof URL) currentUrl = new URL(u.toString());
+  },
+};
+const store = new Map();
+const localStorage = {
+  getItem: k => store.has(k) ? store.get(k) : null,
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: k => store.delete(k),
+};
+const window = { location, history, localStorage, addEventListener() {} };
+const fetched = [];
+let mockFetch = async () => ({ ok: true, status: 200, text: async () => "{}" });
+global.fetch = async (path, opts) => {
+  fetched.push({ path, method: (opts && opts.method) || "GET", body: opts && opts.body });
+  return mockFetch(path, opts);
+};
+""" + js.rsplit("init();", 1)[0] + r"""
+const toasts = [];
+toast = (msg, tone) => toasts.push({ msg, tone });
+render = () => {};
+renderTopbar = () => {};
+
+(async () => {
+  // 1. 检查点列表渲染：作用域徽标、需求阶段标签、摘要与筛选芯片
+  const sampleCps = [
+    {
+      checkpoint_id: "rcp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      source: "requirements",
+      scope: "requirements",
+      stage: "req_discussion_gate",
+      kind: "auto",
+      name: "讨论第 2 轮待答",
+      created_at: "2026-12-19T01:00:00Z",
+      run_id: "run_req_001",
+      summary: { phase: "discussion", round: 2, answered_count: 3, has_discussion: true },
+    },
+    {
+      checkpoint_id: "rcp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      source: "requirements",
+      scope: "requirements",
+      stage: "req_spec_ready",
+      kind: "auto",
+      name: "规格已生成",
+      created_at: "2026-12-19T01:10:00Z",
+      run_id: "run_req_001",
+      summary: { phase: "spec", has_spec: true, spec_version: 2 },
+    },
+    {
+      checkpoint_id: "cp_cccccccccccccccccccccccccccccccc",
+      source: "orchestrator",
+      scope: "combined",
+      stage: "plan_ready",
+      kind: "auto",
+      name: "计划待审",
+      created_at: "2026-12-19T01:20:00Z",
+      req_run_id: "run_req_001",
+      req_checkpoint_id: "rcp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    },
+    {
+      checkpoint_id: "cp_dddddddddddddddddddddddddddddddd",
+      source: "orchestrator",
+      scope: "orchestrator",
+      stage: "pre_delivery",
+      kind: "auto",
+      name: "交付前",
+      created_at: "2026-12-19T01:30:00Z",
+    },
+  ];
+  const allHtml = renderCheckpointPanelHtml(sampleCps, "cp_dddddddddddddddddddddddddddddddd", "all");
+  assert.match(allHtml, /cp-scope requirements[^>]*>需求阶段/);
+  assert.match(allHtml, /cp-scope combined[^>]*>全链路/);
+  assert.match(allHtml, /cp-scope orchestrator[^>]*>编排阶段/);
+  assert.match(allHtml, /阶段：讨论待答复/);
+  assert.match(allHtml, /第 2 轮 · 已答 3 项/);
+  assert.match(allHtml, /阶段：需求规格就绪/);
+  assert.match(allHtml, /规格 v2/);
+  assert.match(allHtml, /全部 \(4\)/);
+  assert.match(allHtml, /需求阶段 \(2\)/);
+  assert.match(allHtml, /编排阶段 \(2\)/);
+  assert.equal(filterCheckpointsByScope(sampleCps, "requirements").length, 2);
+  assert.equal(filterCheckpointsByScope(sampleCps, "orchestrator").length, 2);
+
+  // 2. 回退确认文案区分编排回退到需求 vs 需求阶段内回退
+  S.checkpoints = sampleCps;
+  S.progress = { started: true, status: "running", total: 6 };
+  const crossMsg = rollbackConfirmMessage("rcp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  assert.match(crossMsg, /编排阶段/);
+  assert.match(crossMsg, /回退前保护点/);
+  assert.match(crossMsg, /继续运行/);
+
+  S.progress = { started: false, status: "created", total: 0 };
+  const reqOnlyMsg = rollbackConfirmMessage("rcp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  assert.match(reqOnlyMsg, /需求阶段检查点/);
+  assert.match(reqOnlyMsg, /回退前保护点/);
+  assert.match(reqOnlyMsg, /继续运行/);
+
+  // 3. 统一回退到 rcp_（resumable=true，无 spec -> 切到 discussion，清空旧 jobId 并加载 run）
+  S.activeProjectId = "prj_1";
+  S.activeEpoch = 4;
+  S.jobId = "stale_job_1";
+  S.job = { id: "stale_job_1", state: "running" };
+  S.projects = [{ project_id: "prj_1", name: "测试工程", req_run_id: "run_req_001", lifecycle: "running" }];
+  toasts.length = 0;
+  fetched.length = 0;
+  mockFetch = async (path, opts) => {
+    if (path === "/api/projects/prj_1/rollback") {
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          project: { project_id: "prj_1", name: "测试工程", req_run_id: "run_req_001", req_job_id: null, lifecycle: "paused" },
+          progress: { started: false, status: "created", total: 0, lifecycle: "paused", project_id: "prj_1", active_epoch: 5 },
+          active_project_id: "prj_1",
+          active_epoch: 5,
+          checkpoint: { checkpoint_id: "rcp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", stage: "req_discussion_gate", name: "讨论第 2 轮待答" },
+          pre_rollback_checkpoint_id: "cp_prot",
+          scope: "requirements",
+          resumable: true,
+          req_rollback: {
+            ok: true,
+            run_id: "run_req_001",
+            resumable: true,
+            checkpoint: { checkpoint_id: "rcp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", stage: "req_discussion_gate" },
+            run: { id: "run_req_001", discussion: { round: 2, roles: [], stages: [] } },
+          },
+        }),
+      };
+    }
+    if (path === "/api/projects") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ active_project_id: "prj_1", active_epoch: 5, projects: [{ project_id: "prj_1", name: "测试工程", req_run_id: "run_req_001", lifecycle: "paused" }] }) };
+    }
+    if (path === "/api/runs") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ runs: [{ id: "run_req_001" }] }) };
+    }
+    if (path.startsWith("/api/progress")) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ started: false, status: "created", total: 0, lifecycle: "paused", project_id: "prj_1", active_epoch: 5 }) };
+    }
+    if (path === "/api/run?id=run_req_001") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ id: "run_req_001", discussion: { round: 2, roles: [], stages: [] } }) };
+    }
+    if (path === "/api/projects/prj_1/checkpoints") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ project_id: "prj_1", active_checkpoint_id: "rcp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", checkpoints: sampleCps }) };
+    }
+    return { ok: true, status: 200, text: async () => "{}" };
+  };
+  await rollbackToCheckpoint("prj_1", "rcp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  assert.equal(S.jobId, "");
+  assert.equal(S.job, null);
+  assert.equal(S.runDetail?.id, "run_req_001");
+  assert.equal(S.stage, "discussion");
+  assert.equal(S.projectLifecycle, "paused");
+  assert.equal(S.activeCheckpointId, "rcp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  assert.ok(fetched.some(f => f.path === "/api/run?id=run_req_001"));
+  assert.ok(toasts.some(t => /继续运行/.test(t.msg)));
+
+  // 4. 恢复横幅：paused + !S.jobId + !started + req_run_id 时三处入口 1 页面均展示
+  assert.equal(canResumeRequirementRun(), true);
+  for (const html of [pageOverview(), pageDiscussion(), pageSpec()]) {
+    assert.match(html, /req-resume-banner/);
+    assert.match(html, /data-resume-project="1"/);
+    assert.match(html, /从断点继续运行/);
+    assert.match(html, /data-open-checkpoints="1"/);
+    assert.match(html, /查看检查点/);
+  }
+  // interrupted 时同样展示；started=true 或 paused+有活 jobId 时不展示
+  S.projectLifecycle = "interrupted";
+  S.progress.lifecycle = "interrupted";
+  S.projects[0].lifecycle = "interrupted";
+  assert.equal(canResumeRequirementRun(), true);
+  S.projectLifecycle = "paused";
+  S.progress.lifecycle = "paused";
+  S.projects[0].lifecycle = "paused";
+  S.jobId = "live_job_1";
+  assert.equal(canResumeRequirementRun(), false);
+  S.jobId = "";
+  S.progress.started = true;
+  assert.equal(canResumeRequirementRun(), false);
+  S.progress.started = false;
+
+  // 5. resumeProject：返回 req_job_id + resumed_from_disk=true 时绑定新 job、轮询 /api/job、切到 discussion
+  S.view = "overview";
+  S.stage = "execution";
+  toasts.length = 0;
+  fetched.length = 0;
+  mockFetch = async (path) => {
+    if (path === "/api/projects/prj_1/resume") {
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          project: { project_id: "prj_1", name: "测试工程", req_run_id: "run_req_001", req_job_id: "job_resumed_99", lifecycle: "running" },
+          progress: { started: false, status: "created", total: 0, lifecycle: "running", project_id: "prj_1", active_epoch: 5 },
+          active_project_id: "prj_1",
+          active_epoch: 5,
+          lifecycle: "running",
+          paused: false,
+          req_job_id: "job_resumed_99",
+          resumed_from_disk: true,
+        }),
+      };
+    }
+    if (path === "/api/job?id=job_resumed_99") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ job: { id: "job_resumed_99", state: "running", live_progress: { phase: "discussion" } } }) };
+    }
+    if (path === "/api/projects") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ active_project_id: "prj_1", active_epoch: 5, projects: [{ project_id: "prj_1", name: "测试工程", req_run_id: "run_req_001", req_job_id: "job_resumed_99", lifecycle: "running" }] }) };
+    }
+    if (path === "/api/runs") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ runs: [{ id: "run_req_001" }] }) };
+    }
+    if (path.startsWith("/api/progress")) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ started: false, status: "created", total: 0, lifecycle: "running", project_id: "prj_1", active_epoch: 5 }) };
+    }
+    return { ok: true, status: 200, text: async () => "{}" };
+  };
+  await resumeProject();
+  assert.equal(S.jobId, "job_resumed_99");
+  assert.equal(S.stage, "discussion");
+  assert.equal(canResumeRequirementRun(), false);
+  assert.ok(fetched.some(f => f.path === "/api/job?id=job_resumed_99"));
+  assert.ok(toasts.some(t => t.msg === "已从检查点/缓存恢复需求任务并继续执行"));
+
+  // 6. resumeProject：already_done=true 时清 S.jobId、加载 runDetail、切到 spec 并弹提示
+  toasts.length = 0;
+  fetched.length = 0;
+  mockFetch = async (path) => {
+    if (path === "/api/projects/prj_1/resume") {
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          project: { project_id: "prj_1", name: "测试工程", req_run_id: "run_req_001", req_job_id: null, lifecycle: "idle" },
+          progress: { started: false, status: "created", total: 0, lifecycle: "idle", project_id: "prj_1", active_epoch: 5 },
+          active_project_id: "prj_1",
+          active_epoch: 5,
+          lifecycle: "idle",
+          paused: false,
+          already_done: true,
+        }),
+      };
+    }
+    if (path === "/api/run?id=run_req_001") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ id: "run_req_001", spec: { spec_id: "SPEC-1", version: 2, status: "awaiting_human", modules: [] } }) };
+    }
+    if (path === "/api/projects") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ active_project_id: "prj_1", active_epoch: 5, projects: [{ project_id: "prj_1", name: "测试工程", req_run_id: "run_req_001", lifecycle: "idle" }] }) };
+    }
+    if (path === "/api/runs") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ runs: [{ id: "run_req_001" }] }) };
+    }
+    if (path.startsWith("/api/progress")) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ started: false, status: "created", total: 0, lifecycle: "idle", project_id: "prj_1", active_epoch: 5 }) };
+    }
+    return { ok: true, status: 200, text: async () => "{}" };
+  };
+  await resumeProject();
+  assert.equal(S.jobId, "");
+  assert.equal(S.runDetail?.spec?.spec_id, "SPEC-1");
+  assert.equal(S.stage, "spec");
+  assert.ok(toasts.some(t => t.msg === "该需求运行已完成，已加载最新规格产物"));
+
+  // 7. 回退到含 spec 的 rcp_（resumable=false）自动切到 spec
+  toasts.length = 0;
+  mockFetch = async (path) => {
+    if (path === "/api/projects/prj_1/rollback") {
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          project: { project_id: "prj_1", name: "测试工程", req_run_id: "run_req_001", req_job_id: null, lifecycle: "idle" },
+          progress: { started: false, status: "created", total: 0, lifecycle: "idle", project_id: "prj_1", active_epoch: 6 },
+          active_project_id: "prj_1",
+          active_epoch: 6,
+          checkpoint: { checkpoint_id: "rcp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", stage: "req_spec_ready", name: "规格已生成" },
+          pre_rollback_checkpoint_id: "cp_prot_2",
+          scope: "requirements",
+          resumable: false,
+          req_rollback: {
+            ok: true,
+            run_id: "run_req_001",
+            resumable: false,
+            checkpoint: { checkpoint_id: "rcp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", stage: "req_spec_ready" },
+            run: { id: "run_req_001", spec: { spec_id: "SPEC-1", version: 2, status: "awaiting_human", modules: [] } },
+          },
+        }),
+      };
+    }
+    if (path === "/api/projects") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ active_project_id: "prj_1", active_epoch: 6, projects: [{ project_id: "prj_1", name: "测试工程", req_run_id: "run_req_001", lifecycle: "idle" }] }) };
+    }
+    if (path === "/api/runs") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ runs: [{ id: "run_req_001" }] }) };
+    }
+    if (path.startsWith("/api/progress")) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ started: false, status: "created", total: 0, lifecycle: "idle", project_id: "prj_1", active_epoch: 6 }) };
+    }
+    if (path === "/api/run?id=run_req_001") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ id: "run_req_001", spec: { spec_id: "SPEC-1", version: 2, status: "awaiting_human", modules: [] } }) };
+    }
+    if (path === "/api/projects/prj_1/checkpoints") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ project_id: "prj_1", active_checkpoint_id: "rcp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", checkpoints: sampleCps }) };
+    }
+    return { ok: true, status: 200, text: async () => "{}" };
+  };
+  await rollbackToCheckpoint("prj_1", "rcp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+  assert.equal(S.stage, "spec");
+  assert.ok(toasts.some(t => /规格产物/.test(t.msg)));
+
+  // 8. 回归：编排器 /api/progress 不带 started 字段，但有 plan_id/total 时，暂停态不得误显“需求断点”横幅
+  S.progress = { plan_id: "PLAN-SPEC-001", status: "blocked", total: 22, lifecycle: "paused" };
+  S.projectLifecycle = "paused";
+  S.jobId = "";
+  S.job = null;
+  assert.equal(isOrchestratorStarted(S.progress), true);
+  assert.equal(canResumeRequirementRun(), false);
+  assert.equal(reqResumeBanner(), "");
+  assert.match(rollbackConfirmMessage("rcp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), /编排阶段/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

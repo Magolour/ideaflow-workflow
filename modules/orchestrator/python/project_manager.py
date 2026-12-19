@@ -47,7 +47,6 @@ class ProjectManager:
             try:
                 meta = self.projects[self.active_project_id]
                 if not self.agent.started and meta.get("req_job_id") and meta["lifecycle"] in {"running", "pausing", "paused"}:
-                    # The previous 8011 worker cannot be reconstructed from a run ID.
                     self.agent.request_pause(include_idle=True)
                     self.agent.interrupted = True
                 elif meta["lifecycle"] == "interrupted":
@@ -323,12 +322,67 @@ class ProjectManager:
             if self.agent.global_paused and not self.agent.wait_quiescent(0):
                 raise RuntimeError("暂停尚未完成")
             jid = self._live_job()
+            extra = {}
+            meta = self.projects[pid]
+            resume_run = getattr(self.requirements, "resume_run", None)
             if jid:
                 self.requirements.resume(jid)
+            elif (not self.agent.started and meta.get("req_run_id") and resume_run
+                  and (self.agent.interrupted or self.agent.global_paused
+                       or meta["lifecycle"] in {"interrupted", "paused"})):
+                try:
+                    result = resume_run(meta["req_run_id"])
+                except ConnectionRefusedError as exc:
+                    raise RuntimeError("需求服务不可达，无法续跑") from exc
+                if result.get("job_id"):
+                    extra.update(req_job_id=result["job_id"], resumed_from_disk=True)
+                elif result.get("already_done"):
+                    extra.update(already_done=True)
+                else:
+                    raise RuntimeError("需求服务未确认续跑")
+                meta["req_job_id"] = result.get("job_id")
+                self._bind(self.agent, meta)
             self._remote_pending = None
             self.agent.resume_project()
             self._persist()
-            return dict(self._result(pid), lifecycle=self.progress_fields()["lifecycle"], paused=False)
+            return dict(self._result(pid), lifecycle=self.progress_fields()["lifecycle"], paused=False, **extra)
+
+    def list_checkpoints(self, pid):
+        with self.lock:
+            self._available(pid)
+            index = self.checkpoints.listing(pid)
+            rows = index["checkpoints"]
+            for row in rows:
+                row.setdefault("scope", "orchestrator")
+                row.setdefault("req_checkpoint_id", None)
+                row["source"] = "orchestrator"
+            rid = self.projects[pid].get("req_run_id")
+            listing = getattr(self.requirements, "list_checkpoints", None)
+            if rid and listing:
+                try:
+                    remote = listing(rid) or {}
+                except ConnectionRefusedError:
+                    remote = {}
+                linked = {row["req_checkpoint_id"] for row in rows}
+                rows.extend(dict(row, source="requirements", scope="requirements", project_id=pid)
+                            for row in remote.get("checkpoints", []) if row["checkpoint_id"] not in linked)
+                rows.sort(key=lambda row: row["created_at"])
+            return index
+
+    def _capture(self, pid, state, stage, name=None):
+        rid = self.projects[pid].get("req_run_id")
+        capture = getattr(self.requirements, "create_checkpoint", None)
+        linked = None
+        if rid and capture:
+            try:
+                linked = capture(rid, stage=stage, name=name)
+            except ConnectionRefusedError:
+                pass
+        scope = "orchestrator"
+        if linked:
+            scope = "combined" if self.agent.started else "requirements"
+        return self.checkpoints.create(pid, state, stage, name, scope=scope,
+                                       req_checkpoint_id=linked["checkpoint_id"] if linked else None)
 
     def checkpoint(self, pid, body):
         with self.lock:
@@ -353,7 +407,7 @@ class ProjectManager:
                         summary["live_progress"] = {k: live[k] for k in
                             ("phase", "substage", "round", "spec_step") if isinstance(live.get(k), (str, int))}
                     state["request_context"]["req_job"] = summary
-                meta = self.checkpoints.create(pid, state, "manual", name)
+                meta = self._capture(pid, state, "manual", name)
             self._persist()
             return meta
 
@@ -361,18 +415,38 @@ class ProjectManager:
         with self.lock:
             self._active(pid)
             self._wait_in_flight()
-            target = self.checkpoints.find(pid, cid)
+            pure = isinstance(cid, str) and cid.startswith("rcp_")
+            if pure and not re.fullmatch(r"rcp_[0-9a-f]{32}", cid):
+                raise ValueError("非法需求检查点 ID")
+            target = None if pure else self.checkpoints.find(pid, cid)
             self._drain(self.pause_timeout, switching=True)
             old, epoch, meta = self.agent, self.active_epoch, self.projects[pid]
-            replacement = None
+            replacement = req_res = None
+            remote_restore = getattr(self.requirements, "rollback", None)
+            rid = meta.get("req_run_id") if pure else target.get("req_run_id")
+            linked = cid if pure else target.get("req_checkpoint_id")
             try:
-                protection = self.checkpoints.create(pid, old.export_state(), "pre_rollback")
+                protection = self._capture(pid, old.export_state(), "pre_rollback")
                 self.options["backend"] = old.backend
-                with self.checkpoints.restore(pid, cid) as state:
-                    context = state["request_context"]
+                transaction = (self.checkpoints.reset_project_runtime(pid, {}, cid) if pure
+                               else self.checkpoints.restore(pid, cid))
+                with transaction as state:
+                    if linked:
+                        if not rid or not remote_restore:
+                            raise RuntimeError("无法恢复关联需求检查点")
+                        req_res = remote_restore(rid, linked)
+                        if not req_res or not req_res.get("checkpoint"):
+                            raise RuntimeError("需求回退失败")
+                    context = dict(state.get("request_context", {}))
+                    if not state.get("started"):
+                        context["req_job_id"] = None
                     self.projects[pid] = dict(meta, **{k: context.get(k) for k in
                         ("req_run_id", "req_job_id", "idea") if k in context})
                     replacement = self._open(pid)
+                    if pure:
+                        target = req_res["checkpoint"]
+                        replacement.global_paused = bool(req_res.get("resumable"))
+                    replacement.persist_session()
                     self.agent = replacement
                     self.active_epoch += 1
                     self._persist()
@@ -382,9 +456,13 @@ class ProjectManager:
                     replacement.close()
                 self.agent, self.active_epoch, self.projects[pid] = old, epoch, meta
                 old.request_pause(draining=False)
+                if req_res and req_res.get("pre_rollback_checkpoint_id"):
+                    remote_restore(rid, req_res["pre_rollback_checkpoint_id"])
                 raise
             old.close()
-            return dict(result, checkpoint=target, pre_rollback_checkpoint_id=protection["checkpoint_id"])
+            return dict(result, checkpoint=target, pre_rollback_checkpoint_id=protection["checkpoint_id"],
+                        scope=target.get("scope", "orchestrator"), req_rollback=req_res,
+                        resumable=bool(req_res and req_res.get("resumable")))
 
     def _stop(self):
         if not self.agent:
@@ -441,7 +519,7 @@ class ProjectManager:
             if action == "/checkpoints":
                 self._available(pid)
                 if method == "GET":
-                    return 200, self.checkpoints.listing(pid)
+                    return 200, self.list_checkpoints(pid)
                 if method == "POST":
                     return 201, {"checkpoint": self.checkpoint(pid, body)}
             if action == "/rollback" and method == "POST":

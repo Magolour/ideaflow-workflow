@@ -377,6 +377,8 @@ ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/runs", "requirements"),
     ("/api/run", "requirements"),
     ("/api/req/replay", "requirements"),
+    ("/api/req/checkpoints", "requirements"),
+    ("/api/req/rollback", "requirements"),
     ("/api/progress", "orchestrator"),
     ("/api/projects", "orchestrator"),
     ("/api/saves", "orchestrator"),

@@ -1,0 +1,199 @@
+"""Requirements snapshots live beside runs, never inside their artifact trees."""
+import os
+import re
+import shutil
+import stat
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import RLock
+from uuid import uuid4
+
+from .storage import read_json, replace_with_retry, write_json
+
+
+STAGES = {"req_discussion_gate": "讨论待答复", "req_discussion_done": "讨论完成",
+          "req_snapshot_ready": "需求快照已生成", "req_drafts_ready": "草案评审完成",
+          "req_spec_ready": "规格已生成", "manual": "手动存档", "pre_rollback": "回退前存档"}
+JOB_FIELDS = ("idea", "constraints", "answers", "answered_questions", "max_rounds", "threshold",
+              "flow", "case", "confirmed_by", "live", "backend", "await_answers", "answer_timeout",
+              "state", "live_progress")
+
+
+def _linked(path):
+    return path.is_symlink() or (path.exists() and getattr(path.lstat(), "st_file_attributes", 0)
+                                 & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _safe(path):
+    if _linked(path):
+        raise ValueError("不能使用链接目录")
+    return path
+
+
+def _ignore(folder, names):
+    return [name for name in names if name.lower() in {
+        ".git", "__pycache__", "cli-config.local.json", ".llm_config.json"}
+        or name.lower().startswith(".env") or name.lower().endswith((".tmp", ".lock"))
+        or _linked(Path(folder) / name)]
+
+
+def _cleanup(path):
+    def retry(func, name, info):
+        if not isinstance(info[1], PermissionError) or func not in (os.unlink, os.remove, os.rmdir):
+            raise info[1]
+        os.chmod(name, os.stat(name).st_mode | stat.S_IWRITE)
+        func(name)
+
+    if path.exists():
+        shutil.rmtree(path, onerror=retry)
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class ReqCheckpointStore:
+    def __init__(self, runs_dir):
+        self.base = Path(runs_dir).resolve()
+        self.root = _safe(self.base / ".req_checkpoints")
+        self.lock = RLock()
+
+    def target(self, run_id):
+        if (not isinstance(run_id, str) or not re.fullmatch(r"[\w-]{1,128}", run_id)
+                or re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", run_id, re.I)):
+            raise ValueError("非法运行 ID")
+        return _safe(self.base / run_id)
+
+    def directory(self, run_id):
+        self.target(run_id)
+        return _safe(_safe(self.root) / run_id)
+
+    def listing(self, run_id):
+        with self.lock:
+            index = _safe(self.directory(run_id) / "index.json")
+            return read_json(index) if index.exists() else dict(
+                run_id=run_id, active_checkpoint_id=None, checkpoints=[])
+
+    def write_job_meta(self, run_id, job):
+        with self.lock:
+            data = {key: getattr(job, key) for key in JOB_FIELDS}
+            data.update(schema_version=1, job_id=job.id, run_id=run_id, updated_at=_now(),
+                        state="paused" if job.pause_requested else job.state)
+            write_json(self.directory(run_id) / "job_meta.json", data)
+
+    def read_job_meta(self, run_id):
+        with self.lock:
+            path = _safe(self.directory(run_id) / "job_meta.json")
+            return read_json(path) if path.exists() else None
+
+    def find(self, run_id, cid):
+        if not isinstance(cid, str) or not re.fullmatch(r"rcp_[0-9a-f]{32}", cid):
+            raise ValueError("非法检查点 ID")
+        folder = _safe(self.directory(run_id) / cid)
+        meta = read_json(_safe(folder / "meta.json"))
+        if (meta.get("run_id") != run_id or meta.get("checkpoint_id") != cid
+                or meta not in self.listing(run_id)["checkpoints"] or not _safe(folder / "files").is_dir()):
+            raise ValueError("检查点与运行目录不匹配")
+        return meta
+
+    def create(self, run_id, stage="manual", name=None):
+        if not isinstance(stage, str) or stage not in STAGES or (name is not None and not isinstance(name, str)):
+            raise ValueError("非法存档阶段或名称")
+        with self.lock:
+            target = self.target(run_id)
+            if not target.is_dir():
+                raise FileNotFoundError(run_id)
+            root = self.directory(run_id)
+            cid = "rcp_" + uuid4().hex
+            folder = root / cid
+            files = folder / "files"
+            folder.mkdir(parents=True)
+            try:
+                shutil.copytree(target, files, ignore=_ignore)
+                job = self.read_job_meta(run_id) or {}
+                if job:
+                    write_json(folder / "job_meta.json", job)
+                progress = job.get("live_progress", {})
+                spec = read_json(files / "spec.json") if (files / "spec.json").exists() else {}
+                summary = dict(phase=progress.get("phase"), round=progress.get("round", 0),
+                               has_discussion=(files / "discussion").is_dir() or (files / "blackboard.json").exists(),
+                               has_snapshot=(files / "snapshot.json").is_file(),
+                               has_drafts=any(files.glob("drafts/*.json")), has_spec=bool(spec),
+                               spec_version=spec.get("version"), answered_count=len(job.get("answers", {})))
+                meta = dict(checkpoint_id=cid, run_id=run_id, stage=stage, scope="requirements",
+                            kind=stage if stage in ("manual", "pre_rollback") else "auto",
+                            name=name or STAGES[stage], created_at=_now(), summary=summary)
+                write_json(folder / "meta.json", meta)
+                index = self.listing(run_id)
+                index["checkpoints"].append(meta)
+                if stage != "pre_rollback":
+                    index["active_checkpoint_id"] = cid
+                write_json(root / "index.json", index)
+                return meta
+            except Exception:
+                _cleanup(folder)
+                raise
+
+    def recover_all(self):
+        with self.lock:
+            for marker in self.root.glob("*/rollback.json"):
+                self._recover(marker.parent.name)
+
+    def _recover(self, run_id):
+        root = self.directory(run_id)
+        marker = _safe(root / "rollback.json")
+        token = read_json(marker)["transaction"]
+        if not re.fullmatch(r"txn_[0-9a-f]{32}", token):
+            raise ValueError("非法回退事务")
+        txn = _safe(root / token)
+        target = self.target(run_id)
+        old = _safe(txn / "old")
+        if old.exists():
+            if target.exists():
+                replace_with_retry(target, txn / "discard")
+            replace_with_retry(old, target)
+        write_json(root / "index.json", read_json(txn / "index.json"))
+        self._restore_job(root, txn)
+        marker.unlink()
+        _cleanup(txn)
+
+    @staticmethod
+    def _restore_job(root, source):
+        path = _safe(source / "job_meta.json")
+        if path.exists():
+            write_json(root / path.name, read_json(path))
+        else:
+            (root / path.name).unlink(missing_ok=True)
+
+    def restore(self, run_id, cid):
+        with self.lock:
+            root = self.directory(run_id)
+            marker = root / "rollback.json"
+            if marker.exists():
+                self._recover(run_id)
+            meta = self.find(run_id, cid)
+            target = self.target(run_id)
+            protection = self.create(run_id, "pre_rollback")
+            txn = root / ("txn_" + uuid4().hex)
+            txn.mkdir()
+            try:
+                shutil.copytree(root / cid / "files", txn / "new", ignore=_ignore)
+                index = self.listing(run_id)
+                write_json(txn / "index.json", index)
+                self._restore_job(txn, root)
+                write_json(marker, {"transaction": txn.name})
+                replace_with_retry(target, txn / "old")
+                replace_with_retry(txn / "new", target)
+                self._restore_job(root, root / cid)
+                index["active_checkpoint_id"] = cid
+                write_json(root / "index.json", index)
+                marker.unlink()
+            except Exception:
+                if marker.exists():
+                    self._recover(run_id)
+                raise
+            finally:
+                if not marker.exists():
+                    _cleanup(txn)
+            return dict(ok=True, run_id=run_id, checkpoint=meta, job_meta=self.read_job_meta(run_id),
+                        pre_rollback_checkpoint_id=protection["checkpoint_id"])

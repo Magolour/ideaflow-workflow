@@ -392,6 +392,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         on_progress_event: Callable[[dict[str, Any]], None] | None = None,
         wait_if_paused: Callable[[], None] | None = None,
         await_answers: bool = False,
+        on_checkpoint: Callable[[str, str], None] | None = None,
         answer_gate: AnswerGate | None = None,
         replay_root: Path | None = None,
         on_run_dir: Callable[[Path], None] | None = None,
@@ -714,6 +715,10 @@ def run(idea: str, *, constraints: list[str] | None = None,
                         f"等待人工处理 {len(items)} 项（阻断 {blocking} 项）",
                         object_type="run", object_id=run_id, version=board.version)
             record_discussion("questions_pending", f"等待人工答复 {len(items)} 项", pending=items)
+            if on_checkpoint:
+                if final:
+                    checkpoint_gate()
+                on_checkpoint("req_discussion_gate", stage_label)
             received = answer_gate(items) or {}
             by_id = {item["id"]: item for item in items}
             for item_id, value in received.items():
@@ -1123,5 +1128,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         json.dumps({**report, "idea": idea, "constraints": board.constraints,
                     "created_at": created_at, "agent": agent.name},
                    ensure_ascii=False, indent=2), encoding="utf-8")
+    if on_checkpoint and not handoff_to_spec:
+        on_checkpoint("req_discussion_done", "讨论完成")
     return RunResult(run_id=run_id, out_dir=target, board=board, events=events,
                      proposal_path=proposal_path, report=report)
