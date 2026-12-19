@@ -30,7 +30,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from tacc import (CaseError, anti_shell, compare as compare_baseline,
                   evaluate as evaluate_coverage, is_complete, load_baseline,
                   load_cases, run_cases)
-from tacc.runner import allowed_expected
+from tacc.runner import allowed_expected, execution_mode
 from tacc.g1_adapter import adapt
 from tacc.runtime import RuntimeFailure, cleanup, prepare, run_command
 from delivery_files import excluded as excluded_from_snapshot
@@ -489,7 +489,9 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                 f"{case['case_id']} 有不支持的断言字段：" + "、".join(unsupported))
         if case["level"] == "external" and not case.get("executor") and not (
                 {"stdout", "stderr", "stdout_contains", "stderr_contains",
-                 "stderr_nonempty"} & set(expected)):
+                 "stderr_nonempty"} & set(expected)) \
+                and execution_mode(case) != "stdin_session":
+            # stdin_session 的输出断言在 stdin_steps 的逐步断言里
             raise TaccInputError(
                 f"{case['case_id']} 是 external case，必须断言 stdout 或 stderr")
 
@@ -847,7 +849,10 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                             if row.get("code") in {"CASE_TIMEOUT", "CASE_EXEC_ERROR",
                                                    "DEADLINE_EXCEEDED",
                                                    "WEB_SESSION_UNAVAILABLE",
-                                                   "WEB_EXEC_ERROR", "CHECK_BLOCKED"}]
+                                                   "WEB_EXEC_ERROR", "CHECK_BLOCKED",
+                                                   "RUNNER_TIMEOUT", "RUNNER_START_FAILED",
+                                                   "RUNNER_UNAVAILABLE", "RUNNER_BAD_OUTPUT",
+                                                   "RUNNER_URL_INVALID", "RUNNER_ERROR"}]
         case_status = ("error" if execution_faults else
                        ("failed" if failed_cases else "passed"))
         final_baseline = compare_baseline(
@@ -1225,6 +1230,8 @@ def input_error_report(*, workspace: Path, spec_path: Path, policy_path: Path,
 
 
 def _case_failure_category(code: str) -> str:
+    if code.startswith("RUNNER_"):
+        return "runner"
     if code in {"CASE_TIMEOUT", "CASE_EXEC_ERROR", "WEB_SESSION_UNAVAILABLE",
                 "WEB_EXEC_ERROR", "CHECK_BLOCKED"}:
         return "environment"

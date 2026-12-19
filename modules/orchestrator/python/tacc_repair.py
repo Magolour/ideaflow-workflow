@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 DEFAULT_POLICY = REPO_ROOT / "docs" / "testing_policy.json"
 REPAIRABLE_CATEGORIES = {"behavior", "integration"}
-BLOCKED_CATEGORIES = {"contract", "environment", "coverage"}
+BLOCKED_CATEGORIES = {"contract", "environment", "coverage", "runner"}
 
 
 class ReportUnusable(Exception):
@@ -188,6 +188,8 @@ def classify_failures(report: dict, scaffold: dict) -> dict:
         }
         if category in BLOCKED_CATEGORIES or code.startswith(("BASELINE_", "COVERAGE_")):
             item["reason"] = (
+                "运行器/地址类错误不属于业务代码缺陷，需修复执行器或项目入口地址"
+                if category == "runner" else
                 "覆盖/基线/契约问题需要测试基线或规格变更，不能由业务代码返修"
             )
             blocked.append(item)

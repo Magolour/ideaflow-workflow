@@ -1024,6 +1024,10 @@ def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
                 "command": list(execution["command"]),
                 **({"stdin": str(execution["stdin"])} if "stdin" in execution else {}),
             }
+            # stdin_session：保留单进程连续输入与逐步断言字段
+            for key in ("mode", "stdin_steps", "eof", "state_scope"):
+                if key in execution:
+                    normalized_execution[key] = execution[key]
         elif executor == "http":
             if str(execution.get("method") or "") not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
                 raise TestgenError("BAD_CASE", f"HTTP 用例 {acc} 的 method 非法")
