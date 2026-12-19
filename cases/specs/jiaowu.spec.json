@@ -1,0 +1,874 @@
+{
+  "spec_id": "SPEC-JIAOWU-001",
+  "version": 1,
+  "app_type": "cli",
+  "delivery_contract": {
+    "app_type": "cli",
+    "interaction": "cli",
+    "delivery": "multi_file",
+    "launch": "command",
+    "entry": "main.py",
+    "allows_backend": false,
+    "offline": true,
+    "allows_network": false,
+    "allows_external_dependencies": false,
+    "required_artifacts": [
+      "main.py",
+      "README.md"
+    ],
+    "capability": "cli",
+    "supported": true,
+    "start": "python main.py [--data <数据文件>] <子命令> [参数...]",
+    "source": "user_requirement",
+    "references": {
+      "requirements": [
+        "R-06",
+        "R-07"
+      ]
+    },
+    "reviewed": true,
+    "review_status": "approved",
+    "review": {
+      "by": "human:member1"
+    }
+  },
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-JIAOWU-001",
+    "version": 1,
+    "hash": "fe0456244e23f44610e48367ed730bc60162b1dfc7b9c26eac892f8dbd99cec4"
+  },
+  "review_ref": {
+    "file": "audit.v1.json",
+    "hash": "f4697a13b9bd6ef6f2984862398dbe2b35e7ab46583ba174187752e806dc658b"
+  },
+  "architecture": "纯 Python 3 标准库多文件命令行工程：M-05 errors（异常与格式化，无依赖）为底层；M-01 storage、M-02 registry、M-03 enrollment、M-04 stats 均只依赖 M-05，彼此无环；阶段 3 自动装配生成 main.py，负责 argparse 解析 --data 与子命令、加载数据→调用业务模块→保存数据→输出与退出码映射。复制到干净空目录即可运行，无需安装依赖。",
+  "base_draft": "DRAFT-A",
+  "requirements": [
+    {
+      "id": "R-01",
+      "text": "教务员可以登记学生（学号、姓名、班级）并按学号列出全部学生，学号不可重复"
+    },
+    {
+      "id": "R-02",
+      "text": "教务员可以登记课程（课程号、课程名、学分 1-10 整数），课程号不可重复"
+    },
+    {
+      "id": "R-03",
+      "text": "教务员可以为已登记学生选已登记课程，同一学生不可重复选同一课程"
+    },
+    {
+      "id": "R-04",
+      "text": "教务员可以为已选课程录入 0-100 整数成绩，重复录入覆盖旧成绩"
+    },
+    {
+      "id": "R-05",
+      "text": "可以查看学生成绩单（含学分加权平均分）与课程成绩统计（人数、平均、最高、最低、及格率）"
+    },
+    {
+      "id": "R-06",
+      "text": "数据保存在本地 JSON 文件，跨多次命令调用保持；文件损坏时报错且不覆盖原文件"
+    },
+    {
+      "id": "R-07",
+      "text": "所有错误给出明确英文错误文案与非 0 退出码，不出现 traceback；仅用 Python 标准库"
+    }
+  ],
+  "constraints": [
+    "仅使用 Python 3 标准库",
+    "离线运行，不访问网络",
+    "单次命令行调用，不做交互式会话或图形界面"
+  ],
+  "decisions": [
+    {
+      "id": "DEC-01",
+      "scope": "交互方式",
+      "requirement_ids": [
+        "R-01",
+        "R-02",
+        "R-03",
+        "R-04",
+        "R-05"
+      ],
+      "choice": "单次命令行调用（argv 子命令），每条命令独立进程执行后退出；不做交互式 REPL",
+      "reason": "当前执行器稳定支持 argv 模式；连续会话（stdin_session）作为回归用例 B 单独验证",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "satisfies": "full",
+      "cost_days": 0.2,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-02",
+      "scope": "持久化",
+      "requirement_ids": [
+        "R-06"
+      ],
+      "choice": "全局参数 --data <路径> 指定 JSON 数据文件（默认 ./jiaowu_data.json），UTF-8 + ensure_ascii=False，原子替换写入",
+      "reason": "跨进程保存状态，且测试可用临时文件隔离",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "satisfies": "full",
+      "cost_days": 0.3,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-03",
+      "scope": "标识与校验",
+      "requirement_ids": [
+        "R-01",
+        "R-02",
+        "R-03"
+      ],
+      "choice": "学号、课程号为非空且不含空白的字符串，区分大小写；姓名/班级/课程名允许中文",
+      "reason": "覆盖中文参数解析（问题 C01 相关回归）",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "satisfies": "full",
+      "cost_days": 0.1,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-04",
+      "scope": "成绩与统计口径",
+      "requirement_ids": [
+        "R-04",
+        "R-05"
+      ],
+      "choice": "成绩为 0-100 整数；加权平均 = Σ(成绩×学分)/Σ学分，四舍五入保留 2 位；及格线 60（含）",
+      "reason": "统计口径可被确定性验证",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "satisfies": "full",
+      "cost_days": 0.2,
+      "needs_human": false
+    },
+    {
+      "id": "DEC-05",
+      "scope": "错误与退出码",
+      "requirement_ids": [
+        "R-06",
+        "R-07"
+      ],
+      "choice": "成功退出码 0 且输出到 stdout；业务/数据错误 stderr 输出 error: <英文文案> 退出码 1；用法错误 stderr 以 error: usage 开头退出码 2；不输出 traceback",
+      "reason": "自动化验收可按 stderr 与退出码判定",
+      "draft_ids": [
+        "DRAFT-A"
+      ],
+      "claim_ids": [],
+      "satisfies": "full",
+      "cost_days": 0.2,
+      "needs_human": false
+    }
+  ],
+  "modules": [
+    {
+      "id": "M-01",
+      "name": "数据持久化模块",
+      "responsibility": "以 UTF-8 JSON 文件读写教务数据（students/courses/enrollments 三个集合）；文件不存在视为空库；写入采用临时文件 + os.replace 原子替换；文件损坏或结构非法抛 DataError 且不修改原文件",
+      "requirement_ids": [
+        "R-06",
+        "R-07"
+      ],
+      "decision_ids": [
+        "DEC-02",
+        "DEC-05"
+      ],
+      "interfaces": [
+        {
+          "name": "load_data",
+          "caller": "main.py",
+          "input": "path: str",
+          "output": "dict[str, dict] | raises DataError"
+        },
+        {
+          "name": "save_data",
+          "caller": "main.py",
+          "input": "path: str, data: dict[str, dict]",
+          "output": "None | raises DataError"
+        }
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/jiaowu/storage.py",
+      "acceptance_items": [
+        "ACC-11：一次命令写入后，新进程再次加载可读到同一条学生记录（跨进程持久化）",
+        "ACC-12：数据文件内容为非法 JSON 时 stderr 输出 error: data file corrupted、退出码 1，且文件字节保持不变"
+      ],
+      "depends_on": [
+        "M-05"
+      ],
+      "write_paths": [
+        "src/jiaowu/storage.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-02",
+      "name": "学生与课程登记模块",
+      "responsibility": "登记学生（学号、姓名、班级）与课程（课程号、课程名、学分 1-10 整数）；学号/课程号重复时拒绝；按学号升序列出学生",
+      "requirement_ids": [
+        "R-01",
+        "R-02"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-03"
+      ],
+      "interfaces": [
+        {
+          "name": "add_student",
+          "caller": "main.py",
+          "input": "data: dict, student_id: str, name: str, class_name: str",
+          "output": "dict | raises JiaowuError"
+        },
+        {
+          "name": "add_course",
+          "caller": "main.py",
+          "input": "data: dict, course_id: str, name: str, credit: str",
+          "output": "dict | raises JiaowuError"
+        },
+        {
+          "name": "list_students",
+          "caller": "main.py",
+          "input": "data: dict",
+          "output": "list[dict]"
+        }
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/jiaowu/registry.py",
+      "acceptance_items": [
+        "ACC-01：student add S001 张三 软件2301 输出 ok: student S001 added",
+        "ACC-02：重复学号输出 error: duplicate student S001，退出码 1",
+        "ACC-03：list students 按学号升序逐行输出 <学号> <姓名> <班级>",
+        "ACC-04：course add C101 软件工程 3 输出 ok: course C101 added；学分 0 输出 error: invalid credit 0"
+      ],
+      "depends_on": [
+        "M-05"
+      ],
+      "write_paths": [
+        "src/jiaowu/registry.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-03",
+      "name": "选课与成绩录入模块",
+      "responsibility": "学生选课（学生、课程必须存在，不可重复选同一课程）；为已选课程录入 0-100 整数成绩，重复录入覆盖旧值",
+      "requirement_ids": [
+        "R-03",
+        "R-04"
+      ],
+      "decision_ids": [
+        "DEC-03",
+        "DEC-04"
+      ],
+      "interfaces": [
+        {
+          "name": "enroll",
+          "caller": "main.py",
+          "input": "data: dict, student_id: str, course_id: str",
+          "output": "dict | raises JiaowuError"
+        },
+        {
+          "name": "set_grade",
+          "caller": "main.py",
+          "input": "data: dict, student_id: str, course_id: str, score: str",
+          "output": "dict | raises JiaowuError"
+        }
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/jiaowu/enrollment.py",
+      "acceptance_items": [
+        "ACC-05：enroll S001 C101 输出 ok: S001 enrolled in C101；不存在的学生输出 error: unknown student S999",
+        "ACC-06：重复选课输出 error: already enrolled S001 C101",
+        "ACC-07：grade S001 C101 92 输出 ok: grade S001 C101 = 92；未选课输出 error: not enrolled S001 C102",
+        "ACC-08：成绩 101 或 abc 输出 error: invalid score <原值>，退出码 1"
+      ],
+      "depends_on": [
+        "M-05"
+      ],
+      "write_paths": [
+        "src/jiaowu/enrollment.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-04",
+      "name": "成绩统计模块",
+      "responsibility": "计算学生学分加权平均分（仅统计已录成绩的课程，保留 2 位小数，无成绩为 N/A）与课程统计（已录成绩人数、平均分、最高分、最低分、及格率 >=60）",
+      "requirement_ids": [
+        "R-05"
+      ],
+      "decision_ids": [
+        "DEC-04"
+      ],
+      "interfaces": [
+        {
+          "name": "student_summary",
+          "caller": "main.py",
+          "input": "data: dict, student_id: str",
+          "output": "dict | raises JiaowuError"
+        },
+        {
+          "name": "course_summary",
+          "caller": "main.py",
+          "input": "data: dict, course_id: str",
+          "output": "dict | raises JiaowuError"
+        }
+      ],
+      "estimate_days": 0.5,
+      "deliverable": "src/jiaowu/stats.py",
+      "acceptance_items": [
+        "ACC-09：S001 修 C101(3 学分,92) 与 C102(2 学分,70) 时 report student S001 末行输出 weighted_avg=83.20",
+        "ACC-10：C101 有 92 与 55 两个成绩时 report course C101 输出 C101 软件工程 count=2 avg=73.50 max=92 min=55 pass_rate=50.00%"
+      ],
+      "depends_on": [
+        "M-05"
+      ],
+      "write_paths": [
+        "src/jiaowu/stats.py"
+      ],
+      "suggested_role": "ai"
+    },
+    {
+      "id": "M-05",
+      "name": "错误定义与输出格式化模块",
+      "responsibility": "定义业务异常 JiaowuError（携带英文错误文案）与 DataError；把异常映射为 (stderr 文案, 退出码)；把统计结果渲染为固定文本行",
+      "requirement_ids": [
+        "R-05",
+        "R-07"
+      ],
+      "decision_ids": [
+        "DEC-05"
+      ],
+      "interfaces": [
+        {
+          "name": "format_error",
+          "caller": "main.py",
+          "input": "exc: Exception",
+          "output": "tuple[str, int]"
+        },
+        {
+          "name": "format_student_report",
+          "caller": "main.py",
+          "input": "summary: dict",
+          "output": "list[str]"
+        },
+        {
+          "name": "format_course_report",
+          "caller": "main.py",
+          "input": "summary: dict",
+          "output": "str"
+        }
+      ],
+      "estimate_days": 0.25,
+      "deliverable": "src/jiaowu/errors.py",
+      "acceptance_items": [
+        "ACC-13：缺少子命令输出以 error: usage 开头的用法提示，退出码 2；业务错误退出码 1；成功退出码 0",
+        "ACC-09/ACC-10：统计输出格式逐字符与规格一致"
+      ],
+      "depends_on": [],
+      "write_paths": [
+        "src/jiaowu/errors.py"
+      ],
+      "suggested_role": "ai"
+    }
+  ],
+  "mapping": [
+    {
+      "requirement_id": "R-01",
+      "module_ids": [
+        "M-02"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-03"
+      ]
+    },
+    {
+      "requirement_id": "R-02",
+      "module_ids": [
+        "M-02"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-03"
+      ]
+    },
+    {
+      "requirement_id": "R-03",
+      "module_ids": [
+        "M-03"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-03"
+      ]
+    },
+    {
+      "requirement_id": "R-04",
+      "module_ids": [
+        "M-03"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-04"
+      ]
+    },
+    {
+      "requirement_id": "R-05",
+      "module_ids": [
+        "M-04",
+        "M-05"
+      ],
+      "decision_ids": [
+        "DEC-01",
+        "DEC-04"
+      ]
+    },
+    {
+      "requirement_id": "R-06",
+      "module_ids": [
+        "M-01"
+      ],
+      "decision_ids": [
+        "DEC-02",
+        "DEC-05"
+      ]
+    },
+    {
+      "requirement_id": "R-07",
+      "module_ids": [
+        "M-01",
+        "M-05"
+      ],
+      "decision_ids": [
+        "DEC-05"
+      ]
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "ACC-01",
+      "requirement_id": "R-01",
+      "criterion": "登记学生成功（含中文姓名与班级）",
+      "input": "python main.py --data jw.json student add S001 张三 软件2301",
+      "expected": "stdout: ok: student S001 added；退出码 0",
+      "module_ids": [
+        "M-02"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json student add S001 张三 软件2301；比对 stdout/stderr 与退出码",
+      "categories": [
+        "normal"
+      ],
+      "preconditions": [],
+      "errors": [],
+      "state_changes": [
+        "数据文件新增学生 S001"
+      ]
+    },
+    {
+      "id": "ACC-02",
+      "requirement_id": "R-01",
+      "criterion": "重复学号被拒绝且不覆盖原记录",
+      "input": "python main.py --data jw.json student add S001 张三 软件2301",
+      "expected": "stderr: error: duplicate student S001；退出码 1",
+      "module_ids": [
+        "M-02",
+        "M-05"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json student add S001 张三 软件2301；比对 stdout/stderr 与退出码",
+      "categories": [
+        "error"
+      ],
+      "preconditions": [
+        "python main.py --data jw.json student add S001 张三 软件2301"
+      ],
+      "errors": [
+        "duplicate student"
+      ],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-03",
+      "requirement_id": "R-01",
+      "criterion": "按学号升序列出学生",
+      "input": "python main.py --data jw.json list students",
+      "expected": "stdout 两行：S001 张三 软件2301 / S002 李四 软件2302；退出码 0",
+      "module_ids": [
+        "M-02"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json list students；比对 stdout/stderr 与退出码",
+      "categories": [
+        "normal"
+      ],
+      "preconditions": [
+        "python main.py --data jw.json student add S002 李四 软件2302",
+        "python main.py --data jw.json student add S001 张三 软件2301"
+      ],
+      "errors": [],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-04",
+      "requirement_id": "R-02",
+      "criterion": "学分必须为 1-10 整数",
+      "input": "python main.py --data jw.json course add C103 体育 0",
+      "expected": "stderr: error: invalid credit 0；退出码 1",
+      "module_ids": [
+        "M-02",
+        "M-05"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json course add C103 体育 0；比对 stdout/stderr 与退出码",
+      "categories": [
+        "boundary",
+        "error"
+      ],
+      "preconditions": [],
+      "errors": [
+        "invalid credit"
+      ],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-05",
+      "requirement_id": "R-03",
+      "criterion": "选课时学生必须存在",
+      "input": "python main.py --data jw.json enroll S999 C101",
+      "expected": "stderr: error: unknown student S999；退出码 1",
+      "module_ids": [
+        "M-03",
+        "M-05"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json enroll S999 C101；比对 stdout/stderr 与退出码",
+      "categories": [
+        "error"
+      ],
+      "preconditions": [
+        "python main.py --data jw.json course add C101 软件工程 3"
+      ],
+      "errors": [
+        "unknown student"
+      ],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-06",
+      "requirement_id": "R-03",
+      "criterion": "不可重复选同一门课",
+      "input": "python main.py --data jw.json enroll S001 C101",
+      "expected": "stderr: error: already enrolled S001 C101；退出码 1",
+      "module_ids": [
+        "M-03"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json enroll S001 C101；比对 stdout/stderr 与退出码",
+      "categories": [
+        "error"
+      ],
+      "preconditions": [
+        "python main.py --data jw.json student add S001 张三 软件2301",
+        "python main.py --data jw.json course add C101 软件工程 3",
+        "python main.py --data jw.json enroll S001 C101"
+      ],
+      "errors": [
+        "already enrolled"
+      ],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-07",
+      "requirement_id": "R-04",
+      "criterion": "已选课程可录入成绩",
+      "input": "python main.py --data jw.json grade S001 C101 92",
+      "expected": "stdout: ok: grade S001 C101 = 92；退出码 0",
+      "module_ids": [
+        "M-03"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json grade S001 C101 92；比对 stdout/stderr 与退出码",
+      "categories": [
+        "normal"
+      ],
+      "preconditions": [
+        "python main.py --data jw.json student add S001 张三 软件2301",
+        "python main.py --data jw.json course add C101 软件工程 3",
+        "python main.py --data jw.json enroll S001 C101"
+      ],
+      "errors": [],
+      "state_changes": [
+        "S001-C101 成绩为 92"
+      ]
+    },
+    {
+      "id": "ACC-08",
+      "requirement_id": "R-04",
+      "criterion": "成绩超出 0-100 被拒绝",
+      "input": "python main.py --data jw.json grade S001 C101 101",
+      "expected": "stderr: error: invalid score 101；退出码 1",
+      "module_ids": [
+        "M-03",
+        "M-05"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json grade S001 C101 101；比对 stdout/stderr 与退出码",
+      "categories": [
+        "boundary",
+        "error"
+      ],
+      "preconditions": [
+        "python main.py --data jw.json student add S001 张三 软件2301",
+        "python main.py --data jw.json course add C101 软件工程 3",
+        "python main.py --data jw.json enroll S001 C101"
+      ],
+      "errors": [
+        "invalid score"
+      ],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-09",
+      "requirement_id": "R-05",
+      "criterion": "学生学分加权平均分",
+      "input": "python main.py --data jw.json report student S001",
+      "expected": "stdout 4 行：S001 张三 软件2301 / C101 软件工程 3 92 / C102 数据库 2 70 / weighted_avg=83.20；退出码 0",
+      "module_ids": [
+        "M-04",
+        "M-05"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json report student S001；比对 stdout/stderr 与退出码",
+      "categories": [
+        "normal"
+      ],
+      "preconditions": [
+        "python main.py --data jw.json student add S001 张三 软件2301",
+        "python main.py --data jw.json course add C101 软件工程 3",
+        "python main.py --data jw.json course add C102 数据库 2",
+        "python main.py --data jw.json enroll S001 C101",
+        "python main.py --data jw.json enroll S001 C102",
+        "python main.py --data jw.json grade S001 C101 92",
+        "python main.py --data jw.json grade S001 C102 70"
+      ],
+      "errors": [],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-10",
+      "requirement_id": "R-05",
+      "criterion": "课程成绩统计",
+      "input": "python main.py --data jw.json report course C101",
+      "expected": "stdout: C101 软件工程 count=2 avg=73.50 max=92 min=55 pass_rate=50.00%；退出码 0",
+      "module_ids": [
+        "M-04",
+        "M-05"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json report course C101；比对 stdout/stderr 与退出码",
+      "categories": [
+        "normal",
+        "boundary"
+      ],
+      "preconditions": [
+        "python main.py --data jw.json student add S001 张三 软件2301",
+        "python main.py --data jw.json student add S002 李四 软件2302",
+        "python main.py --data jw.json course add C101 软件工程 3",
+        "python main.py --data jw.json enroll S001 C101",
+        "python main.py --data jw.json enroll S002 C101",
+        "python main.py --data jw.json grade S001 C101 92",
+        "python main.py --data jw.json grade S002 C101 55"
+      ],
+      "errors": [],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-11",
+      "requirement_id": "R-06",
+      "criterion": "数据跨进程持久化",
+      "input": "python main.py --data jw.json list students",
+      "expected": "stdout: S001 张三 软件2301；退出码 0（前置命令与本命令为不同进程）",
+      "module_ids": [
+        "M-01",
+        "M-02"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json list students；比对 stdout/stderr 与退出码",
+      "categories": [
+        "normal"
+      ],
+      "preconditions": [
+        "python main.py --data jw.json student add S001 张三 软件2301"
+      ],
+      "errors": [],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-12",
+      "requirement_id": "R-06",
+      "criterion": "损坏的数据文件不被覆盖",
+      "input": "python main.py --data jw.json list students",
+      "expected": "stderr: error: data file corrupted；退出码 1；jw.json 内容仍为 {broken",
+      "module_ids": [
+        "M-01",
+        "M-05"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py --data jw.json list students；比对 stdout/stderr 与退出码",
+      "categories": [
+        "error"
+      ],
+      "preconditions": [
+        "向 jw.json 写入文本 {broken"
+      ],
+      "errors": [
+        "data file corrupted"
+      ],
+      "state_changes": []
+    },
+    {
+      "id": "ACC-13",
+      "requirement_id": "R-07",
+      "criterion": "缺少子命令时给出用法提示",
+      "input": "python main.py",
+      "expected": "stderr 以 error: usage 开头；退出码 2；无 traceback",
+      "module_ids": [
+        "M-05"
+      ],
+      "verify": "在干净空目录依次执行前置命令后执行：python main.py；比对 stdout/stderr 与退出码",
+      "categories": [
+        "error"
+      ],
+      "preconditions": [],
+      "errors": [
+        "usage"
+      ],
+      "state_changes": []
+    }
+  ],
+  "non_goals": [
+    {
+      "item": "登录鉴权与多角色权限",
+      "reason": "首版只面向单个教务员本地使用"
+    },
+    {
+      "item": "Web/GUI 界面与网络服务",
+      "reason": "首版交付为命令行工具"
+    },
+    {
+      "item": "排课、教室冲突检测、学期管理",
+      "reason": "超出首版范围"
+    },
+    {
+      "item": "删除/修改学生与课程",
+      "reason": "首版只做新增与查询，降低数据一致性风险"
+    }
+  ],
+  "open_items": [],
+  "not_adopted": [
+    {
+      "item": "使用 SQLite 存储",
+      "reason": "JSON 文件更便于验收时直接核对数据内容"
+    },
+    {
+      "item": "交互式 REPL 会话",
+      "reason": "连续会话执行模型（stdin_session）尚在补齐，另设回归用例 B"
+    }
+  ],
+  "effort": {
+    "rows": [
+      {
+        "name": "M-01 数据持久化模块",
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "M-02 学生与课程登记模块",
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "M-03 选课与成绩录入模块",
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "M-04 成绩统计模块",
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "M-05 错误定义与输出格式化模块",
+        "expected": 0.25,
+        "deviation": 0.1
+      }
+    ],
+    "expected_total": 2.25,
+    "deviation_total": 0.22,
+    "commit_days": 2.5,
+    "buffer_low": 2.25,
+    "buffer_high": 3.0
+  },
+  "status": "confirmed",
+  "created_at": "2026-12-19T15:00:00+08:00",
+  "revisions": [
+    {
+      "version": 1,
+      "at": "2026-12-19T15:00:00+08:00",
+      "by": "human:member1",
+      "reason": "本周教务系统标准测试规格（入口 2）"
+    }
+  ],
+  "escalation": null,
+  "hash": "6fb06703db6238180f294f0e8729860f3c7555c6719c2be9954eb1605d06b551",
+  "review": {
+    "status": "approved",
+    "spec_ref": {
+      "spec_id": "SPEC-JIAOWU-001",
+      "version": 1,
+      "hash": "6fb06703db6238180f294f0e8729860f3c7555c6719c2be9954eb1605d06b551"
+    },
+    "snapshot_ref": {
+      "snapshot_id": "REQSET-JIAOWU-001",
+      "version": 1,
+      "hash": "fe0456244e23f44610e48367ed730bc60162b1dfc7b9c26eac892f8dbd99cec4"
+    },
+    "audit": {
+      "spec_ref": {
+        "spec_id": "SPEC-JIAOWU-001",
+        "version": 1,
+        "hash": "6fb06703db6238180f294f0e8729860f3c7555c6719c2be9954eb1605d06b551"
+      },
+      "snapshot_ref": {
+        "snapshot_id": "REQSET-JIAOWU-001",
+        "version": 1,
+        "hash": "fe0456244e23f44610e48367ed730bc60162b1dfc7b9c26eac892f8dbd99cec4"
+      },
+      "issues": [],
+      "counts": {
+        "blocking": 0,
+        "major": 0,
+        "minor": 0,
+        "total": 0
+      },
+      "passed": true,
+      "checks": {
+        "coverage": {
+          "requirements": 7,
+          "with_decision": 7,
+          "with_module": 7,
+          "with_acceptance": 7
+        },
+        "constraints": {
+          "total": 3,
+          "verified": 3
+        },
+        "acceptance": {
+          "total": 13,
+          "measurable": 13
+        }
+      },
+      "hash": "8bcf37c177bd8bee533f314449eadc15ff56007e5fba6c62d52d0843b98e0cb7"
+    },
+    "question": null
+  }
+}

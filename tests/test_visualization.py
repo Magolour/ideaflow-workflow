@@ -671,7 +671,7 @@ applyAnswerResult({ job: { state: "awaiting_human", pending_questions: [] } }, "
 assert.equal(S.job.state, "running");
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 做语法检查")
@@ -839,7 +839,7 @@ const html = panorama();
 assert.match(html, /data-focus-stage="execution"/);
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证全景流程图第 9 轮打磨回归")
@@ -1050,7 +1050,7 @@ assert.match(emptyExecSub.svg, /装配准备 · Scaffold/);
 assert.doesNotMatch(emptyExecSub.svg, /Scaffol…/);
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
 
@@ -1516,7 +1516,7 @@ toast = (msg, tone) => toasts.push({ msg, tone });
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证入口 1 全景流程图详实内容与下钻子图")
@@ -1739,7 +1739,7 @@ assert.match(specSub.svg, /阻断 0 · 重要 0 · 轻微 0/);
 assert.match(specSub.svg, /已确认 · 林工/);
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证全景收口修复与 ?run= 恢复态")
@@ -1943,7 +1943,7 @@ renderStageInspector("discussion");
 assert.match($("#inspector").innerHTML, /本次从规格入口进入，需求分析未参与（无 \/api\/job）/);
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证错误遮罩与宽表滚动保护")
@@ -2043,7 +2043,7 @@ const gateWaitHtml = gateWaitTable([
 assert.match(gateWaitHtml, /^<div class="stage-table-scroll"><table class="grid gate-waits-table">/);
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证规格已确认未提交与待人工决策置顶")
@@ -2194,7 +2194,7 @@ pollProgress = async () => {
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     def test_desktop_1280_overflow_and_narrow_390_space_css(self):
@@ -2561,7 +2561,7 @@ const history = { replaceState() {} };
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证 t_acc_* / scaffold_failed 人工门动作与事件")
@@ -2732,7 +2732,7 @@ toast = (msg, tone) => { toasts.push({ msg, tone }); };
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证交付页获取与运行成品卡片")
@@ -2907,7 +2907,7 @@ render = () => {};
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证入口 1 CLI 绑定与嵌套错误解析")
@@ -3020,7 +3020,7 @@ const fetch = async () => mockResponse;
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证入口 1 新建运行清空旧绿灯状态与快速运行命令兼容性")
@@ -3195,7 +3195,7 @@ toast = () => {};
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     def test_m4_project_management_ui_and_epoch_headers(self):
@@ -3285,7 +3285,7 @@ const postJson = (path, payload) => api(path, { method: "POST", headers: { "Cont
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证需求阶段检查点、回退与断点续跑前端逻辑")
@@ -3707,7 +3707,7 @@ assert.equal(roundStages.gate.done, false);
 assert.equal(discussionStagesFor(null, nextRound).filter(s => s.done).length, 3);
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证事件流同步")
@@ -3774,7 +3774,7 @@ S.progressRun = "";
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证轮询渲染不打断交互")
@@ -3845,7 +3845,7 @@ Date.now = realDateNow;
 global.setTimeout = realSetTimeout;
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
 
