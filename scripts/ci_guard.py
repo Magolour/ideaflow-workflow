@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts" / "ci_unittest.py"
 LOG_DIR = ROOT / "artifacts" / "ci"
+DEFAULT_TIMEOUT = 1800.0
 
 
 def _hidden_windows_kwargs() -> dict:
@@ -108,7 +109,7 @@ def evaluate_machine(group: Group, data: dict, returncode: int) -> list[str]:
     return issues
 
 
-def run_group(group: Group, timeout: float = 900.0) -> dict:
+def run_group(group: Group, timeout: float = DEFAULT_TIMEOUT) -> dict:
     started = time.time()
     started_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     data: dict = {}
@@ -176,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--group", default="all",
                         help="all 或 root/requirements/visualization/orchestrator")
     parser.add_argument("--json", default=None, help="把分组报告写到指定路径")
-    parser.add_argument("--timeout", type=float, default=900.0)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     args = parser.parse_args(argv)
 
     selected = [group for group in GROUPS

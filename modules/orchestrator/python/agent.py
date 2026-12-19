@@ -28,6 +28,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1260,7 +1261,7 @@ class RealtimeAgent:
             port = sock.getsockname()[1]
             sock.close()
             serve_cmd = [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1", "--directory", str(root)]
-            options = dict(cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            options = dict(cwd=tempfile.gettempdir(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if os.name == "nt":
                 modules = str(Path(__file__).resolve().parents[2])
                 if modules not in sys.path:

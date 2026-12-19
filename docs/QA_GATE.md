@@ -42,7 +42,7 @@ python scripts/ci_guard.py --json artifacts/ci/report.json
 
 本轮运行产物与装配工程的复核步骤见 [成员 6 独立验收记录](../eval/MEMBER6_ACCEPTANCE.md)。
 
-分组：root、requirements、visualization、orchestrator。后两组与 root 有意重叠，不可相加当成独立用例总数。ReqRound 已被上游删除。
+分组：root、requirements、visualization、orchestrator。后两组与 root 有意重叠，不可相加当成独立用例总数。ReqRound 已被上游删除。单组默认超时 1800 秒，可用 `--timeout` 覆盖；根仓包含真实 Web/浏览器慢用例，900 秒会在完整执行前终止进程。
 
 `ci_unittest.py` 记录发现与实际执行的完整用例 ID、失败原因及数量；CI 不再凭终端中的 OK 文本放行。零用例、执行缺失、重复执行、漏套件、失败、错误、跳过、预期失败、异常退出均拒绝。正式 CLI 不支持跳过白名单。CI 在 Windows 与 Linux 各跑一次（计划书要求），各自保存报告；本机 Windows 结果不能代替 Linux CI 实测。
 

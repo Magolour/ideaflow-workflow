@@ -130,6 +130,21 @@ class RealRunTest(unittest.TestCase):
                 mock.patch.object(ci_guard.subprocess, "run", side_effect=run):
             self.assertEqual(ci_guard.run_group(GROUP)["status"], "passed")
 
+    def test_default_timeout_covers_slow_root_suite(self):
+        captured = {}
+
+        def run(command, **kwargs):
+            captured["timeout"] = kwargs["timeout"]
+            Path(command[2]).write_text(json.dumps(payload()), encoding="utf-8")
+            return mock.Mock(stdout="", stderr="", returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(ci_guard, "LOG_DIR", Path(tmp)), \
+                mock.patch.object(ci_guard.subprocess, "run", side_effect=run):
+            self.assertGreaterEqual(ci_guard.DEFAULT_TIMEOUT, 1800.0)
+            self.assertEqual(ci_guard.run_group(GROUP)["status"], "passed")
+        self.assertEqual(captured["timeout"], ci_guard.DEFAULT_TIMEOUT)
+
     def test_group_runs_and_writes_machine_result(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)

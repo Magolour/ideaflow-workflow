@@ -37,6 +37,34 @@ def _ignore(folder, names):
         or _linked(Path(folder) / name)]
 
 
+def _unlock_tree(root):
+    root = Path(root)
+    if not root.exists():
+        return
+    try:
+        root.chmod(root.stat().st_mode | stat.S_IRWXU)
+    except OSError:
+        pass
+    for folder, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        current = Path(folder)
+        for name in dirs:
+            path = current / name
+            if path.is_symlink():
+                continue
+            try:
+                path.chmod(path.stat().st_mode | stat.S_IRWXU)
+            except OSError:
+                pass
+        for name in files:
+            path = current / name
+            if path.is_symlink():
+                continue
+            try:
+                path.chmod(path.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+
+
 def _cleanup(path):
     def retry(func, name, info):
         if not isinstance(info[1], PermissionError) or func not in (os.unlink, os.remove, os.rmdir):
@@ -44,8 +72,23 @@ def _cleanup(path):
         os.chmod(name, os.stat(name).st_mode | stat.S_IWRITE)
         func(name)
 
-    if path.exists():
+    path = Path(path)
+    if not path.exists():
+        return
+    try:
         shutil.rmtree(path, onerror=retry)
+    except PermissionError:
+        _unlock_tree(path)
+        shutil.rmtree(path, onerror=retry)
+
+
+def _copytree(source, destination):
+    try:
+        shutil.copytree(source, destination, ignore=_ignore)
+    except (PermissionError, shutil.Error):
+        _cleanup(destination)
+        _unlock_tree(source)
+        shutil.copytree(source, destination, ignore=_ignore)
 
 
 def _now():
@@ -109,7 +152,7 @@ class ReqCheckpointStore:
             files = folder / "files"
             folder.mkdir(parents=True)
             try:
-                shutil.copytree(target, files, ignore=_ignore)
+                _copytree(target, files)
                 job = self.read_job_meta(run_id) or {}
                 if job:
                     write_json(folder / "job_meta.json", job)
@@ -177,7 +220,7 @@ class ReqCheckpointStore:
             txn = root / ("txn_" + uuid4().hex)
             txn.mkdir()
             try:
-                shutil.copytree(root / cid / "files", txn / "new", ignore=_ignore)
+                _copytree(root / cid / "files", txn / "new")
                 index = self.listing(run_id)
                 write_json(txn / "index.json", index)
                 self._restore_job(txn, root)
