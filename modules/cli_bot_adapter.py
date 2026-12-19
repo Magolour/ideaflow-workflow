@@ -142,10 +142,16 @@ def _invoke(argv, workspace, tools, identity, env, timeout):
                 "import sys,runpy; sys.path.insert(0,sys.argv.pop(1)); "
                 "runpy.run_module('_cli_sandbox',run_name='__main__')",
                 str(HERE), identity, str(workspace), str(tools), *argv]
+    hidden = {}
+    if os.name == "nt":
+        info = subprocess.STARTUPINFO()
+        info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        info.wShowWindow = subprocess.SW_HIDE
+        hidden = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0), "startupinfo": info}
     with subprocess.Popen(launcher, cwd=workspace, env=env, shell=False,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
-                          start_new_session=os.name != "nt") as process:
+                          start_new_session=os.name != "nt", **hidden) as process:
         def terminate():
             if os.name == "nt":
                 process.kill()  # Closing the supervisor's job handle kills every member.

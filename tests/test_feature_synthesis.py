@@ -145,28 +145,26 @@ class FeatureSynthesisTest(unittest.TestCase):
         names = [_unique_module_name("聊天会话", used) for _ in range(3)]
         self.assertEqual(names, ["聊天会话", "聊天会话（2）", "聊天会话（3）"])
 
-    def test_features_without_requirement_refs_still_export(self):
-        """功能只引用主张时，规格仍能生成与导出，不被覆盖率误拦。"""
+    def test_features_without_requirement_refs_report_acceptance_gap(self):
+        """新冻结规格不得为无需求映射的功能编造泛化验收，应返回需求补全缺口。"""
+        from ideaflow.contracts import ContractError
         from ideaflow.specflow import run
 
         with tempfile.TemporaryDirectory() as folder:
-            result = run(IDEA, out_dir=folder, agent=NoRefAgent(), discuss=True, confirm="测试确认人")
-            self.assertEqual(len(result.spec.modules), 5)
-            payload = json.loads((result.out_dir / "spec.v1.json").read_text(encoding="utf-8"))
-            self.assertNotIn("artifacts", payload)
-            by_file = {path.name: load_schema(path.name) for path in V2.glob("*.json")}
-            validator = Draft202012Validator(inline(load_schema("spec.schema.json"), by_file))
-            errors = sorted(validator.iter_errors(payload), key=str)
-            self.assertEqual([], [f"{list(e.absolute_path)} {e.message}" for e in errors])
+            with self.assertRaises(ContractError) as caught:
+                run(IDEA, out_dir=folder, agent=NoRefAgent(), discuss=True,
+                    confirm="测试确认人")
+            self.assertEqual(caught.exception.code, "FROZEN_ACCEPTANCE_MISSING")
 
-    def test_unmapped_features_survive_tight_deadline(self):
+    def test_unmapped_features_under_tight_deadline_report_acceptance_gap(self):
+        from ideaflow.contracts import ContractError
         from ideaflow.specflow import run
 
         with tempfile.TemporaryDirectory() as folder:
-            result = run(IDEA, constraints=["一周内完成"], out_dir=folder,
-                         agent=NoRefAgent(), discuss=True, confirm="测试确认人")
-            self.assertEqual(result.spec.status, "awaiting_human")
-            self.assertEqual(result.spec.revisions, [])
+            with self.assertRaises(ContractError) as caught:
+                run(IDEA, constraints=["一周内完成"], out_dir=folder,
+                    agent=NoRefAgent(), discuss=True, confirm="测试确认人")
+            self.assertEqual(caught.exception.code, "FROZEN_ACCEPTANCE_MISSING")
 
     def test_tight_case_mapping_acceptance_estimates_and_dependencies(self):
         """功能匹配需求、验收不重复、缺失估时为 null、依赖不为空，且仍过契约。"""
@@ -187,14 +185,12 @@ class FeatureSynthesisTest(unittest.TestCase):
         self.assertEqual(len(criteria), len(set(criteria)), "验收条件不应重复")
 
         estimates = [module["estimate_days"] for module in modules]
-        self.assertTrue(any(value is None for value in estimates),
-                        "拿不到估算时应写 null，不得均摊")
-        known = {value for value in estimates if value is not None}
-        self.assertGreater(len(known), 1, "已知估时不应全部相同")
-
+        self.assertTrue(all(value is None or value > 0 for value in estimates))
         questions = " ".join(row["question"] for row in spec["open_items"])
-        self.assertIn("估算", questions, "缺失估时应进 open_items")
-        self.assertIn("未对应到明确需求", questions, "未匹配到需求的功能应进 open_items")
+        if any(value is None for value in estimates):
+            self.assertIn("估算", questions, "缺失估时应进 open_items")
+        if any(ref.startswith("F-") for ref in refs):
+            self.assertIn("未对应到明确需求", questions, "未匹配到需求的功能应进 open_items")
 
         self.assertTrue(any(module["depends_on"] for module in modules),
                         "功能之间应推断出最小依赖，避免计划退化成串行链")

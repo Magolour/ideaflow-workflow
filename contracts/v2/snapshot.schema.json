@@ -160,6 +160,15 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "讨论轮次；原文条目可省略"
+              },
+              "baseline_id": {
+                "type": "string"
+              },
+              "baseline_version": {
+                "type": "integer"
+              },
+              "baseline_hash": {
+                "type": "string"
               }
             }
           },
@@ -168,6 +177,69 @@
           },
           "priority_label": {
             "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "user_goal": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "actors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "preconditions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "normal_flow": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "exceptions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "assumptions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "external_dependencies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       }
@@ -202,6 +274,22 @@
           }
         }
       }
+    },
+    "publication": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "需求基线自动发布或人工确认的来源与门禁绑定",
+      "additionalProperties": true
+    },
+    "product": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "结构化产品基线：目标、目标用户、场景、平台与非目标",
+      "additionalProperties": true
     }
   }
 }

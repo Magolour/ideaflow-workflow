@@ -33,6 +33,22 @@ ENV_FILE = ROOT / "modules" / "orchestrator" / "python" / ".env"
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _child_hidden_kwargs() -> dict:
+    """无控制台启动时隐藏子服务，避免三个服务各自弹出可见终端；终端内启动保持日志可见。"""
+    if os.name != "nt":
+        return {}
+    try:
+        import ctypes
+        if ctypes.windll.kernel32.GetConsoleWindow():
+            return {}
+    except (AttributeError, OSError):
+        return {}
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0), "startupinfo": info}
+
+
 def _find_python() -> Path:
     candidates = [
         ROOT / ".venv" / "Scripts" / "python.exe",
@@ -171,10 +187,11 @@ def main() -> int:
     ]
 
     procs: list[tuple[str, subprocess.Popen]] = []
+    hidden = _child_hidden_kwargs()
     try:
-        procs.append(("需求模块", subprocess.Popen(req_cmd, cwd=ROOT / "modules" / "requirements", env=env)))
-        procs.append(("编排器", subprocess.Popen(orch_cmd, cwd=ROOT, env=orch_env)))
-        procs.append(("统一工作台", subprocess.Popen(viz_cmd, cwd=ROOT, env=env)))
+        procs.append(("需求模块", subprocess.Popen(req_cmd, cwd=ROOT / "modules" / "requirements", env=env, **hidden)))
+        procs.append(("编排器", subprocess.Popen(orch_cmd, cwd=ROOT, env=orch_env, **hidden)))
+        procs.append(("统一工作台", subprocess.Popen(viz_cmd, cwd=ROOT, env=env, **hidden)))
 
         print(f"正在等待服务就绪（{args.req_port} / {args.orch_port} / {args.port}）...")
         health = _wait_health(args.port, timeout=20.0)
