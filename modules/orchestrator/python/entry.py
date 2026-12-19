@@ -9,6 +9,7 @@ from pathlib import Path
 from plan_adapter import plan_from_spec, plan_from_spec_llm
 from spec_gate import SpecGateError, attach_local_review, validate_spec_review
 from spec_markdown import spec_from_markdown
+import stage_context
 
 
 @dataclass
@@ -137,6 +138,7 @@ def validate_imported_spec(data) -> dict:
     if not isinstance(data, dict) or 'spec_id' not in data or 'modules' not in data:
         raise ValueError('请导入完整的设计规格 JSON 或需求模块导出的 Markdown')
     validate_spec_review(data)
+    stage_context.validate_spec_delivery(data)
     return data
 
 
@@ -155,6 +157,7 @@ def parse_start(data, requirements_output: Path, list_version: str,
     if isinstance(data, dict) and ("spec_id" in data or "modules" in data):
         spec = data
         validate_spec_review(spec)
+        stage_context.validate_spec_delivery(spec)
         try:
             plan = _build_plan(spec, use_llm, provider)
         except ValueError as exc:
@@ -163,6 +166,7 @@ def parse_start(data, requirements_output: Path, list_version: str,
         requirement = str(data.get("requirement") or "").strip()
         if requirement:
             spec = requirement_to_spec(requirement, requirements_output)
+            stage_context.validate_spec_delivery(spec)
             try:
                 plan = _build_plan(spec, use_llm, provider)
             except ValueError as exc:

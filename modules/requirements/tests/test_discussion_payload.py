@@ -38,7 +38,8 @@ class DiscussionPayloadTest(unittest.TestCase):
                         "object_id", "stage", "round"):
                 self.assertIn(key, row)
         self.assertTrue(any(row["stage"] == "diverge" for row in events))
-        self.assertTrue(any(row["stage"] == "sign" for row in events))
+        self.assertTrue(any(row["stage"] == "critique" for row in events))
+        self.assertTrue(any(row["stage"] == "respond" for row in events))
 
     def test_claims_objections_and_decisions_are_linked(self) -> None:
         claims = {row["id"] for row in self.disc["claims"]}

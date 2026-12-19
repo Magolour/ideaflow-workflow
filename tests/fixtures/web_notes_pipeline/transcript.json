@@ -1,0 +1,18 @@
+{
+  "codegen:MOD-M-01": {
+    "code": "\"\"\"便签后端逻辑：校验内容并维护内存列表，供 Web 入口分发。\"\"\"\nfrom __future__ import annotations\n\nNOTES: list[dict] = []\n\n\ndef handle_request(method: str, path: str, payload: dict) -> tuple[int, dict]:\n    if path != \"/api/notes\":\n        return 404, {\"error\": \"not found\"}\n    if method == \"GET\":\n        return 200, {\"items\": list(NOTES)}\n    if method == \"POST\":\n        content = str((payload or {}).get(\"content\") or \"\").strip()\n        if not content:\n            return 400, {\"error\": \"内容不能为空\"}\n        record = {\"id\": len(NOTES) + 1, \"content\": content}\n        NOTES.append(record)\n        return 201, record\n    return 405, {\"error\": \"method not allowed\"}\n",
+    "notes": "实现 handle_request 与内存列表"
+  },
+  "codegen:MOD-M-02": {
+    "code": "<!doctype html>\n<html lang=\"zh\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Notes</title>\n  <link rel=\"stylesheet\" href=\"/style.css\">\n</head>\n<body>\n  <h1>Notes</h1>\n  <form id=\"note-form\">\n    <input id=\"note-input\" name=\"content\" placeholder=\"输入内容\">\n    <button id=\"note-submit\" type=\"submit\">提交</button>\n  </form>\n  <p id=\"error\" role=\"alert\"></p>\n  <ul id=\"note-list\"></ul>\n  <script src=\"/app.js\"></script>\n</body>\n</html>\n",
+    "notes": "包含表单与列表容器"
+  },
+  "codegen:MOD-M-03": {
+    "code": "async function refresh() {\n  const res = await fetch('/api/notes');\n  const data = await res.json();\n  const list = document.getElementById('note-list');\n  list.innerHTML = '';\n  for (const item of data.items || []) {\n    const li = document.createElement('li');\n    li.textContent = item.content;\n    list.appendChild(li);\n  }\n}\n\ndocument.getElementById('note-form').addEventListener('submit', async (event) => {\n  event.preventDefault();\n  const input = document.getElementById('note-input');\n  const error = document.getElementById('error');\n  error.textContent = '';\n  const res = await fetch('/api/notes', {\n    method: 'POST',\n    headers: {'Content-Type': 'application/json'},\n    body: JSON.stringify({content: input.value}),\n  });\n  if (!res.ok) {\n    const payload = await res.json().catch(() => ({}));\n    error.textContent = payload.error || '提交失败';\n    return;\n  }\n  input.value = '';\n  await refresh();\n});\n\nrefresh();\n",
+    "notes": "调用 /api/notes 并刷新页面"
+  },
+  "codegen:MOD-M-04": {
+    "code": "body { font-family: sans-serif; margin: 2rem; }\n#note-list { list-style: none; padding: 0; }\n#note-list li { padding: 0.25rem 0; border-bottom: 1px solid #ddd; }\n#error { color: #b00020; }\n",
+    "notes": "基础样式"
+  }
+}

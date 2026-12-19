@@ -89,8 +89,20 @@
             "stderr": {
               "type": "string"
             },
+            "stdout_contains": {
+              "type": "string"
+            },
+            "stderr_contains": {
+              "type": "string"
+            },
+            "stderr_nonempty": {
+              "type": "boolean"
+            },
             "exit_code": {
               "type": "integer"
+            },
+            "exit_code_nonzero": {
+              "type": "boolean"
             },
             "exception": {
               "type": "string"
@@ -101,6 +113,42 @@
             },
             "state": {
               "type": "string"
+            },
+            "status": {
+              "type": [
+                "integer",
+                "string"
+              ]
+            },
+            "json_contains": {
+              "type": "object"
+            },
+            "json_equals": {
+              "type": "object"
+            },
+            "list_contains": {
+              "type": "object"
+            },
+            "header_contains": {
+              "type": "object"
+            },
+            "body_contains": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "contains": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "not_contains": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           }
         },
@@ -132,16 +180,12 @@
         "execution": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "command"
-          ],
           "properties": {
             "command": {
               "type": "array",
               "minItems": 1,
               "items": {
-                "type": "string",
-                "minLength": 1
+                "type": "string"
               }
             },
             "stdin": {
@@ -149,8 +193,61 @@
             },
             "cwd": {
               "type": "string"
+            },
+            "method": {
+              "type": "string",
+              "enum": [
+                "GET",
+                "POST",
+                "PUT",
+                "PATCH",
+                "DELETE"
+              ]
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "json": {},
+            "headers": {
+              "type": "object"
+            },
+            "timeout": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "steps": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "fail_on_console_error": {
+              "type": "boolean"
             }
-          }
+          },
+          "required": []
+        },
+        "executor": {
+          "type": "string",
+          "enum": [
+            "cli",
+            "http",
+            "page",
+            "browser"
+          ]
+        },
+        "source_ref": {
+          "type": "string"
+        },
+        "source_hash": {
+          "type": "string"
         }
       }
     }

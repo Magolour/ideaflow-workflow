@@ -544,6 +544,13 @@ def _attach_test_review(tasks: list[dict], commands: dict[str, list[str]] | None
     return result
 
 
+def _require_spec_hash(spec: dict) -> str:
+    value = str(spec.get("hash") or "").strip()
+    if not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", value):
+        raise ValueError("设计规格缺少有效内容哈希，不能生成计划或使用全零占位")
+    return value
+
+
 def plan_from_spec(spec: dict, *, plan_id: str | None = None,
                    max_parallel: int = 2, created_at: str | None = None,
                    with_test_tasks: bool = True) -> dict:
@@ -552,6 +559,8 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
     做确定性映射 + 模块内拆分：estimate_days > 3 的模块按接口/验收项/写路径/工期上限拆。
     默认为 code 追加 T{n}T 测试任务，并按条件追加 T{n}R 评审任务；传 False 可关闭。
     """
+    import stage_context
+    stage_context.validate_spec_delivery(spec)
     modules = spec.get("modules") or []
     if not modules:
         raise ValueError("设计规格没有 modules，无法生成计划")
@@ -559,6 +568,7 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
     version = spec.get("version")
     if not spec_id or not isinstance(version, int):
         raise ValueError("设计规格缺少 spec_id 或 version")
+    _require_spec_hash(spec)
 
     tasks = []
     # module_id -> [task_id, ...]，用于跨模块依赖取最后一段
@@ -640,7 +650,7 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
         "spec_ref": {
             "spec_id": spec_id,
             "version": version,
-            "hash": spec.get("hash") or "0" * 64,
+            "hash": _require_spec_hash(spec),
         },
         "max_parallel": max_parallel,
         "tasks": (_attach_test_review(tasks, _module_commands(spec), fallback_tasks=fallback_tasks)
@@ -808,6 +818,8 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
                        max_parallel: int = 2,
                        with_test_tasks: bool = True, backend=None, provider=None) -> dict:
     """API 失败保留确定性回退，显式 CLI 路由失败时返回结构化错误。"""
+    import stage_context
+    stage_context.validate_spec_delivery(spec)
     modules = spec.get("modules") or []
     spec_id = spec.get("spec_id")
     version = spec.get("version")
@@ -815,6 +827,7 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
         raise ValueError("设计规格没有 modules，无法生成计划")
     if not spec_id or not isinstance(version, int):
         raise ValueError("设计规格缺少 spec_id 或 version")
+    _require_spec_hash(spec)
 
     budget = _budget_days(spec)
     budget_text = f"；所有任务 estimate_days 之和不得超过规格预算 {budget} 天" if budget else ""
@@ -849,7 +862,7 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
                 "spec_ref": {
                     "spec_id": spec_id,
                     "version": version,
-                    "hash": spec.get("hash") or "0" * 64,
+                    "hash": _require_spec_hash(spec),
                 },
                 "max_parallel": max_parallel,
                 "tasks": (_attach_test_review(tasks, _module_commands(spec), fallback_tasks=fallback_tasks)

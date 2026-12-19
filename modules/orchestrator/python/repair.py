@@ -19,11 +19,14 @@ from pathlib import Path
 from codegen import (SIGNATURE_RULE, CodegenError, parse_reply, sibling_context,
                      validate_module_source)
 from scaffold_contract import revise_scaffold
+import stage_context
 import style_gate
 
 SYSTEM_PROMPT = (
     "你是定向返修执行器，只修当前这一个文件，不重构整个工程。"
-    "只输出 JSON 对象，不要解释，不要 Markdown。"
+    "这是纯文本 JSON 生成任务：禁止调用任何工具、禁止读写文件、禁止执行命令，"
+    "不要输出 <tool_calls>、代码围栏或解释。"
+    "只输出 JSON 对象。"
     '正常返修输出 {"code":"修复后的完整文件","notes":"一句话说明根因"}；'
     '若你判断是工程骨架契约（测试要求/接口签名/import 关系）本身不合理，'
     '输出 {"proposal":{"reason":"为什么必须改契约","changes":"建议怎么改"}}，不要改代码。'
@@ -115,8 +118,15 @@ def _failure_brief(failure: dict | str) -> str:
 
 def build_module_repair_prompt(module: dict, scaffold: dict, current_code: str,
                                test_code: str, failure: dict | str, *,
-                               round_no: int = 1, workspace: Path | None = None) -> tuple[str, str]:
+                               round_no: int = 1, workspace: Path | None = None,
+                               spec: dict | None = None,
+                               profile: dict | None = None,
+                               context: dict | None = None) -> tuple[str, str]:
     """单模块定向返修提示：只带本模块契约、当前源码、冻结单测与报错。"""
+    context = context or stage_context.build_task_context(
+        spec, {"task_id": module.get("task_id"), "write_paths": [module.get("file_path")],
+               "requirement_refs": module.get("requirement_ids") or []},
+        module, scaffold, profile=profile, workspace=workspace)
     payload = {
         "round": round_no,
         "module": {
@@ -130,6 +140,11 @@ def build_module_repair_prompt(module: dict, scaffold: dict, current_code: str,
         "sibling_modules": sibling_context(scaffold, module, workspace),
         "testing": scaffold.get("testing"),
     }
+    for key in ("requirements", "design_decisions", "acceptance", "delivery_contract",
+                "app_type", "web_contract", "constraints", "non_goals", "not_adopted",
+                "architecture"):
+        if context.get(key) not in (None, [], {}, ""):
+            payload[key] = context[key]
     user = (
         "返修契约（JSON）：\n"
         f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
@@ -139,7 +154,7 @@ def build_module_repair_prompt(module: dict, scaffold: dict, current_code: str,
         f"{test_code}\n```\n\n"
         "失败信息：\n"
         f"{_failure_brief(failure)}\n\n"
-        "请修复模块源码，使冻结单测通过；只返回 JSON。"
+        "请修复模块源码，使冻结需求、验收与单测通过，不得改变冻结测试或验收预期；只返回 JSON。"
     )
     return SYSTEM_PROMPT + SIGNATURE_RULE, user
 
@@ -147,7 +162,9 @@ def build_module_repair_prompt(module: dict, scaffold: dict, current_code: str,
 def build_integration_repair_prompt(scaffold: dict, entry_source: str,
                                     module_sources: dict[str, str],
                                     failure: dict | str, *, round_no: int = 1,
-                                    preferred_target: str | None = None) -> tuple[str, str]:
+                                    preferred_target: str | None = None,
+                                    spec: dict | None = None,
+                                    profile: dict | None = None) -> tuple[str, str]:
     """集成级定向返修提示：可修入口装配或某个兄弟模块，但不许碰测试。"""
     payload = {
         "round": round_no,
@@ -157,7 +174,9 @@ def build_integration_repair_prompt(scaffold: dict, entry_source: str,
         "modules": [
             {"module_id": item["module_id"], "file_path": item["file_path"],
              "import_path": item["import_path"],
-             "exports": [export["name"] for export in item["exports"]],
+             "exports": item.get("exports") or [],
+             "responsibility": item.get("responsibility") or "",
+             "depends_on": item.get("depends_on") or item.get("allowed_imports") or [],
              "allowed_imports": item["allowed_imports"]}
             for item in scaffold.get("modules") or []
         ],
@@ -166,15 +185,28 @@ def build_integration_repair_prompt(scaffold: dict, entry_source: str,
             **{item["module_id"]: item["file_path"] for item in scaffold.get("modules") or []},
         },
     }
+    if spec:
+        payload["requirements"] = stage_context.resolve_requirements(spec)[0]
+        payload["acceptance"] = [row for row in spec.get("acceptance") or []
+                                 if isinstance(row, dict)]
+        payload["design_decisions"] = [row for row in spec.get("decisions") or []
+                                       if isinstance(row, dict)]
+        payload["delivery_contract"] = stage_context.delivery_contract(spec, profile)
+        payload["app_type"] = spec.get("app_type") or payload["delivery_contract"]["app_type"]
+        payload["constraints"] = list(spec.get("constraints") or [])
+        payload["non_goals"] = list(spec.get("non_goals") or [])
+        payload["not_adopted"] = list(spec.get("not_adopted") or [])
+        payload["architecture"] = str(spec.get("architecture") or "")
     modules_text = "\n\n".join(
         f"### {relative}\n```python\n{source}\n```"
         for relative, source in module_sources.items()
     )
     target_rule = (
-        f"本轮由 T-ACC 失败报告定位到目标 {preferred_target}，target 必须原样返回 {preferred_target}，"
+        f"本轮由失败报告定位到目标 {preferred_target}，target 必须原样返回 {preferred_target}，"
         "不得改修其他文件。"
         if preferred_target else
-        "请只修一个目标（入口或某个模块），target 必须来自 targets 白名单。"
+        "请只修一个目标（入口或某个模块），target 必须来自 targets 白名单；"
+        "确需修复多个相互关联文件时可返回 files 数组，所有目标都会先校验再原子写入。"
     )
     user = (
         "集成装配契约（JSON）：\n"
@@ -183,10 +215,11 @@ def build_integration_repair_prompt(scaffold: dict, entry_source: str,
         f"{entry_source}\n```\n\n"
         "当前兄弟模块源码：\n"
         f"{modules_text}\n\n"
-        "T-ACC 失败信息：\n"
+        "失败信息：\n"
         f"{_failure_brief(failure)}\n\n"
         f"{target_rule}"
-        '输出 JSON：{"target":"entry 或 MOD-xxx","code":"完整文件","notes":"根因"}。'
+        '输出 JSON：{"target":"entry 或 MOD-xxx","code":"完整文件","notes":"根因"}，'
+        '或 {"files":[{"target":"entry 或 MOD-xxx","code":"完整文件"}],"notes":"根因"}。'
         "禁止修改 tests/ 下的任何文件。"
     )
     return SYSTEM_PROMPT, user
@@ -228,7 +261,8 @@ def _parse_repair_reply(reply) -> tuple[str, str, str, dict | None]:
 
 def apply_module_repair(workspace: str | Path, module: dict, scaffold: dict,
                         failure: dict | str, chat, *, round_no: int = 1,
-                        approved_retry: dict | None = None) -> dict:
+                        approved_retry: dict | None = None,
+                        spec: dict | None = None, profile: dict | None = None) -> dict:
     """单模块定向返修：只改 `module.file_path`，测试基线必须保持不变。"""
     root = Path(workspace).resolve()
     module_path = root / str(module["file_path"])
@@ -240,8 +274,18 @@ def apply_module_repair(workspace: str | Path, module: dict, scaffold: dict,
     baseline = snapshot_tests(root, scaffold)
     current_code = _read(module_path)
     test_code = _read(test_path)
+    if spec is not None:
+        context = stage_context.build_task_context(
+            spec, {"task_id": module.get("task_id"), "write_paths": [module.get("file_path")],
+                   "requirement_refs": module.get("requirement_ids") or []},
+            module, scaffold, profile=profile, workspace=root)
+        try:
+            stage_context.validate_task_context(context)
+        except stage_context.ContextError as exc:
+            raise RepairError(exc.code, exc.detail) from None
     system, user = build_module_repair_prompt(
-        module, scaffold, current_code, test_code, failure, round_no=round_no, workspace=root)
+        module, scaffold, current_code, test_code, failure, round_no=round_no,
+        workspace=root, spec=spec, profile=profile)
     if approved_retry:
         system = ("人工批准重新对齐实现，不是批准修改签名。按当前骨架和只读单测重新实现本模块，"
                   '只返回 {"code":"完整源码","notes":"说明"}，禁止返回 proposal。' + SIGNATURE_RULE)
@@ -287,10 +331,31 @@ def apply_module_repair(workspace: str | Path, module: dict, scaffold: dict,
     }
 
 
+def _parse_repair_entries(reply) -> tuple[list[dict], str, dict | None]:
+    if isinstance(reply, dict) and isinstance(reply.get("files"), list):
+        entries = []
+        for item in reply["files"]:
+            if not isinstance(item, dict):
+                raise RepairError("BAD_REPLY", "files 数组每项必须是对象")
+            target, code, notes, proposal = _parse_repair_reply(item)
+            if proposal is not None:
+                return [], "", proposal
+            entries.append({"target": target, "code": code, "notes": notes})
+        if not entries:
+            raise RepairError("BAD_REPLY", "files 数组不能为空")
+        return entries, str(reply.get("notes") or "").strip(), None
+    target, code, notes, proposal = _parse_repair_reply(reply)
+    if proposal is not None:
+        return [], "", proposal
+    return [{"target": target, "code": code, "notes": notes}], notes, None
+
+
 def apply_integration_repair(workspace: str | Path, scaffold: dict, failure: dict | str,
                              chat, *, round_no: int = 1,
-                             preferred_target: str | None = None) -> dict:
-    """集成级定向返修：只允许改入口或某个业务模块，测试基线必须保持不变。"""
+                             preferred_target: str | None = None,
+                             spec: dict | None = None,
+                             profile: dict | None = None) -> dict:
+    """集成级定向返修：只允许改入口或业务模块，测试基线不变；多文件先全量校验再原子落盘。"""
     root = Path(workspace).resolve()
     baseline = snapshot_tests(root, scaffold)
     entry_file = str(scaffold["assembly"]["entry_file"])
@@ -306,66 +371,104 @@ def apply_integration_repair(workspace: str | Path, scaffold: dict, failure: dic
         module_sources[module["file_path"]] = _read(root / str(module["file_path"]))
     if preferred_target is not None and preferred_target not in targets:
         raise RepairError("BAD_TARGET", f"指定返修目标不在白名单内：{preferred_target!r}")
+    if spec is not None:
+        for module in scaffold.get("modules") or []:
+            context = stage_context.build_task_context(
+                spec, {"task_id": module.get("task_id"),
+                       "write_paths": [module.get("file_path")],
+                       "requirement_refs": module.get("requirement_ids") or []},
+                module, scaffold, profile=profile, workspace=root)
+            try:
+                stage_context.validate_task_context(context)
+            except stage_context.ContextError as exc:
+                raise RepairError(exc.code, exc.detail) from None
     system, user = build_integration_repair_prompt(
         scaffold, _read(entry_path), module_sources, failure, round_no=round_no,
-        preferred_target=preferred_target)
+        preferred_target=preferred_target, spec=spec, profile=profile)
+
+    def validate_entries(entries: list[dict]) -> tuple[list[dict], list]:
+        resolved = []
+        style_issues = []
+        for entry in entries:
+            target = str(entry.get("target") or "")
+            code = str(entry.get("code") or "")
+            if target not in targets:
+                raise RepairError("BAD_TARGET", f"返修目标不在允许清单内：{target!r}")
+            if preferred_target is not None and target != preferred_target:
+                raise RepairError(
+                    "BAD_TARGET", f"本轮定位到 {preferred_target}，模型却改了 {target}")
+            relative = targets[target]
+            if relative not in {entry_file, *[item["file_path"] for item in module_by_id.values()]}:
+                raise RepairError("BAD_TARGET", f"返修目标越界：{relative}")
+            if target == "entry":
+                from assembly import check_entry_calls
+
+                problems = check_entry_calls(code, scaffold)
+                if problems:
+                    raise RepairError("SHELL_ENTRY", "；".join(problems))
+            else:
+                problems = validate_module_source(code, module_by_id[target], scaffold)
+                if problems:
+                    raise RepairError("CONTRACT_VIOLATION", "；".join(problems))
+            issues = style_gate.check_source(code, relative)
+            if issues:
+                style_issues.extend({**row, "file": relative} for row in issues)
+            resolved.append({"target": target, "path": relative, "code": code,
+                             "notes": entry.get("notes") or ""})
+        return resolved, style_issues
+
     reply = chat(system, user)
-    target, code, notes, proposal = _parse_repair_reply(reply)
+    entries, notes, proposal = _parse_repair_entries(reply)
     if proposal is not None:
         return {"proposal": proposal, "round": round_no, "changed": False}
-    if target not in targets:
-        raise RepairError("BAD_TARGET", f"返修目标不在允许清单内：{target!r}")
-    if preferred_target is not None and target != preferred_target:
-        raise RepairError(
-            "BAD_TARGET", f"本轮 T-ACC 定位到 {preferred_target}，模型却改了 {target}")
-    relative = targets[target]
-    if relative not in {entry_file, *[item["file_path"] for item in module_by_id.values()]}:
-        raise RepairError("BAD_TARGET", f"返修目标越界：{relative}")
-    def validate_target_code(value):
-        if target == "entry":
-            from assembly import check_entry_calls
-
-            problems = check_entry_calls(value, scaffold)
-            if problems:
-                raise RepairError("SHELL_ENTRY", "；".join(problems))
-        else:
-            problems = validate_module_source(value, module_by_id[target], scaffold)
-            if problems:
-                raise RepairError("CONTRACT_VIOLATION", "；".join(problems))
-
-    validate_target_code(code)
-    style_issues = style_gate.check_source(code, relative)
+    resolved, style_issues = validate_entries(entries)
     if style_issues:
         style_system = system + "\n上一轮返修代码违反编码规范，请只修复规范问题并保持功能与签名不变。"
-        style_user = (user + "\n\n上一轮返修源码：\n```python\n" + code + "\n```\n"
+        style_user = (user + "\n\n上一轮返修源码：\n```python\n"
+                      + resolved[0]["code"] + "\n```\n"
                       + "规范问题（逐条修复）：\n" + style_gate.format_issues(style_issues)
                       + "\n请重新输出完整 JSON。")
         reply = chat(style_system, style_user)
-        target2, code, notes, proposal = _parse_repair_reply(reply)
+        entries, notes, proposal = _parse_repair_entries(reply)
         if proposal is not None:
             return {"proposal": proposal, "round": round_no, "changed": False}
-        if target2 != target:
-            raise RepairError("BAD_TARGET", f"返修目标变更：{target2!r}")
-        validate_target_code(code)
-        style_issues = style_gate.check_source(code, relative)
+        resolved, style_issues = validate_entries(entries)
         if style_issues:
             raise RepairError("STYLE_VIOLATION", style_gate.format_issues(style_issues))
-    _write(root / relative, code)
-    purge_bytecode(root)
-    changed_tests = verify_tests_unchanged(root, scaffold, baseline)
-    if changed_tests:
-        raise RepairError(
-            "TEST_MUTATION", "返修期间测试被改动，拒绝提交：" + "、".join(changed_tests))
-    return {
+
+    originals = {item["path"]: _read(root / item["path"]) for item in resolved}
+    try:
+        for item in resolved:
+            _write(root / item["path"], item["code"])
+        purge_bytecode(root)
+        changed_tests = verify_tests_unchanged(root, scaffold, baseline)
+        if changed_tests:
+            raise RepairError(
+                "TEST_MUTATION", "返修期间测试被改动，拒绝提交：" + "、".join(changed_tests))
+    except Exception:
+        for relative, text in originals.items():
+            _write(root / relative, text)
+        purge_bytecode(root)
+        raise
+    first = resolved[0]
+    result = {
         "proposal": None,
         "round": round_no,
         "changed": True,
-        "target": target,
-        "path": relative,
-        "lines": len(code.splitlines()),
-        "content_hash": sha256_text(code),
+        "target": first["target"],
+        "path": first["path"],
+        "lines": len(first["code"].splitlines()),
+        "content_hash": sha256_text(first["code"]),
         "notes": notes,
     }
+    if len(resolved) > 1:
+        result["files"] = [
+            {"target": item["target"], "path": item["path"],
+             "lines": len(item["code"].splitlines()),
+             "content_hash": sha256_text(item["code"])}
+            for item in resolved
+        ]
+    return result
 
 
 def propose_revision(scaffold: dict, proposal: dict) -> dict:

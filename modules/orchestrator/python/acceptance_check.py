@@ -14,6 +14,7 @@ from pathlib import Path
 
 from manifest_probe import _block_argv, _copy_sandbox, _expected_codes, load_manifest
 from scaffold_check import check_scaffold
+from win_process import hidden_process_kwargs
 
 REPORT_NAME = "acceptance_report.json"
 
@@ -24,7 +25,8 @@ def _run(argv: list[str], cwd: Path, timeout: int, expected: list[int]) -> dict:
         completed = subprocess.run(
             argv, cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
             timeout=timeout, env={**os.environ,
-                                  "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+                                  "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
+            **hidden_process_kwargs())
         code = int(completed.returncode)
         return {
             "status": "passed" if code in expected else "failed",

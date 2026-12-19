@@ -220,3 +220,78 @@ class ScaffoldContractTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InterfaceContractTest(unittest.TestCase):
+    def test_exports_carry_params_returns_errors_and_acceptance_refs(self):
+        spec = load_spec()
+        contract = sc.build_scaffold_contract(spec)
+        self.assertRegex(contract["contract_hash"], r"^[a-f0-9]{64}$")
+        module = contract["modules"][0]
+        self.assertEqual(module["contract_version"], 1)
+        self.assertTrue(module["acceptance_ids"])
+        export = module["exports"][0]
+        self.assertTrue(export["params"] or export["signature"].endswith("()"))
+        self.assertIn("type", export["returns"])
+        self.assertIn("errors", export)
+        self.assertTrue(export["input_contract"])
+        self.assertTrue(export["output_contract"])
+        self.assertTrue(export["caller"])
+
+    def test_ambiguous_payload_contract_is_rejected(self):
+        spec = load_spec()
+        module = spec["modules"][0]
+        module["name"] = "账户余额"
+        module["responsibility"] = "保存账户余额"
+        module["acceptance_items"] = []
+        module["interfaces"] = [{"name": "handle01", "input": "{payload}",
+                                 "output": "处理结果"}]
+        with self.assertRaisesRegex(sc.ScaffoldError, "AMBIGUOUS_INTERFACE"):
+            sc.build_scaffold_contract(spec)
+
+    def _strict_spec(self, signature: str) -> dict:
+        spec = load_spec()
+        spec["acceptance"][0]["input"] = "终端执行 calc 2 + 3"
+        spec["acceptance"][0]["expected"] = "stdout 输出 5"
+
+        spec["app_type"] = "cli"
+        spec["delivery_contract"] = {
+            "app_type": "cli", "capability": "cli", "supported": True,
+            "interaction": "cli", "delivery": "multi_file", "launch": "command",
+            "entry": "main.py",
+            "offline": True, "allows_backend": False, "allows_network": False,
+            "allows_external_dependencies": False, "required_artifacts": [],
+            "source": "user_requirement", "decisions": [], "reviewed": False,
+            "review_status": "not_required", "review": {},
+        }
+
+        def iface(name: str, sig: str) -> dict:
+            return {"name": name, "signature": sig, "input_contract": "输入内容",
+                    "output_contract": "处理结果", "errors": [], "caller": "应用层"}
+
+        spec["modules"][0]["interfaces"] = [iface("tokenize", signature)]
+        spec["modules"][1]["interfaces"] = [iface("evaluate", "evaluate(expression: str) -> str")]
+        spec["modules"][2]["interfaces"] = [iface("format_result", "format_result(value: str) -> str")]
+        return spec
+
+    def test_strict_signature_preserves_all_parameter_kinds(self):
+        signature = ("tokenize(value: str, /, mode: str = 'add', *args: str, "
+                     "flag: bool = False, **kwargs: str) -> str")
+        contract = sc.build_scaffold_contract(self._strict_spec(signature))
+        self.assertEqual([], sc.validate_contract(contract, "scaffold-contract.schema.json"))
+        params = {row["name"]: row for row in contract["modules"][0]["exports"][0]["params"]}
+        self.assertEqual(params["value"]["kind"], "positional_only")
+        self.assertTrue(params["value"]["required"])
+        self.assertEqual(params["mode"]["kind"], "positional_or_keyword")
+        self.assertFalse(params["mode"]["required"])
+        self.assertEqual(params["mode"]["default"], "'add'")
+        self.assertEqual(params["args"]["kind"], "var_positional")
+        self.assertEqual(params["flag"]["kind"], "keyword_only")
+        self.assertEqual(params["flag"]["default"], "False")
+        self.assertEqual(params["kwargs"]["kind"], "var_keyword")
+
+    def test_untyped_keyword_only_parameter_is_rejected_not_dropped(self):
+        with self.assertRaisesRegex(sc.ScaffoldError, "AMBIGUOUS_INTERFACE"):
+            sc.build_scaffold_contract(self._strict_spec("tokenize(value: str, *, mode) -> str"))
+        with self.assertRaisesRegex(sc.ScaffoldError, "AMBIGUOUS_INTERFACE"):
+            sc.build_scaffold_contract(self._strict_spec("tokenize(value: str, *args) -> str"))

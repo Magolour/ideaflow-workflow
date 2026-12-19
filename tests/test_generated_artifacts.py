@@ -86,14 +86,18 @@ class DiscussionEnrichedContractTest(unittest.TestCase):
         self.assertEqual([], [f"{list(error.absolute_path)} {error.message}" for error in errors])
 
     def test_discussion_items_are_traceable(self):
+        baseline = json.loads((self.result.out_dir / "baseline.json").read_text(encoding="utf-8"))
+        self.assertEqual(baseline["status"], "published")
+        self.assertTrue(baseline["gate"]["passed"])
         items = [item for item in self.result.snapshot.to_json()["items"]
-                 if item["source"]["section"] == "讨论补充"]
-        self.assertTrue(items, "讨论应当向快照补充条目")
+                 if item["source"]["section"] == "需求基线"]
+        self.assertTrue(items, "需求快照应由结构化需求基线生成")
         for item in items:
-            self.assertIn(item["type"], {"requirement", "constraint", "open"})
+            self.assertEqual(item["type"], "requirement")
             self.assertTrue(item["text"].strip())
-        self.assertTrue(any(item["source"].get("actor") for item in items),
-                        "讨论条目应记录提出者")
+            self.assertTrue(item.get("acceptance"))
+            self.assertTrue(item.get("normal_flow"))
+            self.assertTrue(item.get("actors"))
 
 
 if __name__ == "__main__":

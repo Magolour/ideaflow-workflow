@@ -84,6 +84,73 @@ class ScaffoldCheckTest(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertTrue(any("未授权的兄弟模块" in issue for issue in report["issues"]))
 
+    def test_new_contract_fields_are_checked(self):
+        self.contract({
+            "modules": [
+                {"module_id": "MOD-M-01", "file_path": "src/app/tokenizer.py",
+                 "import_path": "app.tokenizer", "allowed_imports": []},
+                {"module_id": "MOD-M-02", "file_path": "src/app/stats.py",
+                 "import_path": "app.stats", "allowed_imports": ["MOD-M-01"]},
+            ],
+            "directories": ["src/app", "tests"],
+            "assembly": {
+                "entry_file": "main.py",
+                "must_import_modules": ["MOD-M-01", "MOD-M-02"],
+            },
+        })
+        self.write("src/app/__init__.py", "")
+        self.write("src/app/tokenizer.py", "def split(text):\n    return text.split()\n")
+        self.write("src/app/stats.py", "from app.tokenizer import split\n\ndef stats(text):\n    return len(split(text))\n")
+        self.write("main.py", "from app.tokenizer import split\nfrom app.stats import stats\n")
+        report = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(report["status"], "passed", report["issues"])
+        self.assertEqual(report["modules"], 2)
+        self.assertEqual(report["entrypoint"], "main.py")
+
+    def test_static_web_contract_is_not_parsed_as_python(self):
+        self.contract({
+            "app_type": "web",
+            "modules": [{
+                "module_id": "MOD-M-01", "file_path": "index.html",
+                "language": "html", "import_path": "index.html",
+            }],
+            "directories": ["tests"],
+            "assembly": {
+                "entry_file": "index.html",
+                "must_import_modules": ["MOD-M-01"],
+            },
+        })
+        self.write("index.html", "<!doctype html><html><body><button id='inc'>加一</button></body></html>")
+        report = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(report["status"], "passed", report["issues"])
+        self.assertEqual(report["modules"], 1)
+        self.assertEqual(report["entrypoint"], "index.html")
+
+    def test_unexpected_file_is_reported(self):
+        self.contract({
+            "modules": [{"module_id": "MOD-M-01", "file_path": "src/app/a.py"}],
+            "directories": ["src/app"],
+            "assembly": {"entry_file": "main.py", "must_import_modules": ["MOD-M-01"]},
+        })
+        self.write("src/app/a.py", "def a():\n    return 1\n")
+        self.write("src/app/__init__.py", "")
+        self.write("main.py", "from app.a import a\n")
+        self.write("old_stale.py", "print('stale')\n")
+        report = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(report["status"], "failed")
+        self.assertTrue(any("old_stale.py" in issue for issue in report["issues"]))
+
+    def test_declared_modules_but_zero_checked_fails(self):
+        self.contract({
+            "modules": [{"module_id": "MOD-M-01"}, {"module_id": "MOD-M-02"}],
+            "assembly": {"entry_file": "main.py", "must_import_modules": ["MOD-M-01"]},
+        })
+        self.write("main.py", "print('ok')\n")
+        report = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["modules"], 0)
+        self.assertTrue(any("0 个模块" in issue for issue in report["issues"]))
+
     def test_test_files_change_is_detected(self):
         contract = {"modules": [{"id": "M-01", "file": "parser.py",
                                  "test_file": "tests/test_parser.py"}]}

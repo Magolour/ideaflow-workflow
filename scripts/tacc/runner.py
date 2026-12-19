@@ -12,9 +12,28 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+ORCHESTRATOR_PY = REPO_ROOT / "modules" / "orchestrator" / "python"
+if str(ORCHESTRATOR_PY) not in sys.path:
+    sys.path.insert(0, str(ORCHESTRATOR_PY))
+from win_process import hidden_process_kwargs
+
 UNIT_PROBE = REPO_ROOT / "scripts" / "tacc" / "unittest_probe.py"
 FRAMEWORK_EXPECTED = {"exit_code"}
-EXTERNAL_EXPECTED = {"stdout", "stderr", "exit_code"}
+EXTERNAL_EXPECTED = {"stdout", "stderr", "stdout_contains", "stderr_contains",
+                     "stderr_nonempty", "exit_code", "exit_code_nonzero"}
+WEB_EXPECTED = {
+    "http": {"status", "json_contains", "json_equals", "list_contains",
+             "header_contains", "body_contains"},
+    "page": {"status", "contains", "not_contains"},
+    "browser": {"status"},
+}
+
+
+def allowed_expected(case: dict[str, Any]) -> set[str]:
+    executor = str(case.get("executor") or "cli")
+    if executor == "cli":
+        return EXTERNAL_EXPECTED if case.get("level") == "external" else FRAMEWORK_EXPECTED
+    return WEB_EXPECTED.get(executor, set())
 
 
 def _tail(text: str, limit: int = 4000) -> str:
@@ -31,12 +50,28 @@ def _env(workspace: Path, env: dict[str, str] | None = None) -> dict[str, str]:
 
 def _assertion_problem(case: dict[str, Any]) -> str:
     expected = case.get("expected") or {}
-    allowed = EXTERNAL_EXPECTED if case["level"] == "external" else FRAMEWORK_EXPECTED
+    executor = str(case.get("executor") or "cli")
+    allowed = allowed_expected(case)
     unsupported = sorted(set(expected) - allowed)
     if unsupported:
         return f"不支持的断言字段：{', '.join(unsupported)}"
-    if case["level"] == "external" and not ({"stdout", "stderr"} & set(expected)):
-        return "external case 必须断言 stdout 或 stderr，不能只断言退出码"
+    if executor == "cli":
+        if case["level"] == "external" and not (
+                {"stdout", "stderr", "stdout_contains", "stderr_contains",
+                 "stderr_nonempty"} & set(expected)):
+            return "external case 必须断言 stdout 或 stderr，不能只断言退出码"
+    elif executor == "http":
+        if not expected:
+            return "HTTP 用例缺少可观察断言"
+    elif executor == "page":
+        if not ({"contains", "not_contains"} & set(expected)):
+            return "页面用例缺少可观察断言"
+    elif executor == "browser":
+        steps = (case.get("execution") or {}).get("steps") or []
+        if not any(str(step.get("action") or "") in {
+                "expect_text", "expect_no_text", "expect_selector", "expect_value",
+                "expect_url_contains", "expect_count"} for step in steps if isinstance(step, dict)):
+            return "浏览器用例缺少可观察断言步骤"
     return ""
 
 
@@ -65,8 +100,18 @@ def _compare_expected(expected: dict[str, Any], *, stdout: str, stderr: str,
         problems.append(f"stdout 期望 {expected['stdout']!r}，实际 {stdout!r}")
     if "stderr" in expected and not _stream_matches(stderr, expected["stderr"]):
         problems.append(f"stderr 期望 {expected['stderr']!r}，实际 {stderr!r}")
+    token = expected.get("stdout_contains")
+    if token is not None and str(token) not in stdout:
+        problems.append(f"stdout 应包含 {token!r}，实际 {stdout!r}")
+    token = expected.get("stderr_contains")
+    if token is not None and str(token) not in stderr:
+        problems.append(f"stderr 应包含 {token!r}，实际 {stderr!r}")
+    if expected.get("stderr_nonempty") and not stderr.strip():
+        problems.append("stderr 不应为空")
     if "exit_code" in expected and exit_code != expected["exit_code"]:
         problems.append(f"exit_code 期望 {expected['exit_code']}，实际 {exit_code}")
+    if expected.get("exit_code_nonzero") and exit_code == 0:
+        problems.append("exit_code 应非零，实际为 0")
     return problems
 
 
@@ -82,6 +127,7 @@ def _run_unittest(case: dict[str, Any], workspace: Path, python: str,
             command, cwd=workspace, env=_env(workspace, env), capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=float(timeout or case["timeout_seconds"]),
+            **hidden_process_kwargs(),
         )
         payload = json.loads(result_path.read_text(encoding="utf-8"))
         return {
@@ -109,6 +155,7 @@ def _run_pytest(case: dict[str, Any], workspace: Path, python: str,
             command, cwd=workspace, env=_env(workspace, env), capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=float(timeout or case["timeout_seconds"]),
+            **hidden_process_kwargs(),
         )
         machine: dict[str, Any] = {}
         if report_path.is_file() and report_path.stat().st_size:
@@ -141,9 +188,97 @@ def _run_pytest(case: dict[str, Any], workspace: Path, python: str,
         report_path.unlink(missing_ok=True)
 
 
+def _web_check_from_case(case: dict[str, Any]) -> dict[str, Any]:
+    executor = str(case.get("executor") or "")
+    execution = case.get("execution") or {}
+    expected = case.get("expected") or {}
+    check: dict[str, Any] = {"id": case["case_id"], "type": executor}
+    if executor == "http":
+        check.update({
+            "method": str(execution.get("method") or "GET").upper(),
+            "path": str(execution.get("path") or "/"),
+        })
+        for key in ("json", "headers", "timeout"):
+            if key in execution:
+                check[key] = execution[key]
+        reverse = {
+            "status": "expect_status", "json_contains": "expect_json_contains",
+            "json_equals": "expect_json_equals", "list_contains": "expect_list_contains",
+            "header_contains": "expect_header", "body_contains": "expect_body_contains",
+        }
+        for source, target in reverse.items():
+            if source in expected:
+                check[target] = expected[source]
+    elif executor == "page":
+        check["path"] = str(execution.get("path") or "/")
+        if "status" in expected:
+            check["expect_status"] = expected["status"]
+        if expected.get("contains"):
+            check["must_contain"] = list(expected["contains"])
+        if expected.get("not_contains"):
+            check["must_not_contain"] = list(expected["not_contains"])
+    else:
+        for key in ("steps", "timeout_ms", "fail_on_console_error"):
+            if key in execution:
+                check[key] = execution[key]
+    return check
+
+
+def _run_web_case(case: dict[str, Any], workspace: Path, web: dict[str, Any] | None,
+                  timeout: float, started: float) -> dict[str, Any]:
+    executor = str(case.get("executor") or "")
+    base = {
+        "case_id": case["case_id"], "executor": executor,
+        "command": f"web:{executor}:{case['test_ref']}", "exit_code": None,
+        "stdout_tail": "", "stderr_tail": "", "resolved_test_ids": [],
+        "exec_complete": False,
+    }
+    if not web or web.get("error"):
+        detail = (web or {}).get("error") or "未启动 Web 服务，无法执行 Web 用例"
+        return {**base, "status": "error", "code": "WEB_SESSION_UNAVAILABLE",
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "detail": detail}
+    adapter = web.get("adapter")
+    session = web.get("session")
+    check = _web_check_from_case(case)
+    try:
+        outcome = adapter.run_functional_checks(session, [check])
+    except Exception as error:  # noqa: BLE001 - 执行器异常必须可定位
+        return {**base, "status": "error", "code": "WEB_EXEC_ERROR",
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "detail": f"{type(error).__name__}: {error}"}
+    row = (outcome.get("checks") or [{}])[0]
+    status = row.get("status")
+    detail = str(row.get("detail") or outcome.get("detail") or "")
+    evidence = {
+        "status_code": row.get("status_code"),
+        "payload": row.get("payload"),
+        "target": row.get("target"),
+        "web": row.get("evidence"),
+        "blocked_reason": outcome.get("blocked_reason") or "",
+    }
+    duration = int((time.perf_counter() - started) * 1000)
+    if status == "passed":
+        return {**base, "status": "passed", "code": "OK", "detail": "",
+                "duration_ms": duration, "web_evidence": evidence,
+                "resolved_test_ids": [str(case["test_ref"])], "exec_complete": True}
+    if status == "blocked":
+        return {**base, "status": "error", "code": "CHECK_BLOCKED",
+                "detail": evidence.get("blocked_reason") or detail or "检查被阻塞",
+                "duration_ms": duration, "web_evidence": evidence}
+    if status == "failed":
+        return {**base, "status": "failed", "code": "EXPECTED_MISMATCH",
+                "detail": detail or "Web 检查失败", "duration_ms": duration,
+                "web_evidence": evidence}
+    return {**base, "status": "error", "code": "CHECK_NOT_RUN",
+            "detail": detail or "检查未执行", "duration_ms": duration,
+            "web_evidence": evidence}
+
+
 def run_case(case: dict[str, Any], workspace: str | Path, *,
              python: str | None = None, env: dict[str, str] | None = None,
-             deadline: float | None = None) -> dict[str, Any]:
+             deadline: float | None = None,
+             web: dict[str, Any] | None = None) -> dict[str, Any]:
     root = Path(workspace).resolve()
     interpreter = python or sys.executable
     started = time.perf_counter()
@@ -166,12 +301,14 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
             "resolved_test_ids": [], "exec_complete": False,
         }
     try:
+        if str(case.get("executor") or "cli") != "cli":
+            return _run_web_case(case, root, web, timeout, started)
         if case["level"] == "external":
             argv, stdin = _external_command(case, interpreter)
             completed = subprocess.run(
                 argv, cwd=root, env=_env(root, env), input=stdin, capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
-                timeout=timeout,
+                timeout=timeout, **hidden_process_kwargs(),
             )
             stdout, stderr = completed.stdout or "", completed.stderr or ""
             problems = _compare_expected(case["expected"], stdout=stdout,
@@ -268,6 +405,7 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
 
 def run_cases(cases: list[dict[str, Any]], workspace: str | Path, *,
               python: str | None = None, env: dict[str, str] | None = None,
-              deadline: float | None = None) -> list[dict[str, Any]]:
-    return [run_case(case, workspace, python=python, env=env, deadline=deadline)
+              deadline: float | None = None,
+              web: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    return [run_case(case, workspace, python=python, env=env, deadline=deadline, web=web)
             for case in cases]

@@ -34,15 +34,14 @@ class ClarifyTest(unittest.TestCase):
                             if row["scope"] == f"澄清 {first['id']}")
             self.assertEqual(decision["choice"], "由实验室管理员验收")
 
-    def test_unanswered_questions_stay_assumptions(self) -> None:
+    def test_unanswered_questions_follow_system_policy_without_blocking(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             result = run("做一个校园二手书交易小程序", out_dir=folder, agent=MockAgent())
             identifier = self.questions[0]["id"]
             question = next(row for row in result.board.open_questions if row["id"] == identifier)
-            self.assertEqual(question["resolution"], "未知，按假设继续")
-            self.assertEqual(question["owner"], "human:assumed")
-            advisory = next(row for row in result.board.open_questions if row["triage"] == "advisory")
-            self.assertIsNone(advisory["resolution"])
+            self.assertIn("按默认假设继续", question["resolution"])
+            self.assertEqual(question["owner"], "system:policy")
+            self.assertEqual(result.report["status"], "published")
 
 
 if __name__ == "__main__":

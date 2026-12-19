@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
@@ -31,7 +32,7 @@ from .human_gate import (gate_cover_from_answers, gate_failure_message,
 from .gate_ledger import GateLedger
 from .question_gate import PUBLIC_GUIDANCE, audit_human_gate, reviewed_question
 from .replay import append as append_replay
-from .roles import DISCUSSION_ROLES, SYNTHESIZER, role_card
+from .roles import ALL_ROLES, DISCUSSION_ROLES, SYNTHESIZER, role_card, role_doc_versions
 from .snapshot import reconcile_discussion_answers
 from .storage import replace_with_retry
 
@@ -49,6 +50,130 @@ def _public_decisions(rows):
     """只暴露已形成的决定，不暴露内部字段。"""
     return [{key: deepcopy(row.get(key)) for key in PUBLIC_DECISION_FIELDS if key in row}
             for row in rows]
+
+
+def _collect_changed_paths(before, after, prefix="") -> list[str]:
+    if type(before) is not type(after):
+        return [prefix or "root"]
+    if isinstance(before, dict):
+        changed: list[str] = []
+        for key in sorted(set(before) | set(after)):
+            child = f"{prefix}.{key}" if prefix else str(key)
+            if key not in before or key not in after:
+                changed.append(child)
+            else:
+                changed.extend(_collect_changed_paths(before[key], after[key], child))
+        return changed
+    if isinstance(before, list):
+        changed = []
+        for index in range(max(len(before), len(after))):
+            child = f"{prefix}[{index}]"
+            if index >= len(before) or index >= len(after):
+                changed.append(child)
+            else:
+                changed.extend(_collect_changed_paths(before[index], after[index], child))
+        return changed
+    return [] if before == after else [prefix or "root"]
+
+
+def _repair_scope_from_error(error_detail: dict[str, Any],
+                             previous_raw: Any) -> str | None:
+    """字段级修复只允许改动错误字段及明确关联的容器。"""
+    if (not isinstance(previous_raw, dict)
+            or not isinstance(previous_raw.get("product"), dict)
+            or not isinstance(previous_raw.get("requirements"), list)):
+        return None
+    path = str(error_detail.get("field_path") or "").strip()
+    if not path:
+        return None
+    match = re.match(r"requirements\[(\d+)\]\.decisions(?:$|\[|\.)", path)
+    if match:
+        return f"requirements[{match.group(1)}].decisions"
+    match = re.match(r"requirements\[(\d+)\]\.([A-Za-z_][A-Za-z0-9_]*)", path)
+    if match:
+        return f"requirements[{match.group(1)}].{match.group(2)}"
+    if path.startswith("product.delivery_contract"):
+        return "product.delivery_contract"
+    match = re.match(r"product\.([A-Za-z_][A-Za-z0-9_]*)", path)
+    if match:
+        return f"product.{match.group(1)}"
+    if path in {"requirements", "product"}:
+        return path
+    return None
+
+
+def _path_tokens(path: str) -> list[Any]:
+    tokens: list[Any] = []
+    for name, index in re.findall(r"([A-Za-z_][A-Za-z0-9_-]*)|\[(\d+)\]", path):
+        tokens.append(int(index) if index else name)
+    return tokens
+
+
+def _get_by_path(data: Any, path: str) -> Any:
+    current = data
+    for token in _path_tokens(path):
+        if isinstance(current, dict) and token in current:
+            current = current[token]
+        elif isinstance(current, list) and isinstance(token, int) and 0 <= token < len(current):
+            current = current[token]
+        else:
+            return None
+    return current
+
+
+def _set_by_path(data: Any, path: str, value: Any) -> bool:
+    tokens = _path_tokens(path)
+    if not tokens:
+        return False
+    current = data
+    for token in tokens[:-1]:
+        if isinstance(current, dict) and token in current:
+            current = current[token]
+        elif isinstance(current, list) and isinstance(token, int) and 0 <= token < len(current):
+            current = current[token]
+        else:
+            return False
+    last = tokens[-1]
+    if isinstance(current, dict) and last in current:
+        current[last] = value
+        return True
+    if isinstance(current, list) and isinstance(last, int) and 0 <= last < len(current):
+        current[last] = value
+        return True
+    return False
+
+
+def _repair_changed_paths(previous_raw: Any, candidate_raw: Any,
+                          error_detail: dict[str, Any], *, idea: str,
+                          constraints: list[str]) -> tuple[str | None, list[str]]:
+    scope = _repair_scope_from_error(error_detail, previous_raw)
+    if not scope or not isinstance(candidate_raw, dict):
+        return scope, []
+    previous_for_compare = deepcopy(previous_raw)
+    error_path = str(error_detail.get("field_path") or "").strip()
+    if error_path:
+        candidate_value = _get_by_path(candidate_raw, error_path)
+        if candidate_value is not None:
+            _set_by_path(previous_for_compare, error_path, candidate_value)
+    try:
+        from .baseline import normalize_baseline_output
+        previous_baseline = normalize_baseline_output(
+            previous_for_compare, idea=idea, constraints=constraints)
+        candidate_baseline = normalize_baseline_output(
+            candidate_raw, idea=idea, constraints=constraints)
+        changed = _collect_changed_paths(previous_baseline.content(),
+                                         candidate_baseline.content())
+    except ContractError:
+        changed = _collect_changed_paths(previous_for_compare, candidate_raw)
+    return scope, changed
+
+
+def _path_within_scope(path: str, scope: str) -> bool:
+    if not scope:
+        return True
+    return (path == scope or path.startswith(scope + ".")
+            or path.startswith(scope + "[")
+            or scope.startswith(path + ".") or scope.startswith(path + "["))
 
 
 def _unanswered_questions(rows):
@@ -328,7 +453,8 @@ def save_checkpoint(target: Path, board: Blackboard, events: EventLog, *,
                     options: list[dict[str, Any]], max_rounds: int, threshold: float,
                     created_at: str, agent_name: str,
                     warnings: list[dict[str, Any]],
-                    resolutions: dict[str, str] | None = None) -> Path:
+                    resolutions: dict[str, str] | None = None,
+                    cache_path: str | Path | None = None) -> Path:
     """最终门前落盘；恢复入口只加载这一份状态，不重跑已完成阶段。"""
     payload = {
         "schema_version": 1,
@@ -345,6 +471,7 @@ def save_checkpoint(target: Path, board: Blackboard, events: EventLog, *,
         "warnings": deepcopy(warnings),
         "board": board.snapshot(),
         "events": deepcopy(events.events),
+        "cache_path": str(cache_path) if cache_path else "",
     }
     path = target / "checkpoint.json"
     tmp = target / "checkpoint.json.tmp"
@@ -392,6 +519,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         on_progress_event: Callable[[dict[str, Any]], None] | None = None,
         wait_if_paused: Callable[[], None] | None = None,
         await_answers: bool = False,
+        confirm_inputs: bool = False,
         on_checkpoint: Callable[[str, str], None] | None = None,
         answer_gate: AnswerGate | None = None,
         replay_root: Path | None = None,
@@ -426,6 +554,45 @@ def run(idea: str, *, constraints: list[str] | None = None,
         except (OSError, json.JSONDecodeError):
             cache = {}
     pending_cache: dict[int, str] = {}
+    import threading as _threading
+    call_lock = _threading.RLock()
+    call_stats: dict[str, Any] = {
+        "total_calls": 0, "cache_hits": 0, "calls_by_stage": {},
+        "format_repairs": 0, "business_repairs": 0,
+    }
+    baseline_ref: list[Any] = [None]
+
+    def record_cache_hit() -> None:
+        with call_lock:
+            call_stats["cache_hits"] = int(call_stats["cache_hits"]) + 1
+
+    def agent_call(stage: str, role: Any, context: dict[str, Any], *,
+                   kind: str = "normal") -> dict[str, Any]:
+        """所有需求阶段模型调用的唯一出口：由 pipeline 管理重试并计入总预算。"""
+        params = dict(context)
+        params["_retry_owner"] = "pipeline"
+        with call_lock:
+            call_stats["total_calls"] = int(call_stats["total_calls"]) + 1
+            stages = call_stats["calls_by_stage"]
+            stages[stage] = int(stages.get(stage, 0)) + 1
+            if kind == "format":
+                call_stats["format_repairs"] = int(call_stats["format_repairs"]) + 1
+            elif kind in {"business", "verify", "diagnosis", "review_candidate"}:
+                call_stats["business_repairs"] = int(call_stats["business_repairs"]) + 1
+            if baseline_ref[0] is not None:
+                sync_call_stats(baseline_ref[0].budget)
+        return agent.respond(stage, role, params)
+
+    def sync_call_stats(budget: dict[str, Any]) -> None:
+        with call_lock:
+            snapshot = {
+                "total_calls": int(call_stats["total_calls"]),
+                "cache_hits": int(call_stats["cache_hits"]),
+                "calls_by_stage": dict(call_stats["calls_by_stage"]),
+                "format_repairs": int(call_stats["format_repairs"]),
+                "business_repairs": int(call_stats["business_repairs"]),
+            }
+        budget.update(snapshot)
 
     def cache_key(stage: str, role_id: str, context: dict[str, Any]) -> str:
         payload = {"stage": stage, "role": role_id, "round": board.round,
@@ -451,11 +618,28 @@ def run(idea: str, *, constraints: list[str] | None = None,
         save_cache()
 
     def replay(stage: str, role_id: str, context: dict[str, Any]) -> dict[str, Any] | None:
-        return cache.get(cache_key(stage, role_id, context))
+        hit = cache.get(cache_key(stage, role_id, context))
+        if hit is not None:
+            record_cache_hit()
+        return hit
+
+    def error_payload(error: ContractError, *, stage: str,
+                      source_version: Any = None) -> dict[str, Any]:
+        payload = error.payload()
+        payload["stage"] = payload.get("stage") or stage
+        if payload.get("source_version") is None:
+            payload["source_version"] = source_version
+        return payload
 
     def warn(stage: str, role: Any, error: ContractError) -> None:
+        entry = error_payload(error, stage=stage)
         warnings.append({"stage": stage, "role": role.id,
-                         "code": error.code, "message": error.message})
+                         "code": error.code, "message": error.message,
+                         "field_path": entry.get("field_path"),
+                         "expected": entry.get("expected"),
+                         "actual_type": entry.get("actual_type"),
+                         "value": entry.get("value"),
+                         "source_version": entry.get("source_version")})
         detail = f"{error.code} {error.message}".strip()
         say(f"  ! {role.name} 在 {stage} 阶段失败，已跳过：{detail}")
 
@@ -474,13 +658,14 @@ def run(idea: str, *, constraints: list[str] | None = None,
         key = cache_key(stage, role.id, context)
         if key in cache:
             raw = cache[key]
+            record_cache_hit()
             emit_progress({
                 "type": "role_done", "phase": "discussion", "substage": board.stage,
                 "role": role.id, "round": board.round,
             })
             return raw
         try:
-            raw = agent.respond(stage, role, context)
+            raw = agent_call(stage, role, context)
         except ContractError as error:
             warn(stage, role, error)
             emit_progress({
@@ -536,7 +721,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
 
     workers = int(os.getenv("IDEAFLOW_ROLE_WORKERS", "3") or "3")
 
-    def respond_all(stage: str, entries: list[tuple[Any, dict[str, Any]]]) -> list[dict[str, Any] | None]:
+    def respond_all(stage: str, entries: list[tuple[Any, dict[str, Any]]],
+                    *, kind: str = "normal") -> list[dict[str, Any] | None]:
         """同一阶段内互不依赖的角色并发调用；按输入顺序返回，缓存与提交仍在主线程。"""
         raws: list[dict[str, Any] | None] = [None] * len(entries)
         keys: list[str | None] = [None] * len(entries)
@@ -548,6 +734,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
             key = cache_key(stage, role.id, context)
             if key in cache:
                 raws[index] = cache[key]
+                record_cache_hit()
                 emit_progress({"type": "role_done", "phase": "discussion",
                                "substage": board.stage, "role": role.id,
                                "round": board.round})
@@ -558,7 +745,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         def call(index: int):
             role, context = entries[index]
             try:
-                return agent.respond(stage, role, context), None
+                return agent_call(stage, role, context, kind=kind), None
             except ContractError as error:
                 return None, error
 
@@ -635,9 +822,13 @@ def run(idea: str, *, constraints: list[str] | None = None,
         state = board.snapshot()
         discussion = {key: state[key] for key in (
             "stage", "round", "claims", "assumptions", "objections", "responses", "options",
-            "stances", "decisions", "open_questions", "termination", "consensus") if key in state}
+            "stances", "decisions", "open_questions", "termination", "consensus",
+            "baseline") if key in state}
         discussion["events"] = events.events[-50:]
-        discussion["stages"] = [{"key": key, "done": True} for key in sorted(completed_substages)]
+        stage_order = ["clarify", "diverge", "baseline", "critique", "respond", "gate"]
+        ordered_keys = [key for key in stage_order if key in completed_substages]
+        ordered_keys.extend(sorted(key for key in completed_substages if key not in stage_order))
+        discussion["stages"] = [{"key": key, "done": True} for key in ordered_keys]
         discussion["roles"] = [
             {"id": role.id, "name": role.name,
              "claims": sum(row.get("role") == role.id for row in board.claims),
@@ -716,8 +907,6 @@ def run(idea: str, *, constraints: list[str] | None = None,
                         object_type="run", object_id=run_id, version=board.version)
             record_discussion("questions_pending", f"等待人工答复 {len(items)} 项", pending=items)
             if on_checkpoint:
-                if final:
-                    checkpoint_gate()
                 on_checkpoint("req_discussion_gate", stage_label)
             received = answer_gate(items) or {}
             by_id = {item["id"]: item for item in items}
@@ -759,7 +948,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
     board.stage = "clarify"
     events.stage = "clarify"
     emit_progress({"type": "substage_start", "phase": "discussion", "substage": "clarify", "round": 0})
-    say("阶段 1/7 首轮澄清：需求分析角色提出只能由人回答的阻断问题")
+    say("需求澄清：需求分析角色梳理目标、约束与待确认项")
     clarify = safe_respond("clarify", role_card("ba"),
                            isolated_context(idea, board.constraints))
     before = len(board.open_questions)
@@ -779,21 +968,34 @@ def run(idea: str, *, constraints: list[str] | None = None,
             events.emit("ba", "clarify_questions", f"提出 {len(blocking)} 个阻断问题",
                         object_type="blackboard", object_id=run_id, version=board.version)
 
-    # 首轮澄清同样查依据，并整理待答项。
-    ask_human("首轮澄清", final=False)
+    if confirm_inputs and await_answers and answer_gate and any(
+            not row.get("resolution") and not row.get("duplicate_of") for row in blocking):
+        ask_human("首轮澄清", final=False)
 
-    for row in board.open_questions:
-        if (not await_answers and isinstance(agent, MockAgent)
-                and row.get("blocking") and row.get("human_ready")
-                and not row.get("duplicate_of") and not row.get("resolution")):
-            board.resolve_question(row["id"], "未知，按假设继续", owner="human:assumed")
-            board.add_decision(scope=f"澄清 {row['id']}", choice="未知，按假设继续",
-                               reason="未答复，按文档约定标记为假设继续",
-                               decider="human:assumed")
-            events.emit("human:assumed", "question_skipped",
-                        f"{row['id']} 未答复，按假设继续", object_type="question",
+    # 讨论期间不再阻塞等待人工逐题答复：用户已提供的补充优先吸收，其余由统一政策自动决策并记录。
+    for row in list(board.open_questions):
+        if row.get("resolution") or row.get("duplicate_of"):
+            continue
+        answer = str((answers or {}).get(row["id"]) or "").strip()
+        if answer:
+            replay_answers[row["id"]] = {"question_id": row["id"], "answer": answer,
+                                          "text": row["text"], "created_at": now_iso()}
+            board.resolve_question(row["id"], answer, owner="human")
+            board.add_decision(scope=f"澄清 {row['id']}", choice=answer,
+                               reason="用户主动补充", decider="human")
+        else:
+            resolution = "按默认假设继续（讨论内自动决策，不阻塞）"
+            board.resolve_question(row["id"], resolution, owner="system:policy")
+            board.add_decision(scope=f"澄清 {row['id']}", choice=resolution,
+                               reason="缺少用户独有事实时标为假设继续，由需求基线记录并复核",
+                               decider="system:policy")
+            events.emit("system:policy", "question_resolved",
+                        f"{row['id']} 自动按默认假设继续", object_type="question",
                         object_id=row["id"], version=board.version)
-    apply_gate_answers(board, answers)
+    for row in replay_answers.values():
+        answer = row["answer"].strip()
+        if answer and answer not in board.constraints:
+            board.constraints.append(answer)
     board.checkpoint("clarify")
     emit_progress({"type": "substage_end", "phase": "discussion", "substage": "clarify", "round": 0})
 
@@ -803,7 +1005,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
     events.stage = "diverge"
     events.round = 1
     emit_progress({"type": "substage_start", "phase": "discussion", "substage": "diverge", "round": 1})
-    say("阶段 2/7 独立发散：6 个角色并行、互不可见")
+    say("独立发散：6 个角色并行、互不可见")
     diverge_context = _diverge_context(idea, board.constraints, board.decisions)
     raws = respond_all("diverge", [(role, deepcopy(diverge_context))
                                    for role in DISCUSSION_ROLES])
@@ -822,275 +1024,1109 @@ def run(idea: str, *, constraints: list[str] | None = None,
     board.checkpoint("diverge")
     emit_progress({"type": "substage_end", "phase": "discussion", "substage": "diverge", "round": 1})
 
-    # ---------- 阶段 3—4：批判与回应（最多 max_rounds 轮） ----------
-    rounds_without_new = 0
-    termination: dict[str, Any] = {}
-    view = _claims_view(board)
-    for round_no in range(1, max_rounds + 1):
-        board.stage = "critique"
-        board.round = round_no + 1
-        events.stage = "critique"
-        events.round = round_no + 1
-        emit_progress({"type": "substage_start", "phase": "discussion", "substage": "critique", "round": round_no})
-        say(f"阶段 3/7 第 {round_no} 轮结构化批判：必须引用论点编号并表态")
-        new_objections = 0
-        known_objections = {(row["target"], _question_key(row["text"]), row["severity"])
-                            for row in board.objections}
-        say(f"  · 批判：6 个角色并发，第 {round_no} 轮")
-        raws = respond_all("critique", [
-            (role, deepcopy({"idea": idea, "constraints": board.constraints,
-                             "claims": view}))
-            for role in DISCUSSION_ROLES
-        ])
-        for role, raw in zip(DISCUSSION_ROLES, raws):
-            if raw is None:
-                continue
-            output = safe_output("critique", role, raw)
-            if output is None:
-                continue
-            fresh = {(row["target"], _question_key(row["text"]), row["severity"])
-                     for row in output["objections"]}
-            new_objections += len(fresh - known_objections)
-            known_objections.update(fresh)
-        merge_duplicates(board, events)
-        events.emit("host", "round_critique",
-                    f"第 {round_no} 轮新增 {new_objections} 条异议",
-                    object_type="run", object_id=run_id, version=board.version)
-        emit_progress({"type": "substage_end", "phase": "discussion", "substage": "critique", "round": round_no})
+    # ---------- 阶段 3—4：围绕同一份需求稿的审查—修订—复核闭环 ----------
+    from .baseline import (Baseline, POLICY_TEXT, REQUIRED_REVIEW_ROLES,
+                           normalize_baseline_output, normalize_constraint_review_output,
+                           normalize_diagnosis_output, normalize_review_output,
+                           normalize_revision_output, normalize_verify_output)
+    from .constraints import shares_topic
 
-        board.divergence = divergence_map(board)
-        board.stage = "respond"
-        events.stage = "respond"
-        emit_progress({"type": "substage_start", "phase": "discussion", "substage": "respond", "round": round_no})
-        pending = [row for row in board.open_objections() if not row.get("duplicate_of")]
-        entries = []
-        for role in DISCUSSION_ROLES:
-            mine = [row for row in pending
-                    if board.claim_by_id(row["target"])["role"] == role.id]
-            if not mine:
-                continue
-            payload = [{"id": row["id"], "target": row["target"],
-                        "target_role": role.id, "text": row["text"],
-                        "severity": row["severity"],
-                        "divergence": board.divergence.get(row["id"], "")} for row in mine]
-            entries.append((role, deepcopy({"idea": idea, "objections": payload,
-                                            "round": round_no, "constraints": board.constraints,
-                                            "open_questions": _unanswered_questions(board.open_questions),
-                                            "decisions": _public_decisions(board.decisions)})))
-        raws = respond_all("respond", entries)
-        for (role, _payload), raw in zip(entries, raws):
-            if raw is None:
-                continue
-            signed = safe_output("respond", role, raw)
-            if signed is None:
-                continue
-            board.apply_responses(role.id, signed["responses"])
-            events.emit(role.id, "objections_answered",
-                        f"{role.name} 回应 {len(signed['responses'])} 条异议",
-                        object_type="objection", object_id=run_id, version=board.version)
-
-        termination = evaluate_termination(board, max_rounds=max_rounds,
-                                           threshold=threshold,
-                                           rounds_without_new=rounds_without_new)
-        emit_progress({"type": "substage_end", "phase": "discussion", "substage": "respond", "round": round_no})
-        events.emit("host", "termination_checked", termination["label"],
-                    object_type="run", object_id=run_id, version=board.version)
-        say(f"  · 终止判断：{termination['label']}")
-        if termination["stop"]:
-            break
-        rounds_without_new = 0 if new_objections else rounds_without_new + 1
-    board.checkpoint("discussion")
-
-    # ---------- 阶段 5：整合 ----------
-    board.stage = "synthesize"
-    events.stage = "synthesize"
-    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "synthesize", "round": board.round})
-    say("阶段 4/7 方案整合：保留来源与少数意见，生成候选方案与估算")
-    emit_progress({"type": "role_start", "phase": "discussion", "substage": "synthesize", "role": SYNTHESIZER.id, "round": board.round})
-    synthesis_context = deepcopy({"idea": idea, "constraints": board.constraints,
-                                  "claims": view, "open_questions": _unanswered_questions(board.open_questions),
-                                  "decisions": _public_decisions(board.decisions),
-                                  "objections": board.objections})
-    try:
-        raw = replay("synthesize", SYNTHESIZER.id, synthesis_context)
-        if raw is None:
-            raw = agent.respond("synthesize", SYNTHESIZER, synthesis_context)
-        synthesis = validate_synthesis(raw, known_claims={row["id"] for row in board.claims})
-    except Exception:
-        emit_progress({"type": "role_failed", "phase": "discussion", "substage": "synthesize", "role": SYNTHESIZER.id, "round": board.round})
-        raise
-    remember("synthesize", SYNTHESIZER.id, synthesis_context, raw)
-    emit_progress({"type": "role_done", "phase": "discussion", "substage": "synthesize", "role": SYNTHESIZER.id, "round": board.round})
-    for row in synthesis["options"]:
-        board.add_option(**row)
-    for row in synthesis["decisions"]:
-        board.add_decision(**row, decider="AI 建议")
-    board.not_adopted = synthesis["not_adopted"]
-    for row in synthesis["non_goals"]:
-        board.add_non_goal(row["item"], row["reason"])
-    board.narrative = synthesis["narrative"]
-    board.work_packages = synthesis["work_packages"]
-    for question in synthesis["open_questions"]:
-        fields = question if isinstance(question, dict) else {"text": question}
-        row = board.add_question(fields["text"], source="synthesizer",
-                                 blocking=fields.get("blocking", False))
-        if "blocking" in fields:
-            row["blocking_declared"] = fields["blocking"]
-    events.emit("synthesizer", "options_created",
-                f"生成 {len(synthesis['options'])} 个候选方案、"
-                f"{len(synthesis['work_packages'])} 个工作包",
-                object_type="option", object_id=run_id, version=board.version)
-    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "synthesize", "round": board.round})
-
-    # ---------- 阶段 6：立场签署 ----------
-    board.stage = "sign"
-    events.stage = "sign"
-    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "sign", "round": board.round})
-    say("阶段 5/7 立场签署：赞同／有条件赞同／反对／未评审")
-    option_view = [{"id": row["id"], "key": row["key"], "name": row["name"]}
-                   for row in board.options]
-    entries = [(role, deepcopy({"idea": idea, "options": option_view}))
-               for role in DISCUSSION_ROLES]
-    say("  · 签署：6 个角色并发…")
-    raws = respond_all("sign", entries)
-    for (role, _context), raw in zip(entries, raws):
-        if raw is None:
-            continue
-        try:
-            signed = validate_stances(raw, role_id=role.id,
-                                      known_options={row["id"] for row in board.options})
-        except ContractError as error:
-            warn("sign", role, error)
-            emit_progress({"type": "role_failed", "phase": "discussion", "substage": "sign", "role": role.id, "round": board.round})
-            continue
-        remember("sign", role.id, {"idea": idea, "options": option_view}, raw)
-        for item in signed["stances"]:
-            board.record_stance(role.id, item["option"], item["stance"],
-                                reason=item["reason"], condition=item["condition"])
-        events.emit(role.id, "stances_signed",
-                    f"{role.name} 签署 {len(signed['stances'])} 个方案",
-                    object_type="stance", object_id=run_id, version=board.version)
-    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "sign", "round": board.round})
-
-    # ---------- 阶段 7：伪共识检查与整合复核 ----------
-    board.stage = "guard"
-    events.stage = "review"
-    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "guard", "round": board.round})
-    if needs_counterexample(board):
-        say("阶段 6/7 伪共识检查：全部立场一致，要求质疑者提出反例")
-        raw = safe_respond("counterexample", role_card("skeptic"),
-                           deepcopy({"idea": idea, "options": option_view}))
-        if raw is None:
-            board.set_pseudo_check({"triggered": False, "raised": [],
-                                    "note": "质疑角色生成反例失败，本次未触发复核"})
-        else:
-            output = safe_output("guard", role_card("skeptic"), raw)
-            if output is None:
-                board.set_pseudo_check({"triggered": False, "raised": [],
-                                        "note": "质疑角色输出不合格，本次未触发复核"})
-            else:
-                board.set_pseudo_check({"triggered": True, "raised": output["claim_ids"],
-                                    "note": "全票通过，主持人要求质疑者提供反例"})
-                events.emit("host", "pseudo_consensus_probe",
-                            f"触发反例复核，新增 {len(output['claim_ids'])} 条反面论点",
-                            object_type="claim", object_id=",".join(output["claim_ids"]),
-                            version=board.version)
-    else:
-        board.set_pseudo_check({"triggered": False, "raised": [],
-                                "note": "存在反对立场，未触发全票复核"})
-
-    adopted = [claim_id for row in board.decisions for claim_id in row.get("based_on", [])]
-    not_adopted = [row["claim"] for row in board.not_adopted]
-    entries = []
-    for role in DISCUSSION_ROLES:
-        own = [{"id": row["id"], "text": row["text"], "evidence": row["evidence"]}
-               for row in board.claims if row["role"] == role.id]
-        if not own:
-            continue
-        entries.append((role, deepcopy({"claims": own, "adopted": adopted,
-                                        "not_adopted": not_adopted})))
-    if entries:
-        say("  · 复核：有主张的角色并发…")
-    raws = respond_all("review", entries)
-    for (role, _context), raw in zip(entries, raws):
-        if raw is None:
-            continue
-        review_output = safe_output("review", role, raw)
-        if review_output is None:
-            continue
-        own = [{"id": row["id"]} for row in board.claims if row["role"] == role.id]
-        own_ids = {row["id"] for row in own}
-        reviews = [row for row in review_output["reviews"] if row["claim"] in own_ids]
-        if not reviews:
-            continue
-        board.apply_reviews(role.id, reviews)
-    for issue in integrity_issues(board):
+    def link_issue_objection(issue: dict[str, Any]) -> str:
+        claim = None
+        text = f"{issue.get('text', '')} {issue.get('suggestion', '')}"
+        for row in board.claims:
+            if shares_topic(text, row.get("text", "")) or shares_topic(row.get("text", ""), text):
+                claim = row
+                break
+        if claim is None and board.claims:
+            claim = board.claims[0]
+        obj_id = f"OBJ-{len(board.objections) + 1:03d}"
         board.objections.append({
-            "id": f"OBJ-{len(board.objections) + 1:03d}",
-            "role": "system", "round": board.round,
-            "target": issue["claim"],
-            "integrity_claim": issue["claim"],
-            "text": f"整合复核发现主张被{issue['verdict']}：{issue['note']}",
-            "consequence": "方案与讨论结论不一致，须修订后再确认",
-            "severity": "blocking", "status": "open",
+            "id": obj_id, "role": issue.get("role", "system"),
+            "round": int(issue.get("round") or board.round),
+            "target": claim["id"] if claim else "",
+            "text": issue.get("text", ""), "consequence": issue.get("consequence", ""),
+            "severity": issue.get("severity", "major"), "status": "open",
+            "issue_id": issue.get("id"), "requirement_id": issue.get("requirement_id", ""),
+            "suggestion": issue.get("suggestion", ""),
         })
-        events.emit("system", "integrity_blocked",
-                    f"{issue['claim']} 复核失真，已阻断", object_type="objection",
-                    object_id=board.objections[-1]["id"], version=board.version)
-    merge_duplicates(board, events)
-    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "guard", "round": board.round})
+        issue["objection_id"] = obj_id
+        return obj_id
 
-    # ---------- 人工裁决（可选） ----------
-    for objection_id, decision in (resolutions or {}).items():
-        board.resolve_objection(objection_id, decision)
-        events.emit("human", "objection_resolved", f"{objection_id} 由人工裁决：{decision}",
-                    object_type="objection", object_id=objection_id, version=board.version)
+    def sync_issue_objection(issue: dict[str, Any]) -> None:
+        obj_id = issue.get("objection_id")
+        row = next((x for x in board.objections if x.get("id") == obj_id), None)
+        if row is None:
+            return
+        status = issue.get("status")
+        if status == "resolved":
+            refuted = any(r.get("issue_id") == issue["id"] and r.get("action") == "refute"
+                          for r in baseline.revisions)
+            outcome = "refute" if refuted else "accept"
+            resolution = issue.get("resolution") or {}
+            row["status"] = "resolved"
+            row["outcome"] = outcome
+            row["resolution"] = (f"反驳已复核：{resolution.get('note', '')}" if refuted
+                                 else f"修订已复核：{resolution.get('note', '')}")
+            revision = next((r for r in baseline.revisions
+                             if r.get("id") == issue.get("revision_id")), None)
+            row["response"] = {
+                "role": issue.get("role"), "position": outcome,
+                "argument": (revision or {}).get("reason") or row["resolution"],
+                "evidence": "rule",
+            }
+        elif status == "deferred":
+            row["status"] = "resolved"
+            row["outcome"] = "deferred"
+            row["resolution"] = (issue.get("resolution") or {}).get("detail", "移出本版")
+            row["response"] = {"role": issue.get("role"), "position": "conditional",
+                               "argument": row["resolution"], "evidence": "rule"}
+        elif status == "blocked":
+            row["status"] = "open"
+            row["resolution"] = (issue.get("resolution") or {}).get("detail", "")
 
-    # ---------- 收敛前：分诊并交人处理仍未解决的阻断 ----------
-    def checkpoint_gate():
+    board.stage = "critique"
+    events.stage = "critique"
+    board.round = 1
+    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "baseline", "round": 0})
+    say("需求初稿：生成结构化需求稿")
+    baseline_context = deepcopy({
+        "idea": idea, "constraints": board.constraints,
+        "claims": _claims_view(board),
+        "assumptions": [{"text": row.get("text"), "verify_by": row.get("verify_by")}
+                        for row in board.assumptions],
+        "decisions": _public_decisions(board.decisions),
+        "answers": {key: row.get("answer") for key, row in replay_answers.items()},
+    })
+    emit_progress({"type": "role_start", "phase": "discussion", "substage": "critique",
+                   "role": SYNTHESIZER.id, "round": 0})
+    from .baseline import validate_initial_draft, _normalize_product
+    baseline_attempts: list[dict[str, Any]] = []
+    baseline = None
+    baseline_calls = 0
+    draft_error_message = ""
+    for attempt in range(1, 4):
+        attempt_context = deepcopy(baseline_context)
+        last_error = baseline_attempts[-1] if baseline_attempts else {}
+        if attempt > 1:
+            previous_output = last_error.get("raw_output")
+            if previous_output is not None:
+                attempt_context["previous_parse_result"] = previous_output
+                attempt_context["previous_raw_output"] = previous_output
+            previous_detail = last_error.get("error_detail")
+            if previous_detail:
+                attempt_context["validation_error"] = previous_detail
+                attempt_context["error_field_path"] = previous_detail.get("field_path")
+                attempt_context["allowed_values"] = previous_detail.get("expected")
+                attempt_context["repair_requirements"] = (
+                    "只允许修改错误字段及明确关联的容器，其他需求、产品字段和理由不得改写；"
+                    "修复后必须重新通过完整校验。")
+            if last_error.get("mode") == "regenerate":
+                attempt_context["repair_error"] = (
+                    "重新生成完整结构化需求基线，保留业务含义，必须包含至少一条需求、"
+                    "合法引用和一致的交付契约；不得返回空 requirements。上次错误："
+                    + str(last_error.get("message") or last_error.get("error") or ""))
+                attempt_context["regenerate"] = True
+            else:
+                attempt_context["repair_error"] = (
+                    f"该次输出无效，正在修复字段：上次需求初稿无效（{last_error.get('code', '')}: "
+                    f"{last_error.get('message', '')}；field="
+                    f"{last_error.get('field_path', '')}；expected="
+                    f"{last_error.get('expected', '')}；actual_type="
+                    f"{last_error.get('actual_type', '')}）。只修正错误字段及明确关联字段，"
+                    "保持其他业务内容不变，不得用空 requirements 兜底。")
+        raw_baseline = None
+        raw_text_output = None
+        made_call = False
+        pre_error_detail: dict[str, Any] = {}
+        try:
+            if attempt == 1:
+                raw_baseline = replay("baseline", SYNTHESIZER.id, baseline_context)
+            if raw_baseline is None:
+                raw_baseline = agent_call(
+                    "baseline", SYNTHESIZER, attempt_context,
+                    kind="initial_draft" if attempt == 1 else "format")
+                made_call = True
+        except ContractError as error:
+            if made_call:
+                baseline_calls += 1
+                made_call = False
+            detail = error_payload(error, stage="baseline", source_version=0)
+            cause = getattr(error, "cause", None)
+            parse_result = getattr(error, "parse_result", None)
+            if error.code == "LLM_BAD_OUTPUT" and isinstance(parse_result, dict):
+                # 模型输出已解析，只是字段不合格：带着解析结果进入字段修复，
+                # 不能仅因外层错误码是 LLM_BAD_OUTPUT 就整份重新生成。
+                if isinstance(cause, dict) and cause:
+                    detail = dict(cause)
+                    detail["stage"] = "baseline"
+                    detail["source_version"] = 0
+                    if "field_path" not in detail:
+                        detail["field_path"] = detail.get("path", "")
+                detail["underlying_code"] = error.code
+                pre_error_detail = detail
+                raw_baseline = parse_result
+                raw_text_output = getattr(error, "raw_output", None)
+                say(f"  · 需求初稿该次输出无效，正在修复字段："
+                    f"{detail.get('field_path') or '结构'}（{detail.get('code', '')}）")
+            elif error.code in {"LLM_BAD_OUTPUT", "LLM_BAD_JSON"}:
+                say(f"  · 需求初稿该次输出无效，正在修复字段："
+                    f"输出无法解析（{error.code}）")
+                baseline_attempts.append({
+                    "attempt": attempt, "status": "invalid", "code": error.code,
+                    "message": error.message, "path": getattr(error, "path", ""),
+                    "field_path": detail.get("field_path") or "baseline",
+                    "expected": "valid JSON object", "actual_type": "str",
+                    "value": detail.get("value"),
+                    "stage": "baseline", "source_version": 0,
+                    "error_detail": detail,
+                    "raw_text_output": getattr(error, "raw_output", None),
+                    "mode": "regenerate", "raw_output": None,
+                    "retry": {"what": "initial_draft_regenerate", "why": error.message,
+                              "reused": ["idea", "constraints", "claims", "answers"]},
+                })
+                draft_error_message = f"{error.code}: {error.message}"
+                continue
+            else:
+                warn("baseline", SYNTHESIZER, error)
+                baseline_attempts.append({
+                    "attempt": attempt, "status": "call_failed", "code": error.code,
+                    "message": error.message, "path": getattr(error, "path", ""),
+                    "field_path": detail.get("field_path"),
+                    "expected": detail.get("expected"),
+                    "actual_type": detail.get("actual_type"),
+                    "value": detail.get("value"),
+                    "stage": "baseline", "source_version": 0,
+                    "error_detail": detail,
+                    "mode": "regenerate",
+                    "raw_output": getattr(error, "raw_output", None),
+                    "retry": {"what": "initial_draft", "why": error.message,
+                              "reused": ["idea", "constraints", "claims", "answers"]},
+                })
+                draft_error_message = f"{error.code}: {error.message}"
+                continue
+        if made_call:
+            baseline_calls += 1
+        if raw_baseline is None:
+            baseline_attempts.append({
+                "attempt": attempt, "status": "empty", "code": "EMPTY_OUTPUT",
+                "message": "模型未返回需求初稿", "path": "baseline",
+                "mode": "regenerate", "raw_output": None,
+            })
+            draft_error_message = "模型未返回需求初稿"
+            continue
+        # 字段修复只允许改动原错误字段及明确关联容器；其余内容被改写则拒绝应用。
+        if (attempt > 1 and last_error.get("mode") == "repair"
+                and isinstance(raw_baseline, dict)
+                and isinstance(last_error.get("raw_output"), dict)):
+            scope, changed = _repair_changed_paths(
+                last_error.get("raw_output"), raw_baseline,
+                last_error.get("error_detail") or {}, idea=idea,
+                constraints=list(board.constraints))
+            if scope:
+                outside = [path for path in changed if not _path_within_scope(path, scope)]
+                if outside:
+                    scope_detail = {
+                        "code": "REPAIR_SCOPE_VIOLATION",
+                        "message": "字段修复改写了错误字段之外的无关内容："
+                                   + "、".join(outside[:4]),
+                        "field_path": outside[0],
+                        "expected": f"仅允许修改 {scope} 及明确关联字段",
+                        "actual_type": type(raw_baseline).__name__,
+                        "value": raw_baseline,
+                        "stage": "baseline", "source_version": 0,
+                        "repair_scope": scope, "changed_paths": changed,
+                    }
+                    say(f"  · 该次输出无效，正在修复字段：只允许修改 {scope}，"
+                        f"检测到无关改写 {outside[0]}")
+                    baseline_attempts.append({
+                        "attempt": attempt, "status": "scope_rejected",
+                        "code": "REPAIR_SCOPE_VIOLATION",
+                        "message": scope_detail["message"],
+                        "path": outside[0],
+                        "field_path": outside[0],
+                        "expected": scope_detail["expected"],
+                        "actual_type": scope_detail["actual_type"],
+                        "value": scope_detail["value"],
+                        "stage": "baseline", "source_version": 0,
+                        "error_detail": scope_detail,
+                        "mode": "regenerate",
+                        "raw_output": raw_baseline,
+                        "retry": {"what": "initial_draft_regenerate",
+                                  "why": scope_detail["message"],
+                                  "reused": ["idea", "constraints", "claims", "answers"]},
+                    })
+                    draft_error_message = f"REPAIR_SCOPE_VIOLATION: {scope_detail['message']}"
+                    continue
+        try:
+            candidate = normalize_baseline_output(
+                raw_baseline, idea=idea, constraints=board.constraints)
+            problems = validate_initial_draft(candidate)
+            if problems:
+                raise ContractError("INITIAL_DRAFT_INVALID", "；".join(problems), "baseline",
+                                    expected="complete requirements, references and delivery contract",
+                                    actual_type=type(raw_baseline).__name__, value=raw_baseline)
+        except ContractError as error:
+            detail = error_payload(error, stage="baseline", source_version=0)
+            if pre_error_detail and pre_error_detail.get("code"):
+                detail.setdefault("underlying_code", pre_error_detail.get("code"))
+            mode = "repair" if error.code in {
+                "INVALID_FIELD", "INVALID_ENUM", "INVALID_BASELINE",
+                "MISSING_FIELD", "MISSING_DELIVERY_CONTRACT",
+                "MISSING_DELIVERY_FIELD", "DELIVERY_CONFLICT",
+                "INVALID_OUTPUT", "INITIAL_DRAFT_INVALID"} else "regenerate"
+            if attempt == 3 and last_error.get("mode") == "repair":
+                # 多轮字段修复仍失败后才允许有限完整重生成。
+                mode = "regenerate"
+            if mode == "regenerate":
+                say(f"  · 需求初稿该次输出无效且局部恢复失败，正在有限重新生成："
+                    f"{detail.get('field_path') or '结构'}（{error.code}）")
+            else:
+                say(f"  · 需求初稿该次输出无效，正在修复字段："
+                    f"{detail.get('field_path') or '结构'}（{error.code}）")
+            baseline_attempts.append({
+                "attempt": attempt, "status": "invalid", "code": error.code,
+                "message": error.message, "path": getattr(error, "path", ""),
+                "field_path": detail.get("field_path"),
+                "expected": detail.get("expected"),
+                "actual_type": detail.get("actual_type"),
+                "value": detail.get("value"),
+                "stage": "baseline", "source_version": 0,
+                "error_detail": detail,
+                "raw_text_output": raw_text_output,
+                "mode": mode, "raw_output": raw_baseline,
+                "retry": {"what": "initial_draft_format" if mode == "repair" else "initial_draft",
+                          "why": error.message,
+                          "reused": ["idea", "constraints", "claims", "answers"]},
+            })
+            draft_error_message = f"{error.code}: {error.message}"
+            continue
+        baseline = candidate
+        baseline_attempts.append({"attempt": attempt, "status": "valid",
+                                  "repaired_from_previous": attempt > 1})
+        remember("baseline", SYNTHESIZER.id, baseline_context, raw_baseline)
+        break
+
+    (target / "initial_draft_attempts.json").write_text(
+        json.dumps({"attempts": baseline_attempts}, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8")
+    initial_draft_invalid = baseline is None
+    if baseline is None:
+        baseline = Baseline(
+            idea=idea.strip(), constraints=list(board.constraints),
+            product=_normalize_product({}, idea), requirements=[])
+        baseline.status = "stopped"
+        baseline.budget["failure_reason"] = "initial_draft_invalid"
+        baseline.budget["initial_draft_attempts"] = baseline_attempts
+    emit_progress({"type": "role_done", "phase": "discussion", "substage": "critique",
+                   "role": SYNTHESIZER.id, "round": 0})
+    for row in board.assumptions:
+        text = row.get("text")
+        if text and not any(a.get("text") == text for a in baseline.assumptions):
+            baseline.assumptions.append({
+                "id": f"ASM-{len(baseline.assumptions) + 1:03d}", "text": text,
+                "verify_by": row.get("verify_by", ""), "status": "unverified",
+                "source": "discussion",
+            })
+    for qid, row in replay_answers.items():
+        answer = str(row.get("answer") or "").strip()
+        if answer and not any(d.get("choice") == answer and "补充" in d.get("reason", "")
+                              for d in baseline.decisions):
+            baseline.add_decision(scope=f"用户补充 {qid}", choice=answer,
+                                  reason="用户主动补充的约束，在轮次边界更新当前需求稿",
+                                  policy="hard_constraint")
+    for objection_id, decision_text in (resolutions or {}).items():
+        baseline.add_decision(scope=f"用户裁决 {objection_id}",
+                              choice=str(decision_text), reason="用户主动补充的裁决",
+                              policy="hard_constraint",
+                              issue_id=objection_id if objection_id.startswith("ISS-") else "")
+    baseline.role_docs = role_doc_versions(list(REQUIRED_REVIEW_ROLES) + ["synthesizer"])
+    # 显式配置的总周期上限；不再用 max(5, max_rounds+3) 或按版本数隐式抬高轮数。
+    baseline.budget["configured_max_rounds"] = int(max_rounds)
+    baseline.budget["limit"] = max(1, int(os.getenv("IDEAFLOW_DISCUSSION_MAX_CYCLES", "6") or 6))
+    baseline.budget["round_limit_source"] = (
+        "ENV IDEAFLOW_DISCUSSION_MAX_CYCLES" if os.getenv("IDEAFLOW_DISCUSSION_MAX_CYCLES")
+        else "default 6")
+    baseline.budget.setdefault("review_rounds", 0)
+    baseline.budget.setdefault("revision_calls", 0)
+    baseline.budget.setdefault("verification_calls", 0)
+    baseline.budget.setdefault("total_calls", 0)
+    baseline.budget["draft_attempts"] = baseline_calls
+    baseline.budget["max_seconds"] = float(
+        baseline.budget.get("max_seconds") or
+        os.getenv("IDEAFLOW_DISCUSSION_MAX_SECONDS", "3600") or 3600)
+    baseline.budget["max_total_calls"] = int(
+        baseline.budget.get("max_total_calls") or
+        os.getenv("IDEAFLOW_DISCUSSION_MAX_CALLS", "120") or 120)
+    baseline.begin_attempt(now=time.time(), reason="start")
+    baseline_ref[0] = baseline
+    sync_call_stats(baseline.budget)
+
+    def bump_calls(count: int = 1) -> None:
+        sync_call_stats(baseline.budget)
+
+    def budget_out() -> bool:
+        if baseline.budget.get("exhausted"):
+            return True
+        if baseline.budget_exceeded():
+            baseline.stop_reason = baseline.stop_reason or "budget_exhausted"
+            return True
+        return False
+
+    board.baseline = baseline.to_json()
+
+    def checkpoint_baseline() -> None:
+        sync_call_stats(baseline.budget)
+        baseline.budget["persisted_active_seconds"] = round(
+            baseline.budget_active_seconds(), 3)
+        board.baseline = baseline.to_json()
         save_checkpoint(target, board, events, idea=idea, constraints=board.constraints,
                         answers=answers, options=board.options, max_rounds=max_rounds,
                         threshold=threshold, created_at=created_at, agent_name=agent.name,
-                        warnings=warnings, resolutions=resolutions)
+                        warnings=warnings, resolutions=resolutions, cache_path=cache_file)
 
-    checkpoint_gate()
-    before_tail = set(replay_answers)
-    try:
-        ask_human("收尾澄清", final=True)
-        direct_handoff = handoff_to_spec and bool(set(replay_answers) - before_tail or resolutions)
-        if direct_handoff:
-            board.stage = "clarified"
-        checkpoint_gate()
-        if not direct_handoff and (gate.failures() or _technical_errors(board)):
-            raise ContractError("TECHNICAL_ERROR", gate_failure_message(gate.failures()) if gate.failures()
-                                else _technical_error_message(_technical_errors(board)), "discussion")
-    except ContractError:
-        checkpoint_gate()
-        raise
+    checkpoint_baseline()
+    events.emit("synthesizer", "baseline_drafted",
+                f"需求基线 v{baseline.version}：{len(baseline.requirements)} 条需求",
+                object_type="baseline", object_id=baseline.baseline_id, version=board.version)
+    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "baseline", "round": 0})
 
-    apply_gate_answers(board, answers)
-    if apply_confirmed_discussion_answers():
-        gate_cover_from_answers(board, gate)
-        checkpoint_gate()
-    triage_questions(board, out_dir=target, events=events)
-    persist_gate()
+    view = _claims_view(board)
+    max_cycles = 0 if initial_draft_invalid else int(baseline.budget["limit"])
+    cycle = 0
+    needs_full_review = True
+    applied: dict[str, Any] = {"applied": [], "rejected": [], "pending": []}
 
-    # ---------- 收敛判定与 Proposal ----------
-    if await_answers and not direct_handoff:
-        require_resolved_blockers(board)
+    def link_new_issues(rows: list[dict[str, Any]]) -> None:
+        for issue_row in rows:
+            link_issue_objection(issue_row)
+
+    def review_candidates(cycle_no: int) -> None:
+        baseline.sync_constraint_candidates()
+        baseline.sync_behavior_candidates()
+        targeted_roles = [role_card("ba"), role_card("tech")]
+        for attempt in range(2):
+            pending = (baseline.pending_constraint_candidates()
+                       + baseline.pending_behavior_candidates())
+            if not pending:
+                break
+            entries = []
+            for role_obj in targeted_roles:
+                payload = {
+                    "idea": idea, "constraints": baseline.constraints,
+                    "baseline_version": baseline.version,
+                    "baseline_hash": baseline.hash,
+                    "review_task": "constraint_candidates",
+                    "round": cycle_no,
+                    "constraint_candidates": [{
+                        "id": row.get("id"), "kind": row.get("kind", "constraint"),
+                        "constraint": row.get("constraint"),
+                        "target_ref": row.get("target_ref"),
+                        "candidate_text": row.get("candidate_text"),
+                        "left_ref": row.get("left_ref"),
+                        "left_text": row.get("left_text"),
+                        "right_ref": row.get("right_ref"),
+                        "right_text": row.get("right_text"),
+                        "question": row.get("question", ""),
+                        "evidence": row.get("evidence"),
+                        "assessment": row.get("assessment"),
+                        "suggested_target": row.get("suggested_target"),
+                        "previous_reviews": row.get("reviews") or [],
+                    } for row in pending],
+                }
+                if attempt == 1:
+                    payload["repair_error"] = (
+                        "上一轮复核仍无法确定或缺少有效结论；请逐条给出更具体的原文证据并补齐字段，"
+                        "仍不能确定时约束候选写 uncertain、行为候选写 insufficient。")
+                entries.append((role_obj, payload))
+            raws = respond_all("critique", entries,
+                               kind="review_candidate" if attempt == 0 else "format")
+            bump_calls(1)
+            baseline.budget["constraint_review_calls"] = int(
+                baseline.budget.get("constraint_review_calls") or 0) + len(entries)
+            for role_obj, payload, raw in zip(targeted_roles, [item[1] for item in entries], raws):
+                if raw is None:
+                    continue
+                try:
+                    normalized_checks = normalize_constraint_review_output(
+                        raw, role_id=role_obj.id, context=payload)["checks"]
+                except ContractError as error:
+                    warn("critique", role_obj, error)
+                    continue
+                baseline.apply_constraint_reviews(role_obj.id, normalized_checks)
+            for issue in baseline.issues:
+                if issue.get("candidate_id") and issue.get("status") == "open":
+                    link_issue_objection(issue)
+            baseline.sync_constraint_candidates()
+            baseline.sync_behavior_candidates()
+            if not (baseline.pending_constraint_candidates()
+                    + baseline.pending_behavior_candidates()):
+                break
+            if budget_out():
+                break
+
+    def run_diagnosis(cycle_no: int) -> bool:
+        targets = [row for row in baseline.issues
+                   if row.get("status") == "open"
+                   and int(row.get("fix_attempts") or 0) >= 2
+                   and not row.get("diagnosis")]
+        for issue in targets:
+            role_id = issue.get("role") if issue.get("role") in ALL_ROLES else "ba"
+            role_obj = role_card(role_id)
+            context = deepcopy({
+                "idea": idea, "constraints": baseline.constraints,
+                "baseline_version": baseline.version,
+                "baseline_hash": baseline.hash,
+                "review_task": "root_cause_diagnosis",
+                "round": cycle_no,
+                "issue": issue,
+                "issue_ids": [issue["id"]],
+                "diagnosis_issues": [row for row in baseline.issues
+                                     if row.get("id") == issue["id"]],
+                "requirement_draft": baseline.to_agent_json(),
+                "failure_history": list(issue.get("failed_fixes") or []),
+                "existing_issues": [{"id": row["id"], "requirement_id": row["requirement_id"],
+                                     "field": row.get("field"), "text": row.get("text"),
+                                     "status": row.get("status")}
+                                    for row in baseline.issues],
+            })
+            raw = None
+            last_error = ""
+            normalized = None
+            for attempt in range(2):
+                attempt_context = deepcopy(context)
+                if attempt:
+                    attempt_context["repair_error"] = f"上次根因诊断输出不合格：{last_error}"
+                try:
+                    raw = agent_call("critique", role_obj, attempt_context,
+                                     kind="diagnosis" if attempt == 0 else "format")
+                    normalized = normalize_diagnosis_output(
+                        raw, role_id=role_obj.id, context=attempt_context)
+                    break
+                except ContractError as error:
+                    last_error = error.message
+                    warn("critique", role_obj, error)
+                    normalized = None
+            if normalized is None:
+                baseline.budget["internal_error"] = {
+                    "stage": "root_cause_diagnosis", "issue_id": issue["id"],
+                    "message": last_error or "诊断未返回有效结果",
+                }
+                baseline.stop_reason = "internal_error"
+                return True
+            baseline.record_diagnosis(issue["id"], normalized, role_id=role_obj.id)
+            if baseline.stop_reason in {"internal_error", "external_blocked",
+                                        "verification_failed"}:
+                return True
+        return False
+
+    def review_current(cycle_no: int) -> None:
+        board.stage = "critique"
+        events.stage = "critique"
+        board.round = cycle_no
+        emit_progress({"type": "substage_start", "phase": "discussion",
+                       "substage": "critique", "round": cycle_no})
+        say(f"第 {cycle_no} 轮审查当前需求稿 v{baseline.version}：确定性检查 + 6 角色找缺陷")
+        link_new_issues(baseline.ensure_structural_issues(round_no=cycle_no, role_id="system"))
+        review_candidates(cycle_no)
+        review_context = deepcopy({
+            "idea": idea, "constraints": baseline.constraints,
+            "baseline_version": baseline.version,
+            "baseline_hash": baseline.hash,
+            "requirement_draft": baseline.to_agent_json(),
+            "requirement_ids": [row["id"] for row in baseline.requirements],
+            "existing_issues": [
+                {"id": row["id"], "requirement_id": row["requirement_id"],
+                 "field": row.get("field"), "text": row.get("text"),
+                 "status": row.get("status")} for row in baseline.issues
+            ],
+            "claims": view,
+        })
+        raws = respond_all("critique", [(role, deepcopy(review_context))
+                                        for role in DISCUSSION_ROLES])
+        for index, role in enumerate(DISCUSSION_ROLES):
+            raw = raws[index]
+            if raw is None:
+                # 某个角色调用失败时只补该角色一次，不重新发动全角色审查。
+                try:
+                    repair_context = deepcopy(review_context)
+                    repair_context["repair_error"] = "上次审查调用失败，请只返回符合契约的 JSON"
+                    raw = agent_call("critique", role, repair_context, kind="format")
+                    if raw is not None:
+                        raws[index] = raw
+                        remember("critique", role.id, review_context, raw)
+                except ContractError as error:
+                    warn("critique", role, error)
+                    continue
+                if raw is None:
+                    continue
+            try:
+                normalized_review = normalize_review_output(
+                    raw, role_id=role.id, context=review_context)
+            except ContractError as error:
+                warn("critique", role, error)
+                try:
+                    repair_context = deepcopy(review_context)
+                    repair_context["previous_raw_output"] = getattr(error, "raw_output", raw)
+                    repair_context["validation_error"] = error_payload(
+                        error, stage="critique", source_version=baseline.version)
+                    repair_context["repair_error"] = (
+                        f"上次审查输出格式不合格：{error.message}"
+                        + (f"（field={error.path} expected={error.expected}）" if error.path else ""))
+                    retry_raw = agent_call("critique", role, repair_context, kind="format")
+                    if retry_raw is None:
+                        continue
+                    normalized_review = normalize_review_output(
+                        retry_raw, role_id=role.id, context=review_context)
+                    remember("critique", role.id, review_context, retry_raw)
+                except ContractError as retry_error:
+                    warn("critique", role, retry_error)
+                    continue
+            else:
+                remember("critique", role.id, review_context, raw)
+            link_new_issues(baseline.add_reviews(role.id, normalized_review["issues"],
+                                                 round_no=cycle_no))
+        bump_calls(1)
+        baseline.budget["review_rounds"] = int(baseline.budget.get("review_rounds") or 0) + 1
+        board.baseline = baseline.to_json()
+        checkpoint_baseline()
+        emit_progress({"type": "substage_end", "phase": "discussion",
+                       "substage": "critique", "round": cycle_no})
+
+    repair_steps = 0
+    max_repairs = max(2, max_cycles * 2)
+    for cycle in range(1, max_cycles + 1):
+        if budget_out():
+            break
+        drained = baseline.drain_issue_backlog(limit=2)
+        if drained:
+            link_new_issues(drained)
+            say(f"从候选队列分批转入 {len(drained)} 项问题")
+        if needs_full_review:
+            review_current(cycle)
+            needs_full_review = False
+        else:
+            board.stage = "respond"
+            events.stage = "respond"
+            board.round = cycle
+            say(f"第 {cycle} 轮针对未解决或失败复核的问题做局部修复，不重复六角色发散")
+            review_candidates(cycle)
+
+        gate_now = baseline.evaluate_gate()
+        if gate_now["passed"]:
+            break
+        gate_classes = set((gate_now.get("failure_classes") or {}).values())
+        open_issues = baseline.open_issues()
+        if not open_issues:
+            action = baseline.next_discussion_action(
+                cycle=cycle, max_cycles=max_cycles, repair_steps=repair_steps,
+                max_repairs=max_repairs, gate=gate_now)
+            if action == "gate_repair":
+                added = baseline.ensure_structural_issues(round_no=cycle, role_id="system")
+                link_new_issues(added)
+                added = added + baseline.ensure_gate_repair_issues(gate_now, round_no=cycle)
+                link_new_issues(added)
+                open_issues = baseline.open_issues()
+                if not open_issues:
+                    baseline.budget["internal_error"] = {
+                        "stage": "gate", "reason": "门禁失败但没有可修复字段问题"}
+                    baseline.stop_reason = baseline.stop_reason or "internal_error"
+                    break
+            elif action == "candidate_review":
+                if cycle < max_cycles:
+                    needs_full_review = False
+                    continue
+                baseline.budget["limit_reached"] = True
+                baseline.stop_reason = baseline.stop_reason or "round_limit"
+                break
+            elif action == "stop_candidate":
+                baseline.budget["candidate_uncertain"] = [
+                    c.get("id") for c in baseline.constraint_review_candidates
+                    if c.get("status") in {"open", "uncertain"}]
+                baseline.stop_reason = baseline.stop_reason or "verification_failed"
+                break
+            elif action == "review":
+                needs_full_review = True
+                continue
+            elif action in {"stop_budget", "stop_round", "stop_internal",
+                            "stop_external"}:
+                if action == "stop_budget":
+                    baseline.budget["exhausted"] = True
+                    baseline.stop_reason = baseline.stop_reason or "budget_exhausted"
+                elif action == "stop_round":
+                    baseline.budget["limit_reached"] = True
+                    baseline.stop_reason = baseline.stop_reason or "round_limit"
+                elif action == "stop_internal":
+                    baseline.budget["internal_error"] = {
+                        "stage": "gate", "checks": [
+                            row for row in gate_now.get("failures") or []
+                            if row.get("class") == "internal_error"]}
+                    baseline.stop_reason = baseline.stop_reason or "internal_error"
+                else:
+                    baseline.stop_reason = baseline.stop_reason or "external_blocked"
+                break
+            elif not open_issues:
+                needs_full_review = True
+                continue
+        if gate_now.get("stop") and all(row.get("status") == "blocked"
+                                        for row in baseline.issues
+                                        if row.get("status") in {"open", "pending_verification", "blocked"}):
+            break
+        if budget_out():
+            break
+        repair_steps += 1
+
+        board.stage = "respond"
+        events.stage = "respond"
+        emit_progress({"type": "substage_start", "phase": "discussion",
+                       "substage": "respond", "round": cycle})
+        say(f"第 {cycle} 轮协调者自动裁决并修订 {len(open_issues)} 项问题")
+        before_progress = baseline.progress_signature()
+        baseline.ensure_issue_targets()
+        agent_draft = baseline.to_agent_json()
+        agent_open = [row for row in agent_draft["issues"]
+                      if row.get("status") in {"open", "pending_verification"}]
+        issue_targets: dict[str, dict[str, Any]] = {}
+        for issue_row in open_issues:
+            target_path = baseline.issue_target_path(issue_row)
+            issue_targets[str(issue_row.get("id"))] = {
+                "target_path": target_path,
+                "target_value": baseline.issue_target_value(issue_row),
+                "counterexample": issue_row.get("counterexample", ""),
+                "fix_attempts": int(issue_row.get("fix_attempts") or 0),
+            }
+        for agent_row in agent_open:
+            extra = issue_targets.get(str(agent_row.get("id")))
+            if extra:
+                agent_row.update(extra)
+        coord_context = deepcopy({
+            "baseline_version": baseline.version,
+            "baseline_hash": baseline.hash,
+            "requirement_draft": agent_draft,
+            "issues": agent_open,
+            "issue_targets": issue_targets,
+            "constraints": baseline.constraints,
+            "policy": POLICY_TEXT,
+            "round": cycle,
+            "requirement_ids": [row["id"] for row in baseline.requirements],
+            "issue_ids": [row["id"] for row in open_issues],
+        })
+        emit_progress({"type": "role_start", "phase": "discussion", "substage": "respond",
+                       "role": SYNTHESIZER.id, "round": cycle})
+        revisions: list[dict[str, Any]] = []
+        revision_format_ok = False
+        revision_error = ""
+        revision_error_detail: dict[str, Any] = {}
+        raw_revision = None
+        for attempt in range(3):
+            if attempt == 0:
+                raw_revision = replay("revise_draft", SYNTHESIZER.id, coord_context)
+                if raw_revision is None:
+                    try:
+                        raw_revision = agent_call("revise_draft", SYNTHESIZER,
+                                                  coord_context, kind="business")
+                    except ContractError as error:
+                        revision_error = error.message
+                        revision_error_detail = error_payload(
+                            error, stage="revise_draft", source_version=baseline.version)
+                        warn("revise_draft", SYNTHESIZER, error)
+                        raw_revision = None
+            else:
+                try:
+                    repair_context = deepcopy(coord_context)
+                    if raw_revision is not None:
+                        repair_context["previous_raw_output"] = raw_revision
+                    if revision_error_detail:
+                        repair_context["validation_error"] = revision_error_detail
+                    repair_context["repair_error"] = (
+                        f"上次修订输出格式不合格：{revision_error}"
+                        + (f"（field={revision_error_detail.get('field_path')}）"
+                           if revision_error_detail.get("field_path") else ""))
+                    raw_revision = agent_call("revise_draft", SYNTHESIZER,
+                                              repair_context, kind="format")
+                except ContractError as error:
+                    revision_error = error.message
+                    revision_error_detail = error_payload(
+                        error, stage="revise_draft", source_version=baseline.version)
+                    warn("revise_draft", SYNTHESIZER, error)
+                    raw_revision = None
+            baseline.budget["revision_calls"] = int(baseline.budget.get("revision_calls") or 0) + 1
+            bump_calls(1)
+            if raw_revision is None:
+                revision_error = revision_error or "未返回结果"
+                continue
+            try:
+                revisions = normalize_revision_output(raw_revision, context=coord_context)["revisions"]
+                revision_format_ok = True
+                remember("revise_draft", SYNTHESIZER.id, coord_context, raw_revision)
+                break
+            except ContractError as error:
+                revision_error = error.message
+                revision_error_detail = error_payload(
+                    error, stage="revise_draft", source_version=baseline.version)
+                warn("revise_draft", SYNTHESIZER, error)
+        emit_progress({"type": "role_done", "phase": "discussion", "substage": "respond",
+                       "role": SYNTHESIZER.id, "round": cycle})
+        if not revision_format_ok:
+            # 格式失败只做局部重试；仍失败时保留原版本并停止，不重新发动一轮全角色审查。
+            say("协调者修订输出仍不合格，保留当前基线版本并停止推进")
+            baseline.budget["format_failure"] = revision_error_detail or {
+                "message": revision_error}
+            board.baseline = baseline.to_json()
+            checkpoint_baseline()
+            emit_progress({"type": "substage_end", "phase": "discussion",
+                           "substage": "respond", "round": cycle})
+            baseline.budget["stalled"] = True
+            baseline.stop_reason = baseline.stop_reason or "patch_rejected"
+            break
+        version_before_cycle = baseline.version
+        applied = baseline.apply_revisions(revisions, round_no=cycle)
+        if applied["rejected"]:
+            baseline.budget.setdefault("revision_rejections", []).append({
+                "round": cycle, "attempt": 1, "rejected": deepcopy(applied["rejected"]),
+            })
+            baseline.budget.setdefault("retry_log", []).append({
+                "what": "patch", "why": [row.get("reason") for row in applied["rejected"]],
+                "reused": ["review_results", "baseline_requirements",
+                           "unrejected_decisions"],
+            })
+        # applied=0 且存在 rejected 时，把具体拒绝原因交回协调者做有限局部重试；
+        # 不重新发散、不重复六角色审查，也不因单个枚举/字段错误结束整轮。
+        for local_attempt in range(2, 4):
+            if applied["applied"] or not applied["rejected"] or budget_out():
+                break
+            feedback = [{
+                "issue_id": row.get("issue_id"), "code": row.get("code"),
+                "field": row.get("field"), "path": row.get("path"),
+                "reason": row.get("reason"), "allowed": row.get("allowed"),
+                "baseline_version": row.get("baseline_version"),
+                "current_version": baseline.version,
+            } for row in applied["rejected"]]
+            retry_context = deepcopy(coord_context)
+            retry_context["rejection_feedback"] = feedback
+            retry_context["repair_error"] = (
+                "上次修订被业务校验拒绝（仍未应用）："
+                + "；".join(f"{item['issue_id']} {item['reason']}" for item in feedback[:4])
+                + "。请只修正被拒绝项的字段、动作或取值，保持其他有效内容；"
+                  "不得改写硬约束、删除原有验收，也不要改动未涉及的需求。")
+            emit_progress({"type": "role_start", "phase": "discussion", "substage": "respond",
+                           "role": SYNTHESIZER.id, "round": cycle})
+            raw_retry = None
+            reject_format = ""
+            try:
+                raw_retry = agent_call("revise_draft", SYNTHESIZER, retry_context,
+                                       kind="business")
+            except ContractError as error:
+                reject_format = error.message
+                warn("revise_draft", SYNTHESIZER, error)
+            baseline.budget["revision_calls"] = int(baseline.budget.get("revision_calls") or 0) + 1
+            baseline.budget["local_recovery_calls"] = int(baseline.budget.get("local_recovery_calls") or 0) + 1
+            bump_calls(1)
+            if raw_retry is None:
+                break
+            try:
+                retry_revisions = normalize_revision_output(raw_retry, context=retry_context)["revisions"]
+                remember("revise_draft", SYNTHESIZER.id, retry_context, raw_retry)
+            except ContractError as error:
+                reject_format = error.message
+                warn("revise_draft", SYNTHESIZER, error)
+                break
+            applied = baseline.apply_revisions(retry_revisions, round_no=cycle)
+            baseline.budget.setdefault("revision_rejections", []).append({
+                "round": cycle, "attempt": local_attempt,
+                "applied": list(applied["applied"]),
+                "rejected": deepcopy(applied["rejected"]),
+                "reason": reject_format,
+            })
+            baseline.budget.setdefault("retry_log", []).append({
+                "what": "patch", "why": [row.get("reason") for row in feedback],
+                "reused": ["review_results", "baseline_requirements",
+                           "unrejected_decisions"],
+                "attempt": local_attempt,
+            })
+        for issue in baseline.issues:
+            sync_issue_objection(issue)
+        board.baseline = baseline.to_json()
+        checkpoint_baseline()
+
+        # 修订必须由提出者或独立审查者复核；按复核角色分组批量调用，同一批读取同一不可变版本。
+        pending_issues = [row for row in baseline.issues
+                          if row.get("status") == "pending_verification"]
+        if pending_issues:
+            verification_draft = baseline.to_agent_json()
+            grouped_verify: dict[str, list[dict[str, Any]]] = {}
+            for issue in pending_issues:
+                verifier_id = issue.get("role") if issue.get("role") in ALL_ROLES else "ba"
+                grouped_verify.setdefault(verifier_id, []).append(issue)
+            entries = []
+            entry_meta = []
+            for verifier_id, issue_rows in grouped_verify.items():
+                for batch_index in range(0, len(issue_rows), 4):
+                    chunk = issue_rows[batch_index:batch_index + 4]
+                    cases = []
+                    for issue in chunk:
+                        agent_issue = next((row for row in verification_draft["issues"]
+                                            if row.get("id") == issue["id"]), None)
+                        agent_revision = next((row for row in verification_draft["revisions"]
+                                               if row.get("id") == issue.get("revision_id")), None)
+                        cases.append({
+                            "issue": agent_issue, "revision": agent_revision,
+                            "requirement_before": (agent_revision or {}).get("before"),
+                            "requirement_after": (agent_revision or {}).get("after"),
+                        })
+                    verify_context = deepcopy({
+                        "idea": idea, "cases": cases,
+                        "issue_ids": [row["id"] for row in chunk],
+                        "requirement_draft": verification_draft,
+                    })
+                    entries.append((role_card(verifier_id), verify_context))
+                    entry_meta.append((verifier_id, chunk))
+            if entries:
+                say(f"  · 复核：{len(pending_issues)} 项按角色合并为 {len(entries)} 批并发复核")
+            raws = respond_all("verify_fix", entries, kind="verify")
+            bump_calls(1)
+            baseline.budget["verification_calls"] = int(
+                baseline.budget.get("verification_calls") or 0) + len(entries)
+            for (verifier, verify_context), (verifier_id, chunk), raw in zip(entries, entry_meta, raws):
+                checks = None
+                last_verify_error = ""
+                last_verify_raw = None
+                for attempt in range(2):
+                    if raw is None:
+                        last_verify_error = last_verify_error or "复核未返回结果"
+                        raw = None
+                    else:
+                        try:
+                            checks = normalize_verify_output(
+                                raw, role_id=verifier.id, context=verify_context)["checks"]
+                            break
+                        except ContractError as error:
+                            last_verify_error = error.message
+                            last_verify_raw = getattr(error, "raw_output", raw)
+                            warn("verify_fix", verifier, error)
+                    if attempt == 0:
+                        try:
+                            repair_context = deepcopy(verify_context)
+                            repair_context["previous_raw_output"] = last_verify_raw
+                            repair_context["repair_error"] = f"上次复核输出不合格：{last_verify_error}"
+                            raw = agent_call("verify_fix", verifier, repair_context,
+                                             kind="format")
+                            bump_calls(1)
+                        except ContractError as error:
+                            warn("verify_fix", verifier, error)
+                            raw = None
+                if checks is None:
+                    baseline.apply_verifications(
+                        [{"issue_id": issue["id"], "verified": False,
+                          "note": last_verify_error or "复核未返回结果"} for issue in chunk],
+                        role_id=verifier.id)
+                    continue
+                remember("verify_fix", verifier.id, verify_context, raw)
+                baseline.apply_verifications(checks, role_id=verifier.id)
+                returned = {row.get("issue_id") for row in checks}
+                missing = [issue["id"] for issue in chunk if issue["id"] not in returned]
+                if missing:
+                    baseline.apply_verifications(
+                        [{"issue_id": issue_id, "verified": False,
+                          "note": "复核未返回该项结果"} for issue_id in missing],
+                        role_id=verifier.id)
+                say(f"  · 复核：{verifier.name} 批次 {len(chunk)} 项完成")
+            for issue in baseline.issues:
+                sync_issue_objection(issue)
+            board.baseline = baseline.to_json()
+            checkpoint_baseline()
+
+        after_progress = baseline.progress_signature()
+        effective_progress = after_progress != before_progress
+        baseline.budget.setdefault("progress_log", []).append({
+            "round": cycle,
+            "version_before": version_before_cycle,
+            "version_after": baseline.version,
+            "effective": effective_progress,
+            "issues_resolved": sum(1 for row in baseline.issues
+                                   if row.get("status") == "resolved"),
+            "candidates_concluded": sum(1 for row in baseline.constraint_review_candidates
+                                        if row.get("status") in {
+                                            "consistent", "compatible", "conflict", "resolved"}),
+        })
+        baseline.budget["effective_progress"] = effective_progress
+        if run_diagnosis(cycle):
+            board.baseline = baseline.to_json()
+            checkpoint_baseline()
+            emit_progress({"type": "substage_end", "phase": "discussion",
+                           "substage": "respond", "round": cycle})
+            break
+        board.baseline = baseline.to_json()
+        events.emit("host", "baseline_revision_round",
+                    f"第 {cycle} 轮：接受并修订 {len(applied['applied'])} 项，"
+                    f"拒绝 {len(applied['rejected'])} 项",
+                    object_type="baseline", object_id=baseline.baseline_id,
+                    version=board.version)
+        emit_progress({"type": "substage_end", "phase": "discussion",
+                       "substage": "respond", "round": cycle})
+        gate_after = baseline.evaluate_gate()
+        if gate_after["passed"]:
+            break
+        if baseline.open_issues():
+            needs_full_review = False
+        else:
+            needs_full_review = True
+        if baseline.version == version_before_cycle:
+            baseline.budget["stalled"] = True
+            if not baseline.stop_reason:
+                baseline.stop_reason = ("patch_rejected" if applied.get("rejected")
+                                        else "no_progress")
+            break
+        if after_progress == before_progress and any(
+                row.get("diagnosis") for row in baseline.issues if row.get("status") == "open"):
+            baseline.budget["stalled"] = True
+            if not baseline.stop_reason:
+                baseline.stop_reason = "no_progress"
+            break
+        if cycle >= max_cycles:
+            baseline.budget["limit_reached"] = True
+            if not baseline.stop_reason:
+                baseline.stop_reason = "round_limit"
+            break
+
+    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "gate", "round": cycle})
+    say("门禁检查：核对唯一范围、可判定验收、问题闭合与版本绑定")
+    if initial_draft_invalid:
+        baseline.stop_reason = "initial_draft_invalid"
+        gate_result = {
+            "passed": False, "stop": True,
+            "reasons": [f"initial_draft_invalid: {draft_error_message or '需求初稿无效'}"],
+            "checks": baseline.evaluate_gate().get("checks", []),
+        }
+    else:
+        gate_result = baseline.evaluate_gate()
+        if not gate_result["passed"] and not baseline.stop_reason:
+            classes = set((gate_result.get("failure_classes") or {}).values())
+            if "internal_error" in classes:
+                baseline.stop_reason = "internal_error"
+            elif "budget_exhausted" in classes:
+                baseline.budget["exhausted"] = True
+                baseline.stop_reason = "budget_exhausted"
+            elif "external_blocked" in classes:
+                baseline.stop_reason = "external_blocked"
+            elif "candidate_pending" in classes or "repair_required" in classes:
+                baseline.stop_reason = "verification_failed"
+            elif "review_pending" in classes:
+                baseline.stop_reason = "round_limit"
+            else:
+                baseline.stop_reason = "no_progress"
+    if gate_result["passed"]:
+        baseline.publish(by="agent_consensus")
+        baseline.gate = baseline.evaluate_gate()
+        board.baseline = baseline.to_json()
+        events.emit("host", "baseline_published",
+                    f"需求基线 {baseline.baseline_id} v{baseline.version} 通过质量门禁并自动发布",
+                    object_type="baseline", object_id=baseline.baseline_id, version=board.version)
+        say(f"需求基线发布：{baseline.baseline_id} v{baseline.version}")
+    else:
+        baseline.status = "stopped"
+        if not baseline.stop_reason:
+            warning_codes = {str(row.get("code") or "") for row in warnings}
+            if warning_codes & {"CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "CLI_TIMEOUT",
+                                "CLI_BAD_OUTPUT", "CLI_TURN_FAILED", "MODEL_AUTH_FAILED",
+                                "MODEL_QUOTA", "PROVIDER_UNAVAILABLE"}:
+                baseline.stop_reason = "provider_error"
+            elif warning_codes & {"CLI_START_FAILED"}:
+                baseline.stop_reason = "environment_blocked"
+            elif baseline.budget.get("exhausted"):
+                baseline.stop_reason = "budget_exhausted"
+            elif any(row.get("last_verification") and row.get("status") == "open"
+                     for row in baseline.issues):
+                baseline.stop_reason = "verification_failed"
+            elif gate_result.get("stop"):
+                baseline.stop_reason = "verification_failed"
+            else:
+                baseline.stop_reason = "no_progress"
+        baseline.gate = gate_result
+        board.baseline = baseline.to_json()
+        events.emit("host", "requirement_gate_stopped",
+                    "需求基线停止：" + "；".join(gate_result["reasons"][:3]),
+                    object_type="baseline", object_id=baseline.baseline_id, version=board.version)
+        say("需求基线未通过门禁，已保存并停止：" + "；".join(gate_result["reasons"][:2]))
+    sync_call_stats(baseline.budget)
+    baseline.budget["persisted_active_seconds"] = round(
+        baseline.budget_active_seconds(), 3)
+    board.baseline = baseline.to_json()
+    baseline_json = json.dumps(baseline.to_json(), ensure_ascii=False, indent=2)
+    (target / "baseline.json").write_text(baseline_json, encoding="utf-8")
+    (target / f"baseline.v{baseline.version}.json").write_text(baseline_json, encoding="utf-8")
+    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "gate", "round": cycle})
+    if baseline.status == "published":
+        record_discussion("baseline_published",
+                          f"需求基线 {baseline.baseline_id} v{baseline.version} 通过门禁并自动发布")
+        _ = apply_confirmed_discussion_answers()
+    else:
+        record_discussion("requirement_gate_stopped",
+                          "需求基线停止：" + "；".join(gate_result.get("reasons", [])[:3]))
+
+    if baseline.status == "published":
+        # 基线发布后范围已冻结：不再生成新的候选方案、立场签署或伪共识取舍。
+        board.stage = "proposal"
+        events.stage = "proposal"
+        board.narrative = {
+            "background": f"用户提出「{idea[:60]}」。需求基线 {baseline.baseline_id} "
+                          f"v{baseline.version} 已通过质量门禁并自动发布，后续以基线为唯一事实来源。",
+            "users": "、".join(baseline.product.get("target_users") or []) or "见需求基线",
+            "value": "本版范围已冻结；基线发布后不再生成候选方案或重新开启产品取舍。",
+            "tech": "技术约束、外部依赖与验收边界以需求基线及后续规格为准。",
+            "ops": "", "metrics": "；".join(
+                f"{row['id']} {row.get('name', '')}" for row in baseline.requirements[:5]),
+        }
+        board.options = []
+        board.stances = {}
+        board.work_packages = []
+        board.not_adopted = []
+        board.non_goals = [
+            {"item": row.get("item", ""), "reason": row.get("reason", "")}
+            for row in (baseline.product.get("non_goals") or []) if row.get("item")
+        ]
+        board.set_pseudo_check({
+            "triggered": False, "raised": [],
+            "note": "需求基线发布后不再进行新一轮立场签署或伪共识复核",
+        })
+        say("需求基线已冻结：跳过旧的候选方案生成与六角色签署")
+
+    # ---------- 收敛与 Proposal ----------
+    if baseline.status != "published":
+        board.narrative = board.narrative or {
+            "background": f"用户提出「{idea[:40]}」。需求基线未通过质量门禁，未进入下一阶段。",
+            "users": "见未发布的需求基线草稿",
+            "value": "", "tech": "", "ops": "", "metrics": "",
+        }
+        board.options = board.options or []
+        board.work_packages = board.work_packages or []
     board.divergence = divergence_map(board)
-    termination = evaluate_termination(board, max_rounds=max_rounds,
-                                       threshold=threshold,
-                                       rounds_without_new=rounds_without_new)
-    board.set_termination(termination)
-    consensus = consensus_from(board, termination)
-    board.set_consensus(consensus["state"], consensus["reason"])
+    published = baseline.status == "published"
+    reason_text = ("需求基线通过发布门禁，自动发布" if published
+                   else "；".join(gate_result.get("reasons", [])[:3]) or "需求基线未通过门禁")
+    board.set_consensus("consensus" if published else "no_consensus", reason_text)
+    try:
+        support_value = max((row["ratio"] for row in option_support(board)), default=0.0)
+    except Exception:
+        support_value = 0.0
+    board.set_termination({
+        "reason": ("initial_draft_invalid" if initial_draft_invalid
+                   else "consensus" if published else "gate_stopped"),
+        "label": reason_text,
+        "support": support_value,
+        "round": cycle,
+        "blocking": len(baseline.open_issues()),
+        "baseline": gate_result,
+    })
     board.stage = "proposal"
     events.emit("host", "consensus_decided",
-                f"共识状态：{consensus['state']}（{consensus['reason']}）",
+                f"共识状态：{board.consensus_state()}（{reason_text}）",
                 object_type="run", object_id=run_id, version=board.version)
-    say(f"阶段 7/7 收敛判定：{consensus['state']} —— {consensus['reason']}")
-    record_discussion("discussion_completed", "讨论和人工裁决已归档")
+    record_discussion("discussion_completed", "需求基线与讨论已归档")
+    save_checkpoint(target, board, events, idea=idea, constraints=board.constraints,
+                    answers=answers, options=board.options, max_rounds=max_rounds,
+                    threshold=threshold, created_at=created_at, agent_name=agent.name,
+                    warnings=warnings, resolutions=resolutions, cache_path=cache_file)
 
     proposal = render_proposal(board, run_id=run_id, created_at=created_at,
                                agent_name=agent.name)
@@ -1113,22 +2149,31 @@ def run(idea: str, *, constraints: list[str] | None = None,
             "blocking": len(board.unresolved_blocking()),
             "options": len(board.options),
             "open_questions": len([row for row in board.open_questions
-                                   if not row["resolution"]]),
-            "rounds": termination.get("round", board.round - 1),
+                                   if not row.get("resolution")]),
+            "rounds": cycle,
         },
-        "termination": {"reason": termination["reason"], "label": termination["label"],
-                        "support": termination["support"]},
+        "termination": {"reason": board.termination["reason"],
+                        "label": board.termination["label"],
+                        "support": support_value},
         "support": option_support(board),
         "consensus": board.snapshot()["consensus"],
         "opinions": opinion_counts,
         "warnings": warnings,
-        "direct_spec_handoff": direct_handoff,
+        "direct_spec_handoff": False,
+        "status": baseline.status,
+        "stop_reason": baseline.stop_reason,
+        "failure_reason": ("initial_draft_invalid" if initial_draft_invalid else ""),
+        "gate": gate_result,
+        "baseline": baseline.to_json(),
     }
     (target / "run.json").write_text(
         json.dumps({**report, "idea": idea, "constraints": board.constraints,
                     "created_at": created_at, "agent": agent.name},
                    ensure_ascii=False, indent=2), encoding="utf-8")
     if on_checkpoint and not handoff_to_spec:
-        on_checkpoint("req_discussion_done", "讨论完成")
+        if gate_result["passed"]:
+            on_checkpoint("req_discussion_done", "讨论完成")
+        elif confirm_inputs and await_answers and answer_gate:
+            on_checkpoint("req_discussion_gate", "需求发布门禁未通过")
     return RunResult(run_id=run_id, out_dir=target, board=board, events=events,
                      proposal_path=proposal_path, report=report)

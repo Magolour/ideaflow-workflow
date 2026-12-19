@@ -15,7 +15,7 @@ from ideaflow.server import Job
 
 
 class DiscussGateTest(unittest.TestCase):
-    def test_gate_answers_before_continuing(self) -> None:
+    def test_discussion_never_forces_human_answers(self) -> None:
         seen: list[list[dict]] = []
 
         def gate(questions):
@@ -25,18 +25,14 @@ class DiscussGateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             result = run("做一个校园二手书交易小程序", out_dir=folder,
                          agent=MockAgent(), await_answers=True, answer_gate=gate)
-            self.assertTrue(seen)
-            rows = result.board.open_questions
-            self.assertTrue(rows)
-            for row in rows:
-                if row.get("blocking") and row.get("human_ready"):
-                    self.assertEqual(row["owner"], "human")
-                else:
-                    self.assertTrue(row["owner"] == "human" or row["owner"].startswith("system:"))
+            self.assertEqual(seen, [])
+            self.assertEqual(result.report["status"], "published")
+            self.assertTrue(result.report["gate"]["passed"])
             self.assertTrue(result.proposal_path.exists())
+            self.assertFalse(any(row.get("blocking") and not row.get("resolution")
+                                 for row in result.board.open_questions))
 
-    def test_pending_items_cover_blocking_and_optional(self) -> None:
-        """阻断项与讨论中追加的待澄清问题都要出现在待处理清单里。"""
+    def test_pending_items_do_not_block_closed_loop(self) -> None:
         seen: list[list[dict]] = []
 
         def gate(items):
@@ -45,23 +41,11 @@ class DiscussGateTest(unittest.TestCase):
                     for row in items if row["blocking"]}
 
         with tempfile.TemporaryDirectory() as folder:
-            run("做一个校园二手书交易小程序", out_dir=folder,
-                agent=MockAgent(), await_answers=True, answer_gate=gate)
-
-        items = [row for batch in seen for row in batch]
-        self.assertTrue(items)
-        for row in items:
-            self.assertIn(row["kind"], ("question", "objection"))
-            self.assertIn("blocking", row)
-            self.assertTrue(row["text"].strip())
-        self.assertTrue(any(row["blocking"] for row in items))
-        self.assertLessEqual(len([row for row in items if not row["blocking"]]), 5)
-        questions = [row for row in items if row["kind"] == "question"]
-        self.assertTrue(questions)
-        for row in items:
-            if row["options"]:
-                self.assertGreaterEqual(len(row["options"]), 2)
-                self.assertEqual([option["key"] for option in row["options"]][:2], ["A", "B"])
+            result = run("做一个校园二手书交易小程序", out_dir=folder,
+                         agent=MockAgent(), await_answers=True, answer_gate=gate)
+        self.assertEqual(seen, [])
+        self.assertEqual(result.report["status"], "published")
+        self.assertTrue(result.report["gate"]["passed"])
 
     def test_explicit_options_are_copied_without_extras(self) -> None:
         from ideaflow.pipeline import _clarify_options
@@ -196,63 +180,57 @@ class DiscussGateTest(unittest.TestCase):
         self.assertTrue(all(row["blocking"] and row["resolution"] is None
                             for row in board.open_questions))
 
-    def test_convergence_refuses_to_skip_unanswered_blockers(self) -> None:
-        from unittest.mock import patch
-
-        from ideaflow.human_gate import prepare_human_gate
+    def test_gate_failure_stops_without_publishing(self) -> None:
         from ideaflow.specflow import run as run_spec
 
-        shown = []
-
-        def prepare(board, agent, events, **kwargs):
-            if board.round:
-                board.objections.append({
-                    "id": "OBJ-LATE", "severity": "blocking", "status": "open",
-                    "text": "必须明确数据更新冲突的处理方式",
-                })
-            prepare_human_gate(board, agent, events, **kwargs)
-
-        def gate(items):
-            shown.extend(items)
-            return {row["id"]: "按假设继续" for row in items if row["id"] != "OBJ-LATE"}
+        class BrokenCoordinator(MockAgent):
+            def respond(self, stage, role, context):
+                if stage == "revise_draft":
+                    return {"revisions": [{
+                        "issue_id": row["id"], "action": "accept",
+                        "requirement_id": row["requirement_id"] if row["requirement_id"] != "product" else "",
+                        "changes": {}, "reason": "接受但未修改", "policy": "default",
+                    } for row in context.get("issues") or []]}
+                return super().respond(stage, role, context)
 
         with tempfile.TemporaryDirectory() as folder:
-            with patch("ideaflow.pipeline.prepare_human_gate", side_effect=prepare):
-                with self.assertRaises(ContractError) as failure:
-                    run_spec("做一个预约系统", out_dir=folder, discuss=True,
-                             agent=MockAgent(), await_answers=True, answer_gate=gate)
-            self.assertEqual(failure.exception.code, "TECHNICAL_ERROR")
-            self.assertIn("OBJ-LATE", str(failure.exception))
-            self.assertFalse(any(item["id"] == "OBJ-LATE" for item in shown))
+            with self.assertRaises(ContractError) as failure:
+                run_spec("做一个预约系统", out_dir=folder, discuss=True,
+                         agent=BrokenCoordinator())
+            self.assertEqual(failure.exception.code, "REQUIREMENT_GATE_FAILED")
             self.assertTrue(list(Path(folder).rglob("events.jsonl")))
             self.assertFalse(list(Path(folder).rglob("snapshot.json")))
             self.assertFalse(list(Path(folder).rglob("spec.json")))
 
-    def test_timeout_does_not_approve_assumptions(self) -> None:
+    def test_timeout_handler_is_never_needed(self) -> None:
+        called = []
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaises(ContractError) as result:
-                run("做一个校园二手书交易小程序", out_dir=folder,
-                    agent=MockAgent(), await_answers=True,
-                    answer_gate=lambda items: {"__timeout__": "1"})
-            self.assertEqual(result.exception.code, "UNRESOLVED_BLOCKING")
-            self.assertFalse(list(Path(folder).rglob("proposal.md")))
+            result = run("做一个校园二手书交易小程序", out_dir=folder,
+                         agent=MockAgent(), await_answers=True,
+                         answer_gate=lambda items: called.append(items) or {"__timeout__": "1"})
+            self.assertEqual(called, [])
+            self.assertEqual(result.report["status"], "published")
+            self.assertTrue(result.proposal_path.exists())
 
-    def test_explicit_assumption_resolves_blockers_as_human_decisions(self) -> None:
+    def test_answers_are_absorbed_as_active_supplements(self) -> None:
+        called = []
         with tempfile.TemporaryDirectory() as folder:
             result = run("做一个预约系统", out_dir=folder, agent=MockAgent(),
                          await_answers=True,
-                         answer_gate=lambda items: {row["id"]: "按假设继续" for row in items})
+                         answer_gate=lambda items: called.append(items) or {})
+            self.assertEqual(called, [])
             self.assertTrue(result.proposal_path.exists())
             self.assertEqual(result.board.unresolved_blocking(), [])
-            self.assertTrue(any(row["owner"] == "human" and row["resolution"] == "按假设继续"
+            self.assertTrue(any(row.get("owner") == "system:policy"
                                 for row in result.board.open_questions))
 
-    def test_default_semantics_unchanged(self) -> None:
+    def test_default_semantics_use_auto_policy(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             result = run("做一个校园二手书交易小程序", out_dir=folder,
                          agent=MockAgent())
             owners = {row["owner"] for row in result.board.open_questions}
-            self.assertIn("human:assumed", owners)
+            self.assertIn("system:policy", owners)
+            self.assertNotIn("human:assumed", owners)
 
 
 def wait_state(job: Job, state: str, timeout: float = 2.0) -> None:

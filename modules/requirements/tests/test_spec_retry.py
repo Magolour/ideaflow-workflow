@@ -76,7 +76,7 @@ class SameDirectoryRetryTest(unittest.TestCase):
 
 
 class SynthesisFailureRetryTest(unittest.TestCase):
-    """发散/批判/签署成功、整合阶段失败：重试只补跑失败阶段。"""
+    """讨论基线成功后、功能归纳失败：重试复用已缓存的讨论调用。"""
 
     def test_retry_skips_roles_already_cached(self) -> None:
         class Flaky(MockAgent):
@@ -86,7 +86,7 @@ class SynthesisFailureRetryTest(unittest.TestCase):
                 self.failed = False
 
             def respond(self, stage, role, context):
-                if stage == "synthesize" and not self.failed:
+                if stage == "features" and not self.failed:
                     self.failed = True
                     raise ContractError("MOCK_DISCONNECT", "模拟模型断流", "transport")
                 return super().respond(stage, role, context)
@@ -114,9 +114,9 @@ class SynthesisFailureRetryTest(unittest.TestCase):
                               target_dir=run_dir, cache_path=cache)
             self.assertTrue((run_dir / "spec.json").exists())
             self.assertEqual(result.out_dir, run_dir)
-            for stage in ("clarify", "diverge", "critique", "respond"):
+            for stage in ("clarify", "diverge", "baseline", "critique", "revise_draft", "verify_fix"):
                 self.assertNotIn(stage, second.stages)
-            self.assertIn("synthesize", second.stages)
+            self.assertIn("features", second.stages)
 
 
 class RetryGuardTest(unittest.TestCase):
@@ -159,74 +159,23 @@ class RetryGuardTest(unittest.TestCase):
 class SpecJobRetryTest(unittest.TestCase):
     """规格任务失败后从同一 job 重试：缓存复用 + 同目录产出 spec.json。"""
 
-    def test_human_answer_goes_directly_to_spec_with_internal_blocker_recorded(self):
-        from unittest.mock import patch
-        from ideaflow.pipeline import save_checkpoint
-
-        injected = []
-        reviewed = []
-        prompts = []
-
-        def checkpoint(target, board, events, **kwargs):
-            if not injected:
-                for text in ('是否允许导出订单？', '是否允许删除订单？'):
-                    injected.append(board.add_question(text, source='review', blocking=True)['id'])
-            return save_checkpoint(target, board, events, **kwargs)
-
-        def answer(items):
-            prompts.append([item['text'] for item in items])
-            return {item['id']: '允许' for item in items}
-
-        class Reviewer(MockAgent):
-            broken = True
-
-            def respond(self, stage, role, context):
-                if stage != 'human_review' or not injected:
-                    return super().respond(stage, role, context)
-                reviewed.extend(item['id'] for item in context['items'])
-                return {'items': [dict(id=item['id'], action='human', questions=[dict(text=item['text'])])
-                                  for item in context['items'] if not self.broken or item['id'] != injected[-1]]}
-
-        with tempfile.TemporaryDirectory() as folder:
-            store = JobStore(Path(folder))
-            job = store.create(idea=CASE, constraints=[], answers={}, max_rounds=2, threshold=0.7,
-                               flow='spec', live=True, confirmed_by='测试确认人', await_answers=True)
-            agent = Reviewer()
-            with patch.object(store, '_agent', return_value=agent), patch.object(job, 'wait_for_answers', answer):
-                with patch('ideaflow.pipeline.save_checkpoint', checkpoint):
-                    store._execute(job)
-                self.assertEqual(job.state, "done", job.error)
-                self.assertIn(["是否允许导出订单？"], prompts)
-                self.assertFalse(any("是否允许删除订单？" in batch for batch in prompts))
-                from ideaflow.snapshot import load
-                from ideaflow.spec import load_spec
-                snapshot = load(job.run_dir)
-                self.assertTrue(any("是否允许导出订单" in item["text"] and "允许" in item["text"]
-                                    for item in snapshot.items if item["type"] == "requirement"))
-                spec = load_spec(job.run_dir)
-                self.assertEqual(spec.status, "blocked")
-                self.assertTrue(any("是否允许删除订单？" in item["question"]
-                                    for item in spec.blocking_open_items))
-
     def test_failed_spec_job_retries_into_same_run_dir(self) -> None:
         from unittest.mock import patch
 
-        from ideaflow.human_gate import prepare_human_gate as real_prepare
-
+        from ideaflow.pipeline import save_checkpoint as real_save
         calls = {"count": 0}
 
-        def flaky_prepare(board, agent, events, **kwargs):
+        def flaky_save(*args, **kwargs):
             calls["count"] += 1
             if calls["count"] == 1:
-                raise ContractError("CONTRACT_REPAIR_FAILED",
-                                    "模拟内部整理失败", "question")
-            return real_prepare(board, agent, events, **kwargs)
+                raise ContractError("CONTRACT_REPAIR_FAILED", "模拟内部整理失败", "question")
+            return real_save(*args, **kwargs)
 
         with tempfile.TemporaryDirectory() as folder:
             store = JobStore(Path(folder))
             job = store.create(idea=CASE, constraints=[], answers={},
                                max_rounds=2, threshold=0.7, flow="spec", confirmed_by="测试确认人")
-            with patch("ideaflow.pipeline.prepare_human_gate", side_effect=flaky_prepare):
+            with patch("ideaflow.pipeline.save_checkpoint", side_effect=flaky_save):
                 store._execute(job)
 
             self.assertEqual(job.state, "error")
@@ -242,6 +191,21 @@ class SpecJobRetryTest(unittest.TestCase):
             self.assertEqual(job.state, "done", job.error)
             self.assertEqual(job.run_dir, failed_dir)
             self.assertTrue((failed_dir / "spec.json").exists())
+
+    def test_closed_loop_job_absorbs_supplements_without_waiting(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = JobStore(Path(folder))
+            job = store.create(idea=CASE, constraints=[], answers={}, max_rounds=2,
+                               threshold=0.7, flow="spec", live=False,
+                               confirmed_by="测试确认人", await_answers=True)
+            with patch.object(job, "wait_for_answers", side_effect=AssertionError("不应等待人工答复")):
+                store._execute(job)
+            self.assertEqual(job.state, "done", job.error)
+            self.assertEqual(job.result["status"], "confirmed")
+            self.assertEqual(job.result["baseline"]["status"], "published")
+            self.assertTrue(job.result["baseline"]["gate"]["passed"])
 
 
 if __name__ == "__main__":

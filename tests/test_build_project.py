@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sys
 import tempfile
@@ -109,6 +110,20 @@ class CalculatorPipelineTest(unittest.TestCase):
             self.assertEqual(summary["policy_ref"]["version"], POLICY_DOC["version"])
             self.assertEqual(summary["policy_ref"]["policy_id"], "POLICY-IDEAFLOW-TACC")
             self.assertEqual(len(summary["policy_ref"]["sha256"]), 64)
+            calls_file = evidence / "model_calls.jsonl"
+            self.assertTrue(calls_file.is_file())
+            calls = [json.loads(line) for line in calls_file.read_text(
+                encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(calls)
+            for call in calls:
+                for key in ("call_id", "request_id", "stage", "role", "provider",
+                            "input_sha256", "output_sha256", "status", "duration_ms"):
+                    self.assertIn(key, call)
+            self.assertTrue(any(call["stage"] == "codegen" for call in calls))
+            for relative, digest in summary["final_files"].items():
+                self.assertEqual(
+                    digest, hashlib.sha256((project / relative).read_bytes()).hexdigest(),
+                    relative)
 
     def test_generated_entry_has_no_manual_business_logic(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -150,6 +165,13 @@ class RepairLoopTest(unittest.TestCase):
             self.assertEqual(ops.read_text(encoding="utf-8"),
                              replies["repair:MOD-M-02:1"]["code"])
             self.assertIn("def _parse_expression", ops.read_text(encoding="utf-8"))
+            summary = json.loads((Path(result["evidence"]) / "build_summary.json")
+                                 .read_text(encoding="utf-8"))
+            self.assertEqual(
+                summary["final_files"]["src/calccore/ops.py"],
+                hashlib.sha256(ops.read_bytes()).hexdigest())
+            self.assertTrue(any(row.get("module_id") == "MOD-M-02"
+                                for row in summary.get("repairs") or []))
             provider_calls = [call["request_id"]
                               for call in json.loads(
                                   (Path(result["evidence"]) / "build_summary.json")

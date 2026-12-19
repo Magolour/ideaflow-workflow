@@ -14,7 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
-from .constraints import NEGATIONS, deadline_days, forbidden_subjects, headcount, introduces_subject
+from .constraints import NEGATIONS, assess_constraint, deadline_days, forbidden_subjects, headcount, introduces_subject
 from .contracts import ContractError
 from .estimate import pert
 from .roles import Role
@@ -242,8 +242,14 @@ def _constraint_checks(decisions: list[dict[str, Any]], constraints: list[dict[s
             note = f"{people} 人按串行排期，关键路径不并行"
         subjects = forbidden_subjects(text)
         if subjects:
-            hit = next((subject for decision in decisions if decision["satisfies"] != "declined"
-                        for subject in subjects if introduces_subject(subject, decision["choice"])), None)
+            hit = None
+            for decision in decisions:
+                if decision["satisfies"] == "declined":
+                    continue
+                verdict = assess_constraint(text, decision["choice"])
+                if verdict["status"] == "conflict":
+                    hit = verdict["subject"]
+                    break
             if hit:
                 complies = False
                 note = f"方案包含被约束排除的内容：{hit}"

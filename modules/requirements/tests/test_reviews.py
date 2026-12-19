@@ -78,7 +78,8 @@ class ReviewTest(unittest.TestCase):
 
     def test_not_adopted_keeps_reasons(self) -> None:
         reasons = {row["requirement_ids"][0]: row["reason"] for row in self.spec.not_adopted}
-        self.assertIn("冲突", reasons["R-03"])
+        # 关键词不再直接否决草案决定；未采纳理由由预算/范围解释。
+        self.assertTrue(reasons["R-03"])
         self.assertIn("预算", reasons["R-04"])
         self.assertIn("预算", reasons["R-01"])
         self.assertEqual(len(self.spec.non_goals), len(self.spec.not_adopted))

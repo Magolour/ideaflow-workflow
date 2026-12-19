@@ -61,6 +61,7 @@ from scaffold_check import (check_scaffold, load_contract, test_fingerprint,
                             test_mutations)
 from spec_gate import SpecGateError
 from t_acc_pipeline import MAX_T_ACC_REPAIR_ROUNDS, ensure_baseline, run_t_acc
+from win_process import hidden_process_kwargs
 
 PYTHON_DIR = Path(__file__).resolve().parent
 ROOT = PYTHON_DIR.parent
@@ -121,7 +122,8 @@ def _terminate_process_tree(process: subprocess.Popen) -> None:
     if os.name == "nt":
         try:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                           **hidden_process_kwargs())
         except (OSError, subprocess.TimeoutExpired):
             pass
         try:
@@ -585,6 +587,7 @@ PRIORITIES = {"high": 0, "medium": 1, "low": 2}
 TERMINAL = {"done", "skipped"}
 MAX_RETRY = 2
 LEVEL1_HEAL_ROUNDS = 3
+MAX_FINAL_REVIEW_REPAIR_ROUNDS = 2
 
 IMPACT_PROMPT = (
     "你是变更影响分析器。根据变更描述、现有任务与依赖边，找出受影响任务，必要时补新增任务和依赖，只输出 JSON。"
@@ -654,6 +657,8 @@ class RealtimeAgent:
         self.request_context = {}
         self.run_files_from = 0.0  # 0 表示还没开始运行
         self.instance_id = "INST-2026-0001"
+        self.run_id = ""
+        self._run_seq = 0
         self.spec_version = "v1.0"
         self.list_version = "v1.0"
         self.graph_id = "G-v1.0"
@@ -682,6 +687,7 @@ class RealtimeAgent:
         self._change_previews = {}
         self._prepare_revision = False
         self.model_calls = 0
+        self.model_call_log: list[dict] = []
         self.model_budget = max(1, int(os.getenv('IDEAFLOW_MODEL_CALL_BUDGET', '256')))
         self.paused: set[str] = set()
         self.global_paused = False
@@ -695,6 +701,7 @@ class RealtimeAgent:
         self.pending_gates: list[dict] = []
         self._test_baselines: dict[str, dict] = {}
         self._t_acc_round = 0
+        self._final_review_round = 0
         self._tacc_baseline: dict | None = None
         self._auto_thread: threading.Thread | None = None
         self.queue: queuelib.PriorityQueue = queuelib.PriorityQueue()
@@ -798,7 +805,8 @@ class RealtimeAgent:
     def _saved_fields(self, data):
         defaults = dict(_build=None, delivery_checks=None, _tacc_baseline=None, _t_acc_round=0,
                         _input_pin=None, _verification_pin=None, _change_previews={},
-                        _prepare_revision=False, model_calls=0, model_budget=self.model_budget)
+                        _prepare_revision=False, model_calls=0, model_budget=self.model_budget,
+                        model_call_log=[], run_id="", _run_seq=0, _final_review_round=0)
         values = {**defaults, **data}
         return {key: values[key] for key in self._SAVE_FIELDS}
 
@@ -996,7 +1004,7 @@ class RealtimeAgent:
                 self.plan_review = review
                 self.pending_gates = []
                 self._build = self._input_pin = self._tacc_baseline = None
-                self._t_acc_round = 0
+                self._t_acc_round = self._final_review_round = 0
                 self._prepare_revision = True
                 self._publish_plan_for_approval()
                 self.save()
@@ -1073,7 +1081,9 @@ class RealtimeAgent:
             "edges": edges if edges is not None else [dict(edge) for edge in self.edges],
             "at": at or now_iso(),
         }
-        self._replay_path(seq).write_text(
+        path = self._replay_path(seq)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     WORKSPACE_SKIP_DIRS = {"saves", "archive", "artifacts", "replay", "requirements", "json", "__pycache__", ".git", "attempts", "changes", "change-packets", "reviews"}
@@ -1258,7 +1268,7 @@ class RealtimeAgent:
                 from requirements.ideaflow.cli_process import start_windows_tree
                 proc, self._preview_tree = start_windows_tree(serve_cmd, **options)
             else:
-                proc = subprocess.Popen(serve_cmd, **options)
+                proc = subprocess.Popen(serve_cmd, **options, **hidden_process_kwargs(new_group=True))
             self._preview_process = proc
             deadline = time.time() + 2.5
             ready = False
@@ -1299,7 +1309,7 @@ class RealtimeAgent:
         try:
             completed = subprocess.run(run_cmd, cwd=str(root), stdin=subprocess.DEVNULL,
                                        capture_output=True, timeout=15, env=env,
-                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                       **hidden_process_kwargs())
             duration = round((time.monotonic() - started) * 1000)
             return {"ok": completed.returncode == 0, "kind": "cli", "command": run_cmd,
                     "exit_code": completed.returncode,
@@ -1342,8 +1352,15 @@ class RealtimeAgent:
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
             self._starting = True
-            if any((self.out_dir / name).exists() for name in ("runtime_state.json", "events.jsonl")):
+            stale = self._has_run_outputs()
+            if stale:
                 self._archive_outputs("stale")
+                self.seq = 0
+                self.log = []
+                self.decisions = []
+                self.replay_dir.mkdir(parents=True, exist_ok=True)
+            self._run_seq += 1
+            self.run_id = f"{self.instance_id}-R{self._run_seq:02d}"
             self.run_files_from = time.time()  # 产物列表只认这之后写入的文件
             use_llm = (not self.mock and self.auto_deps
                        and (self._cli is not None or os.getenv("IDE_FLOW_LLM", "1").strip().lower()
@@ -1364,6 +1381,13 @@ class RealtimeAgent:
                     atomic_write(self.out_dir / "spec.json", json.dumps(spec_obj, ensure_ascii=False).encode())
                     self._auto_checkpoint("spec_confirmed")
             spec_version, requirement, pm_summary = entry.spec_version, entry.requirement, entry.summary
+            if spec_obj:
+                try:
+                    from import_provenance import record_import
+                    record_import(self.out_dir, spec_obj, raw,
+                                  source="requirement_entry1" if requirement else "entry2_import")
+                except OSError:
+                    pass
             plan_id = entry.plan_id or f"PLAN-{instance_id}"
             if not re.fullmatch(r"PLAN-[A-Za-z0-9_-]+", plan_id):
                 raise ValueError("计划 ID 格式无效")
@@ -1435,14 +1459,35 @@ class RealtimeAgent:
             extra = self._provider(
                 '检查计划的规格覆盖、依赖与风险。只输出 {"summary":"简评","issues":[{"message":"建议"}]}。',
                 json.dumps({"spec": spec, "plan": plan}, ensure_ascii=False), request_id="plan_review")
-            if not isinstance(extra.get("issues", []), list) or not isinstance(extra.get("summary", ""), str):
-                raise CLIError("CLI_INVALID_REVIEW", "plan_review", "评审格式无效")
-            review["summary"] = extra.get("summary", "")
-            for row in extra.get("issues", []):
-                if not isinstance(row, dict) or not isinstance(row.get("message"), str):
-                    raise CLIError("CLI_INVALID_REVIEW", "plan_review", "评审意见缺少 message")
+            if not isinstance(extra, dict):
+                extra = {"summary": str(extra or ""), "issues": []}
+            raw_issues = extra.get("issues", [])
+            if isinstance(raw_issues, str):
+                raw_issues = [raw_issues]
+            if not isinstance(raw_issues, list):
+                raw_issues = []
+            summary = extra.get("summary", "")
+            review["summary"] = summary if isinstance(summary, str) else str(summary or "")
+            for row in raw_issues:
+                message = ""
+                if isinstance(row, str):
+                    message = row
+                elif isinstance(row, dict):
+                    for key in ("message", "issue", "detail", "description",
+                                "suggestion", "text", "title"):
+                        value = row.get(key)
+                        if isinstance(value, str) and value.strip():
+                            message = value
+                            break
+                    if not message and row:
+                        message = json.dumps(row, ensure_ascii=False)
+                elif row is not None:
+                    message = str(row)
+                message = message.strip()
+                if not message:
+                    continue
                 review["issues"].append({"code": "CLI_REVIEW", "severity": "minor",
-                                         "message": row["message"][:500]})
+                                         "message": message[:500]})
                 review["counts"]["minor"] += 1
                 review["counts"]["total"] += 1
         return review
@@ -1719,14 +1764,69 @@ class RealtimeAgent:
             if self.model_calls >= self.model_budget:
                 raise ProviderUnavailable('budget', 'MODEL_BUDGET_EXHAUSTED: 本轮模型调用额度已耗尽')
             self.model_calls += 1
-        if self._cli is not None:
-            return self._cli(system, user, request_id=request_id)
-        if self.provider is not None:
-            return self.provider(system, user, request_id=request_id)
-        role = (request_id or 'codegen').split(':', 1)[0]
-        role = {'profile': 'product_profile', 'deps': 'spec_parse'}.get(role, role)
-        config = resolve_connection(role, DEFAULT_BASE_URL, _model_candidates())
-        return chat_json(system, user, config)
+            sequence = self.model_calls
+        request = str(request_id or 'codegen')
+        stage = request.split(':', 1)[0]
+        role = {'profile': 'product_profile', 'deps': 'spec_parse'}.get(stage, stage)
+        input_hash = hashlib.sha256(
+            (str(system) + '|' + str(user)).encode('utf-8')).hexdigest()
+        started_at = now_iso()
+        started = time.perf_counter()
+        config_box = {'value': None}
+
+        def record(status, reply=None, error=''):
+            rendered = ''
+            if reply is not None:
+                rendered = reply if isinstance(reply, str) else json.dumps(
+                    reply, ensure_ascii=False, sort_keys=True)
+            config = config_box.get('value')
+            entry = {
+                'call_id': f'CALL-{sequence:04d}',
+                'run_id': self.run_id or self.instance_id, 'plan_id': self.plan_id or '',
+                'request_id': request_id, 'stage': stage, 'role': role,
+                'task_id': request.split(':', 1)[1] if ':' in request else '',
+                'provider': ('cli' if self._cli is not None else
+                             getattr(self.provider, 'name', type(self.provider).__name__)
+                             if self.provider is not None else 'api'),
+                'model': ((config or {}).get('model') if isinstance(config, dict)
+                          else getattr(self.provider, 'model', '') or ''),
+                'cli_session': str(getattr(self._cli, 'session_id', '') or ''),
+                'input_sha256': input_hash,
+                'output_sha256': (hashlib.sha256(rendered.encode('utf-8')).hexdigest()
+                                  if rendered else ''),
+                'output_chars': len(rendered), 'status': status, 'error': error[:300],
+                'started_at': started_at,
+                'duration_ms': max(0, int((time.perf_counter() - started) * 1000)),
+            }
+            with self.lock:
+                self.model_call_log.append(entry)
+                if len(self.model_call_log) > 500:
+                    del self.model_call_log[:-500]
+
+        call_id = f'CALL-{sequence:04d}'
+        task_id = request.split(':', 1)[1] if ':' in request else ''
+        if self.started:
+            self.emit('system', 'model_call', call_id, 'model_call_started',
+                      f'调用模型：{role}（{task_id or stage}）')
+        try:
+            if self._cli is not None:
+                reply = self._cli(system, user, request_id=request_id)
+            elif self.provider is not None:
+                reply = self.provider(system, user, request_id=request_id)
+            else:
+                config_box['value'] = resolve_connection(role, DEFAULT_BASE_URL, _model_candidates())
+                reply = chat_json(system, user, config_box['value'])
+        except Exception as exc:
+            record('error', error=f'{type(exc).__name__}: {exc}')
+            if self.started:
+                self.emit('system', 'model_call', call_id, 'model_call_failed',
+                          f'模型调用失败：{role}（{type(exc).__name__}）')
+            raise
+        record('ok', reply=reply)
+        if self.started:
+            self.emit('system', 'model_call', call_id, 'model_call_finished',
+                      f'模型返回：{role}（{task_id or stage}）')
+        return reply
 
     def _prepare_project(self):
         spec = self.spec or {}
@@ -1751,6 +1851,9 @@ class RealtimeAgent:
                         continue
                     module = match_module(build['scaffold'], task)
                     if module:
+                        if str(module.get('language') or 'python') != 'python':
+                            build['done'].append(module['module_id'])
+                            continue
                         source = workbench_tacc.testgen.build_unit_test_source(
                             module, build['plan'][module['module_id']])
                         test_path = file_scope.resolve_inside(self.out_dir, module['test_file'])
@@ -1758,8 +1861,9 @@ class RealtimeAgent:
                         test_path.write_text(source, encoding='utf-8', newline='\n')
                         build['done'].append(module['module_id'])
                 if len(build['done']) == len(build['scaffold']['modules']):
-                    workbench_tacc.assembly.assemble(out_dir, spec, build['scaffold'],
-                                                    build['profile'], case_mapping=build['cases'])
+                    workbench_tacc.assemble_project(
+                        out_dir, spec, build['scaffold'], build['profile'],
+                        case_mapping=build['cases'])
                 self._prepare_revision = False
         except (Exception, SystemExit) as exc:
             if released:
@@ -2136,11 +2240,46 @@ class RealtimeAgent:
             return subprocess.list2cmdline(unit) if os.name == "nt" else shlex.join(unit)
         return unit.strip() if isinstance(unit, str) else ""
 
+    def _static_web_contract(self) -> dict | None:
+        if not self._build or not self.spec:
+            return None
+        try:
+            import stage_context
+            contract = stage_context.delivery_contract(
+                self.spec, (self._build or {}).get("profile"))
+        except Exception:  # noqa: BLE001 - 兼容旧标准规格
+            return None
+        return contract if contract.get("capability") == "static_web" else None
+
+    def _execute_static_asset_check(self, task: dict) -> dict:
+        import web_project
+
+        started = time.perf_counter()
+        contract = self._static_web_contract() or {}
+        try:
+            web_project._assemble_static_assets(
+                self.out_dir, (self._build or {}).get("profile") or {},
+                (self._build or {}).get("scaffold") or {}, contract=contract)
+            exit_code, detail = 0, "离线静态资源检查通过"
+        except Exception as exc:  # noqa: BLE001
+            exit_code, detail = 1, f"{type(exc).__name__}: {exc}"
+        return {
+            "command": "static-asset-check",
+            "exit_code": exit_code,
+            "stdout_tail": self._tail(detail),
+            "duration_ms": max(0, int((time.perf_counter() - started) * 1000)),
+            "environment": _environment(),
+            "content_hash": _sha256_text(detail),
+            "check_kind": "static_assets",
+        }
+
     def _effective_command(self, task: dict) -> str | None:
         """test 任务优先用骨架契约的真实单测命令，避免退化成 py_compile。"""
         base = _task_command(task)
         if str(task.get("kind") or "") != "test":
             return base
+        if self._static_web_contract() is not None:
+            return None
         unit = self._unit_command(task)
         if unit:
             return _normalise_command(unit.strip())
@@ -2322,6 +2461,8 @@ class RealtimeAgent:
                 self.status = "waiting_human"
             else:
                 self.status = "blocked"
+                self.emit("system", "instance", self.instance_id, "instance_blocked",
+                          "存在失败或阻塞任务，等待人工处理")
                 self._write_summary()
             return
         if not self.pending_gates:
@@ -2531,6 +2672,7 @@ class RealtimeAgent:
         started = time.perf_counter()
         generated = None
         failure_kind = None
+        failure_category = ""
         released = self._release_lock_if_owned(self.lock)
         try:
             try:
@@ -2545,9 +2687,12 @@ class RealtimeAgent:
             except SystemExit as exc:  # 未配置模型 key
                 output = f"CODEGEN_FAILED: {exc}"
                 failure_kind = 'provider'
+                failure_category = 'not_configured'
             except Exception as exc:  # 网络或解析异常也要留证据
                 output = f"CODEGEN_ERROR: {exc}"
                 failure_kind = 'provider' if permanent(exc) else 'generation'
+                if failure_kind == 'provider':
+                    failure_category = str(getattr(exc, 'category', '') or type(exc).__name__)
         finally:
             if released:
                 self.lock.acquire()
@@ -2562,6 +2707,7 @@ class RealtimeAgent:
         return {
             "command": f"codegen:{model}",
             "failure_kind": failure_kind,
+            "failure_category": failure_category,
             "exit_code": 0 if generated is not None else -1,
             "stdout_tail": self._tail(output),
             "duration_ms": duration_ms,
@@ -2570,10 +2716,31 @@ class RealtimeAgent:
                              else _sha256_text(output)),
         }
 
-    def _review_target(self, task: dict):
+    def _review_targets(self, task: dict) -> list[dict]:
         if not self._build:
-            return None, None
+            return []
         scaffold = self._build.get("scaffold") or {}
+        modules = [item for item in (scaffold.get("modules") or []) if isinstance(item, dict)]
+        refs: list[str] = []
+        for key in ("review_targets", "artifact_targets", "target_modules", "design_refs"):
+            for item in task.get(key) or []:
+                if isinstance(item, dict):
+                    value = item.get("module_id") or item.get("id") or item.get("file_path")
+                else:
+                    value = item
+                if str(value or "").strip():
+                    refs.append(str(value).strip())
+        selected: list[dict] = []
+        for ref in refs:
+            for module in modules:
+                candidates = {str(module.get("module_id") or ""),
+                              str(module.get("module_id") or "")[4:],
+                              str(module.get("file_path") or ""),
+                              str(module.get("task_id") or "")}
+                if ref in candidates and module not in selected:
+                    selected.append(module)
+        if selected:
+            return selected
         candidates: list[str] = []
         task_id = str(task.get("task_id") or "")
         if task_id.endswith("R"):
@@ -2595,45 +2762,131 @@ class RealtimeAgent:
             if owner and (owner.get("kind") or "code") == "code":
                 module = match_module(scaffold, owner)
                 if module:
-                    return module, owner
+                    return [module]
         module = match_module(scaffold, task)
-        return (module, task) if module else (None, None)
+        return [module] if module else []
+
+    def _review_target(self, task: dict):
+        modules = self._review_targets(task)
+        if not modules:
+            return None, None
+        module = modules[0]
+        for owner in self.tasks.values():
+            if (owner.get("kind") or "code") == "code" and match_module(
+                    (self._build or {}).get("scaffold") or {}, owner) is module:
+                return module, owner
+        return module, task
 
     def _execute_review(self, task: dict) -> dict:
         started = time.perf_counter()
-        module, owner = self._review_target(task)
-        if not module:
+        targets = self._review_targets(task)
+        if not targets:
             return self._manual_evidence(task, detail="需人工评审：未找到可验证的骨架模块或源码")
         scaffold = self._build["scaffold"]
-        report = review_gate.review_module(
-            self.out_dir, module, scaffold, task_id=str(task.get("task_id") or ""))
-        review_path = review_gate.write_report(self.out_dir, str(task.get("task_id") or ""), report)
+        profile = self._build.get("profile") or {}
+        task_id = str(task.get("task_id") or "")
+
+        def run_review() -> dict:
+            module_arg = targets if len(targets) > 1 else targets[0]
+            return review_gate.review_module(
+                self.out_dir, module_arg, scaffold, task_id=task_id,
+                spec=self.spec, profile=profile)
+
+        self.emit("system", "review", task_id, "review_started",
+                  f'审查开始：{task_id}（{len(targets)} 个目标）')
+        report = run_review()
+        review_path = review_gate.write_report(self.out_dir, task_id, report)
+        self.emit("system", "review", task_id,
+                  "review_passed" if report["status"] == "passed" else "review_failed",
+                  f'审查结果：{report["status"]}')
         rounds = 0
         repair_error = ""
+        provider_failure = ""
         while (report["status"] == "failed" and rounds < 2 and self.auto_execute
-               and self.codegen and (self._cli or self.provider or _codegen_enabled())):
+               and self.codegen and (self._cli or self.provider or _codegen_enabled())
+               and not provider_failure):
             rounds += 1
-            repair_task = dict(owner or task)
-            repair_task["repair_round"] = rounds
-            try:
-                result = workbench_tacc.repair_module(
-                    self.out_dir, self._build, repair_task, self._provider, {},
-                    failure={"review_issues": report["issues"],
-                             "summary": "编码规范/契约评审未通过"})
-            except Exception as exc:
-                repair_error = f"{type(exc).__name__}: {exc}"[:300]
+            changed_any = False
+            self.emit("system", "repair", task_id, "repair_dispatched",
+                      f'审查未通过，定向返修第 {rounds} 轮')
+            for module in targets:
+                language = str(module.get("language") or "python")
+                related_files = {str(module.get("file_path") or ""), str(module.get("test_file") or "")}
+                module_issues = [row for row in report.get("issues") or []
+                                 if row.get("file") in related_files or not row.get("file")]
+                if not module_issues and report["status"] != "failed":
+                    continue
+                try:
+                    if language != "python":
+                        import web_project
+                        owner_profile = profile if isinstance(profile.get("web"), dict) else {}
+                        if not owner_profile:
+                            continue
+                        result = web_project.repair_target(
+                            self.out_dir, self.spec or {}, scaffold, profile,
+                            str(module.get("module_id") or ""),
+                            {"review_issues": module_issues,
+                             "summary": "前端资产评审未通过"},
+                            (lambda system, user: self._provider(
+                                system, user, request_id=f"repair:review:{module.get('module_id')}:{rounds}")),
+                            round_no=rounds)
+                    else:
+                        repair_task = {
+                            "task_id": str(module.get("task_id") or task.get("task_id") or ""),
+                            "name": module.get("responsibility") or "",
+                            "write_paths": [module.get("file_path")],
+                            "design_refs": [module.get("module_id")],
+                            "requirement_refs": list(module.get("requirement_ids") or []),
+                            "repair_round": rounds,
+                        }
+                        result = workbench_tacc.repair_module(
+                            self.out_dir, self._build, repair_task, self._provider, {},
+                            failure={"review_issues": module_issues,
+                                     "summary": "模块结构/行为评审未通过"})
+                except Exception as exc:
+                    if permanent(exc):
+                        provider_failure = str(getattr(exc, "category", "") or type(exc).__name__)
+                        break
+                    if language == "python":
+                        try:
+                            import repair as module_repair
+                            result = module_repair.apply_module_repair(
+                                self.out_dir, module, scaffold,
+                                {"review_issues": module_issues,
+                                 "summary": "模块结构/行为评审未通过"},
+                                (lambda system, user, _rid=f"repair:review:{module.get('module_id')}:{rounds}":
+                                 self._provider(system, user, request_id=_rid)),
+                                round_no=rounds, spec=self.spec, profile=profile)
+                        except Exception as fallback:
+                            if permanent(fallback):
+                                provider_failure = str(getattr(fallback, "category", "")
+                                                       or type(fallback).__name__)
+                                break
+                            repair_error = f"{type(fallback).__name__}: {fallback}"[:300]
+                            continue
+                    else:
+                        repair_error = f"{type(exc).__name__}: {exc}"[:300]
+                        continue
+                if result.get("changed"):
+                    self._record_module_repair(result)
+                    changed_any = True
+            if not changed_any:
                 break
-            if result.get("changed"):
-                self._record_module_repair(result)
-            report = review_gate.review_module(
-                self.out_dir, module, scaffold, task_id=str(task.get("task_id") or ""))
-            review_path = review_gate.write_report(
-                self.out_dir, str(task.get("task_id") or ""), report)
-        passed = report["status"] == "passed"
+            self.emit("system", "repair", task_id, "repair_applied",
+                      f'审查返修已写入，重新检查：{task_id}')
+            self.emit("system", "review", task_id, "recheck_started",
+                      f'返修后复核：{task_id}')
+            report = run_review()
+            review_path = review_gate.write_report(self.out_dir, task_id, report)
+            self.emit("system", "review", task_id,
+                      "review_passed" if report["status"] == "passed" else "review_failed",
+                      f'复核结果：{report["status"]}')
+        passed = report["status"] == "passed" and not provider_failure
         payload = {"review_path": review_path, "status": report["status"],
                    "counts": report["counts"], "issues": report["issues"][:50],
+                   "structure": report.get("structure"), "behavior": report.get("behavior"),
                    "repair_rounds": rounds, "repair_error": repair_error}
-        return {
+        evidence = {
             "command": "review:deterministic",
             "exit_code": 0 if passed else 1,
             "stdout_tail": self._tail(json.dumps(payload, ensure_ascii=False)),
@@ -2641,6 +2894,10 @@ class RealtimeAgent:
             "environment": _environment(),
             "content_hash": review_gate.report_hash(report),
         }
+        if provider_failure:
+            evidence["failure_kind"] = "provider"
+            evidence["failure_category"] = provider_failure
+        return evidence
 
     def _mock_skips_syntax_check(self, task: dict, command: str) -> bool:
         """离线演示没有生成源码时，把自动语法检查留作未验证。"""
@@ -2675,7 +2932,10 @@ class RealtimeAgent:
                     self._record_evidence(task, evidence)
                     return evidence
                 command = self._effective_command(task)
-                if command and not manual_failure:
+                if (not manual_failure and task.get("kind") == "test"
+                        and self._static_web_contract() is not None):
+                    evidence = self._execute_static_asset_check(task)
+                elif command and not manual_failure:
                     if self._mock_skips_syntax_check(task, command):
                         evidence = self._manual_evidence(
                             task, detail="离线演示未生成源码，语法检查未执行")
@@ -2726,6 +2986,19 @@ class RealtimeAgent:
             if brief:
                 summary += f"：{brief}"
         summary = summary.splitlines()[0][:400]
+        if evidence.get('failure_kind') == 'provider':
+            category = str(evidence.get('failure_category') or 'provider')
+            detail_text = f"模型调用不可用（{category}）：{summary}"
+            self.global_paused = True
+            task["status"] = "failed"
+            task["last_error"] = detail_text[:400]
+            self.emit("system", "instance", self.instance_id, "provider_unavailable", detail_text)
+            failed = self.emit("ai", "task", task_id, "task_failed", detail_text)
+            task["finished_at"] = failed["ts"]
+            self.emit("system", "task", task_id, "task_finished", f"任务 {task_id} 结束")
+            self._open_gate("task_failed", task_id,
+                            f"任务 {task_id} 失败，等待人工接管：{detail_text}", reason=detail_text)
+            return
         # 自动执行模式下，命令类失败先做定向自修（重新派发），超限再转人工门。
         if (not manual_failure and evidence.get('failure_kind') != 'provider'
                 and self.auto_execute and self._effective_command(task)
@@ -2988,6 +3261,8 @@ class RealtimeAgent:
         verification_inputs = {str(path.resolve()): _file_hash(path) for path in (
             workbench_tacc.POLICY_PATH, Path(baseline.get('path') or '__missing_baseline__'))
             if Path(path).is_file()}
+        self.emit("system", "t_acc", "T-ACC", "t_acc_started",
+                  f"开始独立验收（attempt {self._t_acc_round + 1}）")
         t_acc = run_t_acc(self.out_dir, spec_path=self.out_dir / "spec.json",
                           attempt=self._t_acc_round + 1, baseline=baseline)
         if (t_acc.get('status') == 'passed' and t_acc.get('exit_code') == 0
@@ -3010,6 +3285,8 @@ class RealtimeAgent:
                                        'verification_inputs': verification_inputs}
                                       if report.is_file() else None)
             if self._final_review_required():
+                self.emit("system", "final_review", self.plan_id or self.instance_id,
+                          "final_review_started", "T-ACC 通过，开始最终语义评审")
                 try:
                     self.delivery_checks["final_review"] = self._run_project_review()
                 except Exception as exc:
@@ -3018,6 +3295,22 @@ class RealtimeAgent:
                         "summary": "最终语义评审未完成", "counts": {"blocking": 0, "total": 0},
                         "errors": [f"{type(exc).__name__}: {exc}"],
                     }
+                review = self.delivery_checks.get("final_review") or {}
+                if (str(review.get("status") or "") == "issues_found"
+                        and self.auto_execute and self.codegen and self._build
+                        and self._final_review_round < MAX_FINAL_REVIEW_REPAIR_ROUNDS):
+                    self._final_review_round += 1
+                    try:
+                        repaired = self._schedule_final_review_repair(review)
+                    except Exception as exc:  # noqa: BLE001 - 返修失败保留原评审结果
+                        repaired = False
+                        self.emit("system", "final_review", self.plan_id or self.instance_id,
+                                  "final_review_repair_error",
+                                  f"最终评审返修失败：{type(exc).__name__}: {exc}")
+                    if repaired:
+                        self._t_acc_round += 1
+                        self._run_delivery_checks()
+                        return
             detail = "T-ACC 通过：run_t_acc.py 退出码 0，门禁报告已落盘"
         elif status == "failed" and t_acc.get("exit_code") == 1:
             detail = f"T-ACC 未通过（退出码 1）：{brief}"
@@ -3043,6 +3336,226 @@ class RealtimeAgent:
             if self._assembled or status != "skipped":
                 self._open_gate("t_acc_internal_error", "T-ACC", detail, reason=detail)
         self.emit("system", "t_acc", "T-ACC", f"t_acc_{status}", detail)
+
+    def _schedule_final_review_repair(self, review: dict) -> bool:
+        """把最终语义评审的 blocking finding 派发给既有定向返修并重新验收。"""
+        import repair as module_repair
+        import web_project
+
+        task_key = f"FR-R{self._final_review_round}"
+        if task_key in self.tasks:
+            return False
+        self._check_inputs()
+        scaffold = (self._build or {}).get("scaffold") or {}
+        modules = [item for item in scaffold.get("modules") or [] if isinstance(item, dict)]
+        profile = (self._build or {}).get("profile") or {}
+        report: dict = {}
+        report_path = Path(str(review.get("report_path") or review.get("report_json") or ""))
+        if report_path.is_file():
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                report = {}
+        findings = [row for row in (report.get("findings") or review.get("findings") or [])
+                    if isinstance(row, dict) and row.get("severity") == "blocking"]
+        checked = report.get("checked_acceptance") or review.get("checked_acceptance") or []
+        entry_file = str((scaffold.get("assembly") or {}).get("entry_file") or "main.py")
+        module_by_id = {str(item.get("module_id")): item for item in modules}
+        spec_acceptance = {str(row.get("id")): row for row in (self.spec or {}).get("acceptance") or []
+                           if isinstance(row, dict)}
+        groups: dict[str, dict] = {}
+        unrepairable: list[str] = []
+
+        def add_target(identifier: str, module: dict | None, finding: dict) -> None:
+            group = groups.setdefault(identifier, {"module": module, "findings": [],
+                                                   "acceptance_failures": []})
+            group["findings"].append(finding)
+
+        for finding in findings:
+            raw_file = str(finding.get("file") or "").replace("\\", "/").lstrip("./")
+            target_module = None
+            for module in modules:
+                files = {str(module.get("file_path") or ""), str(module.get("test_file") or "")}
+                if raw_file in files or raw_file in {str(p) for p in module.get("write_paths") or []}:
+                    target_module = module
+                    break
+            if raw_file == entry_file:
+                add_target("entry", None, finding)
+            elif target_module is not None:
+                if raw_file == str(target_module.get("test_file") or ""):
+                    unrepairable.append(raw_file)
+                    continue
+                add_target(str(target_module["module_id"]), target_module, finding)
+            elif raw_file:
+                unrepairable.append(raw_file)
+        for row in checked:
+            if not isinstance(row, dict) or row.get("status") == "covered":
+                continue
+            acc = spec_acceptance.get(str(row.get("acceptance_id") or "")) or {}
+            module_ids = [str(item) for item in acc.get("module_ids") or []]
+            for spec_module_id in module_ids:
+                module = module_by_id.get(f"MOD-{spec_module_id}")
+                if module is None:
+                    continue
+                synthetic = {
+                    "severity": "blocking", "rule": "FINAL-REVIEW-ACCEPTANCE",
+                    "file": module.get("file_path"), "line": 1,
+                    "evidence": f"{row.get('acceptance_id')}: {row.get('status')} — {row.get('evidence')}",
+                    "suggestion": "按冻结验收补齐实现与测试",
+                    "acceptance_refs": [row.get("acceptance_id")],
+                }
+                add_target(str(module["module_id"]), module,
+                           synthetic)
+                groups[str(module["module_id"])]["acceptance_failures"].append(row)
+
+        if not groups:
+            if unrepairable:
+                self.emit("system", "final_review", self.plan_id or self.instance_id,
+                          "final_review_unrepairable",
+                          "最终评审问题无法定位到可修复模块：" + "、".join(unrepairable[:5]))
+            return False
+        task_id = f"FR-R{self._final_review_round}"
+        task = {
+            "task_id": task_id,
+            "name": f"最终评审返修（第 {self._final_review_round}/{MAX_FINAL_REVIEW_REPAIR_ROUNDS} 轮）",
+            "kind": "assembly",
+            "priority": 1,
+            "suggested_role": "ai",
+            "status": "running",
+            "attempts": 0,
+            "repair_round": self._final_review_round,
+            "last_error": "",
+            "deliverable": "按最终语义评审修复的工程代码",
+            "acceptance_items": ["回复最终评审 blocking finding 并重新验收"],
+            "artifact_ids": [],
+            "evidence": [],
+        }
+        self.tasks[task_id] = task
+        self.order.append(task_id)
+        self.layers.append([task_id])
+        self.emit("system", "task", task_id, "final_review_repair_dispatched",
+                  f"最终语义评审发现问题，派发定向返修 {task_id}")
+        changed_paths: list[str] = []
+        failures: list[str] = []
+        rechecks: list[dict] = []
+        proposals: list[dict] = []
+        for identifier, group in groups.items():
+            module = group["module"]
+            failure = {
+                "final_review": {
+                    "summary": review.get("summary") or "",
+                    "findings": group["findings"],
+                    "acceptance_failures": group["acceptance_failures"],
+                },
+                "summary": review.get("summary") or "最终语义评审发现问题",
+            }
+            try:
+                if identifier == "entry":
+                    result = module_repair.apply_integration_repair(
+                        self.out_dir, scaffold, failure,
+                        lambda system, user, _rid=f"{task_id}:entry": self._provider(
+                            system, user, request_id=_rid),
+                        round_no=self._final_review_round, preferred_target="entry",
+                        spec=self.spec, profile=profile)
+                elif str(module.get("language") or "python") != "python":
+                    if not isinstance(profile.get("web"), dict):
+                        failures.append(f"{identifier}: 缺少 Web 画像，无法返修前端资源")
+                        continue
+                    result = web_project.repair_target(
+                        self.out_dir, self.spec or {}, scaffold, profile, identifier,
+                        {"final_review": failure["final_review"]},
+                        lambda system, user, _rid=f"{task_id}:{identifier}": self._provider(
+                            system, user, request_id=_rid),
+                        round_no=self._final_review_round)
+                else:
+                    repair_task = {
+                        "task_id": str(module.get("task_id") or identifier),
+                        "name": module.get("responsibility") or identifier,
+                        "write_paths": [module.get("file_path")],
+                        "design_refs": [module.get("module_id")],
+                        "requirement_refs": list(module.get("requirement_ids") or []),
+                        "repair_round": self._final_review_round,
+                    }
+                    try:
+                        result = workbench_tacc.repair_module(
+                            self.out_dir, self._build, repair_task, self._provider, {},
+                            failure=failure)
+                    except Exception:
+                        result = module_repair.apply_module_repair(
+                            self.out_dir, module, scaffold, failure,
+                            lambda system, user, _rid=f"{task_id}:{identifier}": self._provider(
+                                system, user, request_id=_rid),
+                            round_no=self._final_review_round,
+                            spec=self.spec, profile=profile)
+            except Exception as exc:  # noqa: BLE001 - 保留失败原因，继续尝试其他目标
+                failures.append(f"{identifier}: {type(exc).__name__}: {exc}")
+                continue
+            if result.get("proposal"):
+                proposals.append({"target": identifier, "proposal": result["proposal"]})
+                failures.append(f"{identifier}: 返修需要上游契约修订，不能直接编码修复")
+                continue
+            if result.get("changed"):
+                self._record_module_repair(result)
+                if result.get("path"):
+                    changed_paths.append(str(result["path"]))
+                for extra in result.get("files") or []:
+                    if isinstance(extra, dict) and extra.get("path"):
+                        changed_paths.append(str(extra["path"]))
+                # Re-run deterministic checks on every affected module/file.
+                if module is not None and str(module.get("language") or "python") == "python":
+                    try:
+                        import review_gate
+                        report = review_gate.review_module(
+                            self.out_dir, module, scaffold,
+                            task_id=f"{task_id}:{identifier}", spec=self.spec,
+                            profile=profile, run_tests=True)
+                        rechecks.append({
+                            "target": identifier,
+                            "module_id": module.get("module_id"),
+                            "status": report.get("status"),
+                            "structure": report.get("structure"),
+                            "behavior": report.get("behavior"),
+                            "issues": [row.get("rule") for row in report.get("issues") or []],
+                        })
+                    except Exception as exc:  # noqa: BLE001
+                        rechecks.append({"target": identifier, "status": "failed",
+                                         "detail": f"{type(exc).__name__}: {exc}"})
+        changed_any = bool(changed_paths)
+        failed_rechecks = [row for row in rechecks if row.get("status") not in {"passed", None}]
+        task["status"] = "done" if changed_any and not failed_rechecks and not proposals else "failed"
+        if not changed_any:
+            task["last_error"] = "；".join(failures)[:400] or "返修未产生有效变更"
+        elif failed_rechecks:
+            task["last_error"] = "返修复核未通过：" + "、".join(
+                str(row.get("target")) for row in failed_rechecks)
+        elif proposals:
+            task["last_error"] = "；".join(failures)[:400]
+        task["recheck"] = rechecks
+        task["proposals"] = proposals
+        evidence = {
+            "command": "repair:final_review",
+            "exit_code": 0 if changed_any and not failed_rechecks and not proposals else 1,
+            "stdout_tail": json.dumps({
+                "changed": sorted(set(changed_paths)), "failures": failures,
+                "unrepairable": unrepairable[:10], "rechecks": rechecks,
+                "proposals": proposals,
+            }, ensure_ascii=False),
+        }
+        if proposals:
+            self.emit("system", "final_review", task_id,
+                      "final_review_upstream_revision_required",
+                      "最终评审返修需要上游契约修订，已停止直接编码修复")
+        self._record_evidence(task, evidence)
+        task["finished_at"] = now_iso()
+        self.emit("ai", "task", task_id, "task_done" if changed_any else "task_failed",
+                  "最终评审返修改动：" + "、".join(sorted(set(changed_paths)))
+                  if changed_any else task["last_error"])
+        if changed_any and not failed_rechecks and not proposals                 and self._build and (self.out_dir / "app_manifest.json").is_file():
+            workbench_tacc.refresh_delivery_manifest(self.out_dir)
+        self.delivery = None
+        if isinstance(self.delivery_checks, dict):
+            self.delivery_checks.pop("final_review", None)
+        return bool(changed_any and not failed_rechecks and not proposals)
 
     def tacc_report(self):
         meta = (self.delivery_checks or {}).get("t_acc") or {}
@@ -3456,6 +3969,7 @@ class RealtimeAgent:
         total = len(self.tasks)
         return {
             "instance_id": self.instance_id,
+            "run_id": self.run_id or self.instance_id,
             "status": self.status,
             "mode": "mock" if self.mock else "live",
             "phase": self._phase(),
@@ -3513,6 +4027,7 @@ class RealtimeAgent:
             "input_pin": self._input_pin,
             "model_usage": {'calls': self.model_calls, 'budget': self.model_budget,
                             'tokens': None, 'cost': None},
+            "model_call_log": list(self.model_call_log),
             "change_previews": list(self._change_previews.values()),
         }
 
@@ -3522,6 +4037,7 @@ class RealtimeAgent:
                 "schema_version": "1.1",
                 "note": "实时编排运行时：完整事件流，顶层为当前状态",
                 "instance_id": self.instance_id,
+                "run_id": self.run_id or self.instance_id,
                 "spec_version": self.spec_version,
                 "plan_id": self.plan_id,
                 "graph_id": self.graph_id,
@@ -3715,16 +4231,16 @@ class RealtimeAgent:
             if self._active_tasks or self._checkpointing:
                 raise RuntimeError("正在执行任务或处理存档，请稍后重置")
             if not self.started:
-                if any((self.out_dir / name).exists() for name in (
-                        "runtime_state.json", "events.jsonl", "scaffold_contract.json", "app_manifest.json")):
+                if self._has_stale_outputs():
                     archived = self._archive_outputs("stale")
                     self._build = self.delivery_checks = self._tacc_baseline = None
-                    self._t_acc_round = 0
+                    self._t_acc_round = self._final_review_round = 0
                     self._test_baselines.clear()
                     self._input_pin = self._verification_pin = None
                     self._change_previews = {}
                     self._prepare_revision = False
                     self.model_calls = 0
+                    self.replay_dir.mkdir(parents=True, exist_ok=True)
                     return {"reset": True, "status": "created", "archived_to": str(archived)}
                 return {"reset": False, "status": "created",
                         "message": "当前没有运行实例"}
@@ -3740,7 +4256,7 @@ class RealtimeAgent:
             self.started = False
             archived = self._archive_outputs(previous["instance_id"])
             self._build = self.delivery_checks = self._tacc_baseline = None
-            self._t_acc_round = 0
+            self._t_acc_round = self._final_review_round = 0
             self._test_baselines.clear()
             self.spec = None
             self.plan = None
@@ -3778,6 +4294,7 @@ class RealtimeAgent:
                 self.request_context = {k: meta.get(k) for k in ("idea", "req_run_id", "req_job_id")}
             self._auto_thread = None  # 上一轮的自动执行线程已退出，新一轮要能重新启动
             self.seq = 0
+            self.run_id = ""
             self.status = "created"
             # 注意：不能换队列对象——工作线程阻塞在 queue.get() 上，换掉后新队列没人消费
             while True:
@@ -3795,11 +4312,45 @@ class RealtimeAgent:
             self.persist_session()
             return {"reset": True, "previous": previous, "archived_to": str(archived)}
 
+    def _has_run_outputs(self) -> bool:
+        """启动前只有真实运行产物才触发归档，工作区预置的验收脚本需保留。"""
+        markers = ("runtime_state.json", "events.jsonl", "decisions.jsonl",
+                   "plan.json", "plan.md", "spec.json", "scaffold_contract.json",
+                   "app_manifest.json")
+        if any((self.out_dir / name).exists() for name in markers):
+            return True
+        for folder in ("artifacts", "attempts", "changes"):
+            path = self.out_dir / folder
+            try:
+                if path.is_dir() and any(path.iterdir()):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def _has_stale_outputs(self) -> bool:
+        keep = {"archive", "saves", ".env", ".llm_config.json"}
+        try:
+            entries = list(self.out_dir.iterdir())
+        except OSError:
+            return False
+        for entry in entries:
+            if entry.name in keep:
+                continue
+            if entry.name == "replay" and entry.is_dir():
+                try:
+                    if not any(entry.iterdir()):
+                        continue
+                except OSError:
+                    continue
+            return True
+        return False
+
     def _archive_outputs(self, instance_id: str) -> Path:
         """把上一轮运行文件挪进 archive/，保留非运行文件（如验收脚本）。"""
         stamp = time.strftime("%Y%m%d-%H%M%S")
         target = self.out_dir / "archive" / f"{stamp}-{instance_id}"
-        keep = {"arith_check.py", ".llm_config.json", ".env"}
+        keep = {".llm_config.json", ".env"}
         moved = False
         for entry in list(self.out_dir.iterdir()):
             if entry.name in {"archive", "saves", *keep}:
@@ -3817,11 +4368,11 @@ class RealtimeAgent:
         "spec", "plan_review", "auto_execute", "analysis_summary", "tasks", "edges",
         "layers", "order", "status", "waiting_on", "started", "last_error", "seq",
         "log", "decisions", "delivery", "global_paused", "artifact_seq", "gate_log",
-        "pending_gates", "_build", "delivery_checks", "_tacc_baseline", "_t_acc_round",
+        "pending_gates", "_build", "delivery_checks", "_tacc_baseline", "_t_acc_round", "_final_review_round",
         "codegen", "auto_deps", "run_files_from", "request_context",
         "_input_pin", "_verification_pin", "_change_previews",
         "_prepare_revision",
-        "model_calls", "model_budget",
+        "model_calls", "model_budget", "model_call_log", "run_id", "_run_seq",
     )
     _SAVE_EXCLUDE = {"archive", "saves", ".env", "cli-config.local.json", ".llm_config.json", ".git", "__pycache__"}
 
@@ -3991,6 +4542,24 @@ class RealtimeAgent:
             self.interrupted = False
             self.paused = paused
             self._interrupt_restored_processes()
+            if (self.started and self.spec
+                    and self.status not in {"waiting_human", "created"}):
+                try:
+                    current_pin = execution.inputs(
+                        self.spec, self.plan, load_contract(self.out_dir))
+                except Exception:  # noqa: BLE001 - 契约不可读也不能默认已验证
+                    current_pin = None
+                if not self._input_pin or current_pin != self._input_pin:
+                    self._verification_pin = None
+                    self.delivery_checks = None
+                    self.delivery = None
+                    self.global_paused = True
+                    self.status = "blocked"
+                    self.last_error = (
+                        "SOURCE_BINDING_MISMATCH: 存档缺少或与当前规格/计划/骨架不一致的输入版本绑定；"
+                        "受控恢复需要重新确认来源，不能沿用旧验收证据")
+                    self.emit("system", "instance", self.instance_id,
+                              "source_binding_blocked", self.last_error)
             self.replay_dir.mkdir(exist_ok=True)
             self._auto_wakeup.set()
             if self.started and self.auto_execute and self.status not in TERMINAL_INSTANCE_STATUSES | {"delivery_pending"}:

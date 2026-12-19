@@ -21,7 +21,7 @@ class ModelProfilesTest(unittest.TestCase):
             path = Path(folder) / ".llm_config.json"
             seed = Path(folder) / ".env"
             seed.write_text("AI_API_KEY=secret-123456789\nAI_MODEL=a\nAI_BASE_URL=https://example.com/v1")
-            with patch.object(viz, "CONFIG_PATH", path), patch.object(viz, "SEED_PATH", seed), patch.object(viz, "SYNC", {}), patch.object(viz, "_http_json", return_value=(200, {})) as sync:
+            with patch.object(viz, "CONFIG_PATH", path), patch.object(viz, "SEED_PATH", seed), patch.object(viz, "SYNC", {}), patch.object(viz, "_active_cli_config_path", return_value=Path(folder) / "missing-cli-config.json"), patch.object(viz, "_http_json", return_value=(200, {})) as sync:
                 http = ThreadingHTTPServer(("127.0.0.1", 0), viz.Handler)
                 thread = threading.Thread(target=http.serve_forever)
                 thread.start()

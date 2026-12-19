@@ -26,11 +26,94 @@
     "escalation"
   ],
   "properties": {
+    "app_type": {
+      "type": "string",
+      "enum": [
+        "cli",
+        "web"
+      ],
+      "description": "冻结的项目运行类型；新规格必须显式声明，下游不得自行改写"
+    },
+    "delivery_contract": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "需求基线冻结的交付契约；下游画像、编码和装配不得重新决定",
+      "required": [
+        "app_type",
+        "interaction",
+        "delivery",
+        "launch",
+        "entry",
+        "allows_backend",
+        "offline",
+        "allows_network",
+        "allows_external_dependencies",
+        "required_artifacts"
+      ],
+      "properties": {
+        "app_type": {
+          "type": "string"
+        },
+        "interaction": {
+          "type": "string"
+        },
+        "delivery": {
+          "type": "string"
+        },
+        "launch": {
+          "type": "string"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "allows_backend": {
+          "type": "boolean"
+        },
+        "offline": {
+          "type": "boolean"
+        },
+        "allows_network": {
+          "type": "boolean"
+        },
+        "allows_external_dependencies": {
+          "type": "boolean"
+        },
+        "required_artifacts": {
+          "type": "array"
+        },
+        "start": {
+          "type": "string",
+          "description": "可选的进程启动方式；静态页面不要求服务启动命令"
+        }
+      }
+    },
+    "requirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "description": "冻结的需求正文，供各阶段解析消费"
+    },
+    "fact_checks": {
+      "type": "array",
+      "items": {"type": "object"},
+      "description": "技术事实核验记录及证据位置，随需求来源链传入规格与验收"
+    },
+    "engineering_tasks": {
+      "type": "array",
+      "items": {"type": "object"},
+      "description": "实现风险转入的工程任务，保留需求/验收引用和关闭证据要求"
+    },
     "review": {
       "description": "绑定当前规格版本的最终审查结论；历史规格可省略",
       "oneOf": [
-        {"$ref": "spec-review.schema.json"},
-        {"type": "null"}
+        {
+          "$ref": "spec-review.schema.json"
+        },
+        {
+          "type": "null"
+        }
       ]
     },
     "spec_id": {
@@ -147,7 +230,10 @@
             }
           },
           "estimate_days": {
-            "type": ["number", "null"],
+            "type": [
+              "number",
+              "null"
+            ],
             "description": "模块估时（天）。null 表示拿不到估算，须同时在 open_items 登记缺失，不得用默认值填充"
           },
           "deliverable": {
@@ -173,6 +259,18 @@
           },
           "suggested_role": {
             "$ref": "enums.schema.json#/$defs/role"
+          },
+          "logical_units": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "state_changes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       }
@@ -223,14 +321,96 @@
           "id": {
             "type": "string"
           },
+          "acceptance_id": {
+            "type": "string"
+          },
           "requirement_id": {
             "type": "string"
           },
           "criterion": {
             "type": "string"
           },
+          "raw": {
+            "type": "string"
+          },
+          "source_acceptance_id": {
+            "type": "string"
+          },
+          "input": {
+            "type": "string"
+          },
+          "expected": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "module_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "object"
+          },
           "verify": {
             "type": "string"
+          },
+          "preconditions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state_changes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "required_categories": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "normal",
+                "boundary",
+                "error"
+              ]
+            }
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "normal",
+                "boundary",
+                "error"
+              ]
+            }
+          },
+          "category_applicability": {
+            "type": "object"
+          },
+          "category_reasons": {
+            "type": "object"
+          },
+          "waived_categories": {
+            "type": "array"
+          },
+          "not_applicable_categories": {
+            "type": "array"
+          },
+          "category_waivers": {
+            "type": "array"
           }
         }
       }
@@ -305,6 +485,12 @@
         "object",
         "null"
       ]
+    },
+    "constraints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   }
 }

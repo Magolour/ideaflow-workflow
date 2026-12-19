@@ -13,17 +13,18 @@ from ideaflow.specflow import run
 
 
 class RequirementReplayTest(unittest.TestCase):
-    def test_mock_gate_and_confirmation_are_saved_and_readable(self):
+    def test_mock_baseline_and_confirmation_are_saved_and_readable(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             seen = []
+
             def answer(items):
                 seen.extend(items)
                 return {row["id"]: "两周内交付" for row in items}
 
-            result = run("登记共享设备", out_dir=root, discuss=True, discuss_rounds=1, confirm="测试确认人",
-                         await_answers=True, answer_gate=answer)
-            self.assertTrue(seen)
+            result = run("登记共享设备", out_dir=root, discuss=True, discuss_rounds=1,
+                         confirm="测试确认人", await_answers=True, answer_gate=answer)
+            self.assertEqual(seen, [])
             self.assertTrue((result.out_dir / "replay/seq-000000.json").is_file())
 
             server = make_server("127.0.0.1", 0, root)
@@ -59,18 +60,17 @@ class RequirementReplayTest(unittest.TestCase):
             self.assertEqual(sum(row["action"] == "spec_confirmed" for row in index["frames"]), 1)
             self.assertEqual([row["seq"] for row in index["frames"]], list(range(index["total"])))
             self.assertTrue({"clarify_completed", "diverge_completed", "critique_completed",
-                             "respond_completed", "questions_pending", "answers_submitted",
-                             "snapshot_created", "draft_created", "review_completed",
-                             "spec_generated", "spec_confirmed"} <= actions.keys())
+                             "respond_completed", "baseline_published", "snapshot_created",
+                             "draft_created", "review_completed", "spec_generated",
+                             "spec_confirmed"} <= actions.keys())
             first = request(path, {**params, "seq": 0})[1]["state"]
             self.assertEqual(first["idea"], "登记共享设备")
             self.assertNotIn("spec", first)
-            gate = request(path, {**params, "seq": actions["questions_pending"]})[1]["state"]
-            self.assertTrue(gate["pending_questions"])
-            self.assertEqual(gate["answered_questions"], [])
-            answered = request(path, {**params, "seq": actions["answers_submitted"]})[1]["state"]
-            self.assertEqual(answered["pending_questions"], [])
-            self.assertTrue(answered["answered_questions"])
+            published = request(path, {**params, "seq": actions["baseline_published"]})[1]["state"]
+            self.assertEqual(published["discussion"]["baseline"]["status"], "published")
+            self.assertTrue(published["discussion"]["baseline"]["gate"]["passed"])
+            self.assertEqual(published["pending_questions"], [])
+            self.assertEqual(published["answered_questions"], [])
             self.assertEqual(request(path, {**params, "seq": index["total"]})[0], 400)
             (root / "old").mkdir()
             self.assertEqual(request(path, {"run_id": "old"})[1]["frames"], [])

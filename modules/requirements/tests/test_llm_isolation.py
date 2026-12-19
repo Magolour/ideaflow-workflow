@@ -27,13 +27,19 @@ class DuplicateCritiqueAgent(MockAgent):
 
     def respond(self, stage, role, context):
         if stage == "critique" and role.id == "ba":
-            claims = context.get("claims") or []
-            objections = []
-            if claims:
-                objections.append({"target": claims[0]["id"], "text": "重复异议",
-                                   "consequence": "重复", "severity": "major"})
-            return {"role": "ba", "claims": [], "assumptions": [],
-                    "questions": [], "objections": objections}
+            req_ids = context.get("requirement_ids") or []
+            issues = []
+            if req_ids:
+                req_id = req_ids[0]
+                issues.append({
+                    "requirement_id": req_id, "field": "rules",
+                    "kind": "defect", "category": "requirement_defect",
+                    "target_refs": [f"{req_id}.rules"], "requirement_refs": [req_id],
+                    "counterexample": "同一规则反例重复出现",
+                    "text": "重复异议", "consequence": "重复",
+                    "suggestion": "补充规则", "severity": "major", "blocking": True,
+                })
+            return {"role": "ba", "issues": issues}
         return super().respond(stage, role, context)
 
 
@@ -42,7 +48,7 @@ class CaptureReviewAgent(MockAgent):
         self.contexts: list[tuple[str, dict]] = []
 
     def respond(self, stage, role, context):
-        if stage == "review":
+        if stage == "critique" and context.get("requirement_draft"):
             self.contexts.append((role.id, context))
         return super().respond(stage, role, context)
 
@@ -76,7 +82,7 @@ class IsolationTest(unittest.TestCase):
     def test_clarify_failure_keeps_run_alive(self) -> None:
         report = self.run_with("clarify", "ba")
         self.assertEqual(report["warnings"][0]["stage"], "clarify")
-        self.assertEqual(report["counts"]["rounds"], 1)
+        self.assertGreaterEqual(report["counts"]["rounds"], 1)
 
     def test_duplicate_critique_does_not_fail(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

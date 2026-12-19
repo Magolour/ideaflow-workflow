@@ -24,12 +24,12 @@ class ConsensusMatrixTest(unittest.TestCase):
 
     def test_matrix_has_roles_options_and_cells(self) -> None:
         matrix = self.payload["consensus_matrix"]
-        self.assertTrue(matrix["options"])
-        self.assertEqual(len(matrix["roles"]), 6)
-        self.assertEqual(len(matrix["cells"]), len(matrix["options"]) * 6)
-        row = matrix["cells"][0]
-        for key in ("role", "role_name", "option", "stance", "reason", "condition"):
-            self.assertIn(key, row)
+        # 基线发布后不再生成候选方案与立场签署，矩阵保持结构但不含新增取舍。
+        self.assertEqual(matrix["options"], [])
+        self.assertEqual(matrix["cells"], [])
+        for key in ("roles", "options", "cells", "support"):
+            self.assertIn(key, matrix)
+        self.assertTrue(self.payload.get("baseline"))
 
     def test_missing_reason_is_empty_not_fabricated(self) -> None:
         matrix = self.payload["consensus_matrix"]

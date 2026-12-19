@@ -17,6 +17,7 @@ from pathlib import Path
 
 from acceptance_check import REPORT_NAME, run_acceptance
 from manifest_probe import _copy_sandbox
+from win_process import hidden_process_kwargs
 
 MAX_T_ACC_REPAIR_ROUNDS = 2
 EXIT_PASSED = 0
@@ -79,7 +80,7 @@ def _run_command(command: list[str], cwd: Path, timeout: int) -> tuple[int, str,
     try:
         completed = subprocess.run(
             command, cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
-            timeout=timeout, env=env)
+            timeout=timeout, env=env, **hidden_process_kwargs())
     except subprocess.TimeoutExpired:
         return EXIT_INTERNAL, "", f"TIMEOUT after {timeout}s"
     except OSError as exc:

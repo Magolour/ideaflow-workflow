@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,16 +20,19 @@ from .contracts import CONSENSUS_LABEL, ContractError
 from .convergence import key_opinions
 from .features import claim_requirements, synthesize
 from .blackboard import Blackboard, EventLog
-from .pipeline import RunResult, require_resolved_blockers, run as run_discussion
+from .pipeline import RunResult, run as run_discussion
 from .proposal import render_proposal
-from .prd import prd_ref, save_prd
+from .prd import prd_ref, save_prd, validate_prd
 from .pipeline import slugify
 from .race import load_drafts, load_race, run_race, save_race
 from .resume import resume_final_gate
 from .reviews import review_all
 from .replay import append as append_replay, record_spec
 from .roles import DISCUSSION_ROLES
-from .revisions import save_revisions, scope_revision
+from .baseline import normalize_constraint_review_output
+from .revisions import (auto_repair_spec, classify_audit_issue, save_revisions,
+                        scope_revision, upstream_compliance_problems)
+from .roles import role_card
 from .triage import is_blocking
 from .snapshot import build, covered_discussion_ids, load, save
 from .spec import build_spec, save_spec
@@ -83,13 +87,16 @@ def _completed_discussion(target):
         folder = report.parent
         if not (folder / "blackboard.json").is_file():
             continue
+        data = read_json(report)
+        if not (data.get("gate") or {}).get("passed"):
+            return None
         board = Blackboard.from_snapshot(read_json(folder / "blackboard.json"))
         events = EventLog()
         path = folder / "events.jsonl"
         if path.exists():
             events.events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
                              if line.strip()]
-        return RunResult(folder.name, folder, board, events, folder / "proposal.md", read_json(report))
+        return RunResult(folder.name, folder, board, events, folder / "proposal.md", data)
 
 
 def run(raw_text: str, constraints: list[str] | None = None, *,
@@ -100,6 +107,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         on_progress_event: Callable[[dict[str, Any]], None] | None = None,
         wait_if_paused: Callable[[], None] | None = None,
         await_answers: bool = False,
+        confirm_inputs: bool = False,
         answer_gate: Callable[[list[dict[str, Any]]], dict[str, str]] | None = None,
         on_run_dir: Callable[[Path], None] | None = None,
         cache_path: str | Path | None = None,
@@ -161,6 +169,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         emit_progress({"type": "spec_step_start", "phase": "discussion", "spec_step": "discussion"})
         # 离线模板保留原有演示习惯；真实规格必须裁决所有阻断后才能收敛。
         needs_resolution = await_answers or (agent is not None and not isinstance(agent, MockAgent))
+        human_gate = answer_gate if await_answers and confirm_inputs else None
         if resume_artifacts:
             discussion = _completed_discussion(target)
             if not discussion and checkpoint is None:
@@ -173,11 +182,12 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             say("从最终门检查点恢复，复用已完成的讨论和答复")
             discussion = resume_final_gate(checkpoint, agent=agent, progress=progress,
                                            on_checkpoint=on_checkpoint,
+                                           on_progress_event=on_progress_event,
                                            answers=answers, await_answers=needs_resolution,
-                                           answer_gate=answer_gate if await_answers else None,
+                                           answer_gate=human_gate,
                                            gate_ledger_path=gate_ledger_path, handoff_to_spec=True)
         else:
-            say("先跑讨论：澄清 → 六角色发散 → 批判/回应 → 整合 → 签署")
+            say("先跑需求讨论：澄清 → 独立发散 → 需求初稿 → 多角色审查 → 自动修订与复核 → 发布门禁")
             discussion = run_discussion(raw_text, constraints=constraints,
                                         out_dir=target / "discussion", agent=agent,
                                         max_rounds=discuss_rounds, progress=progress,
@@ -185,12 +195,18 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                                         answers=answers, on_progress_event=on_progress_event,
                                         wait_if_paused=wait_if_paused,
                                         await_answers=needs_resolution,
-                                        answer_gate=answer_gate if await_answers else None,
+                                        confirm_inputs=confirm_inputs and await_answers,
+                                        answer_gate=human_gate,
                                         replay_root=target, cache_path=cache_path,
                                         gate_ledger_path=gate_ledger_path, handoff_to_spec=True)
         board = discussion.board
-        if not discussion.report.get("direct_spec_handoff"):
-            require_resolved_blockers(board)
+        gate_result = (discussion.report or {}).get("gate") or {}
+        if not gate_result.get("passed"):
+            if on_checkpoint and human_gate and not reused:
+                on_checkpoint("req_discussion_gate", "需求发布门禁未通过")
+            reasons = "；".join(gate_result.get("reasons") or []) or "需求基线未通过发布门禁"
+            raise ContractError("REQUIREMENT_GATE_FAILED",
+                                "需求基线未通过发布门禁：" + reasons, "discussion")
         if not reused:
             _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")
         if agent is not None and hasattr(agent, "bind_run"):
@@ -208,15 +224,45 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         emit_progress({"type": "spec_step_end", "phase": "discussion", "spec_step": "discussion"})
 
     emit_progress({"type": "spec_step_start", "phase": "snapshot", "spec_step": "snapshot"})
+    baseline_data = None
+    if board is not None and getattr(board, "baseline", None):
+        baseline_data = board.baseline
+    if discuss:
+        gate_result = (baseline_data or {}).get("gate") or {}
+        if not gate_result.get("passed") or baseline_data.get("status") != "published":
+            raise ContractError("REQUIREMENT_GATE_FAILED",
+                                "需求基线未发布，不能生成需求快照", "discussion")
     reuse_snapshot = (resume_artifacts and (target / "snapshot.json").is_file()
                       and (not discuss or (target / "features.json").is_file()))
     if reuse_snapshot:
         snapshot = load(target / "snapshot.json")
+        if baseline_data and (snapshot.status != "confirmed" or not baseline_data.get("hash")
+                              or (snapshot.publication or {}).get("baseline_hash") != baseline_data["hash"]):
+            raise ContractError("SOURCE_BINDING_MISMATCH", "快照与已发布需求基线不一致，不能复用", "snapshot")
         counts = snapshot.counts()
     else:
         snapshot = build(raw_text, constraints=constraints, board=board)
-        if confirm is not None and confirm.strip():
-            snapshot = snapshot.confirm(confirm)
+        human_confirmed = bool(confirm and confirm.strip())
+        if human_confirmed:
+            snapshot = snapshot.confirm(confirm.strip())
+        elif discuss and baseline_data:
+            snapshot = snapshot.confirm("agent_consensus")
+        if snapshot.status == "confirmed":
+            if baseline_data:
+                snapshot.publication = {
+                    "source": "agent_plus_human" if human_confirmed else "agent_consensus",
+                    "baseline_id": baseline_data.get("baseline_id"),
+                    "baseline_version": baseline_data.get("version"),
+                    "baseline_hash": baseline_data.get("hash"),
+                    "gate": gate_result,
+                    "reviews": [
+                        {"role": row.get("role"), "baseline_version": row.get("baseline_version"),
+                         "baseline_hash": row.get("baseline_hash")}
+                        for row in baseline_data.get("reviews") or []
+                    ],
+                }
+            else:
+                snapshot.publication = {"source": "human_confirmation" if human_confirmed else "manual"}
             previous = target / f"snapshot.v{snapshot.version}.json"
             if previous.is_file() and (target / f"prd.v{snapshot.version}.md").is_file():
                 signed = load(previous)
@@ -226,8 +272,12 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                     snapshot.confirmed_at = signed.confirmed_at
                     snapshot.history = signed.history
                     snapshot.created_at = signed.created_at
-            save_prd(snapshot, target)
+            prd_text = save_prd(snapshot, target)
+            validate_prd(snapshot, prd_text)
         save(snapshot, target)
+        if baseline_data:
+            write_json(target / "baseline.json", baseline_data)
+            write_json(target / f"baseline.v{baseline_data.get('version', 1)}.json", baseline_data)
         counts = snapshot.counts()
         append_replay(target, "snapshot", "snapshot_created", f"快照 {snapshot.snapshot_id} v{snapshot.version}",
                       snapshot={**snapshot.to_json(), "id": snapshot.snapshot_id, "counts": counts})
@@ -315,13 +365,179 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     say(f"自审查 v{spec.version}：" +
         ("通过" if audit["passed"] else f"{audit['counts']['blocking']} 条阻断"))
 
+    def semantic_review_candidates(spec: Any, snapshot: Any, audit: dict[str, Any],
+                                   agent_obj: Any) -> dict[str, Any]:
+        """对审计中的自然语言候选冲突调用现有角色定向复核，不直接由关键词定论。"""
+        candidate_issues = [
+            row for row in audit.get("issues") or []
+            if row.get("review_required")
+            and row.get("type") in {"CONSTRAINT_VIOLATION", "CONSTRAINT_UNCERTAIN"}
+            and not row.get("semantic_verdict")]
+        if not candidate_issues:
+            return {"status": "none", "calls": 0}
+        decision_by_id = {row["id"]: row for row in spec.decisions}
+        candidates = []
+        for issue in candidate_issues:
+            evidence = issue.get("evidence") or {}
+            decision_id = str(evidence.get("decision_id") or "")
+            decision = decision_by_id.get(decision_id) or {}
+            candidates.append({
+                "id": issue["id"],
+                "constraint": str(evidence.get("constraint") or issue.get("message") or ""),
+                "target_ref": decision_id or ",".join(issue.get("requirement_ids") or []),
+                "candidate_text": str(evidence.get("candidate") or decision.get("choice") or ""),
+                "evidence": str(evidence.get("snippet") or ""),
+                "assessment": str(issue.get("type") or ""),
+                "suggested_target": decision_id or ",".join(issue.get("requirement_ids") or []),
+            })
+        semantic_agent = agent_obj or MockAgent()
+        verdicts: dict[str, list[dict[str, Any]]] = {}
+        calls = 0
+        errors: list[str] = []
+        context_base = {
+            "idea": raw_text, "review_task": "constraint_candidates",
+            "constraint_candidates": candidates,
+            "requirements": frozen_context if isinstance(frozen_context, dict) else {},
+            "spec_decisions": [{"id": row.get("id"), "choice": row.get("choice"),
+                                "requirement_ids": row.get("requirement_ids")}
+                               for row in spec.decisions],
+            "previous_results": [],
+        }
+        for role_id in ("ba", "tech"):
+            role = role_card(role_id)
+            for attempt in range(2):
+                context = deepcopy(context_base)
+                if attempt:
+                    context["repair_error"] = (
+                        "上次输出格式不合格或缺少候选 ID；请逐条返回 candidate_id、"
+                        "verdict、evidence 与 suggested_target。")
+                try:
+                    raw = semantic_agent.respond("critique", role, context)
+                    calls += 1
+                    checks = normalize_constraint_review_output(
+                        raw, role_id=role_id, context=context)["checks"]
+                except ContractError as error:
+                    if error.code.startswith("CLI_") and error.code in {
+                            "CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "CLI_START_FAILED"}:
+                        errors.append(f"{role_id}:{error.code}:{error.message}")
+                        break
+                    errors.append(f"{role_id}:{error.code}:{error.message}")
+                    continue
+                except Exception as error:  # noqa: BLE001
+                    errors.append(f"{role_id}:{type(error).__name__}:{error}")
+                    continue
+                for check in checks:
+                    verdicts.setdefault(check["candidate_id"], []).append(
+                        {**check, "role": role_id})
+                returned = {check["candidate_id"] for check in checks}
+                if all(row["id"] in returned for row in candidate_issues):
+                    break
+        for issue in candidate_issues:
+            reviews = verdicts.get(issue["id"], [])
+            conflict = next((row for row in reviews if row["verdict"] == "conflict"), None)
+            consistent = next((row for row in reviews if row["verdict"] == "consistent"), None)
+            uncertain = next((row for row in reviews if row["verdict"] == "uncertain"), None)
+            if conflict:
+                issue["semantic_verdict"] = "conflict"
+                issue["severity"] = "blocking"
+                issue["blocking"] = True
+                issue["semantic_reviews"] = reviews
+                issue["review_required"] = False
+            elif consistent and not conflict:
+                issue["semantic_verdict"] = "consistent"
+                issue["semantic_reviews"] = reviews
+                issue["resolution"] = {
+                    "verified_by": consistent.get("role"),
+                    "note": "定向复核一致：" + consistent.get("evidence", ""),
+                    "suggested_target": consistent.get("suggested_target", ""),
+                }
+            elif uncertain or not reviews:
+                issue["semantic_verdict"] = "uncertain"
+                issue["semantic_reviews"] = reviews
+                issue["review_required"] = True
+                note = (uncertain or {}).get("evidence") if uncertain else (
+                    "；".join(errors[:2]) or "复核未返回有效结论")
+                issue["resolution"] = {
+                    "verified_by": "targeted_review",
+                    "note": "无法确定：" + str(note or ""),
+                }
+        kept = [row for row in audit["issues"]
+                if row.get("semantic_verdict") != "consistent"]
+        audit["issues"] = kept
+        counts = {"blocking": 0, "major": 0, "minor": 0}
+        for row in kept:
+            counts[row.get("severity", "major")] = counts.get(row.get("severity", "major"), 0) + 1
+        counts["total"] = len(kept)
+        audit["counts"] = counts
+        audit["passed"] = counts["blocking"] == 0 and not any(
+            row.get("type") == "CONSTRAINT_UNCERTAIN"
+            and row.get("semantic_verdict") != "consistent" for row in kept)
+        audit["semantic_reviews"] = [
+            {"issue_id": row["id"], "verdict": row.get("semantic_verdict"),
+             "reviews": row.get("semantic_reviews") or []}
+            for row in audit["issues"] + candidate_issues
+            if row.get("semantic_verdict")
+        ]
+        return {"status": "reviewed", "calls": calls, "errors": errors[-4:],
+                "verdicts": {row["id"]: row.get("semantic_verdict")
+                             for row in candidate_issues}}
+
+    frozen_context = {
+        "requirements": [{"id": row["id"], "text": row["text"],
+                          "acceptance": row.get("acceptance") or []}
+                         for row in snapshot.requirements],
+        "constraints": list(snapshot.constraints),
+        "selected_design_decisions": list(spec.decisions),
+        "frozen_acceptance": list(spec.acceptance),
+        "delivery_contract": spec.delivery_contract,
+    }
+    repair_log: list[dict[str, Any]] = []
+    semantic = semantic_review_candidates(spec, snapshot, audit, agent)
+    if semantic["status"] == "reviewed":
+        repair_log.append({"round": 0, "what": "semantic_review",
+                           "classification": "review_required",
+                           "calls": semantic["calls"],
+                           "errors": semantic.get("errors") or [],
+                           "verdicts": semantic.get("verdicts") or {},
+                           "reused": ["snapshot", "drafts", "reviews"]})
+        save_audit(audit, target, spec.version)
     if not audit["passed"]:
-        try:
-            revised, record, _ = scope_revision(spec, snapshot, audit)
-        except ContractError as error:
-            if error.code != "NO_AUTO_FIX":
-                raise
-        else:
+        seen_fingerprints: set[tuple] = set()
+        for repair_round in range(1, 4):
+            if audit["passed"]:
+                break
+            relevant = [row for row in audit["issues"]
+                        if row.get("severity") == "blocking"
+                        or row.get("type") == "CONSTRAINT_UNCERTAIN"]
+            fingerprint = tuple(sorted((row["id"], row["type"], row["message"])
+                                       for row in relevant))
+            if fingerprint in seen_fingerprints:
+                repair_log.append({"round": repair_round, "status": "no_progress"})
+                break
+            seen_fingerprints.add(fingerprint)
+            classification = sorted({classify_audit_issue(row) for row in relevant})
+            try:
+                repaired = auto_repair_spec(spec, snapshot, audit)
+            except ContractError as error:
+                if error.code != "NO_AUTO_FIX":
+                    raise
+                repaired = None
+            if repaired is None:
+                repair_log.append({
+                    "round": repair_round, "status": "stopped",
+                    "classification": classification,
+                    "reason": "存在无法安全自动修复的阻断问题，转人工确认或停止",
+                })
+                break
+            revised, record, kind = repaired
+            problems = upstream_compliance_problems(revised, snapshot, before=spec)
+            if problems:
+                repair_log.append({
+                    "round": repair_round, "classification": kind,
+                    "status": "rejected", "revision_id": record.get("id"),
+                    "problems": problems,
+                })
+                break
             save_spec(revised, target)
             save_revisions(revised, target)
             audit = audit_spec(revised, snapshot)
@@ -330,8 +546,22 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             export_spec(revised, snapshot, target)
             spec = revised
             audits.append(audit)
-            say(f"自动修订 {record['id']}：承诺 {record['before']['commit_days']} → "
+            repair_log.append({
+                "round": repair_round, "classification": kind,
+                "status": "applied", "revision_id": record.get("id"),
+                "what": kind,
+                "why": record.get("issue_ids") or [],
+                "reused": ["snapshot", "drafts", "reviews"],
+                "resolved": record["recheck"].get("resolved", []),
+                "remaining": [row["type"] for row in audit["issues"]
+                              if row.get("severity") == "blocking"
+                              or row.get("type") == "CONSTRAINT_UNCERTAIN"],
+            })
+            say(f"自动修订 {record['id']}（{kind}）：承诺 {record['before']['commit_days']} → "
                 f"{record['after']['commit_days']} 天")
+            if kind == "schedule_conflict":
+                # 工期裁剪一次后仍超出期限时转人工取舍，不继续压低范围。
+                break
 
     spec = finalize_review(spec, snapshot, audit, run_id)
     question = spec.escalation
@@ -358,12 +588,18 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     payload = _payload(run_id, snapshot, race, reviews, spec, audits, question, files,
                        markdown, case_name, ai_calls=ai_calls, board=board,
                        discussion=discussion, prd_markdown=prd_markdown)
+    payload["repair_log"] = repair_log
+    write_json(target / "repair_log.json", {"rounds": repair_log})
     write_json(target / "flow.json", {
         "run_id": run_id, "flow": "spec", "case": case_name,
         "status": spec.status,
+        "stop_reason": ("" if spec.status == "confirmed" else
+                        ("awaiting_approval" if spec.status == "awaiting_human"
+                         else "verification_failed")),
         "ai_calls": ai_calls, "spec": {"id": spec.spec_id, "version": spec.version,
                                         "hash": spec.hash},
         "question": question["id"] if question else None,
+        "repair_log": repair_log,
         "artifacts": {key: files[key] for key in ("prd", "proposal") if files[key]},
         "files": [name for name in files.values() if name],
         "prd": prd_ref(snapshot) if prd_markdown else None,
@@ -371,7 +607,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     })
 
     extras: dict[str, Any] = {"race.json": race.to_json(), "review.json": reviews,
-                              "flow.json": read_json(target / "flow.json")}
+                              "flow.json": read_json(target / "flow.json"),
+                              "repair_log.json": read_json(target / "repair_log.json")}
     for row in audits:
         name = f"audit.v{row['spec_version']}.json"
         if (target / name).exists():
@@ -406,9 +643,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
 
 
 DISCUSSION_STAGES = (
-    ("clarify", "澄清"), ("diverge", "独立发散"), ("critique", "结构化批判"),
-    ("respond", "回应"), ("synthesize", "方案整合"), ("sign", "立场签署"),
-    ("review", "复核与收敛"),
+    ("clarify", "澄清"), ("diverge", "独立发散"),
+    ("critique", "当前稿审查"), ("respond", "修订与复核"),
 )
 
 
@@ -430,6 +666,7 @@ def _discussion_payload(board: Any, discussion: Any) -> dict[str, Any] | None:
     return {
         "stage": board.stage,
         "round": board.round,
+        "baseline": getattr(board, "baseline", None),
         "stages": [{"key": key, "label": label, "done": key in seen}
                    for key, label in DISCUSSION_STAGES],
         "roles": role_rows,
@@ -518,6 +755,8 @@ def _payload(run_id: str, snapshot: Any, race: Any, reviews: dict[str, Any], spe
         "revisions": spec.revisions,
         "question": question,
         "discussion": _discussion_payload(board, discussion),
+        "baseline": getattr(board, "baseline", None) if board is not None else None,
+        "gate": (getattr(board, "baseline", None) or {}).get("gate") if board is not None else None,
         "files": files,
         "markdown": markdown,
         "html": render_markdown(markdown),

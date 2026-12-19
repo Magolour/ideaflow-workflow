@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from pathlib import Path
 from typing import Any
 
@@ -232,6 +233,141 @@ def scope_revision(spec: Spec, snapshot: Snapshot,
         reason=f"期限 {deadline} 天：裁剪 {'、'.join(names)}",
         issue_ids=[row["id"] for row in conflicts])
     return revised, record, operations
+
+
+REPAIR_CLASSIFICATION = {
+    "CONSTRAINT_CONFLICT": "schedule_conflict",
+    "CONSTRAINT_VIOLATION": "design_violation",
+    "ACCEPTANCE_NOT_MEASURABLE": "spec_gap",
+    "DECISION_NO_REASON": "spec_gap",
+}
+
+
+def classify_audit_issue(issue: dict[str, Any]) -> str:
+    kind = issue.get("type")
+    if kind in REPAIR_CLASSIFICATION:
+        return REPAIR_CLASSIFICATION[kind]
+    if kind == "REQUIREMENT_OVERRIDDEN":
+        return "user_constraint_conflict"
+    if kind == "CONSTRAINT_UNCERTAIN":
+        return "review_required"
+    return "verification_failed"
+
+
+def auto_repair_spec(spec: Spec, snapshot: Snapshot,
+                     audit: dict[str, Any]) -> tuple[Spec, dict[str, Any], str] | None:
+    """把可确定的规格缺陷转成定向修订；无法确定或涉及用户硬约束时返回 None。"""
+    relevant = [row for row in audit["issues"]
+                if row.get("severity") == "blocking" or row.get("type") == "CONSTRAINT_UNCERTAIN"]
+    if not relevant:
+        return None
+    conflict = [row for row in relevant if row["type"] == "CONSTRAINT_CONFLICT"]
+    if conflict:
+        try:
+            revised, record, _ = scope_revision(spec, snapshot, audit)
+        except ContractError as error:
+            if error.code != "NO_AUTO_FIX":
+                raise
+        else:
+            return revised, record, "schedule_conflict"
+    if any(row["type"] == "REQUIREMENT_OVERRIDDEN" for row in relevant):
+        return None
+    operations: list[dict[str, Any]] = []
+    target_ids: list[str] = []
+    reasons: list[str] = []
+    for issue in relevant:
+        if issue["type"] == "CONSTRAINT_VIOLATION":
+            evidence = issue.get("evidence") or {}
+            decision_id = str(evidence.get("decision_id") or "")
+            subject = str(evidence.get("subject") or "")
+            decision = next((row for row in spec.decisions if row["id"] == decision_id), None)
+            if decision is None or not subject:
+                continue
+            from .baseline import strip_forbidden_subject
+            cleaned = strip_forbidden_subject(decision["choice"], subject)
+            if not cleaned or cleaned == decision["choice"]:
+                continue
+            operations.append({
+                "op": "update_decision", "decision_id": decision["id"],
+                "requirement_id": decision["requirement_ids"][0] if decision["requirement_ids"] else "",
+                "choice": cleaned, "reason": f"移除违反硬约束的内容：{subject}",
+            })
+            target_ids.append(issue["id"])
+            reasons.append(f"移除 {decision['id']} 中与硬约束冲突的内容（{subject}）")
+        elif issue["type"] == "ACCEPTANCE_NOT_MEASURABLE":
+            requirement_id = next(iter(issue.get("requirement_ids") or []), "")
+            decision = next((row for row in spec.decisions
+                             if requirement_id in row.get("requirement_ids", [])), None)
+            if decision is None:
+                continue
+            criterion = next((row["criterion"] for row in spec.acceptance
+                              if row["requirement_id"] == requirement_id), "")
+            if not criterion:
+                continue
+            measurable = criterion + "；输入样例与预期输出逐项一致"
+            operations.append({
+                "op": "update_acceptance", "decision_id": decision["id"],
+                "requirement_id": requirement_id, "criterion": measurable,
+            })
+            target_ids.append(issue["id"])
+            reasons.append(f"为 {requirement_id} 补充可度量验收口径")
+        elif issue["type"] == "DECISION_NO_REASON":
+            requirement_id = next(iter(issue.get("requirement_ids") or []), "")
+            decision = next((row for row in spec.decisions
+                             if requirement_id in row.get("requirement_ids", [])), None)
+            if decision is None:
+                continue
+            operations.append({
+                "op": "update_decision", "decision_id": decision["id"],
+                "requirement_id": requirement_id, "choice": decision["choice"],
+                "reason": "按统一政策补充：优先满足核心流程并可验证",
+            })
+            target_ids.append(issue["id"])
+            reasons.append(f"补充 {decision['id']} 的决策理由")
+    if not operations:
+        return None
+    revised, record = apply_revision(
+        spec, snapshot, audit, operations,
+        reason="；".join(reasons) or "规格自动修复",
+        actor="auto-repair", issue_ids=target_ids)
+    return revised, record, classify_audit_issue(next(
+        row for row in relevant if row["id"] in target_ids))
+
+
+def upstream_compliance_problems(spec: Spec, snapshot: Snapshot,
+                                 before: Spec | None = None) -> list[str]:
+    """规格修订后核对未丢失原有需求覆盖与验收，也未删除核心功能。"""
+    problems: list[str] = []
+    decisions = {row["requirement_ids"][0]: row for row in spec.decisions
+                 if row.get("requirement_ids")}
+    acceptances = {row["requirement_id"] for row in spec.acceptance}
+    if before is None:
+        required_decisions = {row["id"] for row in snapshot.requirements}
+        required_acceptances = {row["id"] for row in snapshot.requirements}
+        before_acceptance_rows = {}
+    else:
+        required_decisions = {row["requirement_ids"][0] for row in before.decisions
+                              if row.get("requirement_ids")}
+        required_acceptances = {row["requirement_id"] for row in before.acceptance}
+        before_acceptance_rows = {row["requirement_id"]: row for row in before.acceptance}
+    for rid in sorted(required_decisions):
+        if rid not in decisions:
+            problems.append(f"修订后丢失需求 {rid} 的决策")
+    for rid in sorted(required_acceptances):
+        if rid not in acceptances:
+            problems.append(f"修订后丢失需求 {rid} 的验收条件")
+    for row in spec.acceptance:
+        old = before_acceptance_rows.get(row.get("requirement_id"))
+        if old and old.get("criterion") != row.get("criterion"):
+            # 只有原本不可度量的验收可以被补充口径，不能在修订中删除已有可度量断言。
+            if re.search(r"\d|输入样例|预期输出|逐项一致|通过率|阈值|≤|≥",
+                         str(old.get("criterion") or "")):
+                problems.append(f"修订修改了 {row.get('requirement_id')} 原有可度量验收")
+    if before is not None and before.delivery_contract != spec.delivery_contract:
+        problems.append("修订改动了冻结交付契约")
+    if not spec.modules:
+        problems.append("修订后没有模块")
+    return problems
 
 
 def save_revisions(spec: Spec, directory: str | Path) -> Path:

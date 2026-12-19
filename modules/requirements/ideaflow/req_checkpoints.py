@@ -16,7 +16,7 @@ STAGES = {"req_discussion_gate": "讨论待答复", "req_discussion_done": "讨�
           "req_spec_ready": "规格已生成", "manual": "手动存档", "pre_rollback": "回退前存档"}
 JOB_FIELDS = ("idea", "constraints", "answers", "answered_questions", "max_rounds", "threshold",
               "flow", "case", "confirmed_by", "live", "backend", "await_answers", "answer_timeout",
-              "state", "live_progress")
+              "confirm_inputs", "state", "live_progress")
 
 
 def _linked(path):

@@ -132,6 +132,7 @@ class Job:
     backend: str = "api"
     cli_profiles: dict | None = None
     await_answers: bool = False
+    confirm_inputs: bool = False
     answer_timeout: float = 0.0
     llm: dict[str, str] | None = None
     state: str = "queued"
@@ -452,6 +453,7 @@ class Job:
             "state": self.state,
             **self.pause_status(),
             "run_id": self.run_dir.name if self.run_dir else None,
+            "waiting_state": "awaiting_approval" if self.state == "awaiting_human" else "",
             "flow": self.flow,
             "case": self.case,
             "live": self.live,
@@ -648,7 +650,7 @@ class JobStore:
                          target_dir=job.run_dir, answers=job.answers, max_rounds=job.max_rounds,
                          threshold=job.threshold, progress=progress, agent=agent,
                          on_progress_event=on_progress_event, wait_if_paused=job.wait_if_paused,
-                         await_answers=job.await_answers,
+                         await_answers=job.await_answers, confirm_inputs=job.confirm_inputs,
                          on_checkpoint=job.milestone,
                          answer_gate=job.wait_for_answers,
                          on_run_dir=lambda path: self.attach_run(job, path.name, path))
@@ -691,7 +693,7 @@ class JobStore:
                               confirm=job.confirmed_by,
                               discuss=True, answers=job.answers,
                               on_progress_event=on_progress_event, wait_if_paused=job.wait_if_paused,
-                              await_answers=job.await_answers,
+                              await_answers=job.await_answers, confirm_inputs=job.confirm_inputs,
                               on_checkpoint=job.milestone,
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path))
@@ -727,7 +729,6 @@ class JobStore:
         if job._cancelled:
             raise _JobCancelled
         job.log(f"失败：{code} {message}", self)
-        job.error = {"code": code, "message": message, "path": path}
         checkpoint = job.run_dir / "checkpoint.json" if job.run_dir else None
         if job.flow == "spec" and job.run_dir:
             latest = max((job.run_dir / "discussion").glob("*/checkpoint.json"),
@@ -735,23 +736,152 @@ class JobStore:
             if latest and (path == "discussion" or not latest.with_name("run.json").exists()):
                 checkpoint = latest
         job.checkpoint = checkpoint if checkpoint and checkpoint.is_file() else None
+        details = self._failure_details(job, code, message)
+        job.error = {"code": code, "message": message, "path": path, **details}
         job.finished_at = time.time()
         job.state = "error"
         job.persist()
 
-    def retry(self, job: Job) -> None:
-        """优先从最终门恢复；没有检查点的规格任务才重放模型缓存。"""
-        if job._cancelled or job.state != "error":
-            raise ContractError("NOT_FAILED", "该任务当前不在失败状态", "job_id")
-        recoverable = job.checkpoint is not None or (job.flow == "spec" and self._retry_cache(job) is not None)
-        if not recoverable:
-            raise ContractError("NO_CHECKPOINT", "该任务没有可恢复的检查点或模型输出缓存", "job_id")
+    @staticmethod
+    def _failure_details(job: Job, code: str, message: str) -> dict[str, Any]:
+        """给前端展示真实失败诊断：剩余问题、修复次数、停止原因与可恢复位置。"""
+        details: dict[str, Any] = {
+            "recoverable": bool(job.checkpoint is not None),
+            "failure_class": "",
+            "stop_reason": "",
+            "current_action": "",
+            "remaining_issues": [],
+            "repair_count": 0,
+            "elapsed_ms": round(((time.time() - job.started_at) * 1000)),
+            "offline_template": job.backend == "mock",
+        }
+        if code in {"INTERNAL_ERROR", "RESULT_ERROR"}:
+            details["failure_class"] = "internal_error"
+        elif code in {"REQUIREMENT_GATE_FAILED", "TECHNICAL_ERROR"}:
+            details["failure_class"] = "verification_failed"
+        elif code in {"CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "MODEL_AUTH_FAILED",
+                      "MODEL_QUOTA", "LLM_NOT_CONFIGURED"}:
+            details["failure_class"] = "provider_error"
+        if job.checkpoint is not None:
+            try:
+                data = read_json(job.checkpoint)
+                baseline = ((data.get("board") or {}).get("baseline")
+                            if isinstance(data, dict) else None)
+                if isinstance(baseline, dict):
+                    issues = [row for row in baseline.get("issues") or []
+                              if isinstance(row, dict)]
+                    open_issues = [row for row in issues
+                                   if row.get("status") in {"open", "pending_verification"}]
+                    details["remaining_issues"] = [{
+                        "id": row.get("id"), "requirement_id": row.get("requirement_id"),
+                        "field": row.get("field"), "text": row.get("text"),
+                        "status": row.get("status"),
+                        "fix_attempts": int(row.get("fix_attempts") or 0),
+                    } for row in open_issues[:8]]
+                    details["repair_count"] = sum(
+                        int(row.get("fix_attempts") or 0) for row in issues)
+                    details["stop_reason"] = str(baseline.get("stop_reason") or "")
+                    details["current_action"] = details["stop_reason"] or code
+                    details["baseline_version"] = baseline.get("version")
+                    budget = baseline.get("budget") or {}
+                    details["total_calls"] = int(budget.get("total_calls") or 0)
+                    details["attempt"] = int(budget.get("attempt") or 1)
+                    details["cumulative_active_seconds"] = float(
+                        budget.get("cumulative_active_seconds") or 0.0)
+                    details["attempt_started_at"] = budget.get("attempt_started_at")
+                    details["active_seconds"] = (
+                        details["cumulative_active_seconds"]
+                        + (max(0.0, time.time() - float(details["attempt_started_at"]))
+                           if details.get("attempt_started_at") else 0.0))
+                    gate = baseline.get("gate") or {}
+                    classes = list((gate.get("failure_classes") or {}).values())
+                    if classes:
+                        details["failure_class"] = classes[0]
+                    conflicts = []
+                    for row in open_issues:
+                        if row.get("kind") in {"constraint", "behavior_conflict"}:
+                            conflicts.append({
+                                "id": row.get("id"),
+                                "kind": row.get("kind"),
+                                "text": row.get("text"),
+                                "left": row.get("left_text") or row.get("candidate_text") or "",
+                                "right": row.get("right_text") or "",
+                                "constraint": row.get("constraint") or "",
+                                "evidence": row.get("evidence") or "",
+                            })
+                    details["conflicts"] = conflicts
+                    if details["stop_reason"]:
+                        details["current_action"] = {
+                            "patch_rejected": "补丁被校验拒绝，尚未实际修改",
+                            "verification_failed": "复核未通过，等待定向修复",
+                            "no_progress": "本轮没有有效进展，已暂停",
+                            "budget_exhausted": "预算已耗尽",
+                            "round_limit": "达到配置的轮次上限",
+                            "internal_error": "内部检查或接线异常",
+                            "external_blocked": "外部条件未落实",
+                            "provider_error": "模型/认证/余额故障",
+                            "environment_blocked": "运行环境不可用",
+                            "initial_draft_invalid": "需求初稿无效",
+                        }.get(details["stop_reason"], details["stop_reason"])
+            except (OSError, ValueError, TypeError):
+                pass
+        if not details["stop_reason"]:
+            details["stop_reason"] = details["failure_class"] or code
+        if not details["current_action"]:
+            details["current_action"] = message[:160]
+        if job.backend == "mock":
+            details["offline_template"] = True
+        return details
+
+    def retry(self, job: Job, *, expected_state_version: int | None = None,
+              expected_baseline_version: int | None = None,
+              expected_baseline_hash: str | None = None) -> None:
+        """优先从最终门恢复；拒绝过期页面操作和同一任务并发恢复。"""
         with self.lock:
+            if job._cancelled or job.state != "error":
+                raise ContractError("NOT_FAILED", "该任务当前不在可重试状态", "job_id")
+            if expected_state_version is not None:
+                if type(expected_state_version) is not int:
+                    raise ContractError("INVALID_FIELD", "expected_state_version 必须是整数",
+                                        "expected_state_version")
+                if expected_state_version != job.state_version:
+                    raise ContractError("STALE_STATE", "页面状态已过期，请刷新后再重试", "job_id")
+            if expected_baseline_version is not None or expected_baseline_hash:
+                baseline_info = self._checkpoint_baseline(job)
+                if not baseline_info:
+                    raise ContractError("NO_CHECKPOINT", "没有可核对版本的检查点", "job_id")
+                if expected_baseline_version is not None and int(
+                        baseline_info.get("version") or 0) != int(expected_baseline_version):
+                    raise ContractError("STALE_CHECKPOINT", "检查点版本已变化，请刷新后再试",
+                                        "job_id")
+                if expected_baseline_hash and str(baseline_info.get("hash") or "") != str(
+                        expected_baseline_hash):
+                    raise ContractError("STALE_CHECKPOINT", "检查点内容已变化，请刷新后再试",
+                                        "job_id")
+            recoverable = (job.checkpoint is not None
+                           or (job.flow == "spec" and self._retry_cache(job) is not None))
+            if not recoverable:
+                raise ContractError("NO_CHECKPOINT", "该任务没有可恢复的检查点或模型输出缓存", "job_id")
             job.state = "running"
             job.error = None
             job.finished_at = None
             job.state_version += 1
         self._start(job, self._retry_execute)
+
+    @staticmethod
+    def _checkpoint_baseline(job: Job) -> dict[str, Any] | None:
+        path = job.checkpoint
+        if path is None or not Path(path).is_file():
+            return None
+        try:
+            data = read_json(Path(path))
+        except (OSError, ValueError):
+            return None
+        baseline = ((data.get("board") or {}).get("baseline")
+                    if isinstance(data, dict) else None)
+        if isinstance(baseline, dict):
+            return {"version": baseline.get("version"), "hash": baseline.get("hash")}
+        return None
 
     @staticmethod
     def _retry_cache(job: Job) -> Path | None:
@@ -774,8 +904,10 @@ class JobStore:
         try:
             result = resume_final_gate(job.checkpoint, agent=agent, answers=job.answers,
                                        await_answers=job.await_answers,
-                                       on_checkpoint=job.milestone, answer_gate=job.wait_for_answers,
-                                       progress=lambda message: job.log(message, self))
+                                       on_checkpoint=job.milestone,
+                                       answer_gate=job.wait_for_answers if job.confirm_inputs else None,
+                                       progress=lambda message: job.log(message, self),
+                                       on_progress_event=lambda event: job.apply_progress_event(event, self))
             payload = _result_payload(result)
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path)
@@ -799,7 +931,7 @@ class JobStore:
             result = run_spec(raw, job.constraints, out_dir=self.runs_dir,
                               case_name=job.case, progress=lambda message: job.log(message, self),
                               agent=agent, confirm=job.confirmed_by, discuss=True, answers=job.answers,
-                              await_answers=job.await_answers,
+                              await_answers=job.await_answers, confirm_inputs=job.confirm_inputs,
                               on_checkpoint=job.milestone,
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path),
@@ -928,6 +1060,9 @@ def _result_payload(result: Any) -> dict[str, Any]:
         "assumptions": board["assumptions"],
         "work_packages": board["work_packages"],
         "non_goals": board["non_goals"],
+        "status": result.report.get("status"),
+        "gate": result.report.get("gate"),
+        "baseline": result.report.get("baseline"),
         "roles": [{"id": role.id, "name": role.name} for role in DISCUSSION_ROLES],
     }
 
@@ -987,7 +1122,7 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
             cli_profiles = cli_settings(overrides, probe=False)[0]
         except ContractError as error:
             raise ApiError(400, error.code, error.message) from error
-    await_answers = bool(payload.get("await_answers", False))
+    await_answers = payload.get("await_answers") is True
     try:
         answer_timeout = float(payload.get("answer_timeout", 0) or 0)
     except (TypeError, ValueError):
@@ -1061,14 +1196,14 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
     raw_confirmer = payload.get("confirmed_by")
     confirmed_by = (_clean_text(raw_confirmer, field="确认人", limit=80) or None
                     if raw_confirmer is not None else None)
-    if flow == "spec" and not confirmed_by:
-        raise ApiError(400, "MISSING_CONFIRMED_BY", "生成设计规格需要填写需求确认人 confirmed_by")
+    # 需求基线通过质量门禁后可自动发布，不再强制要求人工确认人；提供时仅作为附加确认记录。
     return {"idea": idea or case or "", "constraints": constraints, "answers": answers,
             "max_rounds": max_rounds, "threshold": round(threshold, 2),
             "flow": flow, "case": case, "confirmed_by": confirmed_by,
             "live": live, "backend": backend,
             "cli_profiles": cli_profiles,
             "await_answers": await_answers, "answer_timeout": answer_timeout,
+            "confirm_inputs": await_answers and payload.get("confirm_inputs", "run_id" in payload) is True,
             "llm": llm_config}
 
 
@@ -1169,6 +1304,7 @@ def _discussion_view(board: dict[str, Any] | None, events: list[dict[str, Any]])
         "stances": board.get("stances") or {},
         "decisions": list(board.get("decisions") or []),
         "open_questions": list(board.get("open_questions") or []),
+        "baseline": board.get("baseline"),
     }
 
 
@@ -1299,9 +1435,10 @@ def _resume_run(store, target, body, runtime):
                      key=lambda path: path.stat().st_mtime_ns, default=None)
     data = store.checkpoints.read_job_meta(rid) or _legacy_options(target, checkpoint)
     options = {key: data[key] for key in ("idea", "case", "constraints", "max_rounds", "threshold", "flow",
-                                         "live", "backend", "confirmed_by", "await_answers", "answer_timeout")
+                                         "live", "backend", "confirmed_by", "await_answers", "confirm_inputs", "answer_timeout")
                if key in data}
     options.update({key: body[key] for key in ("live", "backend", "confirmed_by") if key in body})
+    options.setdefault("confirm_inputs", data.get("state") == "awaiting_human")
     options = _parse_generate(options, runtime)
     records = {row["question_id"]: row for row in data.get("answered_questions", [])}
     answers = dict(data.get("answers", {}))
@@ -1443,12 +1580,22 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     job = store.get(job_id) if isinstance(job_id, str) else None
                     if job is None:
                         raise ApiError(404, "UNKNOWN_JOB", "找不到需求任务")
+                    expected_version = None
+                    if isinstance(payload, dict) and payload.get("expected_state_version") is not None:
+                        expected_version = payload.get("expected_state_version")
+                    expected_bv = payload.get("expected_baseline_version") if isinstance(payload, dict) else None
+                    expected_bh = payload.get("expected_baseline_hash") if isinstance(payload, dict) else None
                     try:
                         with store.operations:
-                            store.retry(job)
+                            store.retry(job, expected_state_version=expected_version,
+                                        expected_baseline_version=expected_bv,
+                                        expected_baseline_hash=expected_bh)
                     except ContractError as error:
-                        raise ApiError(409, error.code, error.message) from error
-                    self._send_json(200, {"job_id": job.id, "state": job.state})
+                        status = 409 if error.code in {
+                            "NOT_FAILED", "STALE_STATE", "STALE_CHECKPOINT"} else 400
+                        raise ApiError(status, error.code, error.message) from error
+                    self._send_json(200, {"job_id": job.id, "state": job.state,
+                                          "state_version": job.state_version})
                     return
                 if route.path in {"/api/job/pause", "/api/job/resume"}:
                     job_id = payload.get("job_id") if isinstance(payload, dict) else None
@@ -1487,19 +1634,44 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 options = _parse_generate(payload, runtime)
                 if not payload.get("answer_timeout"):
                     options["answer_timeout"] = answer_timeout
-                if "run_id" in payload:
-                    rid = payload["run_id"]
-                    if (not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", rid)
-                            or re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", rid, re.I)):
-                        raise ApiError(400, "INVALID_RUN_ID", "非法运行 ID")
-                    target = base / rid
-                    try:
-                        target.mkdir()
-                    except FileExistsError:
-                        raise ApiError(409, "RUN_EXISTS", "运行目录已存在") from None
-                    options["run_dir"] = target
-                job = store.create(**options)
-                store.submit(job)
+                with store.operations:
+                    resume_run_id = str(payload.get("resume_run_id") or "").strip()
+                    if resume_run_id and "run_id" in payload:
+                        raise ApiError(400, "INVALID_RUN_ID", "不能同时指定新建和恢复运行 ID")
+                    if resume_run_id:
+                        run_dir = (store.runs_dir / resume_run_id).resolve()
+                        if (run_dir.parent != store.runs_dir.resolve()
+                                or not (run_dir / "discussion").is_dir()):
+                            raise ApiError(404, "UNKNOWN_RUN", "找不到要恢复的运行目录")
+                        with store.lock:
+                            active = next((row for row in store._jobs.values()
+                                           if row.run_dir == run_dir
+                                           and row.state in {"queued", "running", "awaiting_human"}),
+                                          None)
+                        if active is not None:
+                            raise ApiError(409, "RUN_ACTIVE",
+                                           "该运行已有活动恢复执行者，请等待或先停止")
+                        checkpoints = sorted(
+                            (run_dir / "discussion").glob("*/checkpoint.json"),
+                            key=lambda entry: entry.stat().st_mtime_ns, reverse=True)
+                        checkpoint = (checkpoints[0] if checkpoints
+                                      else run_dir / "checkpoint.json")
+                        if not checkpoint.is_file():
+                            raise ApiError(404, "NO_CHECKPOINT", "该运行没有可恢复的检查点")
+                        options.update(flow="spec", run_dir=run_dir, checkpoint=checkpoint)
+                    elif "run_id" in payload:
+                        rid = payload["run_id"]
+                        if (not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", rid)
+                                or re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", rid, re.I)):
+                            raise ApiError(400, "INVALID_RUN_ID", "非法运行 ID")
+                        target = base / rid
+                        try:
+                            target.mkdir()
+                        except FileExistsError:
+                            raise ApiError(409, "RUN_EXISTS", "运行目录已存在") from None
+                        options["run_dir"] = target
+                    job = store.create(**options)
+                    store.submit(job)
                 self._send_json(HTTPStatus.ACCEPTED, {"job_id": job.id,
                                                       "state": job.state,
                                                       "run_id": payload.get("run_id")})

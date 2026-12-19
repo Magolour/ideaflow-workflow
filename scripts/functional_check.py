@@ -54,6 +54,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
+def _hidden_windows_kwargs(*, new_group: bool = False) -> dict:
+    if os.name != "nt":
+        return {"start_new_session": True} if new_group else {}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if new_group:
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return {"creationflags": flags, "startupinfo": info}
+
+
 class ConfigError(Exception):
     """Bad project config, case file or attempt id: exit code 2."""
 
@@ -182,7 +194,8 @@ def terminate_tree(proc: subprocess.Popen) -> None:
         return
     if os.name == "nt":
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                       capture_output=True, timeout=15, check=False)
+                       capture_output=True, timeout=15, check=False,
+                       **_hidden_windows_kwargs())
     else:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -214,8 +227,7 @@ def _drain(stream, sink: list, limit: int, state: dict, key: str) -> None:
 
 def run_command(argv: list[str], cwd: Path, env: dict, timeout: float) -> dict:
     started = time.monotonic()
-    kwargs = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-              if os.name == "nt" else {"start_new_session": True})
+    kwargs = _hidden_windows_kwargs(new_group=True)
     try:
         proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -464,8 +476,7 @@ def start_server(config: dict, project: Path, python: Path, env: dict,
     evidence.mkdir(parents=True, exist_ok=True)
     log_path = evidence / "server.log"
     log = log_path.open("w", encoding="utf-8")
-    kwargs = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-              if os.name == "nt" else {"start_new_session": True})
+    kwargs = _hidden_windows_kwargs(new_group=True)
     try:
         proc = subprocess.Popen(argv, cwd=str(project), env=server_env,
                                 stdin=subprocess.DEVNULL, stdout=log,

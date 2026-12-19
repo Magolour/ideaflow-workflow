@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -102,9 +104,9 @@ SYNTHESIZER = Role(
     must_answer=(
         "哪些观点可以合并，哪些必须分开保留？",
         "少数意见和重大风险是否都写进了方案？",
-        "哪些问题必须留给人工裁决？",
+        "普通细节应选择哪个唯一可调整默认值？",
     ),
-    forbidden="只做结构化，不做价值判断；不得删除少数意见。",
+    forbidden="不得改写用户硬约束；不得删除少数意见（应归档或记入历史）；修订必须真正生效。",
     temperature=0.3,
 )
 
@@ -136,6 +138,32 @@ EVALUATION_LABEL = {
     "cost": "成本与周期",
     "risk": "风险可控程度",
 }
+
+
+ROLE_DOC_DIR = Path(__file__).resolve().parent / "role_docs"
+ROLE_DOC_FILES = {
+    "ba": "ba.md", "user": "user.md", "tech": "tech.md",
+    "innovation": "innovation.md", "risk": "risk.md", "skeptic": "skeptic.md",
+    "synthesizer": "synthesizer.md",
+}
+
+
+def role_doc(role_id: str) -> tuple[str, str]:
+    """显式加载角色行为 MD，返回（正文，内容哈希）；找不到时返回空文档。"""
+    name = ROLE_DOC_FILES.get(role_id)
+    if not name:
+        return "", ""
+    path = ROLE_DOC_DIR / name
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return "", ""
+    return text, hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def role_doc_versions(role_ids: list[str] | tuple[str, ...] | None = None) -> dict[str, str]:
+    ids = role_ids or tuple(ROLE_DOC_FILES)
+    return {role_id: role_doc(role_id)[1] for role_id in ids if role_doc(role_id)[1]}
 
 
 def role_card(role_id: str) -> Role:

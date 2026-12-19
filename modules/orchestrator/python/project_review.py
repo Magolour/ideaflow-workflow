@@ -73,6 +73,11 @@ SYSTEM_PROMPT = (
     '"evidence":"具体依据","suggestion":"修改建议"}]}。'
     "只要有 severity=blocking 的 finding 或任何 ACC 不是 covered，verdict 必须是 issues_found，"
     "不能是 passed；信息不足无法判断时使用 manual_required。"
+    "已知契约语义：tests/t_acc_cases.json 的 source_hash 绑定的是 spec.acceptance 集合哈希，"
+    "不等于 spec.json 正文 hash，二者不同是正常的，不要判为证据不一致；"
+    "snapshot_ref/review_ref 为占位 hash 只说明历史来源未经上游验证，不要要求改成规格正文 hash；"
+    "scaffold 条目 contract_source=legacy_compat_pending 或参数/返回类型为 pending 表示历史规格缺类型、"
+    "应以补全契约的方式处理，不要要求实现迁就任意推断类型。"
 )
 
 
@@ -186,10 +191,11 @@ def _known_ids(spec: dict) -> tuple[set[str], set[str]]:
 
 
 def _spec_summary(spec: dict) -> dict:
-    keys = ("spec_id", "version", "hash", "status", "architecture", "decisions",
+    keys = ("spec_id", "version", "hash", "status", "app_type", "architecture",
+            "delivery_contract", "requirements", "constraints", "decisions",
             "modules", "mapping", "acceptance", "non_goals", "open_items", "not_adopted",
-            "requirements")
-    return {key: spec.get(key) for key in keys if key in spec}
+            "product", "escalation")
+    return {key: spec.get(key) for key in keys if key in spec and spec.get(key) is not None}
 
 
 def _read_json(path: Path) -> dict | None:
@@ -206,7 +212,8 @@ def _manifest_summary(root: Path) -> dict:
         if data:
             return {key: data.get(key) for key in (
                 "app_name", "app_type", "summary", "dependencies", "entrypoint",
-                "health_check", "usage_examples", "user_journeys") if key in data}
+                "health_check", "usage_examples", "user_journeys",
+                "delivery_contract", "required_artifacts") if key in data}
     return {}
 
 
@@ -233,7 +240,8 @@ def build_context(root, spec: dict, *, plan: dict | None = None,
     root = Path(root).resolve()
     files, stack = project_files(root)
     manifest = _manifest_summary(root)
-    project_type = (manifest.get("app_type") or (scaffold or {}).get("app_type")
+    project_type = (manifest.get("app_type") or (spec or {}).get("app_type")
+                    or (scaffold or {}).get("app_type")
                     or (scaffold or {}).get("product_type") or "unknown")
     if scaffold is None:
         scaffold = _read_json(root / "scaffold_contract.json") or {}
@@ -268,6 +276,10 @@ def build_context(root, spec: dict, *, plan: dict | None = None,
             "files": files,
         },
         "spec": _spec_summary(spec or {}),
+        "delivery_contract": ((spec or {}).get("delivery_contract")
+                              if isinstance((spec or {}).get("delivery_contract"), dict)
+                              else (manifest.get("delivery_contract")
+                                    if isinstance(manifest.get("delivery_contract"), dict) else {})),
         "plan": {"plan_id": (plan or {}).get("plan_id"),
                  "version": (plan or {}).get("version"),
                  "tasks": task_rows},

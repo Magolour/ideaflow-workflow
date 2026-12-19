@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .constraints import deadline_days, forbidden_subjects, headcount, introduces_subject
+from .constraints import assess_constraint, deadline_days, forbidden_subjects, headcount
 from .snapshot import Snapshot
 from .spec import Spec
 from .storage import content_hash, write_json
@@ -23,8 +23,11 @@ TYPE_SEVERITY = {
     "COVERAGE_MISSING_ACCEPTANCE": "blocking",
     "REQUIREMENT_OVERRIDDEN": "blocking",
     "DISCUSSION_UNRESOLVED": "blocking",
+    "ENGINEERING_TASK_OPEN": "blocking",
     "CONSTRAINT_CONFLICT": "blocking",
-    "CONSTRAINT_VIOLATION": "blocking",
+    # 关键词匹配只产生待复核候选，不直接阻断发布。
+    "CONSTRAINT_VIOLATION": "major",
+    "CONSTRAINT_UNCERTAIN": "major",
     "CONSTRAINT_RISK": "major",
     "CONSTRAINT_UNVERIFIED": "major",
     "ACCEPTANCE_NOT_MEASURABLE": "major",
@@ -42,8 +45,10 @@ TYPE_LABEL = {
     "COVERAGE_MISSING_ACCEPTANCE": "需求没有验收条件",
     "REQUIREMENT_OVERRIDDEN": "需求被降级或未满足",
     "DISCUSSION_UNRESOLVED": "讨论仍有未解决的阻断",
+    "ENGINEERING_TASK_OPEN": "工程风险任务尚未关闭并验证",
     "CONSTRAINT_CONFLICT": "估算与期限冲突",
     "CONSTRAINT_VIOLATION": "方案违反禁止项",
+    "CONSTRAINT_UNCERTAIN": "约束与方案关系待定向复核",
     "CONSTRAINT_RISK": "人力与并行度不匹配",
     "CONSTRAINT_UNVERIFIED": "约束没有核对方式",
     "ACCEPTANCE_NOT_MEASURABLE": "验收条件不可度量",
@@ -58,7 +63,7 @@ TYPE_LABEL = {
 
 MEASURABLE = re.compile(
     r"\d+\s*(?:%|台|步|小时|分钟|天|人|次|条|ms|秒)|[≤≥<>]|通过率|成功率|阈值|100%|"
-    r"输入样例|预期输出|逐项一致|断言|测试用例")
+    r"输入样例|预期输出|逐项一致|断言|测试用例|输入\s*[:：]|预期\s*[:：]")
 
 
 def _issue(rows: list[dict[str, Any]], issue_type: str, message: str, *,
@@ -84,6 +89,10 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
         if item.get("origin") == "discussion":
             _issue(issues, "DISCUSSION_UNRESOLVED", item["question"],
                    fix_hint="核实该事项并将结论写入规格，再确认交付。")
+        elif item.get("origin") == "implementation_risk":
+            _issue(issues, "ENGINEERING_TASK_OPEN", item["question"],
+                   requirement_ids=list(item.get("impact") or []),
+                   fix_hint="完成关联工程任务并提交关闭证据；不能从讨论中移出代替修复。")
     modules = {module_id for row in spec.modules for module_id in [row["id"]]}
     mapped = {row["requirement_id"] for row in spec.mapping}
     accepted = {row["requirement_id"] for row in spec.acceptance}
@@ -247,18 +256,54 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
             continue
         if subjects:
             verified += 1
-            hit = next(
-                ((row, subject) for row in spec.decisions if row["satisfies"] != "declined"
-                 for subject in subjects if introduces_subject(subject, row["choice"])),
-                None,
-            )
-            if hit:
-                decision, subject = hit
-                _issue(issues, "CONSTRAINT_VIOLATION",
-                       f"{decision['id']} 包含被约束排除的内容：{subject}",
-                       requirement_ids=decision["requirement_ids"],
-                       constraint_ids=[cid],
-                       fix_hint="删除相关模块，或由人确认放宽该约束")
+            conflict = None
+            uncertain = None
+            for row in spec.decisions:
+                if row["satisfies"] == "declined":
+                    continue
+                result = assess_constraint(text, str(row.get("choice") or ""))
+                if result["status"] == "conflict" and conflict is None:
+                    conflict = (row, result)
+                elif result["status"] == "uncertain" and uncertain is None:
+                    uncertain = (row, result)
+            if conflict:
+                decision, result = conflict
+                issue_id = f"AUD-{len(issues) + 1:02d}"
+                issues.append({
+                    "id": issue_id, "type": "CONSTRAINT_VIOLATION",
+                    "label": TYPE_LABEL["CONSTRAINT_VIOLATION"],
+                    "severity": TYPE_SEVERITY["CONSTRAINT_VIOLATION"],
+                    "message": f"{decision['id']} 包含被约束排除的内容：{result['subject']}",
+                    "requirement_ids": list(decision["requirement_ids"]),
+                    "constraint_ids": [cid], "status": "open",
+                    "review_required": True, "blocking": False,
+                    "fix_hint": "由当前版本审查角色核对原文证据：确认冲突后修订目标条目；无法确定则定向复核",
+                    "evidence": {
+                        "constraint": text, "subject": result["subject"],
+                        "decision_id": decision["id"],
+                        "candidate": str(decision.get("choice") or ""),
+                        "snippet": result["evidence"],
+                    },
+                })
+            elif uncertain:
+                decision, result = uncertain
+                issue_id = f"AUD-{len(issues) + 1:02d}"
+                issues.append({
+                    "id": issue_id, "type": "CONSTRAINT_UNCERTAIN",
+                    "label": TYPE_LABEL["CONSTRAINT_UNCERTAIN"],
+                    "severity": TYPE_SEVERITY["CONSTRAINT_UNCERTAIN"],
+                    "message": f"{decision['id']} 与约束「{text}」的关系无法确定，需定向复核",
+                    "requirement_ids": list(decision["requirement_ids"]),
+                    "constraint_ids": [cid], "status": "open",
+                    "review_required": True, "blocking": False,
+                    "fix_hint": "只复核该约束与对应决策，明确补充实现边界或修订约束表述",
+                    "evidence": {
+                        "constraint": text, "subject": result["subject"],
+                        "decision_id": decision["id"],
+                        "candidate": str(decision.get("choice") or ""),
+                        "snippet": result["evidence"],
+                    },
+                })
             continue
         _issue(issues, "CONSTRAINT_UNVERIFIED", f"{cid}「{text}」没有核对方式",
                constraint_ids=[cid], fix_hint="写明如何验证该约束")
@@ -294,7 +339,8 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
                          "version": snapshot.version, "hash": snapshot.hash},
         "issues": issues,
         "counts": counts,
-        "passed": counts["blocking"] == 0,
+        "passed": counts["blocking"] == 0 and not any(
+            row["type"] == "CONSTRAINT_UNCERTAIN" for row in issues),
         "checks": {
             "coverage": {"requirements": coverage_total,
                          "with_decision": covered_decisions,

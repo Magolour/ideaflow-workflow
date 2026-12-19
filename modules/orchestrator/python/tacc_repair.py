@@ -25,6 +25,7 @@ from pathlib import Path
 import assembly
 import repair
 from scaffold_contract import validate_contract
+from win_process import hidden_process_kwargs
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -280,7 +281,8 @@ def rerun_tacc(*, workspace: Path, spec: Path, cases: Path | None,
         command += ["--baseline", str(baseline)]
     proc = subprocess.run(command, cwd=str(REPO_ROOT), capture_output=True, text=True,
                           env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
-                          encoding="utf-8", errors="replace", timeout=1800)
+                          encoding="utf-8", errors="replace", timeout=1800,
+                          **hidden_process_kwargs())
     summary = {
         "command": command,
         "exit_code": proc.returncode,
@@ -301,6 +303,57 @@ def rerun_tacc(*, workspace: Path, spec: Path, cases: Path | None,
     return summary
 
 
+def _web_app_type(spec_file: Path, scaffold: dict) -> str:
+    explicit = str(scaffold.get("app_type") or "").strip().lower()
+    if explicit:
+        return explicit
+    try:
+        spec = json.loads(spec_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "cli"
+    return str(spec.get("app_type") or "cli").strip().lower()
+
+
+def _web_targets(classification: dict, scaffold: dict, profile: dict,
+                 max_rounds: int) -> list[str]:
+    from web_project import _web_asset_modules
+
+    web = (profile or {}).get("web") or {}
+    backend = web.get("backend") or {}
+    modules = [item["module_id"] for item in scaffold.get("modules") or []]
+    assets_js = [m["module_id"] for m in _web_asset_modules(scaffold)
+                 if m.get("language") == "javascript"]
+    assets_html = [m["module_id"] for m in _web_asset_modules(scaffold)
+                   if m.get("language") == "html"]
+    targets: list[str] = []
+    for failure in classification.get("repairable") or []:
+        target = str(failure.get("target") or "")
+        candidates: list[str] = []
+        if target == "web/backend" and backend.get("module"):
+            candidates = [f"MOD-{backend['module']}"]
+        elif target == "web/frontend":
+            detail = str(failure.get("detail") or "")
+            if "缺少" in detail or "selector" in detail.lower():
+                candidates = assets_html + assets_js
+            else:
+                candidates = assets_js + assets_html
+        elif target in {"web/entry", "entry"}:
+            candidates = ["entry"]
+        for item in candidates:
+            if item in modules or item == "entry":
+                if item not in targets:
+                    targets.append(item)
+    for hint in classification.get("module_hints") or []:
+        if hint in modules and hint not in targets:
+            targets.append(hint)
+    for module_id in modules:
+        if module_id not in targets:
+            targets.append(module_id)
+    if "entry" not in targets:
+        targets.append("entry")
+    return targets[:max(1, max_rounds)]
+
+
 def repair_from_report(*, workspace: str | Path, report_path: str | Path,
                        spec_path: str | Path, scaffold: dict, profile: dict,
                        provider, max_rounds: int = 2,
@@ -315,6 +368,7 @@ def repair_from_report(*, workspace: str | Path, report_path: str | Path,
     report_file = Path(report_path).resolve()
     spec_file = Path(spec_path).resolve()
     policy_file = Path(policy_path or DEFAULT_POLICY).resolve()
+    app_type = _web_app_type(spec_file, scaffold)
     evidence = Path(evidence_dir).resolve() if evidence_dir else None
     bridge: dict = {
         "schema_version": "1.0",
@@ -360,12 +414,17 @@ def repair_from_report(*, workspace: str | Path, report_path: str | Path,
     if not classification["repairable"]:
         return finish("blocked", "所有失败项都属于不可返修类别（契约/环境/覆盖/基线）",
                       blocked=classification["blocked"])
-    targets = plan_targets(classification, scaffold, max_rounds=max_rounds)
+    if app_type == "web":
+        targets = _web_targets(classification, scaffold, profile, max_rounds)
+    else:
+        targets = plan_targets(classification, scaffold, max_rounds=max_rounds)
     bridge["targets"] = targets
     failure_brief = _brief(report, classification)
     manifest_path = _manifest_path(root, scaffold)
 
     checks: dict | None = None
+    max_provider_calls = max(2, max_rounds * 2)
+    provider_calls = 0
     for round_no in range(1, max_rounds + 1):
         target = targets[(round_no - 1) % len(targets)]
         tests_before = _tests_digest(root, scaffold)
@@ -373,7 +432,24 @@ def repair_from_report(*, workspace: str | Path, report_path: str | Path,
         request_id = f"repair:integration:{round_no}"
 
         def chat(system: str, user: str, _rid: str = request_id):
-            return provider(system, user, request_id=_rid)
+            nonlocal provider_calls
+            prompt = user
+            while True:
+                if provider_calls >= max_provider_calls:
+                    raise RuntimeError("PROVIDER_BUDGET_EXHAUSTED: 返修模型调用预算已耗尽")
+                provider_calls += 1
+                try:
+                    return provider(system, prompt, request_id=_rid)
+                except Exception as exc:  # noqa: BLE001 - 仅 JSON 格式故障做局部重试
+                    if (getattr(exc, "code", "") == "CLI_BAD_JSON"
+                            and provider_calls < max_provider_calls):
+                        prompt = (
+                            user
+                            + "\n\n上次模型输出不是合法 JSON 对象；请只返回一个 JSON 对象，"
+                            "不要代码围栏、解释或额外文本，并保留 target/code/notes 字段。"
+                        )
+                        continue
+                    raise
 
         round_record: dict = {
             "round": round_no,
@@ -382,9 +458,16 @@ def repair_from_report(*, workspace: str | Path, report_path: str | Path,
             "files_before": hashes_before,
         }
         try:
-            outcome = repair.apply_integration_repair(
-                root, scaffold, failure_brief, chat, round_no=round_no,
-                preferred_target=target)
+            if app_type == "web":
+                import web_project
+                outcome = web_project.repair_target(
+                    root, json.loads(spec_file.read_text(encoding="utf-8")),
+                    scaffold, profile, target, failure_brief, chat, round_no=round_no)
+            else:
+                outcome = repair.apply_integration_repair(
+                    root, scaffold, failure_brief, chat, round_no=round_no,
+                    preferred_target=target,
+                    spec=_load_json(spec_file, "设计规格"), profile=profile)
         except repair.RepairError as error:
             round_record.update({"result": "rejected", "reason": error.reason,
                                  "detail": error.detail})
@@ -393,9 +476,27 @@ def repair_from_report(*, workspace: str | Path, report_path: str | Path,
                 return finish("failed", f"第 {round_no} 轮返修被拒绝：{error.reason}")
             continue
         except Exception as error:  # noqa: BLE001 - provider/网络故障必须留证据并停止
+            if app_type == "web" and getattr(error, "reason", ""):
+                round_record.update({"result": "rejected",
+                                     "reason": getattr(error, "reason", ""),
+                                     "detail": str(error)[:500]})
+                bridge["rounds"].append(round_record)
+                if getattr(error, "reason", "") in {"BAD_TARGET", "ASSET_CONTRACT", "TEST_MUTATION"}:
+                    return finish("failed",
+                                  f"第 {round_no} 轮 Web 返修被拒绝：{getattr(error, 'reason', '')}")
+                continue
+            raw_output = str(getattr(error, "raw_output", "") or "")
+            evidence_file = None
+            if evidence is not None and raw_output:
+                evidence.mkdir(parents=True, exist_ok=True)
+                raw_path = evidence / f"repair-round-{round_no}-invalid-output.txt"
+                raw_path.write_text(raw_output, encoding="utf-8")
+                evidence_file = str(raw_path)
             round_record.update({"result": "provider_error",
                                  "reason": type(error).__name__,
-                                 "detail": str(error)[:500]})
+                                 "detail": str(error)[:500],
+                                 "raw_output_excerpt": raw_output[:500],
+                                 "raw_output_file": evidence_file})
             bridge["rounds"].append(round_record)
             return finish("failed", f"第 {round_no} 轮返修执行失败：{type(error).__name__}")
         if outcome.get("proposal"):
@@ -418,7 +519,13 @@ def repair_from_report(*, workspace: str | Path, report_path: str | Path,
             bridge["rounds"].append(round_record)
             return finish("failed", f"第 {round_no} 轮测试基线被改动，拒绝提交")
         manifest = _load_json(manifest_path, "成品清单")
-        checks = assembly.run_checks(root, manifest, scaffold, profile)
+        if app_type == "web":
+            import project_adapters
+            checks = project_adapters.adapter_for(
+                json.loads(spec_file.read_text(encoding="utf-8")), profile,
+                require_explicit=True).run_checks(root, manifest, scaffold, profile)
+        else:
+            checks = assembly.run_checks(root, manifest, scaffold, profile)
         round_record["checks_problems"] = checks["problems"]
         bridge["rounds"].append(round_record)
         if not checks["problems"]:

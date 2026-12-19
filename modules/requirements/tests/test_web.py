@@ -149,8 +149,10 @@ class ApiTest(unittest.TestCase):
         result = job["result"]
         self.assertTrue(result["markdown"].startswith("# "))
         self.assertIn("<h2", result["html"])
-        self.assertTrue(result["options"])
+        self.assertEqual(result["options"], [])
         self.assertTrue(result["objections"])
+        self.assertEqual(result["baseline"]["status"], "published")
+        self.assertTrue(result["baseline"]["gate"]["passed"])
         self.assertIn("label", result["consensus"])
         self.assertIn(result["consensus"]["state"],
                       ("consensus", "conditional", "pending_verification", "no_consensus"))
@@ -211,85 +213,29 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(body)["error"]["code"], "INVALID_CASE")
 
-    def test_discuss_answer_resumes_same_run(self) -> None:
-        """第 14 条：阻断项必须人工答复，待澄清项可以逐条答复或直接继续。"""
+    def test_closed_loop_discussion_completes_without_human_answers(self) -> None:
         status, body = self.post("/api/generate", {
-            "idea": "做一个校园二手书交易小程序", "max_rounds": 1,
+            "flow": "spec", "idea": "做一个校园二手书交易小程序", "max_rounds": 1,
             "await_answers": True,
         })
         self.assertEqual(status, 202)
         job_id = json.loads(body)["job_id"]
-
-        answered_ids: set[str] = set()
-        saw_optional = False
-        for _ in range(6):
-            job = self.wait_job_state(job_id, ("awaiting_human", "done", "error"))
-            if job["state"] != "awaiting_human":
-                break
-            pending = job["pending_questions"]
-            self.assertTrue(pending)
-            optional = [row for row in pending if not row["blocking"]]
-            saw_optional = saw_optional or bool(optional)
-            self.assertFalse(job["can_continue"] and job["answered_questions"] == [] and
-                             any(row["blocking"] for row in pending))
-
-            for row in [item for item in pending if item["blocking"]]:
-                _, _, current = self.get(f"/api/job?id={job_id}")
-                version = json.loads(current)["job"]["state_version"]
-                status, body = self.post("/api/job/answer", {
-                    "job_id": job_id, "question_id": row["id"], "answer": "由学生会验收",
-                    "actor": "tester", "expected_state_version": version,
-                })
-                self.assertEqual(status, 200, body)
-                self.assertEqual(json.loads(body)["question"]["answer"], "由学生会验收")
-                answered_ids.add(row["id"])
-
-                # 重复提交必须被拒，且不覆盖首条记录
-                status, body = self.post("/api/job/answer", {
-                    "job_id": job_id, "question_id": row["id"], "answer": "重复",
-                    "actor": "tester",
-                })
-                self.assertEqual(status, 409)
-                self.assertIn(json.loads(body)["error"]["code"],
-                              ("QUESTION_ALREADY_ANSWERED", "JOB_TERMINAL"))
-
-            if optional:
-                _, _, current = self.get(f"/api/job?id={job_id}")
-                latest = json.loads(current)["job"]
-                self.assertEqual(latest["state"], "awaiting_human")
-                status, body = self.post("/api/job/answer", {
-                    "job_id": job_id, "action": "continue",
-                    "expected_state_version": latest["state_version"],
-                })
-                self.assertEqual(status, 200, body)
-                self.assertEqual(json.loads(body)["status"], "continued")
-
-        # 模拟刷新 / 重开页面：同一 job 仍能取回，且已答记录不丢。
-        _, _, current = self.get(f"/api/job?id={job_id}")
-        refreshed = json.loads(current)["job"]
-        self.assertEqual(refreshed["id"], job_id)
-        self.assertEqual({row["question_id"] for row in refreshed["answered_questions"]},
-                         answered_ids)
-
         job = self.wait_job_state(job_id, ("done", "error"))
         self.assertEqual(job["state"], "done", job.get("error"))
-        # 讨论中追加的可选问题只留在黑板，不再塞进人工面板。
-        run_dir = self.runs / job["result"]["run_id"]
+        self.assertEqual(job["pending_questions"], [])
+        self.assertEqual(job["answered_questions"], [])
+        result = job["result"]
+        self.assertEqual(result["status"], "confirmed")
+        baseline = result["baseline"]
+        self.assertEqual(baseline["status"], "published")
+        self.assertTrue(baseline["gate"]["passed"])
+        run_dir = self.runs / result["run_id"]
         self.assertTrue((run_dir / "proposal.md").exists())
-        self.assertTrue((run_dir / "answers.v1.json").exists())
+        self.assertTrue((run_dir / "baseline.json").exists())
+        self.assertTrue((run_dir / "prd.md").exists())
 
-        answered = json.loads(
-            (run_dir / "run.json").read_text(encoding="utf-8"))["answered_questions"]
-        self.assertEqual({row["question_id"] for row in answered}, answered_ids)
-        questions = json.loads(
-            (run_dir / "blackboard.json").read_text(encoding="utf-8"))["open_questions"]
-        owners = {row["owner"] for row in questions if row["id"] in answered_ids}
-        self.assertEqual(owners, {"human"})
-
-        # 任务结束后不能再答复
         status, body = self.post("/api/job/answer", {
-            "job_id": job_id, "question_id": sorted(answered_ids)[0], "answer": "迟到",
-            "actor": "tester",
+            "job_id": job_id, "question_id": "Q-001", "answer": "迟到", "actor": "tester",
         })
         self.assertEqual(status, 409)
         self.assertEqual(json.loads(body)["error"]["code"], "JOB_TERMINAL")
@@ -301,11 +247,17 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(body)["error"]["code"], "UNKNOWN_JOB")
 
-    def test_spec_generate_requires_confirmed_by(self) -> None:
+    def test_spec_generate_allows_auto_publish_without_confirmed_by(self) -> None:
         status, body = self.post("/api/generate", {"flow": "spec", "idea": "做一个计算器",
                                                    "confirmed_by": "   "})
-        self.assertEqual(status, 400)
-        self.assertEqual(json.loads(body)["error"]["code"], "MISSING_CONFIRMED_BY")
+        self.assertEqual(status, 202)
+        job_id = json.loads(body)["job_id"]
+        job = self.wait_job_state(job_id, ("done", "error"), timeout=40)
+        self.assertEqual(job["state"], "done", job.get("error"))
+        result = job["result"]
+        self.assertEqual(result["status"], "confirmed")
+        self.assertEqual(result["baseline"]["status"], "published")
+        self.assertIsNotNone(result["files"].get("prd"))
 
     def test_spec_flow_and_downloads(self) -> None:
         status, body = self.post("/api/generate", {

@@ -1,0 +1,60 @@
+{
+  "package": "staticcounter",
+  "app_name": "点击计数器",
+  "app_type": "web",
+  "summary": "单文件静态点击计数器",
+  "dependencies": {
+    "runtime": "browser",
+    "packages": []
+  },
+  "web": {
+    "delivery": "single_file",
+    "entry": "index.html",
+    "checks": [
+      {
+        "id": "ui-inc",
+        "type": "browser",
+        "steps": [
+          {
+            "action": "click",
+            "selector": "#inc"
+          },
+          {
+            "action": "expect_text",
+            "text": "1"
+          }
+        ],
+        "acceptance_ids": [
+          "ACC-01"
+        ],
+        "category": "normal",
+        "screenshot": "after-click"
+      },
+      {
+        "id": "page-home",
+        "type": "page",
+        "path": "/",
+        "must_contain": [
+          "id=\"inc\"",
+          "id=\"count\""
+        ],
+        "acceptance_ids": [
+          "ACC-01"
+        ],
+        "category": "normal"
+      }
+    ]
+  },
+  "modules": {},
+  "user_journeys": [
+    {
+      "journey_id": "UJ-01",
+      "title": "点击计数",
+      "steps": [
+        "打开页面",
+        "点击加一"
+      ],
+      "expected_outcome": "页面显示 1"
+    }
+  ]
+}

@@ -281,6 +281,34 @@ const sendEvent = async packet => { sent.push(packet); };
             self.assertIn(token, self.js, f"OLD-03 缺少 {token}")
         self.assertIn("需求分析结果已不在服务端内存", self.js, "job 丢失时要区分入口而不是一律显示规格入口")
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证需求阶段自动跟随")
+    def test_req_phase_auto_follow_never_yanks_manual_navigation(self):
+        """需求 job 运行中：阶段推进时只跟随仍停在上一阶段页面的用户，手动打开其他页面/总览不被弹走。"""
+        js = self.js
+        start = js.index("let reqPhaseWatch =")
+        end = js.index("async function loadJob(", start)
+        src = js[start:end]
+        self.assertIn("advanceReqPhaseWatch(S.job, S.view, S.stage)", js)
+
+        script = r"""
+const assert = require("node:assert/strict");
+""" + src + r"""
+const job = (id, phase, state = "running") => ({ id, state, live_progress: { phase } });
+
+assert.equal(advanceReqPhaseWatch(job("job-1", "discussion"), "process", "discussion"), "");
+assert.equal(advanceReqPhaseWatch(job("job-1", "discussion"), "process", "spec"), "");
+assert.equal(advanceReqPhaseWatch(job("job-1", "snapshot"), "process", "discussion"), "snapshot");
+assert.equal(advanceReqPhaseWatch(job("job-1", "snapshot"), "process", "snapshot"), "");
+assert.equal(advanceReqPhaseWatch(job("job-1", "draft"), "process", "spec"), "");
+assert.equal(advanceReqPhaseWatch(job("job-1", "review"), "overview", "snapshot"), "");
+assert.equal(advanceReqPhaseWatch(job("job-1", "spec"), "panorama", "review"), "");
+assert.equal(advanceReqPhaseWatch(job("job-2", "draft"), "process", "discussion"), "");
+assert.equal(advanceReqPhaseWatch(job("job-2", "review"), "process", "draft"), "review");
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     def test_new01_pending_list_grading(self):
         """NEW-01：阻断置顶高亮，非阻断默认折叠并可一键跳过。"""
         for token in ("is-blocking", "data-pending-optional", "data-skip-optional",
@@ -339,7 +367,7 @@ console.log("ok");
         """W-02：讨论纪要 / 正式需求 / 快照分开呈现，签核要真实姓名并留痕。"""
         for token in ("需求三件套", "讨论纪要", "正式需求", "需求快照 JSON",
                       "artifact=proposal", "artifact=prd", "artifact=snapshot",
-                      "artifact=spec-md", "artifact=spec-input", "confirmed_by: confirmedBy"):
+                      "artifact=spec-md", "artifact=spec-input", "if (confirmedBy) payload.confirmed_by = confirmedBy"):
             self.assertIn(token, self.js, f"W-02 三件套缺少 {token}")
         for token in ("确认人姓名", "rememberSignature", "signatureOf", "已签核"):
             self.assertIn(token, self.js, f"W-02 签核缺少 {token}")
@@ -3642,6 +3670,182 @@ renderTopbar = () => {};
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
                                 capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+
+class EventStreamSyncTest(unittest.TestCase):
+    """前端按后端事件流同步：重连不重复、换运行清空旧事件。"""
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证讨论阶段进度")
+    def test_discussion_substages_mark_skipped_and_finished_states(self):
+        app_js = (ROOT / "modules" / "visualization" / "web" / "app.js").read_text(
+            encoding="utf-8")
+        script = r"""
+const assert = require("node:assert/strict");
+""" + app_js.rsplit("init();", 1)[0] + r"""
+const mid = {substage: "gate", spec_step: "discussion",
+  completed_substages: ["clarify", "diverge", "baseline", "critique"],
+  completed_spec_steps: []};
+assert.equal(discussionLiveFinished(mid), false);
+const stages = discussionStagesFor(null, mid);
+const byKey = Object.fromEntries(stages.map(s => [s.key, s]));
+assert.equal(byKey.respond.done, true, "门禁前未触发的修订与复核不应显示未完成");
+assert.equal(byKey.gate.active, true);
+const after = {substage: "gate", spec_step: "drafts",
+  completed_substages: ["clarify", "diverge", "baseline", "critique"],
+  completed_spec_steps: ["discussion", "snapshot"]};
+assert.equal(discussionLiveFinished(after), true);
+assert.ok(discussionStagesFor(null, after).every(s => s.done && !s.active));
+// 新一轮审查开始后，上一轮留下的“修订与复核”完成记录不应越过当前活动阶段显示为完成。
+const nextRound = {substage: "critique", round: 3, spec_step: "discussion",
+  completed_substages: ["clarify", "diverge", "baseline", "critique", "respond"],
+  completed_spec_steps: []};
+const roundStages = Object.fromEntries(discussionStagesFor(null, nextRound).map(s => [s.key, s]));
+assert.equal(roundStages.critique.active, true);
+assert.equal(roundStages.respond.done, false, "旧轮次的修订与复核不能显示为当前轮已完成");
+assert.equal(roundStages.gate.done, false);
+assert.equal(discussionStagesFor(null, nextRound).filter(s => s.done).length, 3);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证事件流同步")
+    def test_poll_resets_events_on_new_run_and_dedups_seq(self):
+        app_js = (ROOT / "modules" / "visualization" / "web" / "app.js").read_text(
+            encoding="utf-8")
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {
+  querySelector: key => nodes[key] ||= {
+    dataset: {}, options: [], innerHTML: "", textContent: "", hidden: false, value: "",
+    classList: { toggle() {}, add() {}, remove() {} }, addEventListener() {},
+  },
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+const location = { href: "http://127.0.0.1:8765/", search: "" };
+const window = { location };
+const localStorage = {
+  _m: new Map(),
+  getItem(k) { return this._m.has(k) ? this._m.get(k) : null; },
+  setItem(k, v) { this._m.set(k, String(v)); },
+  removeItem(k) { this._m.delete(k); },
+};
+const responses = [
+  { run_id: "RUN-A", status: "running", done: 0, total: 2, tasks: [],
+    event_log: [{ seq: 1, action: "created" }, { seq: 2, action: "a" }], next_since: 2 },
+  { run_id: "RUN-A", status: "running", done: 0, total: 2, tasks: [],
+    event_log: [{ seq: 2, action: "a" }, { seq: 3, action: "b" }], next_since: 3 },
+  { run_id: "RUN-B", status: "running", done: 0, total: 2, tasks: [],
+    event_log: [{ seq: 3, action: "stale" }], next_since: 3 },
+  { run_id: "RUN-B", status: "running", done: 0, total: 2, tasks: [],
+    event_log: [{ seq: 1, action: "b1" }, { seq: 2, action: "b2" }], next_since: 2 },
+];
+const urls = [];
+const fetch = async url => {
+  urls.push(url);
+  return { ok: true, status: 200, text: async () => JSON.stringify(responses.shift() || {}) };
+};
+""" + app_js.rsplit("init();", 1)[0] + r"""
+render = () => {};
+loadSummary = () => {};
+loadRecords = async () => {};
+ensureLiveSpec = async () => {};
+S.mode = "live";
+S.view = "graph";
+S.cursor = 0;
+S.events = [];
+S.progressRun = "";
+(async () => {
+  await pollProgress();
+  assert.deepEqual(S.events.map(e => e.action), ["created", "a"]);
+  assert.equal(S.cursor, 2);
+  await pollProgress();
+  assert.deepEqual(S.events.map(e => e.action), ["created", "a", "b"]);
+  assert.equal(S.cursor, 3);
+  await pollProgress();
+  assert.equal(S.progressRun, "RUN-B");
+  assert.deepEqual(S.events.map(e => e.action), ["b1", "b2"]);
+  assert.equal(S.cursor, 2);
+  assert.match(urls[2], /since=3/);
+  assert.match(urls[3], /since=0/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证轮询渲染不打断交互")
+    def test_auto_render_defers_during_interaction_and_caches_unchanged_html(self):
+        app_js = (ROOT / "modules" / "visualization" / "web" / "app.js").read_text(
+            encoding="utf-8")
+        self.assertIn("bindInteractionGuards();", app_js)
+        self.assertIn("const paint = force ? () => render() : renderAuto;", app_js)
+        start = app_js.index("function setHTMLIfChanged(")
+        end = app_js.index("function render(force)", start)
+        script = r"""
+const assert = require("node:assert/strict");
+const timers = [];
+let now = 10000;
+const realSetTimeout = setTimeout;
+const realDateNow = Date.now;
+global.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+Date.now = () => now;
+const S = {};
+let renderCalls = 0;
+function render() { renderCalls++; }
+""" + app_js[start:end] + r"""
+markUserInteraction({ isTrusted: true });
+assert.equal(S.interactingUntil, now + INTERACTION_QUIET_MS);
+renderAuto();
+assert.equal(renderCalls, 0, "交互期间不得立即渲染");
+assert.equal(S.autoRenderPending, true);
+assert.equal(timers.length, 1);
+assert.ok(timers[0].ms >= INTERACTION_QUIET_MS, "交互未静默前不应排期渲染");
+
+now += 100;
+timers.shift().fn();
+assert.equal(renderCalls, 0, "交互仍在持续时必须继续等待，不能替换 DOM");
+assert.equal(timers.length, 1);
+
+now += INTERACTION_QUIET_MS + 100;
+timers.shift().fn();
+assert.equal(renderCalls, 1, "交互结束后合并刷新一次");
+assert.equal(S.autoRenderPending, false);
+
+renderAuto(); renderAuto(); renderAuto();
+assert.equal(timers.length, 1, "同一刷新窗口内的多次轮询只排一个定时器");
+now += 200;
+timers.shift().fn();
+assert.equal(renderCalls, 2);
+
+let writes = 0;
+const el = {
+  __v: "",
+  set innerHTML(value) { writes++; this.__v = value; },
+  get innerHTML() { return this.__v; },
+};
+assert.equal(setHTMLIfChanged(el, "<b>x</b>"), true);
+assert.equal(setHTMLIfChanged(el, "<b>x</b>"), false);
+assert.equal(writes, 1, "相同 HTML 不应重建 DOM");
+assert.equal(setHTMLIfChanged(el, "<b>y</b>"), true);
+assert.equal(writes, 2);
+
+// 程序化恢复滚动/焦点触发的 scroll 事件不应被误判为用户交互
+const savedUntil = S.interactingUntil;
+now += 50;
+uiStateRestoring = true;
+markUserInteraction({});
+uiStateRestoring = false;
+assert.equal(S.interactingUntil, savedUntil);
+
+Date.now = realDateNow;
+global.setTimeout = realSetTimeout;
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
 

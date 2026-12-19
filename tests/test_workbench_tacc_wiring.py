@@ -377,7 +377,7 @@ class WiringTest(unittest.TestCase):
                     bad["modules"]["M-01"]["unit_tests"][0]["call"] = (
                         "split_words(summarize('a'))" if problem == "symbol" else "split_words('a').exit_code")
                 elif problem == "command":
-                    cases[0]["execution"]["command"] = ["python", "main.py", "x", ""]
+                    cases[0]["execution"]["command"] = ["python", "main.py", "x", 123]
                 else:
                     cases[1]["test_ref"] = cases[0]["test_ref"]
                 out = self.out / problem

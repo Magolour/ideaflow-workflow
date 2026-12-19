@@ -93,7 +93,7 @@
         },
         "url": {
           "type": "string",
-          "pattern": "^https?://\\S+$"
+          "pattern": "^(?:https?|file)://\\S+$"
         },
         "usage_examples": {
           "type": "array",
@@ -326,6 +326,64 @@
     },
     "created_at": {
       "$ref": "enums.schema.json#/$defs/timestamp"
+    },
+    "web_runtime": {
+      "type": "object",
+      "description": "Web 项目运行契约：启动命令、工作目录、环境、地址端口、就绪探测、超时与日志限制",
+      "additionalProperties": true
+    },
+    "delivery_contract": {
+      "type": "object",
+      "description": "需求基线冻结的交付契约；清单必须与当前规格一致",
+      "additionalProperties": true,
+      "required": [
+        "app_type",
+        "interaction",
+        "delivery",
+        "launch",
+        "entry",
+        "allows_backend",
+        "offline",
+        "allows_network",
+        "allows_external_dependencies",
+        "required_artifacts"
+      ],
+      "properties": {
+        "app_type": {
+          "type": "string"
+        },
+        "interaction": {
+          "type": "string"
+        },
+        "delivery": {
+          "type": "string"
+        },
+        "launch": {
+          "type": "string"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "allows_backend": {
+          "type": "boolean"
+        },
+        "offline": {
+          "type": "boolean"
+        },
+        "allows_network": {
+          "type": "boolean"
+        },
+        "allows_external_dependencies": {
+          "type": "boolean"
+        },
+        "required_artifacts": {
+          "type": "array"
+        },
+        "start": {
+          "type": "string",
+          "description": "可选的进程启动方式；静态页面不要求服务启动命令"
+        }
+      }
     }
   },
   "allOf": [

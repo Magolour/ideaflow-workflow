@@ -1,0 +1,6 @@
+{
+  "codegen:MOD-M-01": {
+    "code": "<!doctype html>\n<html lang=\"zh\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>计数器</title>\n</head>\n<body>\n  <h1>点击计数器</h1>\n  <p id=\"count\">0</p>\n  <button id=\"inc\" type=\"button\">加一</button>\n  <script>\n    let n = 0;\n    document.getElementById(\"inc\").addEventListener(\"click\", () => {\n      n += 1;\n      document.getElementById(\"count\").textContent = String(n);\n    });\n  </script>\n</body>\n</html>\n",
+    "notes": "内嵌脚本实现点击计数"
+  }
+}

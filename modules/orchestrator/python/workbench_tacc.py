@@ -1,16 +1,21 @@
 """Connect approved workbench runs to the project builder and immutable gate attempts."""
+import ast
 import json
 from pathlib import Path
 import re
+import shlex
 import shutil
 import tempfile
 
 import assembly
 import codegen
+import project_adapters
 import repair as module_repair
 import scaffold_contract
+import stage_context
 import tacc_repair
 import testgen
+import web_project
 from model_failure import permanent
 from build_project import ROOT, POLICY_PATH
 from t_acc_pipeline import control_root
@@ -20,37 +25,124 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-_PROFILE_RULES = testgen.CONTRACT_RULE + (
+_CLI_PROFILE_RULES = testgen.CONTRACT_RULE + (
     '有状态用例可提供 setup_calls（本模块导出调用的字符串数组，按顺序执行且必须成功），'
-    '例如先用 setup_calls=["handle04(\'2+3\')"] 再断言 handle04(\'ans*2\')，新会话则不写前置。'
+    '例如先用 setup_calls=["<导出函数>(<前置输入>)"] 建立状态，再断言后续调用结果；新会话不写前置。'
     'cli.steps、cli.render 与 cli.exceptions 合计须直接调用全部模块的每个导出。'
     'cli.exceptions 数组项用 {exception,module,function} 调用错误处理导出，传入异常对象，'
     '返回 (stderr,退出码) 或字符串（exit_code 默认 1）；静态映射用 {exception,stderr,exit_code}。'
     'health_check.expected_stdout_contains 必须为字符串（string），不能是数组，'
     'health_check.expected_exit_codes 必须为整数数组。'
-    'execution.command 每项必须是非空字符串，测空白或空输入用 "   " 或省略参数，禁止传 ""。'
+    'execution.command 每项必须是字符串；验收显式要求空字符串参数时用 "" 保留空语义，'
+    '纯空白输入用 "   "，无参数时省略该参数，不得把空字符串改写成空白或省略。'
     'oracle_ref 必须是引用对应 ACC-xx 的非空字符串，如 spec.json#ACC-01。'
     '每个 (export, category) 至少一条独立 unit_test，模块内 name 唯一，'
-    '不得跨类别复用名称或用同一测试覆盖同一 ACC 的多个场景。'
+    '不得跨类别复用名称或用同一测试覆盖同一 ACC 的多个场景；'
+    'acceptance_contract 明确标记不适用的类别按依据豁免，不得编造行为。'
+)
+# Backwards-compatible name used by existing CLI wiring/tests.
+_PROFILE_RULES = _CLI_PROFILE_RULES
+
+_COMMON_PROFILE_PROTOCOL = (
+    "只输出单个合法 JSON 对象，不要 Markdown 或解释。"
+    "项目入口、启动方式、允许依赖与交付约束来自输入中的 delivery_contract/scaffold_modules，"
+    "不得自行改写或引入未允许的依赖。"
+    "验收单一真相源：只能使用输入中的 acceptance_contract；任何用例/检查的输入与预期"
+    "必须映射对应 ACC 的 input/expected/preconditions/errors/state_changes，"
+    "不得静默改写输入形式、输出值、错误语义或状态变化，也不能只看编号相同就替换业务断言。"
+    "normal/boundary/error 按验收性质适用：默认三类都需覆盖；若 acceptance_contract 的"
+    "required_categories/category_applicability/waived_categories/category_reasons 标明某类不适用，"
+    "则只覆盖适用类别，且不得用重复用例或编造需求未规定的产品行为来凑覆盖。"
+    "用例必须绑定可追溯的 oracle_ref 与 source_ref；不要复用同一测试/断言冒充多个类别。"
 )
 
-_PROFILE_SYSTEM_PROMPT = (
-    "为已确认规格生成纯标准库 Python CLI 产品画像，仅输出单个合法 JSON 对象。"
-    "cli.arguments 为 [{name,count:1}]，missing_args 含 stderr/exit_code，"
-    "cli.steps 为 [{module:模块ID,function,args:[参数名],var:结果变量名}]，"
-    "cli.render 含 module,function,arg,to:stdout，"
+_CLI_PROFILE_SYSTEM_PROMPT = (
+    "为已确认规格生成纯标准库 Python CLI 产品画像。"
     "顶层含 app_name,app_type:cli,summary,health_check(mode:cli_smoke,command 数组"
-    "必须严格以 [\"python\", \"main.py\"] 开头且不加 -B 等解释器选项,"
+    "必须严格以 [\"python\", <delivery_contract.entry>] 开头且不加 -B 等解释器选项,"
     "expected_exit_codes,expected_stdout_contains,timeout_seconds),"
     "usage_examples:[{argv,stdout,exit_code}],user_journeys:[{journey_id:UJ-01,title,steps,"
-    "expected_outcome}]。modules 按规格模块ID索引，每项含 unit_tests 数组，每个导出均需"
-    "normal/boundary/error，字段 category,name,export,call(Python 调用表达式),"
-    "expect 或 raises,acc(验收ID数组)。external_cases 数组含 acc(单个ID),category,"
-    "test_ref(cli:唯一名),execution.command(必须严格以 [\"python\", \"main.py\"] 开头，"
+    "expected_outcome}],dependencies。"
+    "cli.arguments 为 [{name,count:1}]，missing_args 含 stderr/exit_code，"
+    "cli.steps 为 [{module:模块ID,function,args:[参数名],var:结果变量名}]，"
+    "cli.render 含 module,function,arg,to:stdout。"
+    "modules 按规格模块ID索引，每项含 unit_tests 数组，字段 category,name,export,"
+    "call(Python 调用表达式),expect 或 raises,acc(验收ID数组)。"
+    "external_cases 数组含 acc(单个ID),category,test_ref(cli:唯一名),"
+    "execution.command(必须严格以 [\"python\", <delivery_contract.entry>] 开头，"
     "不得加 -B 且不得调用 eval/ 等外部脚本),expected(stdout 或 stderr 含换行、exit_code),"
-    "oracle_ref。所有验收ID均覆盖 normal/boundary/error 三类场景，预期以规格为准。"
-    + _PROFILE_RULES
+    "oracle_ref。"
+    + _COMMON_PROFILE_PROTOCOL
+    + _CLI_PROFILE_RULES
 )
+
+_WEB_PROFILE_RULES = testgen.CONTRACT_RULE + (
+    'Web HTTP 检查使用 method/path/json 与 expect_status/expect_json_contains/'
+    'expect_list_contains；page 检查使用 path 与 must_contain/must_not_contain；'
+    'browser 检查使用 path、fill/click、expect_text/expect_selector，'
+    'fill/click/wait_for/expect_selector 的 selector 必须是 HTML 中可实现的 CSS 选择器'
+    '（如 #id、.class、button[type=submit]），禁止直接写按钮或字段的中文文案；'
+    '预期值必须来自冻结验收的 input/expected。'
+    '每个 check 必须声明 id、type（http/page/browser）、acceptance_ids 与 category；'
+    '每条 ACC 的适用类别（默认 normal/boundary/error）至少一条 check，'
+    '至少一条 browser 检查。'
+    'Python 模块的 unit_tests 覆盖每个导出的适用类别，字段 category,name,export,call,'
+    'expect 或 raises,acc；有状态用例可用 setup_calls。'
+)
+
+_WEB_PROFILE_SYSTEM_PROMPT = (
+    "为已确认的服务型 Web 规格生成纯标准库 Python HTTP 后端 + HTML/CSS/JS 前端的画像。"
+    "顶层 app_type 必须为 \"web\"，含 app_name、summary、dependencies、user_journeys、"
+    "health_check（mode:http_get，url 为 http://127.0.0.1/health，expected_exit_codes:[0]）。"
+    "web 对象必须包含：start_command（使用冻结交付契约声明的入口，不得自行改写）、"
+    "host、port、url（如 http://127.0.0.1:{port}）、ready_pattern（如 READY (?P<url>http://\\\\S+)）、"
+    "ready_timeout、health_path（如 /health）、health_expect（{\"status\":200,\"json\":{\"ok\":true}}）、"
+    "max_log_lines、backend（{\"module\":规格模块ID, \"function\":\"handle_request\"}，"
+    "对应 Python 模块导出必须实现 handle_request(method: str, path: str, payload: dict) -> tuple[int, dict]），"
+    "以及 checks 数组；页面控件、路由与响应布局由已审查需求和设计决定，"
+    "不得预设表单/列表等业务形态。"
+    "modules 按规格模块ID索引，Python 模块每项含 unit_tests 数组。"
+    + _COMMON_PROFILE_PROTOCOL
+    + _WEB_PROFILE_RULES
+)
+
+_STATIC_WEB_PROFILE_RULES = (
+    '静态 Web 只使用 page 与 browser 检查，必须声明 id、acceptance_ids、category；'
+    '每条 ACC 的适用类别（默认 normal/boundary/error）至少一条检查，至少一条 browser 检查，'
+    '以 file:// 验证离线交互；page 使用 path 与 must_contain/must_not_contain；'
+    'browser 使用 path、fill/click、expect_text/expect_selector；'
+    'fill/click/wait_for/expect_selector 的 selector 必须是 HTML 中可实现的 CSS 选择器'
+    '（如 #inc、#count、button#reset），禁止直接写“点击加一”“清零”这类中文按钮文案；'
+    'page/browser 的 must_contain、expect_text、fill.value 只能逐字使用该 ACC 验收原文里出现的业务值或短语，'
+    '禁止自造界面元素名称、占位文案或验收没有的文本；'
+    '不得要求 backend、handle_request、start_command、http 检查或健康检查服务；'
+    'modules 可留空对象（静态页面没有 Python 导出单测）；'
+    '禁止网络请求与外部资源依赖，预期值必须来自冻结验收。'
+)
+
+_STATIC_WEB_PROFILE_SYSTEM_PROMPT = (
+    "为已确认的静态 Web 规格生成产品画像。"
+    "顶层 app_type 必须为 \"web\"，含 app_name、summary、dependencies、user_journeys。"
+    "web 对象必须包含冻结契约声明的 delivery/entry 与 checks 数组；"
+    "静态 Web 无必需后端，不得要求 backend、handle_request、start_command 或健康检查服务。"
+    + _COMMON_PROFILE_PROTOCOL
+    + _STATIC_WEB_PROFILE_RULES
+)
+
+
+def _acceptance_contract(spec):
+    rows = []
+    for row in spec.get("acceptance") or []:
+        if not isinstance(row, dict):
+            continue
+        item = {key: row.get(key) for key in (
+            "id", "requirement_id", "criterion", "input", "expected", "source_acceptance_id",
+            "preconditions", "errors", "state_changes", "origin",
+            "required_categories", "categories", "category_applicability",
+            "category_reasons", "waived_categories", "not_applicable_categories",
+            "category_waivers") if row.get(key) not in (None, "")}
+        rows.append(item)
+    return rows
 
 
 def _paired_profile(spec):
@@ -99,30 +191,382 @@ def _normalize_profile_commands(profile, entry_file):
     return profile
 
 
+def _acceptance_expected_checks(expected: str) -> dict:
+    text = str(expected or "")
+    checks = {}
+    if re.search(r"(?:^|[，,；;。\s])(?:stdout|标准输出)\s*为空|无\s*stdout", text, re.I):
+        checks["stdout_absent"] = True
+    quoted = re.search(
+        r"(?:stdout|标准输出|输出)\s*(?:为|打印|含|包含|[:：])?\s*[`'\"「『“]([^`'\"」』”]+)[`'\"」』”]",
+        text, re.I)
+    match = re.search(r"(?:stdout|标准输出)\s*(输出|打印|为|含|包含)?\s*[:：]?\s*[`'\"]?"
+                      r"([^\s，。；;`'\"（）()]+)", text, re.I)
+    if not match:
+        match = re.search(r"(?<![a-z])输出\s*[:：]?\s*[`'\"]?([^\s，。；;`'\"（）()]+)", text, re.I)
+    if quoted:
+        prefix_text = text[max(0, quoted.start() - 14):quoted.start()].lower()
+        if "stderr" in prefix_text or "标准错误" in prefix_text:
+            quoted = None
+    if quoted:
+        full = quoted.group(1).strip()
+        before = text[quoted.start():quoted.end()]
+        checks["stdout"] = {"token": full, "contains": bool(re.search(r"含|包含", before))}
+    elif match:
+        token = match.group(2).strip() if match.lastindex and match.lastindex >= 2 else match.group(1).strip()
+        mode = match.group(1) if match.lastindex and match.lastindex >= 2 else ""
+        if match.re is not None and re.match(r"^[+-]?\d|[`'\"]|^[A-Za-z]", token):
+            checks["stdout"] = {"token": token, "contains": mode in {"含", "包含"}}
+    if "stdout" not in checks:
+        leading = re.match(r"^\s*([+-]?\d+(?:\.\d+)?)\s*(?:$|[，,；;。])", text)
+        if leading:
+            checks["stdout"] = {"token": leading.group(1), "contains": False}
+    stderr_token = re.search(
+        r"(?:stderr|标准错误)\s*(?:输出|打印)?\s*含\s*[『「“\"']([^』」”\"']+)[』」”\"']",
+        text, re.I)
+    if re.search(r"stderr|标准错误", text, re.I):
+        if re.search(r"stderr\s*为空|标准错误\s*为空|无\s*stderr", text, re.I):
+            checks["stderr_absent"] = True
+        elif stderr_token:
+            checks["stderr"] = {"token": stderr_token.group(1).strip()}
+        elif re.search(r"错误|报错|提示|文案|异常", text):
+            checks["stderr_present"] = True
+    elif ("stderr_absent" not in checks and "stderr" not in checks
+          and not checks.get("stderr_present")
+          and re.search(r"错误|报错|异常|失败|非法|拒绝", text, re.I)):
+        checks["stderr_present"] = True
+    exit_code = re.search(r"退出码\s*[:：]?\s*(\d+)", text)
+    if exit_code:
+        checks["exit_code"] = int(exit_code.group(1))
+    elif re.search(r"退出码\s*非零|非零退出码|退出码\s*非\s*0", text):
+        checks["exit_code_nonzero"] = True
+    return checks
+
+
+def _acceptance_input_argv(text: str) -> list[str] | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    candidates = re.findall(r"`([^`]+)`", raw) or [raw]
+    for candidate in candidates:
+        prefix = re.match(r"^(?:终端执行|命令行执行|执行|输入|运行|调用)\s*[:：]?\s*", candidate)
+        had_action = bool(prefix)
+        cleaned = (candidate[prefix.end():] if prefix else candidate).strip()
+        # 只剥离全角括号或紧跟中文说明的半角括号，保留表达式里的函数调用括号。
+        cleaned = re.split(r"（|\(\s*(?=[\u4e00-\u9fff])", cleaned)[0].strip()
+        if not cleaned:
+            continue
+        try:
+            tokens = shlex.split(cleaned, posix=False)
+        except ValueError:
+            tokens = cleaned.split()
+        tokens = [token[1:-1] if len(token) >= 2 and token[0] == token[-1]
+                  and token[0] in {"'", '"'} else token for token in tokens]
+        if not tokens:
+            continue
+        head = tokens[0].lower()
+        if head in {"python", "python3", "py", "python.exe"} and len(tokens) >= 2:
+            index = 1
+            while index < len(tokens) and tokens[index].startswith("-"):
+                index += 1
+            if index < len(tokens):
+                return tokens[index + 1:]
+            return []
+        if had_action:
+            return tokens[1:] if len(tokens) > 1 else []
+        if re.search(r"[\u4e00-\u9fff]", cleaned):
+            continue
+        if len(tokens) == 1:
+            return [tokens[0]]
+        first = tokens[0]
+        if first.lower().endswith((".py", ".exe")) or "/" in first or "\\" in first or "." in first:
+            return tokens[1:]
+        return [cleaned]
+    return None
+
+
+def _command_arguments(command: list[str], entry_file: str) -> list[str] | None:
+    if not isinstance(command, list):
+        return None
+    parts = [str(item) for item in (command or [])]
+    if not parts:
+        return None
+    if Path(parts[0]).name.lower() in {"python", "python3", "python.exe", "py"}:
+        index = 1
+        while index < len(parts) and parts[index].startswith("-"):
+            index += 1
+        if index >= len(parts):
+            return None
+        return parts[index + 1:]
+    target = str(entry_file).replace("\\", "/").lstrip("./")
+    if parts[0].replace("\\", "/").lstrip("./") == target:
+        return parts[1:]
+    return parts[1:]
+
+
+def _acc_ids(value) -> list[str]:
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, list):
+        return [str(item) for item in value if str(item).strip()]
+    return []
+
+
+def validate_acceptance_execution_mapping(spec: dict, profile: dict, entry_file: str) -> None:
+    """验收契约只能被执行映射，不能被产品画像改写输入或预期。"""
+    acceptance = [row for row in (spec.get("acceptance") or []) if isinstance(row, dict)]
+    if not acceptance:
+        return
+    external = [row for row in (profile.get("external_cases") or []) if isinstance(row, dict)]
+    covered: set[str] = set()
+    for row in external:
+        covered.update(_acc_ids(row.get("acc")))
+    for module in (profile.get("modules") or {}).values() if isinstance(profile.get("modules"), dict) else []:
+        for unit in module.get("unit_tests") or []:
+            if isinstance(unit, dict):
+                covered.update(_acc_ids(unit.get("acc")))
+    for row in acceptance:
+        acc_id = str(row.get("id") or "")
+        if acc_id and acc_id not in covered:
+            raise ValueError(f"验收 {acc_id} 缺少执行映射（external_cases/unit_tests 均未覆盖）")
+        input_text = str(row.get("input") or "").strip()
+        expected_text = str(row.get("expected") or "").strip()
+        if not input_text and not expected_text:
+            continue  # 旧版规格没有结构化输入/预期，保留既有外部用例
+        required_argv = _acceptance_input_argv(input_text) if input_text else None
+        if input_text and required_argv is None:
+            raise ValueError(f"验收 {acc_id} 的输入无法转换为结构化执行映射：{input_text[:80]}")
+        checks = _acceptance_expected_checks(expected_text) if expected_text else {}
+        if expected_text and not checks:
+            raise ValueError(f"验收 {acc_id} 的预期无法转换为结构化断言：{expected_text[:80]}")
+        matched = [case for case in external if acc_id in _acc_ids(case.get("acc"))]
+        if input_text and not matched:
+            raise ValueError(f"验收 {acc_id} 有输入契约但没有外部执行用例映射")
+        for case in matched:
+            command = ((case.get("execution") or {}).get("command") or [])
+            argv = _command_arguments(command, entry_file)
+            if required_argv is not None and argv is None:
+                raise ValueError(f"验收 {acc_id} 的执行命令无法解析为参数数组：{command}")
+            if required_argv is not None and argv != required_argv:
+                raise ValueError(
+                    f"验收 {acc_id} 的执行映射改变了输入：契约要求 {required_argv}，"
+                    f"画像给出 {argv}（命令 {command}）")
+            expected = case.get("expected") or {}
+            if "stdout" in checks:
+                token = checks["stdout"]["token"]
+                actual = str(expected.get("stdout") or "")
+                contains_value = str(expected.get("stdout_contains") or "")
+                if checks["stdout"]["contains"]:
+                    ok = token in actual or token in contains_value
+                else:
+                    ok = (actual.strip() == token or contains_value == token)
+                if not ok:
+                    raise ValueError(
+                        f"验收 {acc_id} 的执行预期与冻结契约不一致：契约要求 stdout {token!r}，"
+                        f"画像给出 stdout={actual!r} / stdout_contains={contains_value!r}")
+            if checks.get("stdout_absent") and str(expected.get("stdout") or "").strip():
+                raise ValueError(f"验收 {acc_id} 要求 stdout 为空，但执行映射给出了 stdout 断言")
+            if checks.get("stderr"):
+                token = checks["stderr"]["token"]
+                actual_err = str(expected.get("stderr") or "")
+                contains_err = str(expected.get("stderr_contains") or "")
+                if token not in actual_err and token not in contains_err:
+                    raise ValueError(
+                        f"验收 {acc_id} 的执行预期与冻结契约不一致：契约要求 stderr 含 "
+                        f"{token!r}，画像给出 stderr={actual_err!r} / stderr_contains={contains_err!r}")
+            if checks.get("stderr_present") and not (
+                    str(expected.get("stderr") or "").strip()
+                    or str(expected.get("stderr_contains") or "").strip()
+                    or expected.get("stderr_nonempty") is True):
+                raise ValueError(f"验收 {acc_id} 要求 stderr 错误输出，但执行映射未断言 stderr")
+            if checks.get("stderr_absent") and (
+                    str(expected.get("stderr") or "").strip()
+                    or str(expected.get("stderr_contains") or "").strip()
+                    or expected.get("stderr_nonempty") is True):
+                raise ValueError(f"验收 {acc_id} 要求 stderr 为空，但执行映射给出了 stderr 断言")
+            if "exit_code" in checks and expected.get("exit_code") != checks["exit_code"]:
+                raise ValueError(
+                    f"验收 {acc_id} 退出码与冻结契约不一致：契约要求 {checks['exit_code']}，"
+                    f"画像给出 {expected.get('exit_code')!r}")
+            if checks.get("exit_code_nonzero") and not (
+                    expected.get("exit_code_nonzero") is True
+                    or (isinstance(expected.get("exit_code"), int)
+                        and expected["exit_code"] != 0)):
+                raise ValueError(f"验收 {acc_id} 要求非零退出码，但执行映射给出 0")
+    _validate_profile_unit_tests(acceptance, profile)
+
+
+def _literal_tokens(node) -> list[str]:
+    tokens: list[str] = []
+    for child in ast.walk(node):
+        if isinstance(child, ast.Constant):
+            value = child.value
+            if isinstance(value, str):
+                tokens.append(value.strip())
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                tokens.append(str(value))
+    return tokens
+
+
+def _validate_profile_unit_tests(acceptance: list[dict], profile: dict) -> None:
+    """画像模块单测保留 ACC 编号时，输入与预期也必须来自同一冻结验收。"""
+    by_id = {str(row.get("id")): row for row in acceptance if row.get("id")}
+    modules = profile.get("modules") if isinstance(profile.get("modules"), dict) else {}
+    for module in modules.values():
+        if not isinstance(module, dict):
+            continue
+        for case in module.get("unit_tests") or []:
+            if not isinstance(case, dict):
+                continue
+            acc_ids = _acc_ids(case.get("acc"))
+            if not acc_ids:
+                continue
+            row = by_id.get(acc_ids[0])
+            if not row:
+                continue
+            category = str(case.get("category") or "")
+            if category and category not in testgen.acceptance_categories(row):
+                raise ValueError(
+                    f"验收 {acc_ids[0]} 的 {category} 类别不适用或缺少依据，"
+                    "不能强行编造该类别行为")
+            input_text = str(row.get("input") or "").strip()
+            expected_text = str(row.get("expected") or "").strip()
+            call = str(case.get("call") or "").strip()
+            if input_text and call:
+                try:
+                    tokens = [tok for tok in _literal_tokens(ast.parse(call, mode="eval").body) if tok]
+                except SyntaxError:
+                    tokens = []
+                haystack = f"{input_text} {expected_text}"
+                def token_present(token: str) -> bool:
+                    if re.fullmatch(r"[A-Za-z0-9_.+-]+", token):
+                        return bool(re.search(
+                            rf"(?<![A-Za-z0-9_.+-]){re.escape(token)}(?![A-Za-z0-9_.+-])",
+                            haystack))
+                    return token in haystack
+                if tokens and not any(token_present(tok) for tok in tokens):
+                    raise ValueError(
+                        f"验收 {acc_ids[0]} 的单测输入与冻结契约不一致：契约输入 {input_text[:80]!r}，"
+                        f"画像调用 {call[:80]!r}")
+            if expected_text and "expect" in case:
+                rendered = str(case.get("expect")).strip()
+                expected_values = re.findall(r"[A-Za-z0-9_.+-]+", expected_text)
+
+                def value_present(text: str) -> bool:
+                    if re.fullmatch(r"[A-Za-z0-9_.+-]+", text):
+                        return bool(re.search(
+                            rf"(?<![A-Za-z0-9_.+-]){re.escape(text)}(?![A-Za-z0-9_.+-])",
+                            expected_text))
+                    return text in expected_text
+
+                def structured_leaves(value) -> list[str]:
+                    leaves: list[str] = []
+                    if isinstance(value, dict):
+                        for item in value.values():
+                            if isinstance(item, dict):
+                                leaves.extend(structured_leaves(item))
+                            elif isinstance(item, list):
+                                leaves.extend(structured_leaves(item))
+                            elif isinstance(item, str) and item.strip():
+                                leaves.append(item.strip())
+                    elif isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, dict):
+                                leaves.extend(structured_leaves(item))
+                            elif isinstance(item, list):
+                                leaves.extend(structured_leaves(item))
+                            elif isinstance(item, (str, int, float)) and not isinstance(item, bool):
+                                text = str(item).strip()
+                                if text:
+                                    leaves.append(text)
+                    return leaves
+
+                if isinstance(case.get("expect"), (list, dict)):
+                    leaves = structured_leaves(case.get("expect"))
+                    literal_ok = bool(leaves) and all(
+                        value_present(item) for item in leaves if item)
+                else:
+                    literal_ok = bool(rendered) and (
+                        rendered in expected_text and not expected_values
+                        or rendered in expected_values)
+                if rendered and not literal_ok:
+                    raise ValueError(
+                        f"验收 {acc_ids[0]} 的单测预期与冻结契约不一致：契约预期 {expected_text[:80]!r}，"
+                        f"画像给出 {rendered!r}")
+
+
+def _capability(spec, profile=None):
+    return project_adapters.resolve_capability(spec, profile, require_explicit=True)
+
+
+def _app_type(spec, profile=None):
+    return project_adapters.resolve_project_type(spec, profile, require_explicit=True)
+
+
+def app_type_of(spec, profile=None):
+    return _app_type(spec, profile)
+
+
 def _compact_profile_spec(spec):
     """Keep only fields needed to derive the product profile and test plan."""
     keep = ("spec_id", "version", "architecture", "modules", "acceptance",
-            "non_goals", "open_items", "constraints")
+            "app_type", "delivery_contract", "acceptance_contract", "product", "requirements",
+            "decisions", "non_goals", "open_items", "constraints")
     compact = {key: spec[key] for key in keep if key in spec}
     return compact or dict(spec)
 
 
 def product_profile(spec, provider, *, use_paired=True):
+    app_type = _app_type(spec)
+    capability = _capability(spec)
+    project_adapters.adapter_for(spec, None, require_explicit=True)
     if use_paired:
         paired = _paired_profile(spec)
         if paired is not None:
             return paired
+    if stage_context.has_declared_delivery(spec):
+        requirements, missing = stage_context.resolve_requirements(spec)
+        if missing or not requirements:
+            raise ValueError(
+                "缺少冻结需求正文，拒绝生成产品画像："
+                + ("、".join(missing) if missing else "没有任何需求条目"))
+        if not [row for row in spec.get("acceptance") or [] if isinstance(row, dict)]:
+            raise ValueError("缺少冻结验收条目，拒绝生成产品画像")
+    prompt = (_STATIC_WEB_PROFILE_SYSTEM_PROMPT if capability == "static_web"
+              else _WEB_PROFILE_SYSTEM_PROMPT if app_type == "web"
+              else _CLI_PROFILE_SYSTEM_PROMPT)
     return provider(
-        _PROFILE_SYSTEM_PROMPT,
+        prompt,
         json.dumps({**_compact_profile_spec(spec),
+                    "acceptance_contract": _acceptance_contract(spec),
                     "scaffold_modules": scaffold_contract.build_scaffold_contract(spec)["modules"]},
                    ensure_ascii=False), request_id="profile")
 
 
 def _validate_profile_and_plan(spec, profile, policy):
+    app_type = _app_type(spec, profile)
+    capability = _capability(spec, profile)
+    adapter = project_adapters.adapter_for(spec, profile, require_explicit=True)
+    contract = stage_context.delivery_contract(spec, profile)
+    if contract.get("supported") is False:
+        raise ValueError(f"不支持的项目类型 {contract.get('app_type')}")
+    if isinstance(profile, dict) and contract.get("source") != "legacy_standard":
+        profile["delivery_contract"] = stage_context.delivery_contract(spec, profile)
+    deps = profile.get("dependencies") if isinstance(profile.get("dependencies"), dict) else {}
+    if deps.get("packages") and not contract.get("allows_external_dependencies"):
+        raise ValueError("冻结交付契约不允许外部依赖，但产品画像声明了 dependencies.packages")
     scaffold = scaffold_contract.build_scaffold_contract(spec, package=profile.get("package"))
+    adapter.validate_profile(profile, spec, scaffold)
+    if capability in {"web_service", "static_web"}:
+        _validate_profile_unit_tests(
+            [row for row in spec.get("acceptance") or [] if isinstance(row, dict)],
+            profile)
+        scaffold_contract.build_manifest_draft(
+            spec, scaffold, profile=profile, created_at=scaffold["created_at"])
+        plan, cases = web_project.build_case_mapping(spec, scaffold, profile, policy)
+        return scaffold, plan, cases
     entry_file = scaffold["assembly"]["entry_file"]
     _normalize_profile_commands(profile, entry_file)
+    validate_acceptance_execution_mapping(spec, profile, entry_file)
     # Run the same manifest validation as write_stage1 before leaving the retry boundary.
     scaffold_contract.build_manifest_draft(spec, scaffold, profile=profile, created_at=scaffold["created_at"])
     entry = ["python", entry_file]
@@ -145,34 +589,150 @@ def _validate_profile_and_plan(spec, profile, policy):
     return scaffold, plan, cases
 
 
+def canonical_cli_external_cases(spec: dict, entry_file: str) -> list[dict]:
+    """Derive CLI execution mappings directly from frozen acceptance contracts.
+
+    The mapping keeps each acceptance_id and its original input/expected meaning;
+    it only translates them into argv and observable assertions so model output
+    cannot silently rewrite inputs or expectations.
+    """
+    rows: list[dict] = []
+    for row in spec.get("acceptance") or []:
+        if not isinstance(row, dict):
+            continue
+        acc_id = str(row.get("id") or "")
+        if not acc_id:
+            continue
+        input_text = str(row.get("input") or "").strip()
+        expected_text = str(row.get("expected") or "").strip()
+        if not input_text and not expected_text:
+            continue
+        argv = _acceptance_input_argv(input_text) if input_text else None
+        if input_text and argv is None:
+            raise ValueError(f"验收 {acc_id} 的输入无法转换为结构化执行映射：{input_text[:80]}")
+        checks = _acceptance_expected_checks(expected_text) if expected_text else {}
+        if expected_text and not checks:
+            raise ValueError(f"验收 {acc_id} 的预期无法转换为结构化断言：{expected_text[:80]}")
+        expected: dict = {}
+        if "stdout" in checks:
+            token = checks["stdout"]["token"]
+            if checks["stdout"]["contains"]:
+                expected["stdout_contains"] = token
+            else:
+                expected["stdout"] = token
+        if checks.get("stdout_absent"):
+            expected["stdout"] = ""
+        if checks.get("stderr"):
+            expected["stderr_contains"] = checks["stderr"]["token"]
+        elif checks.get("stderr_present"):
+            expected["stderr_nonempty"] = True
+        if checks.get("stderr_absent"):
+            expected["stderr"] = ""
+        if "exit_code" in checks:
+            expected["exit_code"] = checks["exit_code"]
+        elif checks.get("exit_code_nonzero"):
+            expected["exit_code_nonzero"] = True
+        category = "normal"
+        try:
+            categories = testgen.acceptance_categories(row)
+        except Exception:
+            categories = ()
+        if categories:
+            category = categories[0]
+        rows.append({
+            "acc": acc_id,
+            "category": category,
+            "test_ref": f"cli:{acc_id}",
+            "oracle_ref": f"spec.json#{acc_id}",
+            "source_ref": f"spec.json#{acc_id}",
+            "execution": {"command": ["python", entry_file, *(argv or [])]},
+            "expected": expected or {"exit_code": 0},
+        })
+    return rows
+
+
 def prepare(root, spec, provider, *, use_paired=True):
+    app_type = _app_type(spec)
+    capability = _capability(spec)
+    project_adapters.adapter_for(spec, None, require_explicit=True)
     paired = _paired_profile(spec) if use_paired else None
     profile = paired if paired is not None else product_profile(spec, provider, use_paired=False)
     policy = read(POLICY_PATH)
-    try:
-        scaffold, plan, cases = _validate_profile_and_plan(spec, profile, policy)
-    except Exception as exc:
-        if permanent(exc):
-            raise
-        if paired is not None:
-            raise
-        repair_user = json.dumps({
-            "spec": _compact_profile_spec(spec),
-            "scaffold_modules": scaffold_contract.build_scaffold_contract(spec)["modules"],
-            "previous_profile": profile,
-            "validation_error": f"{type(exc).__name__}: {exc}",
-            "requirement": (
-                "修正产品画像使其通过全部校验：health_check.command 和所有 external_cases[*].execution.command "
-                "必须以 [\"python\", \"main.py\"] 开头（不调用外部脚本）；"
-                "所有验收 ID 覆盖 normal/boundary/error 三类场景且 test_ref 唯一。"
-                + _PROFILE_RULES
-            ),
-        }, ensure_ascii=False)
-        profile = provider(_PROFILE_SYSTEM_PROMPT, repair_user, request_id="profile:retry")
-        scaffold, plan, cases = _validate_profile_and_plan(spec, profile, policy)
+    profile_prompt = (_STATIC_WEB_PROFILE_SYSTEM_PROMPT if capability == "static_web"
+                      else _WEB_PROFILE_SYSTEM_PROMPT if app_type == "web"
+                      else _CLI_PROFILE_SYSTEM_PROMPT)
+
+    def canonicalize(candidate):
+        if (paired is None and app_type == "cli" and isinstance(candidate, dict)
+                and stage_context.has_declared_delivery(spec)):
+            try:
+                contract = stage_context.delivery_contract(spec, candidate)
+            except ValueError:
+                contract = {}
+            if contract.get("source") != "legacy_standard":
+                entry = str(contract.get("entry") or "main.py")
+                try:
+                    canonical = canonical_cli_external_cases(spec, entry)
+                except ValueError as exc:
+                    raise ValueError(f"CLI 验收执行映射缺口：{exc}") from None
+                if canonical:
+                    return {**candidate, "external_cases": canonical}
+        return candidate
+
+    profile = canonicalize(profile)
+    requirement = (
+        "修正静态 Web 画像使其通过全部校验：app_type=web，交付契约与入口符合冻结规格，"
+        "checks 只使用 page/browser、逐条按 acceptance_contract 的 acceptance_ids 与适用类别覆盖，"
+        "每条 ACC 至少一条检查且至少一条 browser 检查，预期值必须来自该 ACC 的 input/expected；"
+        + _COMMON_PROFILE_PROTOCOL + _STATIC_WEB_PROFILE_RULES
+        if capability == "static_web" else
+        "修正服务型 Web 画像使其通过全部校验：app_type=web，web 契约完整，"
+        "checks 逐条按 acceptance_contract 的 acceptance_ids 与适用类别覆盖且至少一条 browser 检查，"
+        "backend 指向已导出 handle_request 的 Python 模块；"
+        + _COMMON_PROFILE_PROTOCOL + _WEB_PROFILE_RULES
+        if app_type == "web" else
+        "修正 CLI 产品画像使其通过全部校验：health_check.command 必须以 [\"python\", <entry>] 开头"
+        "（不调用外部脚本）；模块 unit_tests 覆盖每个导出的适用类别且 test_ref 唯一。"
+        + _COMMON_PROFILE_PROTOCOL + _CLI_PROFILE_RULES
+    )
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            scaffold, plan, cases = _validate_profile_and_plan(spec, profile, policy)
+            last_error = None
+            break
+        except Exception as exc:
+            last_error = exc
+            if permanent(exc) or paired is not None or attempt >= 2:
+                raise
+            repair_payload = {
+                "spec": _compact_profile_spec(spec),
+                "acceptance_contract": _acceptance_contract(spec),
+                "scaffold_modules": scaffold_contract.build_scaffold_contract(spec)["modules"],
+                "previous_profile": profile,
+                "validation_error": f"{type(exc).__name__}: {exc}",
+                "requirement": requirement,
+            }
+            if app_type == "web":
+                import web_project as _web_project
+                repair_payload["acceptance_text"] = _web_project._acceptance_text_by_id(spec)
+            repair_user = json.dumps(repair_payload, ensure_ascii=False)
+            request_id = "profile:retry" if attempt == 0 else f"profile:retry:{attempt + 1}"
+            profile = canonicalize(provider(profile_prompt, repair_user,
+                                            request_id=request_id))
+    if last_error is not None:
+        raise last_error
     scaffold_contract.write_stage1(root, spec, profile=profile, package=profile.get("package"),
                                    created_at=scaffold["created_at"])
     return {"profile": profile, "plan": plan, "cases": cases, "scaffold": scaffold, "done": []}
+
+
+def assemble_project(root, spec, scaffold, profile, *, case_mapping=None):
+    adapter = project_adapters.adapter_for(spec, profile, require_explicit=True)
+    assembled = adapter.assemble(root, spec, scaffold, profile, case_mapping=case_mapping)
+    scaffold_contract.require_valid(assembled["manifest"], "app-manifest.schema.json",
+                                     "成品清单")
+    return assembled
 
 
 def generate(root, spec, build, task, provider):
@@ -181,10 +741,28 @@ def generate(root, spec, build, task, provider):
     if not module:
         raise ValueError("编码任务与骨架模块不匹配")
     key = module["module_id"]
+    language = str(module.get("language") or "python")
+    if language != "python":
+        result = codegen.generate_asset(
+            task, root, lambda system, user: provider(system, user, request_id=f"codegen:{key}"),
+            module, scaffold, web_contract=(build.get("profile") or {}).get("web"),
+            spec=spec, profile=build.get("profile"))
+        if key not in build["done"]:
+            build["done"].append(key)
+            if len(build["done"]) == len(scaffold["modules"]):
+                assembled = assemble_project(root, spec, scaffold, build["profile"],
+                                             case_mapping=build["cases"])
+                scaffold_contract.require_valid(assembled["manifest"], "app-manifest.schema.json",
+                                                 "成品清单")
+        return result
+    codegen_module = {**module, "approved_cases": build["plan"][key]["cases"]}
+    if app_type_of(spec, build.get("profile")) == "web":
+        codegen_module["web_contract"] = (build.get("profile") or {}).get("web")
     result = codegen.generate_scaffolded(
         task, root, lambda system, user: provider(system, user, request_id=f"codegen:{key}"),
-        module={**module, "approved_cases": build["plan"][key]["cases"]},
-        scaffold=scaffold, require_test=False, write_test=False)
+        module=codegen_module,
+        scaffold=scaffold, require_test=False, write_test=False,
+        spec=spec, profile=build.get("profile"))
     # Publish only tests whose imports are available. Tests can precede later code in the DAG.
     if key not in build["done"]:
         plan = build["plan"][key]
@@ -194,8 +772,8 @@ def generate(root, spec, build, task, provider):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8", newline="\n")
         if len(build["done"]) + 1 == len(scaffold["modules"]):
-            assembled = assembly.assemble(root, spec, scaffold, build["profile"],
-                                          case_mapping=build["cases"])
+            assembled = assemble_project(root, spec, scaffold, build["profile"],
+                                         case_mapping=build["cases"])
             scaffold_contract.require_valid(assembled["manifest"], "app-manifest.schema.json",
                                              "成品清单")
         build["done"].append(key)
@@ -238,10 +816,12 @@ def repair_module(root, build, task, provider, evidence, *, failure=None):
            else f"repair:{module['module_id']}:{round_no}")
     failure_data = (failure if failure is not None
                     else module_repair.parse_failure(str((evidence or {}).get("stdout_tail") or "")))
+    spec_path = root / "spec.json"
+    spec = read(spec_path) if spec_path.is_file() else None
     result = module_repair.apply_module_repair(
         root, module, scaffold, failure_data,
         lambda system, user: provider(system, user, request_id=rid), round_no=round_no,
-        approved_retry=approval)
+        approved_retry=approval, spec=spec, profile=build.get("profile"))
     if result.get("proposal") is not None:
         if approval:
             raise ValueError("重新对齐失败：未返回实现，请人工核对规格与骨架差异")

@@ -64,18 +64,27 @@ def adapt(manifest: dict[str, Any], project: str | Path,
     app_type = str(manifest.get("app_type") or "cli")
     lock = root / "requirements.lock"
 
+    contract = manifest.get("delivery_contract") \
+        if isinstance(manifest.get("delivery_contract"), dict) else {}
+    static_web = (
+        app_type == "web"
+        and (str(contract.get("capability") or "") == "static_web"
+             or contract.get("allows_backend") is False))
     legacy: dict[str, Any] = {
         "schema_version": "1.0",
         "manifest_id": manifest.get("manifest_id"),
         "app_name": manifest.get("app_name"),
         "spec_id": manifest.get("spec_id"),
-        "artifact_type": app_type,
+        "artifact_type": "static_web" if static_web else app_type,
         "python_version": _python_version(manifest, actual_python),
         "entry": entrypoint.get("path"),
         "run_cmd": entrypoint.get("start_command"),
         "files": _files(root),
         "lock_sha256": _sha256(lock) if lock.is_file() else "",
     }
+    if static_web:
+        legacy["delivery_mode"] = str(contract.get("delivery") or "")
+        legacy["required_artifacts"] = list(contract.get("required_artifacts") or [])
     if health.get("mode") == "cli_smoke":
         legacy["smoke_cmd"] = health.get("command")
         if health.get("expected_stdout_contains"):

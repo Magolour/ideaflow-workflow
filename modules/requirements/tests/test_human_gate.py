@@ -345,10 +345,10 @@ class HumanGateTest(unittest.TestCase):
                          out_dir=folder, await_answers=True,
                          answer_gate=lambda items: shown.extend(items) or {r['id']: '管理员' for r in items})
         original = result.board.open_questions[0]
-        self.assertEqual(original['resolution'], '必须从标准输入读取库存')
-        self.assertFalse(any('stdin' in r['text'] or 'argv' in r['text'] for r in shown))
-        self.assertIn('respond', agent.stages)
-        self.assertEqual(original['owner'], 'system:discussion')
+        self.assertEqual(original['owner'], 'system:policy')
+        self.assertIn('按默认假设继续', original['resolution'])
+        self.assertEqual(shown, [])
+        self.assertEqual(result.report['status'], 'published')
 
     def test_alternative_question_with_comma_is_not_compound(self):
         self.assertFalse(is_compound_question('这个计算器需要支持带小数的运算，还是只处理整数？'))

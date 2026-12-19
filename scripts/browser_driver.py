@@ -1,0 +1,208 @@
+"""Small browser automation driver used by the Web adapter's acceptance checks.
+
+Reads one JSON request from stdin and prints one JSON result line to stdout.
+Playwright is optional: when it is not installed the driver exits with code 3
+and a ``blocked`` payload, which the adapter reports as blocked instead of
+silently falling back to HTTP-only checks.
+
+Install the reproducible dependency with::
+
+    python -m pip install playwright
+    python -m playwright install chromium
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+
+
+BLOCKED_EXIT = 3
+
+
+def _emit(payload: dict) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _blocked(reason: str) -> int:
+    _emit({"status": "blocked", "reason": reason, "steps": [],
+           "console_errors": [], "screenshots": []})
+    return BLOCKED_EXIT
+
+
+def _target_url(base: str, path: str) -> str:
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    if not path:
+        return base
+    if not path.startswith("/"):
+        path = "/" + path
+    return base.rstrip("/") + path
+
+
+def _run(page, request: dict, screenshot_dir: Path) -> dict:
+    base_url = str(request.get("url") or "")
+    default_timeout = int(request.get("timeout_ms") or 15000)
+    steps = request.get("steps") or []
+    console_errors: list[str] = []
+    fatal_console_errors: list[str] = []
+
+    def record_console(msg) -> None:
+        if getattr(msg, "type", "") != "error":
+            return
+        text = str(getattr(msg, "text", "") or "")
+        console_errors.append(text)
+        if not text.startswith("Failed to load resource:"):
+            fatal_console_errors.append(text)
+
+    page.on("console", record_console)
+    page.on("pageerror", lambda err: (
+        console_errors.append(f"pageerror: {err}"),
+        fatal_console_errors.append(f"pageerror: {err}")))
+    screenshots: list[str] = []
+    step_results: list[dict] = []
+
+    def screenshot(name: str) -> None:
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+        path = screenshot_dir / f"{name}.png"
+        page.screenshot(path=str(path), full_page=True)
+        screenshots.append(str(path))
+
+    for index, step in enumerate(steps):
+        action = str(step.get("action") or "")
+        timeout = int(step.get("timeout_ms") or default_timeout)
+        entry = {"index": index, "action": action}
+        try:
+            if action == "goto":
+                page.goto(_target_url(base_url, str(step.get("path") or "")),
+                          wait_until="domcontentloaded", timeout=timeout)
+            elif action == "fill":
+                page.fill(str(step["selector"]), str(step.get("value", "")), timeout=timeout)
+            elif action == "press":
+                page.press(str(step.get("selector") or "body"), str(step.get("key") or "Enter"),
+                           timeout=timeout)
+            elif action == "click":
+                page.click(str(step["selector"]), timeout=timeout)
+            elif action == "select_option":
+                page.select_option(str(step["selector"]), str(step.get("value")),
+                                   timeout=timeout)
+            elif action == "wait_for":
+                page.wait_for_selector(str(step["selector"]), timeout=timeout,
+                                       state=str(step.get("state") or "visible"))
+            elif action == "expect_selector":
+                page.wait_for_selector(str(step["selector"]), timeout=timeout,
+                                       state=str(step.get("state") or "visible"))
+            elif action == "expect_text":
+                token = str(step.get("text") or "")
+                deadline = time.monotonic() + timeout / 1000.0
+                text = ""
+                while time.monotonic() < deadline:
+                    text = page.locator(str(step.get("selector") or "body")).inner_text(timeout=timeout)
+                    if token in text:
+                        break
+                    time.sleep(0.1)
+                if token not in text:
+                    raise AssertionError(f"页面文本未包含 {token!r}")
+            elif action == "expect_no_text":
+                token = str(step.get("text") or "")
+                text = page.locator(str(step.get("selector") or "body")).inner_text(timeout=timeout)
+                if token in text:
+                    raise AssertionError(f"页面文本不应包含 {token!r}")
+            elif action == "expect_value":
+                actual = page.input_value(str(step["selector"]), timeout=timeout)
+                if actual != str(step.get("value", "")):
+                    raise AssertionError(
+                        f"控件 {step['selector']} 的值 {actual!r} != {step.get('value')!r}")
+            elif action == "expect_url_contains":
+                token = str(step.get("text") or step.get("value") or "")
+                if token not in page.url:
+                    raise AssertionError(f"当前地址 {page.url!r} 未包含 {token!r}")
+            elif action == "expect_count":
+                count = page.locator(str(step["selector"])).count()
+                if count != int(step.get("count", 1)):
+                    raise AssertionError(
+                        f"选择器 {step['selector']} 数量 {count} != {step.get('count', 1)}")
+            elif action == "screenshot":
+                screenshot(str(step.get("name") or f"step-{index:02d}"))
+            else:
+                raise AssertionError(f"未知浏览器动作：{action}")
+            entry["status"] = "passed"
+        except Exception as error:
+            entry["status"] = "failed"
+            entry["detail"] = f"{type(error).__name__}: {error}"
+            step_results.append(entry)
+            try:
+                screenshot("failure")
+            except Exception:
+                pass
+            return {"status": "failed", "reason": entry["detail"], "steps": step_results,
+                    "console_errors": console_errors, "screenshots": screenshots}
+        step_results.append(entry)
+    if request.get("fail_on_console_error", True) and fatal_console_errors:
+        try:
+            screenshot("console-error")
+        except Exception:
+            pass
+        return {"status": "failed",
+                "reason": "页面控制台存在错误：" + "；".join(fatal_console_errors[:5]),
+                "steps": step_results, "console_errors": console_errors,
+                "console_fatal_errors": fatal_console_errors,
+                "screenshots": screenshots}
+    return {"status": "passed", "reason": "", "steps": step_results,
+            "console_errors": console_errors,
+            "console_fatal_errors": fatal_console_errors,
+            "screenshots": screenshots}
+
+
+def main() -> int:
+    raw = sys.stdin.read()
+    try:
+        request = json.loads(raw or "{}")
+    except ValueError as error:
+        _emit({"status": "failed", "reason": f"驱动请求不是合法 JSON：{error}",
+               "steps": [], "console_errors": [], "screenshots": []})
+        return 1
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return _blocked(
+            "浏览器驱动不可用：未安装 playwright，请执行 "
+            "python -m pip install playwright 且 python -m playwright install chromium")
+    screenshot_dir = Path(str(request.get("screenshot_dir") or "."))
+    try:
+        with sync_playwright() as playwright:
+            browser = None
+            launch_error: Exception | None = None
+            for kwargs in ({}, {"channel": "chrome"}, {"channel": "msedge"}):
+                try:
+                    browser = playwright.chromium.launch(headless=True, **kwargs)
+                    break
+                except Exception as error:  # noqa: BLE001 - 逐个尝试本机浏览器
+                    launch_error = error
+            if browser is None:
+                return _blocked(
+                    "浏览器驱动不可用：无法启动 Chromium/Chrome/Edge，请执行 "
+                    "python -m playwright install chromium 或安装 Chrome/Edge："
+                    f"{type(launch_error).__name__}: {launch_error}")
+            try:
+                context = browser.new_context()
+                page = context.new_page()
+                result = _run(page, request, screenshot_dir)
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+    except Exception as error:
+        _emit({"status": "failed", "reason": f"{type(error).__name__}: {error}",
+               "steps": [], "console_errors": [], "screenshots": []})
+        return 1
+    _emit(result)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

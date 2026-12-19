@@ -199,7 +199,7 @@ class QuestionGateTest(unittest.TestCase):
         board.open_questions[0]["text"] = "改用哪个数据库索引？"
         self.assertEqual([row["id"] for row in _pending_items(board, {}, reviewed=True)], ["Q-002"])
 
-    def test_initial_bad_response_can_recover_at_final_gate_for_other_inputs(self):
+    def test_closed_loop_does_not_depend_on_human_question_audit(self):
         cases = [
             ("做一个设备预约系统", "设备预约由谁审批？"),
             ("做一个门店库存台账", "门店盘点由谁批准？"),
@@ -211,20 +211,18 @@ class QuestionGateTest(unittest.TestCase):
                     def respond(self, stage, role, context):
                         if stage == "clarify":
                             return {"role": role.id, "questions": [question]}
-                        if stage == "question_audit" and not any(
-                                identifier.startswith("CLM-") for identifier in context["discussion_evidence"]):
-                            raise ContractError("LLM_BAD_OUTPUT", "首轮 JSON 损坏", stage)
+                        if stage == "question_audit":
+                            raise ContractError("LLM_BAD_OUTPUT", "旧人工问题复核不应被调用", stage)
                         return super().respond(stage, role, context)
 
                 shown = []
-                def answer(items):
-                    shown.extend(item["text"] for item in items)
-                    return {item["id"]: "由项目方指定的管理员负责" for item in items}
                 result = run(idea, agent=RecoveringAgent(), out_dir=folder,
-                             await_answers=True, answer_gate=answer)
-                self.assertEqual(shown.count(question), 1)
-                self.assertTrue(any(row.get("owner") == "human" and row.get("resolution")
-                                    and row["text"] == question for row in result.board.open_questions))
+                             await_answers=True,
+                             answer_gate=lambda items: shown.extend(items) or {})
+                self.assertEqual(shown, [])
+                self.assertEqual(result.report["status"], "published")
+                self.assertFalse(any(row.get("blocking") and not row.get("resolution")
+                                     for row in result.board.open_questions))
 
     def test_optional_audit_failure_does_not_block_a_valid_business_question(self):
         board = self.board("采购订单由谁批准？", "一季度通常使用几次？")
@@ -252,7 +250,7 @@ class QuestionGateTest(unittest.TestCase):
             self.assertEqual(field["coverage"]["kind"], "discussion")
             self.assertEqual(ledger.request(row["id"])["actor"], "system:discussion")
 
-    def test_clarify_and_run_do_not_publish_when_audit_fails(self):
+    def test_clarify_audit_and_closed_loop_are_independent(self):
         class BrokenAudit(MockAgent):
             def respond(self, stage, role, context):
                 if stage == "question_audit":
@@ -263,10 +261,12 @@ class QuestionGateTest(unittest.TestCase):
             clarify_questions("做一个预约工具", agent=BrokenAudit())
         with tempfile.TemporaryDirectory() as folder:
             published = []
-            with self.assertRaises(ContractError):
-                run("做一个预约工具", agent=BrokenAudit(), out_dir=folder, await_answers=True,
-                    answer_gate=lambda items: published.append(items) or {})
+            result = run("做一个预约工具", agent=BrokenAudit(), out_dir=folder,
+                         await_answers=True,
+                         answer_gate=lambda items: published.append(items) or {})
             self.assertFalse(published)
+            self.assertEqual(result.report["status"], "published")
+
 
 
 if __name__ == "__main__":

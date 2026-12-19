@@ -19,8 +19,10 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import copy
+import hashlib
 import keyword
 import json
 import posixpath
@@ -170,38 +172,66 @@ def _module_id(spec_module_id: str) -> str:
     return value
 
 
-def _module_python_paths(module: dict) -> list[str]:
+ASSET_SUFFIXES = {".html": "html", ".css": "css", ".js": "javascript"}
+
+
+def _module_language(file_path: str) -> str:
+    suffix = Path(str(file_path)).suffix.lower()
+    if suffix == ".py":
+        return "python"
+    return ASSET_SUFFIXES.get(suffix, "python")
+
+
+def _module_write_paths(module: dict, app_type: str) -> list[str]:
     paths = []
     for raw in module.get("write_paths") or []:
         path = _clean_relative(raw, "write_paths")
-        if path.lower().endswith(".py"):
+        suffix = Path(path).suffix.lower()
+        if suffix == ".py" or (app_type == "web" and suffix in ASSET_SUFFIXES):
             if path not in paths:
                 paths.append(path)
     return paths
 
 
-def _module_file_path(module: dict, package: str) -> str:
-    paths = _module_python_paths(module)
+def _module_file_path(module: dict, package: str, app_type: str = "cli") -> str:
+    paths = _module_write_paths(module, app_type)
     if len(paths) > 1:
+        code = "MULTI_PYTHON_PATH" if all(p.lower().endswith(".py") for p in paths) else "MULTI_PATH"
         raise ScaffoldError(
-            "MULTI_PYTHON_PATH",
-            f"模块 {module.get('id')} 绑定了多个 .py（{'、'.join(paths)}）；"
+            code,
+            f"模块 {module.get('id')} 绑定了多个文件（{'、'.join(paths)}）；"
             "一个模块对应一个源码文件，请先在规格里拆开",
         )
     if paths:
+        if app_type != "web" and not paths[0].lower().endswith(".py"):
+            raise ScaffoldError(
+                "UNSUPPORTED_FILE", f"模块 {module.get('id')} 只能绑定 .py 文件：{paths[0]}")
         return paths[0]
     return f"{DEFAULT_PACKAGE_ROOT}/{package}/{_slug(module.get('id') or module.get('name'))}.py"
 
 
-def _parse_interface(interface, module_label: str) -> dict:
-    """把规格里的接口描述（字符串或对象）归一成 exports 条目。"""
+def _parse_interface(interface, module_label: str, module: dict | None = None,
+                     *, strict: bool = False) -> dict:
+    """把规格里的接口描述（字符串或对象）归一成带参数/返回/错误契约的 exports 条目。"""
+    module = module or {}
     description = ""
+    raw_input = ""
+    input_contract = ""
+    output_contract = ""
+    errors: list[str] = []
+    caller = "应用层"
     if isinstance(interface, dict):
         name = str(interface.get("name") or "").strip()
         signature = str(interface.get("signature") or "").strip()
         description = str(interface.get("description") or interface.get("output") or "").strip()
+        raw_input = str(interface.get("input") or "").strip()
+        input_contract = str(interface.get("input_contract") or "").strip()
+        output_contract = str(interface.get("output_contract") or interface.get("output") or "").strip()
+        caller = str(interface.get("caller") or caller)
+        if isinstance(interface.get("errors"), list):
+            errors = [str(item) for item in interface["errors"] if str(item).strip()]
         if not signature:
-            params = str(interface.get("input") or "").strip()
+            params = raw_input
             signature = f"{name}({params})" if params else f"{name}()"
     else:
         text = str(interface).strip()
@@ -228,10 +258,161 @@ def _parse_interface(interface, module_label: str) -> dict:
     export = {"name": name, "kind": kind, "signature": signature}
     if description:
         export["description"] = description
+    if kind == "function":
+        if strict:
+            _require_strict_contract(export, interface, module, name=name,
+                                     raw_input=raw_input, input_contract=input_contract,
+                                     output_contract=output_contract, description=description)
+        else:
+            signature = _normalize_contract_signature(export, module, raw_input=raw_input,
+                                                      description=description, caller=caller)
+            export["signature"] = signature
+            export["contract_source"] = "legacy_compat_pending"
+        signature = export["signature"]
+        params, returns = _signature_contract(signature, name, raw_input=raw_input,
+                                              input_contract=input_contract,
+                                              output_contract=output_contract,
+                                              description=description)
+        export["params"] = params
+        export["returns"] = returns
+        export["errors"] = errors if strict or errors else _inferred_errors(description, output_contract)
+        export["caller"] = caller
+        export["input_contract"] = input_contract or raw_input or "由 params 描述"
+        export["output_contract"] = output_contract or description or "由 returns 描述"
     return export
 
 
-def _module_exports(module: dict) -> list[dict]:
+def _require_strict_contract(export: dict, interface, module: dict, *, name: str,
+                             raw_input: str, input_contract: str, output_contract: str,
+                             description: str) -> None:
+    signature = str(export.get("signature") or "").strip()
+    if not signature or "->" not in signature or "(" not in signature:
+        raise ScaffoldError(
+            "AMBIGUOUS_INTERFACE",
+            f"模块 {module.get('id')} 导出 {name} 必须声明完整参数类型和返回类型签名")
+    try:
+        func = ast.parse(f"def {signature}:\n    pass\n").body[0]
+    except SyntaxError:
+        raise ScaffoldError("BAD_SIGNATURE", f"{name} 的签名非法：{signature!r}") from None
+    args = func.args.posonlyargs + func.args.args + func.args.kwonlyargs
+    missing_types = [arg.arg for arg in args if arg.annotation is None]
+    if func.args.vararg is not None and func.args.vararg.annotation is None:
+        missing_types.append(func.args.vararg.arg)
+    if func.args.kwarg is not None and func.args.kwarg.annotation is None:
+        missing_types.append(func.args.kwarg.arg)
+    if missing_types:
+        raise ScaffoldError(
+            "AMBIGUOUS_INTERFACE",
+            f"模块 {module.get('id')} 导出 {name} 的参数缺少类型：{'、'.join(missing_types)}")
+    if func.returns is None:
+        raise ScaffoldError("AMBIGUOUS_INTERFACE",
+                            f"模块 {module.get('id')} 导出 {name} 缺少返回类型")
+    if not input_contract.strip() or not output_contract.strip():
+        raise ScaffoldError("AMBIGUOUS_INTERFACE",
+                            f"模块 {module.get('id')} 导出 {name} 缺少输入/输出契约说明")
+    if not isinstance(interface, dict) or "errors" not in interface or not isinstance(interface["errors"], list):
+        raise ScaffoldError("AMBIGUOUS_INTERFACE",
+                            f"模块 {module.get('id')} 导出 {name} 必须声明 errors 数组")
+
+
+def _normalize_contract_signature(export: dict, module: dict, *, raw_input: str = "",
+                                  description: str = "", caller: str = "") -> str:
+    name = export["name"]
+    signature = export["signature"]
+    context = " ".join([
+        str(module.get("responsibility") or ""), str(module.get("name") or ""),
+        " ".join(str(x) for x in (module.get("acceptance_items") or [])),
+        raw_input, description,
+    ])
+    if signature in (f"{name}({{payload}})", f"{name}(payload)", f"{name}(payload: str)"):
+        text_context = any(token in context for token in (
+            "终端", "命令行", "CLI", "文本", "表达式", "字符串", "stdout", "stderr", "输入"))
+        if not text_context:
+            raise ScaffoldError(
+                "AMBIGUOUS_INTERFACE",
+                f"模块 {module.get('id')} 导出 {name}(payload) 未定义 payload 结构与返回语义")
+        if "表达式" in context:
+            signature = f"{name}(payload: str) -> str"
+            if not export.get("description") or export["description"].startswith("单个业务输入"):
+                export["description"] = "输入表达式原文，返回显示文本，不额外添加首尾空白"
+        else:
+            signature = f"{name}(payload: str)"
+    elif signature == f"{name}(无参数)":
+        signature = f"{name}()"
+    return signature
+
+
+def _inferred_errors(description: str, output_contract: str = "") -> list[str]:
+    text = f"{description} {output_contract}"
+    if re.search(r"失败|错误|异常|报错|无效|非法", text or ""):
+        return ["ValueError"]
+    return []
+
+
+def _signature_contract(signature: str, name: str, *, raw_input: str,
+                        input_contract: str, output_contract: str,
+                        description: str) -> tuple[list[dict], dict]:
+    text = signature.removeprefix("def ").strip()
+    try:
+        tree = ast.parse(f"def {text}:\n    pass\n")
+        func = tree.body[0]
+    except SyntaxError:
+        raise ScaffoldError("BAD_SIGNATURE", f"{name} 的签名不是合法 Python 签名：{signature!r}") from None
+    params: list[dict] = []
+    posonly = func.args.posonlyargs
+    positional = posonly + func.args.args
+    defaults: list[Any] = [None] * (len(positional) - len(func.args.defaults)) + list(func.args.defaults)
+    for index, (arg, default) in enumerate(zip(positional, defaults)):
+        annotation = ast.unparse(arg.annotation) if arg.annotation else ""
+        kind = "positional_only" if index < len(posonly) else "positional_or_keyword"
+        entry = {
+            "name": arg.arg,
+            "type": annotation or "pending",
+            "required": default is None,
+            "kind": kind,
+            "description": input_contract or raw_input or "业务输入参数",
+        }
+        if default is not None:
+            entry["default"] = ast.unparse(default)
+        params.append(entry)
+    if func.args.vararg is not None:
+        arg = func.args.vararg
+        params.append({
+            "name": arg.arg,
+            "type": ast.unparse(arg.annotation) if arg.annotation else "pending",
+            "required": False,
+            "kind": "var_positional",
+            "description": input_contract or "可变位置参数",
+        })
+    for arg, default in zip(func.args.kwonlyargs, func.args.kw_defaults):
+        entry = {
+            "name": arg.arg,
+            "type": ast.unparse(arg.annotation) if arg.annotation else "pending",
+            "required": default is None,
+            "kind": "keyword_only",
+            "description": input_contract or "仅关键字参数",
+        }
+        if default is not None:
+            entry["default"] = ast.unparse(default)
+        params.append(entry)
+    if func.args.kwarg is not None:
+        arg = func.args.kwarg
+        params.append({
+            "name": arg.arg,
+            "type": ast.unparse(arg.annotation) if arg.annotation else "pending",
+            "required": False,
+            "kind": "var_keyword",
+            "description": input_contract or "可变关键字参数",
+        })
+    return_type = ast.unparse(func.returns) if func.returns else "pending"
+    returns = {
+        "type": return_type,
+        "description": output_contract or description or "函数处理结果",
+    }
+    return params, returns
+
+
+def _module_exports(module: dict, *, strict: bool = False) -> list[dict]:
     interfaces = module.get("interfaces") or []
     if not isinstance(interfaces, list) or not interfaces:
         raise ScaffoldError(
@@ -241,19 +422,8 @@ def _module_exports(module: dict) -> list[dict]:
     exports: list[dict] = []
     seen: set[str] = set()
     for interface in interfaces:
-        export = _parse_interface(interface, str(module.get("id") or ""))
-        name = export["name"]
-        if export["signature"] in (f"{name}({{payload}})", f"{name}(payload)"):
-            context = str(module.get("responsibility") or "") + str(module.get("name") or "")
-            if "表达式" in context:
-                export["signature"] = f"{name}(payload: str) -> str"
-                export["description"] = "输入表达式原文，返回显示文本，不额外添加首尾空白"
-            else:
-                export["signature"] = f"{name}(payload)"
-        elif export["signature"] == f"{name}(无参数)":
-            export["signature"] = f"{name}()"
-        elif export["signature"] == f"{name}(payload: str)" and export.get("description", "").startswith("str："):
-            export["signature"] += " -> str"
+        export = _parse_interface(interface, str(module.get("id") or ""), module=module,
+                                  strict=strict)
         if export["name"] in seen:
             continue
         seen.add(export["name"])
@@ -360,12 +530,84 @@ def build_scaffold_contract(
 
     spec_modules = _spec_modules(spec)
     _spec_acceptance_ids(spec)
+    delivery_contract = spec.get("delivery_contract") if isinstance(
+        spec.get("delivery_contract"), dict) else {}
+    raw_app_type = str(spec.get("app_type") or "").strip().lower()
+    if delivery_contract:
+        import stage_context
+        try:
+            contract = stage_context.delivery_contract(spec)
+        except ValueError as error:
+            raise ScaffoldError("INVALID_DELIVERY_CONTRACT", str(error)) from None
+        if contract.get("supported") is False:
+            raise ScaffoldError(
+                "UNSUPPORTED_PROJECT_TYPE",
+                f"不支持的项目类型 {contract.get('app_type')}：{contract.get('unsupported_reason', '')}")
+        app_type = str(contract.get("app_type") or "")
+        static_web = app_type == "web" and not contract.get("allows_backend", False)
+        if entry_file == DEFAULT_ENTRY_FILE:
+            entry_file = str(contract.get("entry") or entry_file)
+    else:
+        new_spec = bool(spec.get("app_type") or spec.get("requirements") or any(
+            isinstance(row, dict) and (row.get("input") or row.get("expected") or row.get("origin"))
+            for row in spec.get("acceptance") or []))
+        if new_spec:
+            raise ScaffoldError(
+                "MISSING_DELIVERY_CONTRACT",
+                "规格缺少冻结交付契约；请返回需求协调者定向补全并完成审查")
+        static_alias = raw_app_type in {"static_web", "static"}
+        app_type = "web" if static_alias else (raw_app_type or "cli")
+        if app_type not in ("cli", "web"):
+            raise ScaffoldError("UNSUPPORTED_PROJECT_TYPE", f"暂不支持项目类型 {raw_app_type}")
+        if static_alias:
+            static_web = True
+            if entry_file == DEFAULT_ENTRY_FILE:
+                entry_file = "index.html"
+        else:
+            static_web = False
+        delivery_contract = {"app_type": app_type, "delivery": "multi_file",
+                             "entry": entry_file, "offline": app_type == "cli",
+                             "allows_backend": app_type == "web",
+                             "allows_network": app_type == "web",
+                             "source": "legacy_standard"} if static_alias or raw_app_type == "cli" else {}
     package_name = _package_name(spec, package)
     used_tests: set[str] = set()
 
+    acceptance_rows = [row for row in (spec.get("acceptance") or []) if isinstance(row, dict)]
+    try:
+        import project_adapters
+        import spec_gate
+        trusted_legacy = project_adapters.is_trusted_legacy_standard(spec)
+        structured_contract = any(
+            row.get("input") or row.get("expected") or row.get("origin")
+            for row in acceptance_rows)
+        if (not trusted_legacy and not structured_contract
+                and not spec.get("requirements") and not spec.get("delivery_contract")):
+            # 历史标准副本只允许旧式无结构验收；任何结构化验收、需求正文或交付契约
+            # 都视为新规格并执行严格接口校验。
+            stored = str(spec.get("hash") or "").strip()
+            spec_id = str(spec.get("spec_id") or "")
+            if stored and spec_id:
+                for path in (SCHEMA_DIR.parents[1] / "cases" / "specs").glob("*.spec.json"):
+                    try:
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if (str(data.get("spec_id") or "") == spec_id
+                            and stored == str(data.get("hash") or "")
+                            and data.get("hash") == spec_gate.spec_body_hash(data)):
+                        trusted_legacy = True
+                        break
+    except Exception:  # pragma: no cover - 独立导入时按新规格严格校验
+        trusted_legacy = False
+    strict_interfaces = not trusted_legacy
     modules: list[dict] = []
     for index, module in enumerate(spec_modules):
-        file_path = _module_file_path(module, package_name)
+        file_path = _module_file_path(module, package_name, app_type)
+        language = _module_language(file_path)
+        if app_type == "web" and not file_path.lower().endswith((".py", ".html", ".css", ".js")):
+            raise ScaffoldError(
+                "UNSUPPORTED_FILE", f"Web 模块 {module.get('id')} 不支持的文件类型：{file_path}")
         spec_id_value = str(module.get("id"))
         depends_on = [str(item) for item in module.get("depends_on") or []]
         known = {str(item.get("id")) for item in spec_modules}
@@ -375,18 +617,45 @@ def build_scaffold_contract(
                 "UNKNOWN_DEPENDENCY",
                 f"模块 {spec_id_value} 依赖了不存在的模块：{'、'.join(unknown)}",
             )
-        modules.append({
+        requirement_ids = [str(item) for item in (module.get("requirement_ids") or [])]
+        acceptance_ids = [
+            str(row.get("id")) for row in acceptance_rows
+            if row.get("id") and (
+                spec_id_value in (row.get("module_ids") or [])
+                or (not row.get("module_ids") and row.get("requirement_id") in requirement_ids))
+        ]
+        acceptance_ids = list(dict.fromkeys(acceptance_ids))
+        enriched = dict(module)
+        enriched["acceptance_items"] = list(module.get("acceptance_items") or [])
+        if language == "python":
+            test_file = _test_file_path(test_dir, file_path, used_tests)
+            exports = _module_exports(enriched, strict=strict_interfaces)
+            import_path = _import_path(file_path)
+        else:
+            test_file = ""
+            exports = []
+            import_path = file_path
+        module_row = {
             "module_id": _module_id(spec_id_value),
             "task_id": f"T{index + 1}",
             "file_path": file_path,
-            "import_path": _import_path(file_path),
-            "test_file": _test_file_path(test_dir, file_path, used_tests),
+            "language": language,
+            "import_path": import_path,
+            "test_file": test_file,
             "responsibility": str(
                 module.get("responsibility") or module.get("name") or f"模块 {spec_id_value}"
             ).strip(),
-            "exports": _module_exports(module),
+            "requirement_ids": requirement_ids,
+            "acceptance_ids": acceptance_ids,
+            "contract_version": revision,
+            "exports": exports,
             "allowed_imports": [_module_id(item) for item in depends_on],
-        })
+        }
+        if isinstance(module.get("logical_units"), list):
+            module_row["logical_units"] = copy.deepcopy(module["logical_units"])
+        if isinstance(module.get("state_changes"), list):
+            module_row["state_changes"] = list(module["state_changes"])
+        modules.append(module_row)
 
     _check_import_graph(modules)
 
@@ -395,6 +664,7 @@ def build_scaffold_contract(
         "schema_version": SCHEMA_VERSION,
         "scaffold_id": f"SCF-{spec_id[len('SPEC-'):]}",
         "spec_id": spec_id,
+        "app_type": app_type,
         "revision": revision,
         "root_package": _root_package(file_paths),
         "directories": _directories(file_paths + [entry_file], test_dir),
@@ -416,15 +686,33 @@ def build_scaffold_contract(
         "assembly": {
             "entry_file": _clean_relative(entry_file, "入口文件"),
             "integration_test_file": f"{test_dir}/test_integration.py",
-            "must_import_modules": [module["module_id"] for module in modules],
+            "must_import_modules": [
+                module["module_id"] for module in modules
+                if module.get("language", "python") == "python"
+            ] or [modules[0]["module_id"]],
             "manifest_path": _clean_relative(manifest_path, "成品清单路径"),
         },
         "created_at": created_at or _now(),
     }
     if revision_reason:
         scaffold["revision_reason"] = revision_reason
+    scaffold["contract_hash"] = _scaffold_contract_hash(scaffold)
     require_valid(scaffold, "scaffold-contract.schema.json", "骨架契约")
     return scaffold
+
+
+def _scaffold_contract_hash(scaffold: dict) -> str:
+    payload = {
+        "schema_version": scaffold.get("schema_version"),
+        "spec_id": scaffold.get("spec_id"),
+        "app_type": scaffold.get("app_type"),
+        "revision": scaffold.get("revision"),
+        "testing": scaffold.get("testing"),
+        "modules": scaffold.get("modules"),
+        "shared_exceptions": scaffold.get("shared_exceptions"),
+        "assembly": scaffold.get("assembly"),
+    }
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _shared_exceptions(spec: dict, modules: list[dict]) -> list[dict]:
@@ -484,12 +772,21 @@ def _journeys(profile: dict | None) -> list[dict]:
     for index, item in enumerate(raw):
         if not isinstance(item, dict):
             continue
-        journey_id = str(item.get("journey_id") or f"UJ-{index + 1:02d}")
+        journey_id = str(item.get("journey_id") or item.get("id") or f"UJ-{index + 1:02d}")
+        if not re.fullmatch(r"UJ-[A-Za-z0-9_-]+", journey_id):
+            journey_id = f"UJ-{index + 1:02d}"
+        raw_steps = item.get("steps")
+        if isinstance(raw_steps, str):
+            raw_steps = [raw_steps]
+        steps = [str(step).strip() for step in raw_steps or [] if str(step).strip()]
         journeys.append({
             "journey_id": journey_id,
-            "title": str(item.get("title") or f"用户剧本 {index + 1}"),
-            "steps": [str(step) for step in item.get("steps") or [f"按 README 启动成品"]],
-            "expected_outcome": str(item.get("expected_outcome") or "成品按预期完成主流程"),
+            "title": str(item.get("title") or item.get("name") or f"用户剧本 {index + 1}").strip()
+            or f"用户剧本 {index + 1}",
+            "steps": steps or ["按 README 启动成品"],
+            "expected_outcome": str(item.get("expected_outcome") or item.get("outcome")
+                                    or "成品按预期完成主流程").strip()
+            or "成品按预期完成主流程",
         })
     if journeys:
         return journeys
@@ -520,7 +817,10 @@ def build_manifest_draft(
         "spec_id": spec_id,
         "stage": "draft",
         "app_name": str(_profile_section(profile, "app_name", spec_id)),
-        "app_type": str(_profile_section(profile, "app_type", "cli")),
+        "app_type": ("web" if str(_profile_section(
+            profile, "app_type", spec.get("app_type") or "cli")).lower() in
+            {"web", "static_web", "static"} else str(_profile_section(
+                profile, "app_type", spec.get("app_type") or "cli")).lower()),
         "summary": str(_profile_section(
             profile, "summary",
             spec.get("architecture") or "由 IdeaFlow 自动装配的独立工程",
@@ -541,8 +841,32 @@ def build_manifest_draft(
         "user_journeys": _journeys(profile),
         "created_at": created_at or _now(),
     }
+    delivery_contract = spec.get("delivery_contract") if isinstance(
+        spec.get("delivery_contract"), dict) else {}
+    static_web = (manifest["app_type"] == "web"
+                  and bool(delivery_contract)
+                  and not delivery_contract.get("allows_backend", False))
+    if static_web:
+        entry = str(assembly.get("entry_file") or delivery_contract.get("entry") or "index.html")
+        manifest["entrypoint"] = {
+            "path": entry,
+            "start_command": ["python", "-c",
+                              "import webbrowser; webbrowser.open('" + entry + "')"],
+            "readme_path": "README.md",
+            "url": "file:///" + entry.lstrip("/"),
+            "usage_examples": list(_profile_section(profile, "usage_examples", []) or [
+                f"浏览器打开 {entry}（file://）"]),
+        }
+        manifest["functional_check"]["command"] = [
+            "python", "-c",
+            "import pathlib,sys; sys.exit(0 if pathlib.Path('" + entry + "').is_file() else 1)"]
+    if delivery_contract:
+        manifest["delivery_contract"] = copy.deepcopy(delivery_contract)
     health = _profile_section(profile, "health_check", None)
-    if isinstance(health, dict):
+    usable_health = (isinstance(health, dict)
+                     and isinstance(health.get("expected_exit_codes"), list)
+                     and health.get("mode") in ("cli_smoke", "http_get", "import_check"))
+    if usable_health:
         manifest["health_check"] = copy.deepcopy(health)
     else:
         manifest["health_check"] = {
@@ -553,6 +877,19 @@ def build_manifest_draft(
     dependencies = _profile_section(profile, "dependencies", None)
     if isinstance(dependencies, dict):
         manifest["dependencies"] = copy.deepcopy(dependencies)
+    web_runtime = _profile_section(profile, "web", None)
+    if manifest["app_type"] == "web":
+        if not isinstance(web_runtime, dict):
+            if not static_web:
+                raise ScaffoldError("MISSING_WEB_RUNTIME", "Web 成品清单必须包含 web 运行契约")
+            web_runtime = {"delivery": "single_file",
+                           "entry": str(assembly.get("entry_file") or "index.html")}
+        manifest["web_runtime"] = copy.deepcopy(web_runtime)
+        url = str(web_runtime.get("url") or "")
+        if not static_web:
+            if "{port}" in url or not url.startswith(("http://", "https://")):
+                url = "http://127.0.0.1:8000/"
+            manifest["entrypoint"]["url"] = url
     require_valid(manifest, "app-manifest.schema.json", "成品清单")
     return manifest
 
@@ -575,6 +912,7 @@ def revise_scaffold(
         _check_import_graph(revised["modules"])
     if assembly is not None:
         revised["assembly"] = copy.deepcopy(assembly)
+    revised["contract_hash"] = _scaffold_contract_hash(revised)
     require_valid(revised, "scaffold-contract.schema.json", "骨架契约")
     return revised
 

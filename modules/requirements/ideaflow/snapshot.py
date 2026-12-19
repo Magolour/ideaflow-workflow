@@ -192,6 +192,8 @@ class Snapshot:
     confirmed_at: str | None = None
     retired_ids: list[str] = field(default_factory=list)
     history: list[dict[str, Any]] = field(default_factory=list)
+    publication: dict[str, Any] | None = None
+    product: dict[str, Any] | None = None
 
     # ---------- 内容与查询 ----------
 
@@ -201,7 +203,16 @@ class Snapshot:
 
     def _content(self) -> dict[str, Any]:
         keys = ("id", "type", "text", "priority", "acceptance")
-        return {"items": [{key: item[key] for key in keys} for item in self.items]}
+        optional = ("name", "user_goal", "actors", "preconditions", "trigger",
+                    "normal_flow", "exceptions", "rules", "sources", "decisions", "assumptions")
+        items = []
+        for item in self.items:
+            row = {key: item[key] for key in keys}
+            for key in optional:
+                if key in item and item[key] not in (None, [], ""):
+                    row[key] = item[key]
+            items.append(row)
+        return {"items": items}
 
     def by_id(self, item_id: str) -> dict[str, Any]:
         for item in self.items:
@@ -385,6 +396,8 @@ class Snapshot:
                 for item in self.items
             ],
             "history": list(self.history),
+            "publication": deepcopy(self.publication),
+            "product": deepcopy(self.product),
         }
 
     @classmethod
@@ -402,6 +415,8 @@ class Snapshot:
                 confirmed_at=payload.get("confirmed_at"),
                 retired_ids=list(payload.get("retired_ids", [])),
                 history=list(payload.get("history", [])),
+                publication=deepcopy(payload.get("publication")),
+                product=deepcopy(payload.get("product")),
             )
         except KeyError as error:
             raise ContractError("INVALID_SNAPSHOT", f"快照缺少字段 {error}", "snapshot") from None
@@ -694,10 +709,38 @@ def _apply_human_resolutions(items: list[dict[str, Any]], board: Any) -> None:
 
 def build(raw_text: str, *, constraints: Iterable[str] | None = None,
           questions: Iterable[str] | None = None, board: Any | None = None,
-          snapshot_id: str = "REQSET-001", actor: str = "parser") -> Snapshot:
+          snapshot_id: str = "REQSET-001", actor: str = "parser",
+          baseline: Any | None = None) -> Snapshot:
     """从原始输入构建 v1 快照。额外约束/问题来自命令行或表单；可选吸收讨论结论。"""
     if not raw_text or not raw_text.strip():
         raise ContractError("EMPTY_INPUT", "输入不能为空", "raw_text")
+
+    if baseline is None and board is not None and getattr(board, "baseline", None):
+        from .baseline import Baseline
+        baseline = Baseline.from_json(board.baseline)
+    if baseline is not None:
+        if getattr(baseline, "status", "") != "published":
+            raise ContractError("REQUIREMENT_GATE_FAILED",
+                                "需求基线未通过发布门禁，不能生成需求快照", "baseline")
+        snapshot = baseline.to_snapshot(raw_text, snapshot_id=snapshot_id)
+        extra_constraints = [str(item).strip() for item in (constraints or []) if str(item).strip()]
+        existing = {item["text"] for item in snapshot.constraints}
+        new_items = []
+        next_index = len(snapshot.constraints) + 1
+        for text in extra_constraints:
+            if text in existing:
+                continue
+            existing.add(text)
+            new_items.append({
+                "id": f"C-{next_index:02d}", "type": "constraint", "text": text,
+                "priority": "must", "acceptance": [],
+                "source": {"section": "补充约束", "start_line": 0, "end_line": 0,
+                           "excerpt": text[:120]},
+            })
+            next_index += 1
+        if new_items:
+            snapshot.items.extend(new_items)
+        return snapshot
 
     parsed = parse_items(raw_text)
     for text in constraints or []:
@@ -729,6 +772,10 @@ def build(raw_text: str, *, constraints: Iterable[str] | None = None,
         ))
         _apply_human_resolutions(parsed, board)
 
+    from .baseline import default_acceptance
+    for item in parsed:
+        if item["type"] == "requirement" and not item.get("acceptance"):
+            item["acceptance"] = [default_acceptance(item["text"])]
     items = _dedupe(parsed)
     if not items:
         raise ContractError("EMPTY_INPUT", "没有解析出任何条目", "raw_text")

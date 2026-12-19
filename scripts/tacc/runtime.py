@@ -27,6 +27,7 @@ ORCHESTRATOR = Path(__file__).resolve().parents[2] / "modules/orchestrator/pytho
 if str(ORCHESTRATOR) not in sys.path:
     sys.path.insert(0, str(ORCHESTRATOR))
 from delivery_files import excluded, snapshot_ignore
+from win_process import hidden_process_kwargs
 
 LOCK_LINE = re.compile(
     r"^[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?==[A-Za-z0-9_.+!-]+$"
@@ -164,7 +165,8 @@ def _terminate_tree(proc: subprocess.Popen) -> None:
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                           capture_output=True, timeout=10)
+                           capture_output=True, timeout=10,
+                           **hidden_process_kwargs())
         else:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     except (OSError, subprocess.SubprocessError):
@@ -181,10 +183,7 @@ def run_command(argv: list[str], cwd: Path, env: dict[str, str],
     if timeout <= 0:
         return {"argv": argv, "exit_code": 124, "exec_status": "timeout",
                 "stdout": "", "stderr": "总预算已耗尽", "duration_ms": 0}
-    kwargs: dict[str, Any] = (
-        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-        if os.name == "nt" else {"start_new_session": True}
-    )
+    kwargs: dict[str, Any] = hidden_process_kwargs(new_group=True)
     try:
         proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
