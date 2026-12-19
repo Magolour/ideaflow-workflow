@@ -1204,7 +1204,7 @@ class RealtimeAgent:
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
             self._starting = True
-            stale = self._has_stale_outputs()
+            stale = self._has_run_outputs()
             if stale:
                 self._archive_outputs("stale")
                 self.seq = 0
@@ -4067,6 +4067,22 @@ class RealtimeAgent:
                 except OSError:
                     pass
             return {"reset": True, "previous": previous, "archived_to": str(archived)}
+
+    def _has_run_outputs(self) -> bool:
+        """启动前只有真实运行产物才触发归档，工作区预置的验收脚本需保留。"""
+        markers = ("runtime_state.json", "events.jsonl", "decisions.jsonl",
+                   "plan.json", "plan.md", "spec.json", "scaffold_contract.json",
+                   "app_manifest.json")
+        if any((self.out_dir / name).exists() for name in markers):
+            return True
+        for folder in ("artifacts", "attempts", "changes"):
+            path = self.out_dir / folder
+            try:
+                if path.is_dir() and any(path.iterdir()):
+                    return True
+            except OSError:
+                continue
+        return False
 
     def _has_stale_outputs(self) -> bool:
         keep = {"archive", "saves", ".env", ".llm_config.json"}

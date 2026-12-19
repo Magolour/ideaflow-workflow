@@ -331,9 +331,12 @@ def _normalize_contract_signature(export: dict, module: dict, *, raw_input: str 
             raise ScaffoldError(
                 "AMBIGUOUS_INTERFACE",
                 f"模块 {module.get('id')} 导出 {name}(payload) 未定义 payload 结构与返回语义")
-        signature = f"{name}(payload: str)"
-        if not export.get("description") or export["description"].startswith("单个业务输入"):
-            export["description"] = "输入业务文本，返回可观察文本结果；失败时抛出异常"
+        if "表达式" in context:
+            signature = f"{name}(payload: str) -> str"
+            if not export.get("description") or export["description"].startswith("单个业务输入"):
+                export["description"] = "输入表达式原文，返回显示文本，不额外添加首尾空白"
+        else:
+            signature = f"{name}(payload: str)"
     elif signature == f"{name}(无参数)":
         signature = f"{name}()"
     return signature

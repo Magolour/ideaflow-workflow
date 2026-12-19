@@ -1,4 +1,4 @@
-"""Windows 子进程不得再创建可见控制台窗口（否则每次运行都会弹出一堆终端）。"""
+"""子进程不得再创建可见控制台窗口（否则每次运行都会弹出一堆终端）。"""
 from __future__ import annotations
 
 import json
@@ -19,15 +19,20 @@ for path in (str(MODULES), str(ORCH), str(ROOT / "scripts")):
 import win_process  # noqa: E402
 from requirements.ideaflow import cli_process  # noqa: E402
 
+WINDOWS = os.name == "nt"
 
-@unittest.skipUnless(os.name == "nt", "Windows console hiding only applies on Windows")
+
 class HiddenWindowsChildTest(unittest.TestCase):
     def test_hidden_kwargs_disable_console_and_keep_group_flag(self):
         plain = win_process.hidden_process_kwargs()
+        grouped = win_process.hidden_process_kwargs(new_group=True)
+        if not WINDOWS:
+            self.assertEqual(plain, {})
+            self.assertEqual(grouped, {"start_new_session": True})
+            return
         self.assertTrue(plain["creationflags"] & subprocess.CREATE_NO_WINDOW)
         self.assertIsNotNone(plain.get("startupinfo"))
         self.assertEqual(plain["startupinfo"].wShowWindow, subprocess.SW_HIDE)
-        grouped = win_process.hidden_process_kwargs(new_group=True)
         self.assertTrue(grouped["creationflags"] & subprocess.CREATE_NO_WINDOW)
         self.assertTrue(grouped["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP)
 
@@ -55,22 +60,30 @@ class HiddenWindowsChildTest(unittest.TestCase):
             }))
             """
         )
+        run_kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
         completed = subprocess.run(
             [sys.executable, "-I", "-S", "-c", code, str(MODULES)],
             input="+", capture_output=True, text=True, encoding="utf-8", timeout=30,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            **run_kwargs,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         payload = json.loads(completed.stdout.strip().splitlines()[-1])
         self.assertEqual(payload["code"], 0)
-        self.assertTrue(int(payload["flags"] or 0) & subprocess.CREATE_NO_WINDOW)
-        self.assertTrue(payload["hidden"])
+        if WINDOWS:
+            self.assertTrue(int(payload["flags"] or 0) & subprocess.CREATE_NO_WINDOW)
+            self.assertTrue(payload["hidden"])
+        else:
+            self.assertIsNone(payload["flags"])
+            self.assertFalse(payload["hidden"])
 
     def test_functional_check_and_runtime_hide_children(self):
         import functional_check as fc
         from tacc import runtime
         for kwargs in (fc._hidden_windows_kwargs(new_group=True),
                        runtime.hidden_process_kwargs(new_group=True)):
+            if not WINDOWS:
+                self.assertEqual(kwargs, {"start_new_session": True})
+                continue
             self.assertTrue(kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW)
             self.assertTrue(kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP)
             self.assertEqual(kwargs["startupinfo"].wShowWindow, subprocess.SW_HIDE)

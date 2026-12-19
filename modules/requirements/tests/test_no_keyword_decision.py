@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import tempfile
 import unittest
 from copy import deepcopy
@@ -493,23 +492,11 @@ class SpecSemanticReviewWiringTest(unittest.TestCase):
 
 class SavedCalculatorReplayTest(unittest.TestCase):
     def test_replay_saved_static_patch_via_recovery_entry(self):
-        source = (ROOT / "output" / "user-test-calc" / "requirements" /
-                  "20261218-121407-spec-我想做一个web类型的简单计算器")
-        if not (source / "model_cache.json").is_file():
-            self.skipTest("本机保存的计算器运行记录不存在")
-        discussion = next((source / "discussion").glob("*/checkpoint.json"))
-        raw = json.loads(discussion.read_text(encoding="utf-8"))
-        cache = json.loads((source / "model_cache.json").read_text(encoding="utf-8"))
-        patch = None
-        for value in cache.values():
-            if isinstance(value, dict) and isinstance(value.get("revisions"), list):
-                for row in value["revisions"]:
-                    delivery = (row.get("product_changes") or {}).get("delivery_contract")
-                    if row.get("issue_id") == "ISS-001" and isinstance(delivery, dict):
-                        patch = row
-                        break
-            if patch:
-                break
+        fixture_path = (Path(__file__).resolve().parent / "fixtures" /
+                        "calculator_static_patch_replay.json")
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        raw = fixture["checkpoint"]
+        patch = fixture["patch"]
         self.assertIsNotNone(patch)
         baseline = Baseline.from_json(raw["board"]["baseline"])
         self.assertEqual(baseline.product["delivery_contract"]["delivery"], "service")
@@ -534,11 +521,12 @@ class SavedCalculatorReplayTest(unittest.TestCase):
         self.assertTrue(all(row["status"] != "open"
                             for row in baseline.issues if row["id"] == "ISS-006"))
 
-        # 保留原始检查点不动，在临时副本上通过现有恢复入口推进新版本。
+        # 在临时目录用夹具检查点通过现有恢复入口推进新版本。
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder) / source.name
-            shutil.copytree(source, root)
-            copied_checkpoint = root / "discussion" / discussion.parent.name / "checkpoint.json"
+            root = Path(folder) / "replay"
+            target_dir = root / "discussion" / "replay-checkpoint"
+            target_dir.mkdir(parents=True)
+            copied_checkpoint = target_dir / "checkpoint.json"
             board = Blackboard.from_snapshot(raw["board"])
             board.baseline = baseline.to_json()
             board.stage = raw.get("stage") or "critique"
