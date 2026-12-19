@@ -13,7 +13,8 @@ CATEGORIES = ("normal", "boundary", "error")
 
 def evaluate(cases: list[dict[str, Any]], results: list[dict[str, Any]],
              *, required: list[str], core: list[str],
-             required_categories: tuple[str, ...] = CATEGORIES) -> dict[str, Any]:
+             required_categories: tuple[str, ...] = CATEGORIES,
+             categories_by_acceptance: dict[str, Any] | None = None) -> dict[str, Any]:
     by_case = {row["case_id"]: row for row in results}
     planned = {(acc, case["category"]) for case in cases
                for acc in case["acceptance_ids"]}
@@ -39,10 +40,13 @@ def evaluate(cases: list[dict[str, Any]], results: list[dict[str, Any]],
                 passed.add((acc, case["category"]))
     covered = sorted({acc for acc, _ in passed})
     missing = [acc for acc in required if acc not in covered]
-    missing_scenarios = [
-        f"{acc}:{category}" for acc in core for category in required_categories
-        if (acc, category) not in passed
-    ]
+    missing_scenarios = []
+    for acc in core:
+        applicable = ((categories_by_acceptance or {}).get(acc)
+                      or required_categories)
+        for category in applicable:
+            if (acc, category) not in passed:
+                missing_scenarios.append(f"{acc}:{category}")
     return {
         "required_acceptance_ids": list(required),
         "core_acceptance_ids": list(core),

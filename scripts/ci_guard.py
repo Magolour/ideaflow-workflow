@@ -26,6 +26,16 @@ RUNNER = ROOT / "scripts" / "ci_unittest.py"
 LOG_DIR = ROOT / "artifacts" / "ci"
 
 
+def _hidden_windows_kwargs() -> dict:
+    if os.name != "nt":
+        return {}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return {"creationflags": flags, "startupinfo": info}
+
+
 @dataclass(frozen=True)
 class Group:
     name: str
@@ -116,7 +126,8 @@ def run_group(group: Group, timeout: float = 900.0) -> dict:
         try:
             proc = subprocess.run([sys.executable, str(RUNNER), str(result_path), *group.args],
                                   cwd=str(group.cwd), env=env, capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=timeout)
+                                  encoding="utf-8", errors="replace", timeout=timeout,
+                                  **_hidden_windows_kwargs())
             text = (proc.stdout or "") + (proc.stderr or "")
             returncode = proc.returncode
             data = json.loads(result_path.read_text(encoding="utf-8"))

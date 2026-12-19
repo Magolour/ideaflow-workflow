@@ -30,12 +30,16 @@ if str(SCRIPTS_DIR) not in sys.path:
 from tacc import (CaseError, anti_shell, compare as compare_baseline,
                   evaluate as evaluate_coverage, is_complete, load_baseline,
                   load_cases, run_cases)
+from tacc.runner import allowed_expected
 from tacc.g1_adapter import adapt
 from tacc.runtime import RuntimeFailure, cleanup, prepare, run_command
 from delivery_files import excluded as excluded_from_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_POLICY = ROOT / "docs" / "testing_policy.json"
+ORCHESTRATOR_PY = ROOT / "modules" / "orchestrator" / "python"
+if str(ORCHESTRATOR_PY) not in sys.path:
+    sys.path.insert(0, str(ORCHESTRATOR_PY))
 
 EXIT_PASSED = 0
 EXIT_FAILED = 1
@@ -130,8 +134,12 @@ def _validate_scaffold_contract(scaffold: dict[str, Any]) -> None:
                         f"骨架契约 modules[{index}]")
         if not str(module["module_id"]).startswith("MOD-"):
             raise TaccInputError(f"骨架契约 modules[{index}].module_id 必须以 MOD- 开头")
-        if not isinstance(module["test_file"], str) or not module["test_file"].strip():
+        language = str(module.get("language") or "python")
+        if language == "python" and (not isinstance(module["test_file"], str)
+                                     or not module["test_file"].strip()):
             raise TaccInputError(f"骨架契约 modules[{index}].test_file 不能为空")
+        if language != "python" and module.get("exports"):
+            raise TaccInputError(f"骨架契约 modules[{index}] 资源模块不应导出 Python 接口")
     assembly = scaffold.get("assembly")
     if not isinstance(assembly, dict):
         raise TaccInputError("骨架契约 assembly 必须是对象")
@@ -428,6 +436,12 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
         raise TaccInputError("测试考纲缺少 policy_id")
     policy_version = _int_field(policy.get("version"), "policy.version", minimum=1)
     core = _core_acceptance_ids(policy, required)
+    try:
+        from testgen import acceptance_categories_map
+        categories_by_acceptance = acceptance_categories_map(
+            spec, list(required))
+    except ValueError as error:
+        raise TaccInputError(f"验收类别适用性定义无效：{error}") from None
 
     report = _base_report(spec_path=spec_path, policy_path=policy_path,
                           workspace=workspace, out_path=out_path,
@@ -468,12 +482,14 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
         raise TaccInputError("case 引用规格外 ACC：" + "、".join(unknown_cases))
     for case in cases:
         expected = case["expected"]
-        allowed = {"stdout", "stderr", "exit_code"} if case["level"] == "external"             else {"exit_code"}
+        allowed = allowed_expected(case)
         unsupported = sorted(set(expected) - allowed)
         if unsupported:
             raise TaccInputError(
                 f"{case['case_id']} 有不支持的断言字段：" + "、".join(unsupported))
-        if case["level"] == "external" and not ({"stdout", "stderr"} & set(expected)):
+        if case["level"] == "external" and not case.get("executor") and not (
+                {"stdout", "stderr", "stdout_contains", "stderr_contains",
+                 "stderr_nonempty"} & set(expected)):
             raise TaccInputError(
                 f"{case['case_id']} 是 external case，必须断言 stdout 或 stderr")
 
@@ -521,6 +537,7 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
     checks: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     evidence: list[dict[str, str]] = []
+    web_info: dict[str, Any] = {"adapter": None, "session": None}
     try:
         try:
             context = prepare(
@@ -548,18 +565,136 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
             if item.is_file():
                 evidence.append(_evidence_entry(item))
 
+        if str(manifest.get("app_type") or "") == "web":
+            runtime = manifest.get("web_runtime")
+            if not isinstance(runtime, dict):
+                raise TaccInputError("Web 成品清单缺少 web_runtime 运行契约")
+            import project_adapters
+            delivery_contract = manifest.get("delivery_contract") \
+                if isinstance(manifest.get("delivery_contract"), dict) else {}
+            static_mode = (
+                str(delivery_contract.get("capability") or "") == "static_web"
+                or (delivery_contract.get("app_type") == "web"
+                    and delivery_contract.get("allows_backend") is False)
+                or (not runtime.get("start_command") and not runtime.get("health_path")
+                    and str(runtime.get("entry") or manifest.get("entrypoint", {}).get("path") or "")
+                    .lower().endswith(".html")))
+            web_adapter = (project_adapters.StaticWebAdapter() if static_mode
+                           else project_adapters.WebAdapter())
+            try:
+                start_contract = dict(runtime)
+                if static_mode:
+                    if delivery_contract:
+                        start_contract.setdefault("delivery_contract", delivery_contract)
+                    start_contract.setdefault(
+                        "entry", str(delivery_contract.get("entry")
+                                     or manifest.get("entrypoint", {}).get("path")
+                                     or "index.html"))
+                    web_session = web_adapter.start(context.project_root,
+                                                    contract=start_contract)
+                    health = web_adapter.health_check(web_session)
+                    if health.get("status") != "passed":
+                        raise RuntimeError(health.get("detail") or "静态 Web 入口检查未通过")
+                else:
+                    web_session = web_adapter.start(
+                        context.project_root, contract=start_contract,
+                        python_executable=str(context.python_executable),
+                        env=context.environment,
+                        timeout=min(float(runtime.get("ready_timeout") or 15),
+                                    max(context.remaining(), 5.0)))
+                web_info = {"adapter": web_adapter, "session": web_session,
+                            "runtime": runtime, "static": static_mode,
+                            "delivery_contract": delivery_contract}
+            except Exception as error:  # noqa: BLE001 - 启动失败必须留证据
+                web_info = {"adapter": web_adapter, "session": None,
+                            "runtime": runtime, "static": static_mode,
+                            "delivery_contract": delivery_contract,
+                            "error": f"Web 服务启动失败：{type(error).__name__}: {error}"}
         results = run_cases(cases, context.project_root,
                             python=str(context.python_executable),
-                            env=context.environment, deadline=context.deadline)
+                            env=context.environment, deadline=context.deadline,
+                            web=web_info if web_info.get("adapter") else None)
+        web_evidence_path = None
+        if web_info.get("adapter") is not None:
+            web_dir = out_path.parent / "web"
+            web_dir.mkdir(parents=True, exist_ok=True)
+            web_evidence = {
+                "attempt_id": attempt_id,
+                "app_type": "web",
+                "capability": ("static_web" if web_info.get("static") else "web_service"),
+                "started": web_info.get("session") is not None,
+                "error": web_info.get("error") or "",
+                "runtime_keys": sorted((web_info.get("runtime") or {}).keys()),
+                "screenshots": [],
+                "console_errors": [],
+            }
+            shots_dir = web_dir / "screenshots"
+            for row in results:
+                evidence_row = row.get("web_evidence")
+                if not isinstance(evidence_row, dict):
+                    continue
+                web_row = evidence_row.get("web")
+                if not isinstance(web_row, dict):
+                    continue
+                saved: list[str] = []
+                for shot in web_row.get("screenshots") or []:
+                    source = Path(str(shot))
+                    if not source.is_file():
+                        continue
+                    shots_dir.mkdir(parents=True, exist_ok=True)
+                    target = shots_dir / source.name
+                    if target.exists():
+                        target = shots_dir / f"{row['case_id']}-{source.name}"
+                    shutil.copyfile(source, target)
+                    saved.append(str(target))
+                    web_evidence["screenshots"].append(str(target))
+                    evidence.append(_evidence_entry(target))
+                if saved:
+                    web_row["screenshots"] = saved
+                    evidence_row["web"] = web_row
+                    row["web_evidence"] = evidence_row
+                for message in web_row.get("console_fatal_errors") or []:
+                    if str(message) not in web_evidence["console_errors"]:
+                        web_evidence["console_errors"].append(str(message))
+            if web_info.get("session") is not None:
+                collected = web_info["adapter"].collect_evidence(
+                    web_info["session"], {"cases": results})
+                web_evidence["runtime"] = {
+                    "url": collected.get("url"),
+                    "port": collected.get("port"),
+                    "log_path": collected.get("log_path"),
+                    "startup_logs": collected.get("startup_logs"),
+                }
+                log_path = collected.get("log_path")
+                if log_path and Path(log_path).is_file():
+                    shutil.copyfile(log_path, web_dir / "server.log")
+                web_info["adapter"].stop(web_info["session"])
+                web_info["session"] = None
+            web_evidence_path = web_dir / "web_evidence.json"
+            atomic_write_json(web_evidence_path, web_evidence)
+            evidence.append(_evidence_entry(web_evidence_path))
         case_evidence = out_path.parent / "acceptance_cases.json"
         atomic_write_json(case_evidence, {"schema_version": "1.0", "cases": results})
         evidence.append(_evidence_entry(case_evidence))
+        if web_info.get("error"):
+            checks.append({
+                "id": "web_server", "status": "error", "code": "WEB_START_FAILED",
+                "message": str(web_info["error"])[:400],
+                "affected_acceptance_ids": [], "affected_modules": [],
+            })
+            failures.append({
+                "code": "WEB_START_FAILED", "category": "environment",
+                "target": "web_server", "expected": "Web 服务成功启动并就绪",
+                "actual": str(web_info["error"])[:300], "retryable": True,
+            })
 
         after_issues = compare_baseline(
             baseline, context.project_root, cases_path=cases_path,
             spec_path=spec_path, policy_path=policy_path)
         baseline_issues.extend(after_issues)
-        coverage = evaluate_coverage(cases, results, required=required, core=core)
+        coverage = evaluate_coverage(
+            cases, results, required=required, core=core,
+            categories_by_acceptance=categories_by_acceptance)
         failed_cases = [row for row in results if row.get("status") != "passed"]
         entry_ok, entry_detail = _entry_behavior_covered(
             cases, results, manifest, scaffold, context.project_root)
@@ -672,8 +807,19 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
             "affected_modules": [],
         })
 
-        anti = anti_shell.check(context.project_root, scaffold,
-                                str(scaffold["assembly"]["entry_file"]))
+        contract_for_mode = manifest.get("delivery_contract") \
+            if isinstance(manifest.get("delivery_contract"), dict) else {}
+        static_web_manifest = (
+            str(manifest.get("app_type") or "") == "web"
+            and (str(contract_for_mode.get("capability") or "") == "static_web"
+                 or contract_for_mode.get("allows_backend") is False))
+        if static_web_manifest:
+            anti = {"status": "passed", "code": "OK",
+                    "message": "静态 Web 无 Python 入口，不适用入口导入套壳检查",
+                    "issues": [], "modules": []}
+        else:
+            anti = anti_shell.check(context.project_root, scaffold,
+                                    str(scaffold["assembly"]["entry_file"]))
         anti_path = out_path.parent / "anti_shell.json"
         atomic_write_json(anti_path, anti)
         evidence.append(_evidence_entry(anti_path))
@@ -699,7 +845,9 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
 
         execution_faults = [row for row in results
                             if row.get("code") in {"CASE_TIMEOUT", "CASE_EXEC_ERROR",
-                                                   "DEADLINE_EXCEEDED"}]
+                                                   "DEADLINE_EXCEEDED",
+                                                   "WEB_SESSION_UNAVAILABLE",
+                                                   "WEB_EXEC_ERROR", "CHECK_BLOCKED"}]
         case_status = ("error" if execution_faults else
                        ("failed" if failed_cases else "passed"))
         final_baseline = compare_baseline(
@@ -776,12 +924,17 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
         })
 
         for row in failed_cases:
+            web_evidence = row.get("web_evidence") or {}
+            target = str(web_evidence.get("target") or row["case_id"])
+            actual = str(row.get("detail") or row.get("status"))
+            if target != row["case_id"]:
+                actual = f"{row['case_id']}: {actual}"
             failures.append({
                 "code": str(row.get("code") or "CASE_FAILED"),
                 "category": _case_failure_category(str(row.get("code") or "CASE_FAILED")),
-                "target": row["case_id"],
+                "target": target,
                 "expected": "case 通过",
-                "actual": str(row.get("detail") or row.get("status")),
+                "actual": actual[:400],
                 "retryable": True,
             })
         if not is_complete(coverage):
@@ -803,6 +956,12 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                 "retryable": False,
             })
     finally:
+        if web_info.get("session") is not None and web_info.get("adapter") is not None:
+            try:
+                web_info["adapter"].stop(web_info["session"])
+            except Exception:  # noqa: BLE001 - 清理失败由 cleanup 检查报告
+                pass
+            web_info["session"] = None
         if context is not None:
             cleanup_info = cleanup(context)
             cleanup_evidence = context.evidence_dir / "cleanup.json"
@@ -865,7 +1024,17 @@ def _entry_behavior_covered(cases: list[dict[str, Any]],
                             manifest: dict[str, Any],
                             scaffold: dict[str, Any],
                             project_root: Path | None = None) -> tuple[bool, str]:
-    if str(manifest.get("app_type") or "") != "cli":
+    app_type = str(manifest.get("app_type") or "cli")
+    if app_type == "web":
+        by_case = {row.get("case_id"): row for row in results}
+        for case in cases:
+            row = by_case.get(case["case_id"]) or {}
+            if row.get("status") != "passed":
+                continue
+            if str(case.get("executor") or "cli") in {"http", "page", "browser"}:
+                return True, ""
+        return False, "Web 项目缺少通过的真实 HTTP/页面/浏览器入口行为用例"
+    if app_type != "cli":
         return True, ""
     entry = str((manifest.get("entrypoint") or {}).get("path") or "")
     entry_rel = entry.replace("\\", "/").lstrip("./")
@@ -1056,9 +1225,10 @@ def input_error_report(*, workspace: Path, spec_path: Path, policy_path: Path,
 
 
 def _case_failure_category(code: str) -> str:
-    if code in {"CASE_TIMEOUT", "CASE_EXEC_ERROR"}:
+    if code in {"CASE_TIMEOUT", "CASE_EXEC_ERROR", "WEB_SESSION_UNAVAILABLE",
+                "WEB_EXEC_ERROR", "CHECK_BLOCKED"}:
         return "environment"
-    if code in {"ASSERTION_UNSUPPORTED", "TEST_NOT_EXECUTED"}:
+    if code in {"ASSERTION_UNSUPPORTED", "TEST_NOT_EXECUTED", "CHECK_NOT_RUN"}:
         return "contract"
     if code == "TEST_SKIPPED":
         return "coverage"

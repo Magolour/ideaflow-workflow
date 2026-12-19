@@ -11,6 +11,7 @@ from typing import Any
 CATEGORIES = ("normal", "boundary", "error")
 LEVELS = ("unit", "integration", "external")
 FRAMEWORKS = ("unittest", "pytest")
+EXECUTORS = ("cli", "http", "page", "browser")
 CASE_ID = re.compile(r"^CASE-[A-Za-z0-9_-]+$")
 ACCEPTANCE_ID = re.compile(r"^ACC-[A-Za-z0-9_-]+$")
 
@@ -76,6 +77,52 @@ def load_cases(path: str | Path) -> list[dict[str, Any]]:
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(timeout) or timeout <= 0):
             raise CaseError("INVALID_CASE", f"{identifier}.timeout_seconds 必须是有限正数")
+        executor = str(row.get("executor") or "cli").lower()
+        if executor not in EXECUTORS:
+            raise CaseError("INVALID_CASE", f"{identifier}.executor 非法：{executor!r}")
+        execution = row.get("execution")
+        if executor == "cli":
+            if level == "external":
+                if not isinstance(execution, dict) or not isinstance(execution.get("command"), list) \
+                        or not execution["command"]:
+                    raise CaseError("INVALID_CASE", f"{identifier}.execution.command 必须是非空数组")
+        elif executor == "http":
+            if level != "external":
+                raise CaseError("INVALID_CASE", f"{identifier} 的 http 执行器要求 level=external")
+            if not isinstance(execution, dict):
+                raise CaseError("INVALID_CASE", f"{identifier}.execution 必须是对象")
+            if str(execution.get("method") or "").upper() not in {
+                    "GET", "POST", "PUT", "PATCH", "DELETE"}:
+                raise CaseError("INVALID_CASE", f"{identifier}.execution.method 非法")
+            if not isinstance(execution.get("path"), str) or not execution["path"].startswith("/"):
+                raise CaseError("INVALID_CASE", f"{identifier}.execution.path 必须以 / 开头")
+            allowed_http = {"status", "json_contains", "json_equals", "list_contains",
+                            "header_contains", "body_contains"}
+            unsupported = sorted(set(expected) - allowed_http)
+            if unsupported:
+                raise CaseError("INVALID_CASE",
+                                f"{identifier}.expected 含 HTTP 不支持的断言：{', '.join(unsupported)}")
+        elif executor == "page":
+            if level != "external":
+                raise CaseError("INVALID_CASE", f"{identifier} 的 page 执行器要求 level=external")
+            if not isinstance(execution, dict):
+                raise CaseError("INVALID_CASE", f"{identifier}.execution 必须是对象")
+            if not isinstance(execution.get("path"), str) or not execution["path"].startswith("/"):
+                raise CaseError("INVALID_CASE", f"{identifier}.execution.path 必须以 / 开头")
+            unsupported = sorted(set(expected) - {"status", "contains", "not_contains"})
+            if unsupported:
+                raise CaseError("INVALID_CASE",
+                                f"{identifier}.expected 含 page 不支持的断言：{', '.join(unsupported)}")
+            if not ({"contains", "not_contains"} & set(expected)):
+                raise CaseError("INVALID_CASE", f"{identifier} 页面用例缺少 contains/not_contains 断言")
+        elif executor == "browser":
+            if level != "external":
+                raise CaseError("INVALID_CASE", f"{identifier} 的 browser 执行器要求 level=external")
+            if not isinstance(execution, dict) or not isinstance(execution.get("steps"), list) \
+                    or not execution["steps"]:
+                raise CaseError("INVALID_CASE", f"{identifier}.execution.steps 必须是非空数组")
+            if set(expected) - {"status"}:
+                raise CaseError("INVALID_CASE", f"{identifier} 浏览器用例只允许 expected.status")
         normalized = {
             "case_id": identifier,
             "acceptance_ids": list(dict.fromkeys(acceptance_ids)),
@@ -87,7 +134,10 @@ def load_cases(path: str | Path) -> list[dict[str, Any]]:
             "oracle_ref": oracle,
             "timeout_seconds": float(timeout),
         }
-        for optional in ("module_ids", "export_refs", "execution"):
+        if executor != "cli":
+            normalized["executor"] = executor
+        for optional in ("module_ids", "export_refs", "execution",
+                         "source_ref", "source_hash"):
             if optional in row:
                 normalized[optional] = row[optional]
         cases.append(normalized)
