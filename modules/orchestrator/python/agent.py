@@ -1386,7 +1386,8 @@ class RealtimeAgent:
                 try:
                     from import_provenance import record_import
                     record_import(self.out_dir, spec_obj, raw,
-                                  source="requirement_entry1" if requirement else "entry2_import")
+                                  source="requirement_entry1" if requirement else "entry2_import",
+                                  workspace=self.out_dir)
                 except OSError:
                     pass
             plan_id = entry.plan_id or f"PLAN-{instance_id}"
@@ -3285,6 +3286,13 @@ class RealtimeAgent:
                                        'report_hash': _file_hash(report), 'verified_at': now_iso(),
                                        'verification_inputs': verification_inputs}
                                       if report.is_file() else None)
+            if report.is_file():
+                try:
+                    from import_provenance import update_verification_scopes
+                    update_verification_scopes(self.out_dir, workspace=self.out_dir,
+                                               report_path=report)
+                except OSError:
+                    pass
             if self._final_review_required():
                 self.emit("system", "final_review", self.plan_id or self.instance_id,
                           "final_review_started", "T-ACC 通过，开始最终语义评审")
