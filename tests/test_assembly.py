@@ -352,8 +352,12 @@ class AssembleWorkspaceTest(unittest.TestCase):
         scaffold = {"testing": {"test_dir": "tests"}, "modules": []}
         readme = assembly.generate_readme(manifest, scaffold, ["main.py"])
         self.assertIn("http://127.0.0.1:8000/", readme)
+        self.assertIn("/api/health", readme)
         self.assertNotIn("python main.py <参数>", readme)
         self.assertEqual([], assembly.validate_readme_and_manifest(manifest, readme, scaffold=scaffold))
+        missing_health = assembly.validate_readme_and_manifest(
+            manifest, "```bash\npython main.py\n```\n访问 http://127.0.0.1:8000/", scaffold=scaffold)
+        self.assertTrue(any("/api/health" in p for p in missing_health), missing_health)
 
 
 if __name__ == "__main__":

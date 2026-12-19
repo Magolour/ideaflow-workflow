@@ -586,6 +586,10 @@ def validate_readme_and_manifest(manifest: dict, readme_text: str,
             problems.append(f"web_app 的 README 禁止输出 CLI 占位命令：python {entry_path} <参数>")
         if entry_path not in readme and _command_text(cmd_list) not in readme:
             problems.append(f"web_app 的 README 缺少启动命令或入口 {entry_path}")
+        health = manifest.get("health_check") if isinstance(manifest.get("health_check"), dict) else {}
+        health_path = str(health.get("url") or health.get("path") or "/api/health").strip()
+        if health_path and health_path not in readme and "/api/health" not in readme:
+            problems.append(f"web_app 的 README 缺少健康探活说明（{health_path}）")
     else:
         if not entry_path.lower().endswith(".py"):
             problems.append(f"cli 入口必须为 Python 文件，实际：{entry_path}")
@@ -639,12 +643,19 @@ def generate_readme(manifest: dict, scaffold: dict, files: list[str],
     elif web_app:
         start_cmd = _command_text(entry.get("start_command")) or f"python {entry_path}"
         url = str(entry.get("url") or "http://127.0.0.1:8000/").strip()
+        health = manifest.get("health_check") if isinstance(manifest.get("health_check"), dict) else {}
+        health_ep = str(health.get("url") or health.get("path") or "/api/health").strip()
+        if health_ep.startswith("/"):
+            health_url = url.rstrip("/") + health_ep
+        else:
+            health_url = health_ep
         lines.extend([
             "```bash",
             start_cmd,
             "```",
             "",
-            f"启动后在浏览器访问：`{url}`",
+            f"- 浏览器访问地址：`{url}`",
+            f"- 健康检查接口：`{health_url}`（`{health_ep}`）",
             "",
             "## 使用示例",
             "",
