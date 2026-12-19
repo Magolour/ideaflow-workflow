@@ -72,24 +72,29 @@ class RequirementBinding(unittest.TestCase):
                     client.resume(jid)
                 worker.join(1)
                 self.assertFalse(worker.is_alive())
-                waiting.answer_timeout = 0.25
+                waiting.answer_timeout = 1.0
                 answers = {}
-                gate = threading.Thread(target=lambda: answers.update(waiting.wait_for_answers(
-                    [{"id": "q", "blocking": True}])), daemon=True)
-                gate.start()
                 manager = ProjectManager(Path(tmp) / "output", mock=True, requirements_client=client)
                 try:
                     pid = manager.create()["active_project_id"]
                     manager.update(pid, {"req_job_id": jid, "req_run_id": "req_wait"})
+                    gate = threading.Thread(target=lambda: answers.update(waiting.wait_for_answers(
+                        [{"id": "q", "blocking": True}])), daemon=True)
+                    gate.start()
+                    deadline = time.monotonic() + 2
+                    while (client.status(jid)["state"] != "awaiting_human"
+                           and time.monotonic() < deadline):
+                        time.sleep(0.01)
+                    self.assertEqual(client.status(jid)["state"], "awaiting_human")
                     manager.create()
-                    time.sleep(0.35)
+                    time.sleep(1.1)
                     job_view = client.status(jid)
                     self.assertEqual(job_view["state"], "awaiting_human")
                     self.assertTrue(job_view["pause_requested"] and job_view["quiescent"])
                     manager.switch(pid)
                     self.assertTrue(client.status(jid)["paused"])
                     manager.resume(pid)
-                    gate.join(1)
+                    gate.join(3)
                     self.assertEqual(answers, {"__timeout__": "1"})
                 finally:
                     waiting.state = "done"
