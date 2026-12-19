@@ -667,7 +667,11 @@ def assemble_web(workspace: str | Path, spec: dict, scaffold: dict, profile: dic
         if relative.name.startswith(".env"):
             continue
         files.append(relative.as_posix())
-    assembly._write_text(root / "README.md", assembly.generate_readme(manifest, scaffold, files, profile))
+    readme_text = assembly.generate_readme(manifest, scaffold, files, profile)
+    doc_problems = assembly.validate_readme_and_manifest(manifest, readme_text, scaffold=scaffold)
+    if doc_problems:
+        raise WebProjectError("DOC_CONTRACT_MISMATCH", "；".join(doc_problems))
+    assembly._write_text(root / "README.md", readme_text)
     assembly.write_g1_manifest(root, manifest)
     return {
         "manifest": manifest,
@@ -1105,8 +1109,11 @@ def assemble_static(workspace: str | Path, spec: dict, scaffold: dict, profile: 
     assembly._write_text(root / "requirements.txt",
                          "# 本工程只使用标准库与浏览器，无第三方依赖\n")
     assembly._write_text(root / "requirements.lock", "")
-    assembly._write_text(root / "README.md",
-                         assembly.generate_readme(manifest, scaffold, files, profile))
+    readme_text = assembly.generate_readme(manifest, scaffold, files, profile)
+    doc_problems = assembly.validate_readme_and_manifest(manifest, readme_text, scaffold=scaffold)
+    if doc_problems:
+        raise WebProjectError("DOC_CONTRACT_MISMATCH", "；".join(doc_problems))
+    assembly._write_text(root / "README.md", readme_text)
     assembly.write_g1_manifest(root, manifest)
     return {"manifest": manifest, "entry": entry,
             "files": files + ["README.md", "manifest.json", "requirements.txt", "requirements.lock"],

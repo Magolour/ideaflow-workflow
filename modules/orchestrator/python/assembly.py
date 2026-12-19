@@ -531,14 +531,80 @@ def _command_text(command) -> str:
     return str(command or "")
 
 
+def _delivery_kind(manifest: dict, scaffold: dict | None = None) -> str:
+    """从冻结交付/启动契约统一判定交付类型：static_web / web_app / cli。"""
+    entry = manifest.get("entrypoint") if isinstance(manifest.get("entrypoint"), dict) else {}
+    entry_path = str(entry.get("path") or "").strip().lower()
+    dc = manifest.get("delivery_contract") if isinstance(manifest.get("delivery_contract"), dict) else {}
+    if not dc and isinstance(scaffold, dict) and isinstance(scaffold.get("delivery_contract"), dict):
+        dc = scaffold["delivery_contract"]
+    project_type = str(dc.get("project_type") or (scaffold or {}).get("project_type") or "").strip().lower()
+    app_type = str(dc.get("app_type") or manifest.get("app_type") or "").strip().lower()
+    if project_type == "static_web" or app_type == "static_web":
+        return "static_web"
+    if app_type == "web":
+        if dc.get("allows_backend") is False or entry_path.endswith((".html", ".htm")):
+            return "static_web"
+        return "web_app"
+    if entry_path.endswith((".html", ".htm")):
+        return "static_web"
+    return "cli"
+
+
+def validate_readme_and_manifest(manifest: dict, readme_text: str,
+                                 scaffold: dict | None = None) -> list[str]:
+    """生成后确定性校验 README 与 app_manifest 的命令、入口和交付类型一致性。"""
+    problems: list[str] = []
+    kind = _delivery_kind(manifest, scaffold)
+    entry = manifest.get("entrypoint") if isinstance(manifest.get("entrypoint"), dict) else {}
+    entry_path = str(entry.get("path") or "").strip()
+    start_cmd = entry.get("start_command")
+    cmd_list = [str(item) for item in start_cmd] if isinstance(start_cmd, list) else []
+    url = str(entry.get("url") or "").strip()
+    readme = str(readme_text or "")
+
+    if not entry_path:
+        problems.append("app_manifest.entrypoint.path 为空")
+        return problems
+
+    if kind == "static_web":
+        if not entry_path.lower().endswith((".html", ".htm")):
+            problems.append(f"static_web 入口必须为 HTML 文件，实际：{entry_path}")
+        if len(cmd_list) >= 2 and Path(cmd_list[0]).stem.lower() in {"python", "python3", "py"}:
+            if cmd_list[1].replace("\\", "/").lstrip("./") == entry_path.replace("\\", "/").lstrip("./"):
+                problems.append(f"static_web 的 start_command 禁止用 python 直接执行 HTML：{cmd_list}")
+        if url and not url.lower().startswith("file://"):
+            problems.append(f"static_web 的 entrypoint.url 必须为 file:// URI，实际：{url}")
+        if "file://" not in readme or entry_path not in readme:
+            problems.append(f"static_web 的 README 必须包含 file:// 打开方式与入口 {entry_path}")
+        if re.search(rf"\bpython(?:3)?\s+{re.escape(entry_path)}\b", readme, re.IGNORECASE):
+            problems.append(f"static_web 的 README 禁止输出 python {entry_path} 命令")
+    elif kind == "web_app":
+        if not cmd_list:
+            problems.append("web_app 缺少 entrypoint.start_command")
+        if f"python {entry_path} <参数>" in readme:
+            problems.append(f"web_app 的 README 禁止输出 CLI 占位命令：python {entry_path} <参数>")
+        if entry_path not in readme and _command_text(cmd_list) not in readme:
+            problems.append(f"web_app 的 README 缺少启动命令或入口 {entry_path}")
+    else:
+        if not entry_path.lower().endswith(".py"):
+            problems.append(f"cli 入口必须为 Python 文件，实际：{entry_path}")
+        if not cmd_list or Path(cmd_list[0]).stem.lower() not in {"python", "python3", "py"}:
+            problems.append(f"cli 的 start_command 必须通过 Python 启动，实际：{cmd_list}")
+        if f"python {entry_path}" not in readme:
+            problems.append(f"cli 的 README 缺少 python {entry_path} 运行说明")
+    return problems
+
+
 def generate_readme(manifest: dict, scaffold: dict, files: list[str],
                     profile: dict | None = None) -> str:
     """面向外部用户的 README：只看这一页就能在空目录里跑起来。"""
     entry = manifest["entrypoint"]
     test_dir = scaffold["testing"]["test_dir"]
     entry_path = str(entry.get("path") or "")
-    static_web = (str(manifest.get("app_type") or "").lower() == "web"
-                  and entry_path.lower().endswith((".html", ".htm")))
+    kind = _delivery_kind(manifest, scaffold)
+    static_web = kind == "static_web"
+    web_app = kind == "web_app"
     has_tests = bool((scaffold.get("testing") or {}).get("test_dir") and any(
         isinstance(module, dict) and module.get("test_file")
         for module in scaffold.get("modules") or []))
@@ -553,26 +619,52 @@ def generate_readme(manifest: dict, scaffold: dict, files: list[str],
         "## 环境要求",
         "",
         f"- {manifest.get('dependencies', {}).get('runtime', 'python>=3.11')}",
-        "- 无第三方依赖，标准库即可运行" if not static_web else "- 仅需支持 HTML/CSS/JavaScript 的现代浏览器",
+        "- 仅需支持 HTML/CSS/JavaScript 的现代浏览器（支持 `file://` 离线打开）" if static_web else "- 无第三方依赖，标准库即可运行",
         "",
         "## 运行",
         "",
     ]
     if static_web:
+        file_url = str(entry.get("url") or "").strip()
         lines.extend([
-            f"用浏览器直接打开 `{entry_path}`（`file://` 离线即可运行），"
-            f"或执行 `{_command_text(entry.get('start_command'))}`。",
+            f"直接双击或用浏览器以 `file://` 方式打开 `{entry_path}`（无需后端服务或命令行参数）。",
+            *([] if not file_url else [f"- 本地打开地址：`{file_url}`"]),
             "",
             "## 使用示例",
             "",
         ])
-        for item in entry.get("usage_examples") or []:
+        for item in entry.get("usage_examples") or [f"浏览器打开 {entry_path}（file://）"]:
             lines.append(f"- {item}")
         lines.append("")
+    elif web_app:
+        start_cmd = _command_text(entry.get("start_command")) or f"python {entry_path}"
+        url = str(entry.get("url") or "http://127.0.0.1:8000/").strip()
+        lines.extend([
+            "```bash",
+            start_cmd,
+            "```",
+            "",
+            f"启动后在浏览器访问：`{url}`",
+            "",
+            "## 使用示例",
+            "",
+        ])
+        for item in entry.get("usage_examples") or [f"启动服务后访问 {url}"]:
+            lines.append(f"- {item}")
+        lines.append("")
+        if has_tests:
+            lines.extend([
+                "## 测试",
+                "",
+                "```bash",
+                f"python -m unittest discover -s {test_dir} -p \"test_*.py\" -v",
+                "```",
+                "",
+            ])
     else:
         lines.extend([
             "```bash",
-            f"python {entry['path']} <参数>",
+            f"python {entry_path} <参数>",
             "```",
             "",
             "## 使用示例",
@@ -583,7 +675,7 @@ def generate_readme(manifest: dict, scaffold: dict, files: list[str],
         for example in (profile or {}).get("usage_examples") or []:
             if not isinstance(example, dict) or not isinstance(example.get("argv"), list):
                 continue
-            command = _usage_command(entry["path"], example["argv"])
+            command = _usage_command(entry_path, example["argv"])
             output = str(example.get("stdout") or example.get("stderr") or "").strip() or "（无输出）"
             lines.append(f"| `{command}` | `{output}` | {int(example.get('exit_code', 0))} |")
         lines.extend([
@@ -902,7 +994,11 @@ def assemble(workspace: str | Path, spec: dict, scaffold: dict, profile: dict, *
     if "README.md" not in files:
         files.append("README.md")
     write_json(root / "project_files.json", {"files": sorted(set(files))})
-    _write_text(root / "README.md", generate_readme(manifest, scaffold, files, profile))
+    readme_text = generate_readme(manifest, scaffold, files, profile)
+    doc_problems = validate_readme_and_manifest(manifest, readme_text, scaffold=scaffold)
+    if doc_problems:
+        raise AssemblyError("DOC_CONTRACT_MISMATCH", "；".join(doc_problems))
+    _write_text(root / "README.md", readme_text)
     write_g1_manifest(root, manifest)
     return {
         "manifest": manifest,

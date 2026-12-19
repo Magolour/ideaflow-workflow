@@ -148,6 +148,25 @@ def _allowed_tokens(item: dict, raw_allowed, modules: list[dict], *,
     return tokens
 
 
+_LANGUAGE_EXTENSIONS: dict[str, set[str]] = {
+    "python": {".py"},
+    "html": {".html", ".htm"},
+    "htm": {".html", ".htm"},
+    "javascript": {".js", ".mjs"},
+    "js": {".js", ".mjs"},
+    "css": {".css"},
+}
+
+
+def _count_python_tests(path: Path) -> int:
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            count += 1
+    return count
+
+
 def check_scaffold(out_dir) -> dict:
     """返回 status=missing/passed/failed 的关系级核验报告。"""
     out_dir = Path(out_dir)
@@ -162,16 +181,34 @@ def check_scaffold(out_dir) -> dict:
     raw_modules = contract.get("modules") if isinstance(contract.get("modules"), list) else []
     declared = len(raw_modules)
     modules = [item for item in raw_modules if isinstance(item, dict)]
+    if declared == 0:
+        issues.append("骨架未声明任何模块（declared_modules=0，禁止零模块通过）")
+
     files: list[tuple[str, str, dict]] = []
+    seen_ids: set[str] = set()
+    seen_paths: set[str] = set()
     for index, item in enumerate(raw_modules):
         if not isinstance(item, dict):
             issues.append(f"模块声明 #{index + 1} 不是对象")
             continue
+        has_id = any(isinstance(item.get(k), str) and item.get(k).strip()
+                     for k in ("module_id", "id", "name"))
         name = _module_identity(item, index)
+        if not has_id:
+            issues.append(f"模块声明 #{index + 1} 缺少 module_id")
+        elif name in seen_ids:
+            issues.append(f"重复的模块标识：{name}")
+        else:
+            seen_ids.add(name)
         relative = _module_path(item)
         if not relative:
             issues.append(f"模块 {name} 缺少文件路径（支持 file_path/file/path）")
             continue
+        norm_rel = Path(relative).as_posix().casefold()
+        if norm_rel in seen_paths:
+            issues.append(f"重复的模块文件路径：{relative}")
+        else:
+            seen_paths.add(norm_rel)
         files.append((name, relative, item))
 
     if declared and not files:
@@ -186,20 +223,39 @@ def check_scaffold(out_dir) -> dict:
         if not target.is_file():
             issues.append(f"模块 {name} 的文件不存在：{relative}")
             continue
-        checked += 1
-        language = str(item.get("language") or "").lower()
-        if language and language != "python":
+        language = str(item.get("language") or "").strip().lower()
+        suffix = target.suffix.lower()
+        if language and language in _LANGUAGE_EXTENSIONS and suffix not in _LANGUAGE_EXTENSIONS[language]:
+            issues.append(f"模块 {name} 语言声明 {language} 与文件扩展名 {suffix or '(无)'} 不匹配：{relative}")
             continue
-        if target.suffix.lower() != ".py":
+        if language and language not in _LANGUAGE_EXTENSIONS:
+            issues.append(f"模块 {name} 声明了不支持的语言分派：{language}")
             continue
-        python_files.add(id(item))
-        try:
-            _imported_names(target)
-        except SyntaxError as exc:
-            issues.append(f"模块 {name} 语法错误：{relative}:{exc.lineno} {exc.msg}")
+        if language == "python" or (not language and suffix == ".py"):
+            checked += 1
+            python_files.add(id(item))
+            try:
+                _imported_names(target)
+            except SyntaxError as exc:
+                issues.append(f"模块 {name} 语法错误：{relative}:{exc.lineno} {exc.msg}")
+        else:
+            try:
+                content = target.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as exc:
+                issues.append(f"模块 {name} 无法按 UTF-8 读取：{relative}（{exc}）")
+                continue
+            if not content.strip():
+                issues.append(f"模块 {name} 文件内容为空：{relative}")
+                continue
+            if (language in {"html", "htm"} or suffix in {".html", ".htm"}) and ("<" not in content or ">" not in content):
+                issues.append(f"模块 {name} HTML 标记无效：{relative}")
+                continue
+            checked += 1
 
     if declared and checked == 0:
         issues.append(f"声明了 {declared} 个模块，但实际检查到 0 个模块文件")
+    elif declared and checked != declared and not any("不一致" in msg for msg in issues):
+        issues.append(f"声明模块数 {declared} 与实际检查模块数 {checked} 不一致")
 
     module_by_token: dict[str, dict] = {}
     for _name, _relative, item in files:
@@ -234,6 +290,8 @@ def check_scaffold(out_dir) -> dict:
     entry = (contract.get("entrypoint") or assembly.get("entry_file")
              or assembly.get("entrypoint"))
     must_import = [str(item) for item in assembly.get("must_import_modules") or []]
+    if must_import and not entry:
+        issues.append("骨架声明了 must_import_modules，但缺少入口文件声明（entry_file）")
     if entry:
         entry_path = out_dir / str(entry)
         if not entry_path.is_file():
@@ -251,6 +309,46 @@ def check_scaffold(out_dir) -> dict:
                     candidates.update(_module_tokens(target_module))
                 if not (names & candidates):
                     issues.append(f"入口 {entry} 未真实引用模块：{module}")
+        elif must_import and entry_path.suffix.lower() in {".html", ".htm"}:
+            try:
+                html_text = entry_path.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as exc:
+                issues.append(f"入口文件无法读取：{entry}（{exc}）")
+                html_text = ""
+            entry_norm = Path(str(entry)).as_posix()
+            for module in must_import:
+                target_module = module_by_token.get(module)
+                if target_module is None:
+                    continue
+                mod_path = Path(_module_path(target_module)).as_posix()
+                if not mod_path or mod_path == entry_norm:
+                    continue
+                if mod_path not in html_text and Path(mod_path).name not in html_text:
+                    issues.append(f"HTML 入口 {entry} 未引用模块资源：{mod_path}")
+
+    for name, _relative, item in files:
+        test_rel = item.get("test_file")
+        if isinstance(test_rel, str) and test_rel.strip():
+            test_path = out_dir / test_rel.strip()
+            if test_path.is_file() and test_path.suffix.lower() == ".py":
+                try:
+                    case_count = _count_python_tests(test_path)
+                except SyntaxError as exc:
+                    issues.append(f"模块 {name} 测试文件语法错误：{test_rel}:{exc.lineno} {exc.msg}")
+                else:
+                    if case_count == 0:
+                        issues.append(f"模块 {name} 测试文件 {test_rel} 用例数为 0（禁止零用例通过）")
+
+    cases_path = out_dir / "tests" / "t_acc_cases.json"
+    if cases_path.is_file():
+        try:
+            cases_doc = json.loads(cases_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            issues.append(f"tests/t_acc_cases.json 无法解析：{exc}")
+        else:
+            cases_list = cases_doc.get("cases") if isinstance(cases_doc, dict) else None
+            if not isinstance(cases_list, list) or len(cases_list) == 0:
+                issues.append("tests/t_acc_cases.json 用例数为 0（禁止零用例通过）")
 
     try:
         from delivery_files import unexpected_product_files
@@ -264,6 +362,7 @@ def check_scaffold(out_dir) -> dict:
     return {
         "status": "passed" if not issues else "failed",
         "modules": checked,
+        "checked_modules": checked,
         "declared_modules": declared,
         "entrypoint": str(entry) if entry else None,
         "issues": issues,

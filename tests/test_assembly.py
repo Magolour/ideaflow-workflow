@@ -301,6 +301,60 @@ class AssembleWorkspaceTest(unittest.TestCase):
         self.assertEqual(payload["smoke_expect_stdout"], "7")
         self.assertTrue(any(item["path"] == "tests/test_ops.py" for item in payload["files"]))
 
+    def test_static_web_readme_dispatches_file_uri_and_forbids_python_html(self):
+        manifest = {
+            "app_name": "静态计数器",
+            "app_type": "web",
+            "summary": "纯前端静态计数器",
+            "delivery_contract": {
+                "app_type": "web",
+                "allows_backend": False,
+                "entry": "index.html",
+            },
+            "entrypoint": {
+                "path": "index.html",
+                "start_command": ["python", "-c", "import webbrowser; webbrowser.open('index.html')"],
+                "url": "file:///C:/demo/index.html",
+                "usage_examples": ["浏览器打开 index.html（file://）"],
+            },
+            "dependencies": {"runtime": "modern browser"},
+        }
+        scaffold = {
+            "testing": {"test_dir": "tests"},
+            "modules": [{"module_id": "MOD-M-01", "file_path": "index.html", "language": "html"}],
+        }
+        readme = assembly.generate_readme(manifest, scaffold, ["index.html"])
+        self.assertIn("file://", readme)
+        self.assertIn("index.html", readme)
+        self.assertNotIn("python index.html", readme)
+        self.assertEqual([], assembly.validate_readme_and_manifest(manifest, readme, scaffold=scaffold))
+        bad_problems = assembly.validate_readme_and_manifest(
+            manifest, "```bash\npython index.html <参数>\n```", scaffold=scaffold)
+        self.assertTrue(any("禁止输出 python index.html" in p for p in bad_problems), bad_problems)
+
+    def test_web_app_readme_forbids_cli_placeholder(self):
+        manifest = {
+            "app_name": "Web 笔记",
+            "app_type": "web",
+            "summary": "本地 HTTP 笔记应用",
+            "delivery_contract": {
+                "app_type": "web",
+                "allows_backend": True,
+                "entry": "main.py",
+            },
+            "entrypoint": {
+                "path": "main.py",
+                "start_command": ["python", "main.py"],
+                "url": "http://127.0.0.1:8000/",
+                "usage_examples": ["python main.py"],
+            },
+        }
+        scaffold = {"testing": {"test_dir": "tests"}, "modules": []}
+        readme = assembly.generate_readme(manifest, scaffold, ["main.py"])
+        self.assertIn("http://127.0.0.1:8000/", readme)
+        self.assertNotIn("python main.py <参数>", readme)
+        self.assertEqual([], assembly.validate_readme_and_manifest(manifest, readme, scaffold=scaffold))
+
 
 if __name__ == "__main__":
     unittest.main()

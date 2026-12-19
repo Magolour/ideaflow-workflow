@@ -3372,8 +3372,13 @@ class RealtimeAgent:
                     unrepairable.append(raw_file)
                     continue
                 add_target(str(target_module["module_id"]), target_module, finding)
-            elif raw_file:
-                unrepairable.append(raw_file)
+            else:
+                det_kind = workbench_tacc.classify_deterministic_review_finding(
+                    finding, scaffold, root=self.out_dir)
+                if det_kind:
+                    add_target(det_kind, None, finding)
+                elif raw_file:
+                    unrepairable.append(raw_file)
         for row in checked:
             if not isinstance(row, dict) or row.get("status") == "covered":
                 continue
@@ -3436,7 +3441,11 @@ class RealtimeAgent:
                 "summary": review.get("summary") or "最终语义评审发现问题",
             }
             try:
-                if identifier == "entry":
+                if identifier in {"deterministic:docs", "deterministic:artifacts"}:
+                    result = workbench_tacc.apply_deterministic_review_repair(
+                        self.out_dir, scaffold, profile, identifier,
+                        round_no=self._final_review_round)
+                elif identifier == "entry":
                     result = module_repair.apply_integration_repair(
                         self.out_dir, scaffold, failure,
                         lambda system, user, _rid=f"{task_id}:entry": self._provider(
@@ -3481,8 +3490,8 @@ class RealtimeAgent:
                 failures.append(f"{identifier}: 返修需要上游契约修订，不能直接编码修复")
                 continue
             if result.get("changed"):
-                self._record_module_repair(result)
                 if result.get("path"):
+                    self._record_module_repair(result)
                     changed_paths.append(str(result["path"]))
                 for extra in result.get("files") or []:
                     if isinstance(extra, dict) and extra.get("path"):
