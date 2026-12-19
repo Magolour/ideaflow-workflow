@@ -229,6 +229,146 @@ class ProjectReviewTest(unittest.TestCase):
         self.assertFalse(gate["can_confirm"])
         self.assertTrue(any("最终语义评审未通过" in item for item in gate["reasons"]))
 
+    def test_final_review_deterministic_doc_repair_skips_llm_and_refreshes_manifest(self):
+        import workbench_tacc
+
+        static_root = self.root / "static_doc_app"
+        static_root.mkdir()
+        (static_root / "index.html").write_text(
+            "<!doctype html><html><body><button id='inc'>+1</button></body></html>",
+            encoding="utf-8",
+        )
+        (static_root / "README.md").write_text(
+            "```bash\npython index.html <参数>\n```\n", encoding="utf-8"
+        )
+        scaffold = {
+            "app_type": "web",
+            "modules": [{"module_id": "MOD-M-01", "file_path": "index.html", "language": "html"}],
+            "testing": {"test_dir": "tests"},
+            "assembly": {"entry_file": "index.html", "manifest_path": "app_manifest.json",
+                         "must_import_modules": ["MOD-M-01"]},
+            "delivery_contract": {"app_type": "web", "allows_backend": False, "entry": "index.html"},
+        }
+        (static_root / "scaffold_contract.json").write_text(
+            json.dumps(scaffold, ensure_ascii=False), encoding="utf-8"
+        )
+        manifest = {
+            "app_name": "静态计数器",
+            "app_type": "web",
+            "summary": "静态网页计数器",
+            "stage": "draft",
+            "delivery_contract": {"app_type": "web", "allows_backend": False, "entry": "index.html"},
+            "entrypoint": {
+                "path": "index.html",
+                "start_command": ["python", "index.html"],
+                "readme_path": "README.md",
+                "usage_examples": ["浏览器打开 index.html（file://）"],
+            },
+            "health_check": {"mode": "import_check", "expected_exit_codes": [0], "timeout_seconds": 15},
+            "functional_check": {"command": ["python", "-c", "pass"], "expected_exit_codes": [0],
+                                 "covers_acceptance_ids": ["ACC-01"], "timeout_seconds": 30},
+            "user_journeys": [],
+        }
+        (static_root / "app_manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+        )
+        runtime = agent.RealtimeAgent(static_root, mock=False, auto_exec=True,
+                                      upload_path=static_root / "uploaded.json")
+        runtime.spec = SPEC
+        runtime._build = {"scaffold": scaffold, "profile": {}}
+        runtime._final_review_round = 1
+        llm_called = []
+        runtime.provider = lambda *a, **kw: llm_called.append((a, kw)) or {}
+        review = {
+            "status": "issues_found",
+            "summary": "README 含非法 python index.html 启动命令",
+            "findings": [{
+                "severity": "blocking",
+                "rule": "README_START_COMMAND",
+                "file": "README.md",
+                "line": 1,
+                "evidence": "python index.html <参数>",
+                "suggestion": "改为 file:// 打开方式",
+            }],
+            "checked_acceptance": [],
+        }
+        repaired = runtime._schedule_final_review_repair(review)
+        self.assertTrue(repaired)
+        self.assertEqual(llm_called, [])
+        new_readme = (static_root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("file://", new_readme)
+        self.assertNotIn("python index.html", new_readme)
+        self.assertTrue((static_root / "manifest.json").is_file())
+        self.assertIsNone(runtime.delivery)
+
+    def test_final_review_deterministic_artifact_quarantine_skips_llm(self):
+        from t_acc_pipeline import control_root
+
+        app_root = self.root / "artifact_app"
+        app_root.mkdir()
+        (app_root / "index.html").write_text(
+            "<!doctype html><html><body><div>ok</div></body></html>", encoding="utf-8"
+        )
+        (app_root / "stale_junk.py").write_text("print('stale')\n", encoding="utf-8")
+        scaffold = {
+            "app_type": "web",
+            "modules": [{"module_id": "MOD-M-01", "file_path": "index.html", "language": "html"}],
+            "testing": {"test_dir": "tests"},
+            "assembly": {"entry_file": "index.html", "manifest_path": "app_manifest.json",
+                         "must_import_modules": ["MOD-M-01"]},
+            "delivery_contract": {"app_type": "web", "allows_backend": False, "entry": "index.html"},
+        }
+        (app_root / "scaffold_contract.json").write_text(
+            json.dumps(scaffold, ensure_ascii=False), encoding="utf-8"
+        )
+        manifest = {
+            "app_name": "静态计数器",
+            "app_type": "web",
+            "summary": "静态网页计数器",
+            "stage": "draft",
+            "delivery_contract": {"app_type": "web", "allows_backend": False, "entry": "index.html"},
+            "entrypoint": {
+                "path": "index.html",
+                "start_command": ["python", "-c", "import webbrowser; webbrowser.open('index.html')"],
+                "url": (app_root / "index.html").resolve().as_uri(),
+                "readme_path": "README.md",
+                "usage_examples": ["浏览器打开 index.html（file://）"],
+            },
+            "health_check": {"mode": "import_check", "expected_exit_codes": [0], "timeout_seconds": 15},
+            "functional_check": {"command": ["python", "-c", "pass"], "expected_exit_codes": [0],
+                                 "covers_acceptance_ids": ["ACC-01"], "timeout_seconds": 30},
+            "user_journeys": [],
+        }
+        (app_root / "app_manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+        )
+        runtime = agent.RealtimeAgent(app_root, mock=False, auto_exec=True,
+                                      upload_path=app_root / "uploaded.json")
+        runtime.spec = SPEC
+        runtime._build = {"scaffold": scaffold, "profile": {}}
+        runtime._final_review_round = 1
+        llm_called = []
+        runtime.provider = lambda *a, **kw: llm_called.append((a, kw)) or {}
+        review = {
+            "status": "issues_found",
+            "summary": "发现未登记的残留文件",
+            "findings": [{
+                "severity": "blocking",
+                "rule": "UNEXPECTED_FILE",
+                "file": "stale_junk.py",
+                "line": 1,
+                "evidence": "未登记文件 stale_junk.py",
+                "suggestion": "隔离未登记文件并刷新打包清单",
+            }],
+            "checked_acceptance": [],
+        }
+        repaired = runtime._schedule_final_review_repair(review)
+        self.assertTrue(repaired)
+        self.assertEqual(llm_called, [])
+        self.assertFalse((app_root / "stale_junk.py").exists())
+        self.assertTrue((control_root(app_root) / "quarantine" / "FR-R1" / "stale_junk.py").is_file())
+        self.assertTrue((app_root / "manifest.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

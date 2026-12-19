@@ -245,6 +245,10 @@ def _parse_interface(interface, module_label: str, module: dict | None = None,
         raise ScaffoldError("BAD_INTERFACE", f"模块 {module_label} 的接口缺少名称")
     if (keyword.iskeyword(name) or name in vars(builtins)
             or name.startswith("__") or name.endswith("__")):
+        if strict:
+            raise ScaffoldError(
+                "BAD_INTERFACE",
+                f"模块 {module_label} 的严格契约接口名非法（不能使用关键字或内置名）：{name!r}")
         suffix = re.search(r"\d+$", module_label)
         name = "handle" + (suffix.group().zfill(2) if suffix else _slug(module_label))
         signature = f"{name}(payload)"
@@ -263,6 +267,7 @@ def _parse_interface(interface, module_label: str, module: dict | None = None,
             _require_strict_contract(export, interface, module, name=name,
                                      raw_input=raw_input, input_contract=input_contract,
                                      output_contract=output_contract, description=description)
+            export["contract_source"] = "strict_spec"
         else:
             signature = _normalize_contract_signature(export, module, raw_input=raw_input,
                                                       description=description, caller=caller)
@@ -273,6 +278,11 @@ def _parse_interface(interface, module_label: str, module: dict | None = None,
                                               input_contract=input_contract,
                                               output_contract=output_contract,
                                               description=description)
+        if strict and (returns.get("type") == "pending"
+                       or any(p.get("type") == "pending" for p in params)):
+            raise ScaffoldError(
+                "AMBIGUOUS_INTERFACE",
+                f"模块 {module_label} 严格契约导出 {name} 存在未声明类型（pending）")
         export["params"] = params
         export["returns"] = returns
         export["errors"] = errors if strict or errors else _inferred_errors(description, output_contract)

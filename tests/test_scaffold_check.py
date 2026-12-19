@@ -162,6 +162,46 @@ class ScaffoldCheckTest(unittest.TestCase):
         self.assertEqual(scaffold_check.test_mutations(self.out, baseline),
                          ["tests/test_parser.py"])
 
+    def test_zero_declared_modules_is_rejected(self):
+        self.contract({"modules": [], "assembly": {"entry_file": "main.py"}})
+        self.write("main.py", "print('ok')\n")
+        report = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(report["status"], "failed")
+        self.assertTrue(any("declared_modules=0" in issue for issue in report["issues"]))
+
+    def test_language_mismatch_and_zero_test_cases_are_rejected(self):
+        self.contract({
+            "modules": [
+                {"module_id": "MOD-M-01", "file_path": "src/app/a.py",
+                 "language": "html", "test_file": "tests/test_a.py"},
+            ],
+            "assembly": {"entry_file": "main.py", "must_import_modules": ["MOD-M-01"]},
+        })
+        self.write("src/app/a.py", "def a():\n    return 1\n")
+        self.write("tests/test_a.py", "import unittest\n\nclass EmptyTest(unittest.TestCase):\n    pass\n")
+        self.write("tests/t_acc_cases.json", json.dumps({"cases": []}))
+        self.write("main.py", "from app.a import a\n")
+        report = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["checked_modules"], 0)
+        self.assertTrue(any("语言声明" in issue for issue in report["issues"]))
+        self.assertTrue(any("用例数为 0" in issue for issue in report["issues"]))
+
+    def test_html_entry_must_reference_non_entry_web_assets(self):
+        self.contract({
+            "app_type": "web",
+            "modules": [
+                {"module_id": "MOD-M-01", "file_path": "index.html", "language": "html"},
+                {"module_id": "MOD-M-02", "file_path": "app.js", "language": "javascript"},
+            ],
+            "assembly": {"entry_file": "index.html", "must_import_modules": ["MOD-M-01", "MOD-M-02"]},
+        })
+        self.write("index.html", "<!doctype html><html><body><div>hi</div></body></html>")
+        self.write("app.js", "console.log('hi');\n")
+        report = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(report["status"], "failed")
+        self.assertTrue(any("app.js" in issue for issue in report["issues"]))
+
 
 if __name__ == "__main__":
     unittest.main()
