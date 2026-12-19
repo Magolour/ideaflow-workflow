@@ -80,9 +80,8 @@ def _target_url(base: str, path: str, project_root: str | Path | None = None) ->
     if path.startswith("file:"):
         resolved = path
     elif base_parts.scheme in {"http", "https"}:
-        if not path.startswith("/"):
-            path = "/" + path
-        return base.rstrip("/") + path
+        # http 基地址同样按结构化 URI 解析：基地址带页面路径时相对资源回到同目录
+        return urljoin(base if base_parts.path else base + "/", path)
     else:
         # file 基地址：相对资源按入口文件所在目录解析
         resolved = urljoin(base, path)

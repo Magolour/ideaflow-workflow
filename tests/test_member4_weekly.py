@@ -221,6 +221,11 @@ class BrowserTargetUrlTest(unittest.TestCase):
         self.assertEqual("http://127.0.0.1:8000", browser_driver._target_url("http://127.0.0.1:8000", ""))
         self.assertEqual("http://127.0.0.1:8000/a", browser_driver._target_url("http://127.0.0.1:8000", "/a"))
         self.assertEqual("http://127.0.0.1:8000/a", browser_driver._target_url("http://127.0.0.1:8000", "a"))
+        # web_service 基地址带页面路径时，相对资源应回到同目录而不是拼在页面路径后面
+        self.assertEqual("http://127.0.0.1:8000/app.js",
+                         browser_driver._target_url("http://127.0.0.1:8000/index.html", "app.js"))
+        self.assertEqual("http://127.0.0.1:8000/index.html",
+                         browser_driver._target_url("http://127.0.0.1:8000/index.html", ""))
 
     def test_runner_errors_are_not_dispatched_to_frontend_repair(self):
         adapter = project_adapters.WebAdapter()

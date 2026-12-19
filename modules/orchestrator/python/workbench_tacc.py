@@ -750,9 +750,16 @@ def _validate_profile_and_plan(spec, profile, policy):
     scaffold_contract.build_manifest_draft(spec, scaffold, profile=profile, created_at=scaffold["created_at"])
     entry = ["python", entry_file]
     checks = [profile.get("health_check", {})] + [
-        case.get("execution", {}) for case in profile.get("external_cases", [])]
+        case.get("execution", {}) for case in profile.get("external_cases", [])
+        if _execution_mode(case) != "stdin_session"]
     if any(check.get("command", [])[:2] != entry for check in checks):
         raise ValueError("CLI 探活和外部测试必须直接运行工程入口")
+    for case in profile.get("external_cases", []):
+        if _execution_mode(case) != "stdin_session":
+            continue
+        command = (case.get("execution") or {}).get("command") or []
+        if not command or str(command[0]).lower() not in {"python", "python3", "py"}:
+            raise ValueError("stdin_session 启动 argv 必须使用 python 解释器")
     entry_source = assembly.generate_entry_source(scaffold, profile)
     problems = assembly.check_entry_calls(entry_source, scaffold)
     if problems:
@@ -847,10 +854,14 @@ def prepare(root, spec, provider, *, use_paired=True):
 
     def canonicalize(candidate):
         if (paired is None and app_type == "cli" and isinstance(candidate, dict)
-                and stage_context.has_declared_delivery(spec)):
-            try:
-                contract = stage_context.delivery_contract(spec, candidate)
-            except ValueError:
+                and (stage_context.has_declared_delivery(spec)
+                     or requires_stdin_session(spec))):
+            if stage_context.has_declared_delivery(spec):
+                try:
+                    contract = stage_context.delivery_contract(spec, candidate)
+                except ValueError:
+                    contract = {}
+            else:
                 contract = {}
             if contract.get("source") != "legacy_standard":
                 entry = str(contract.get("entry") or "main.py")
