@@ -187,14 +187,6 @@ function fmtDur(seconds) {
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m${Math.round(seconds % 60)}s`;
   return `${(seconds / 3600).toFixed(1)}h`;
 }
-function fmtAgo(ts) {
-  if (!ts) return "—";
-  const s = Math.max(0, (Date.now() - ts) / 1000);
-  if (s < 1) return "刚刚";
-  if (s < 60) return `${s.toFixed(1)}s 前`;
-  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
-  return `${Math.floor(s / 3600)} 小时前`;
-}
 function textOf(row) {
   if (row == null) return "";
   if (typeof row === "string") return row;
@@ -1341,17 +1333,6 @@ const graphLayers = () => {
   return out.filter((l) => l.length);
 };
 
-function totalSeconds() {
-  const started = viewState() && viewState().started_at;
-  if (!started) return null;
-  const end = viewState().finished_at || (S.mode === "replay" ? S.replay?.ts || S.replay?.at
-    : S.summary?.duration?.end);
-  const t0 = new Date(started).getTime();
-  const t1 = end ? new Date(end).getTime() : Date.now();
-  if (Number.isNaN(t0) || Number.isNaN(t1)) return null;
-  return Math.max(0, (t1 - t0) / 1000);
-}
-
 const EXECUTION_STALL_THRESHOLD_SEC = 180;
 
 function parseTimestampMs(raw) {
@@ -2070,9 +2051,6 @@ function phaseTabs(activeStage, phaseKey) {
         <span class="tab-dot ${esc(row.state || "pending")}"></span></button>`;
     }).join("")}
   </div>`;
-}
-function phaseForCurrentStage() {
-  return phaseOfStage(S.stage);
 }
 function nextActionInfo() {
   const p = viewState() || {};
@@ -3299,16 +3277,6 @@ const STAGE_LOGIC = {
   execution: { input: "已批准的任务计划", process: "按依赖调度执行、生成产物并记录证据", output: "代码产物、任务证据与 T-ACC 验收结果" },
   delivery: { input: "全部任务终态 + 验收结果", process: "汇总交付清单并由人工确认交付", output: "可下载成品 ZIP、预览文件与验收报告" },
 };
-function stageLogicStrip(key) {
-  const item = STAGE_LOGIC[key];
-  if (!item) return "";
-  return `<div class="stage-purpose-strip">
-    <span><b>输入</b> ${esc(item.input)}</span><span class="sp-arrow">→</span>
-    <span><b>处理</b> ${esc(item.process)}</span><span class="sp-arrow">→</span>
-    <span><b>产出</b> ${esc(item.output)}</span>
-  </div>`;
-}
-
 function emptyPlaceholder(iconName, heading, hint, extra = "") {
   return `<section class="card placeholder-card">${icon(iconName)}<b>${esc(heading)}</b><p>${esc(hint)}</p>${extra || ""}</section>`;
 }
@@ -5458,18 +5426,6 @@ function pagePlan() {
   </div>`;
 }
 
-function fileRows(files) {
-  return files.map((row) => `
-    <div class="file-row">
-      <span class="file-icon">${icon("code")}</span>
-      <div class="file-main"><b>${esc(row.path)}</b><span>${row.size} 字节</span></div>
-      <div class="row-actions">
-        <button class="btn ghost small" data-file="${esc(row.path)}">查看</button>
-        <a class="btn ghost small" href="/api/file?path=${encodeURIComponent(row.path)}" target="_blank" rel="noopener">打开</a>
-      </div>
-    </div>`).join("");
-}
-
 function commandEvidenceDetail(entry) {
   return `<div class="command-evidence">
     ${detailFields([["产物编号", entry.artifact_id], ["命令", entry.command], ["退出码", entry.exit_code],
@@ -6430,33 +6386,6 @@ kind：${esc(kind)}　状态：${esc((STATUS[task.status] || {}).text || task.st
   $("#zoomReset").addEventListener("click", () => { S.zoom = "fit"; render(); });
   const clearFilter = $("#view-graph [data-clear-filter]");
   if (clearFilter) clearFilter.addEventListener("click", () => { S.statusFilter = ""; render(); });
-}
-
-/* ---------- 看板 ----------
-   前五个阶段（需求侧）承载作业 1 的三块：讨论/主张/异议/共识 + 快照 + 规格；
-   后四个阶段（编排侧）承载作业 2/3：计划、证据、交付。 */
-function renderBoard() {
-  const host = $("#view-board");
-  const stage = S.stage || "discussion";
-  const idx = STAGE_INDEX[stage];
-  const blocks = [];
-
-  blocks.push(boardKpis());
-  const gate = (viewState() || {}).waiting_on;
-  if (gate && gate.gate_type === "plan_approval") blocks.push(planApprovalBlock());
-  if (idx <= STAGE_INDEX.spec) {
-    if (idx <= STAGE_INDEX.review) blocks.push(discussionBlock());
-    blocks.push(roleClaimsBlock(), stanceMatrixBlock(), objectionBlock(), questionBlock());
-    if (idx >= STAGE_INDEX.snapshot) blocks.push(snapshotBlock());
-    if (idx >= STAGE_INDEX.draft && idx <= STAGE_INDEX.review) blocks.push(draftsBlock());
-    if (idx >= STAGE_INDEX.spec) blocks.push(specBlock());
-  } else {
-    if (idx >= STAGE_INDEX.delivery) blocks.push(deliveryBlock(), summaryBlock());
-    blocks.push(planBlock());
-    if (idx >= STAGE_INDEX.execution) blocks.push(evidenceBlock());
-  }
-  host.innerHTML = `<div class="board">${blocks.join("")}</div>`;
-  bindBoard();
 }
 
 /* 终态总结卡（文档 6.3 / 4.10 第 5 条）：coverage 可能是对象，也可能是 "not_applicable" 字符串 */

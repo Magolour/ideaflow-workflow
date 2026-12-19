@@ -23,7 +23,6 @@ import queue as queuelib
 import re
 import shlex
 import shutil
-import signal
 import socket
 import stat
 import subprocess
@@ -117,28 +116,6 @@ def _decode_output(data: bytes | str | None) -> str:
         except (LookupError, UnicodeDecodeError):
             continue
     return data.decode("utf-8", "replace")
-
-
-def _terminate_process_tree(process: subprocess.Popen) -> None:
-    if os.name == "nt":
-        try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-                           **hidden_process_kwargs())
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        try:
-            process.kill()
-        except OSError:
-            pass
-        return
-    try:
-        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-    except OSError:
-        try:
-            process.kill()
-        except OSError:
-            pass
 
 
 def _run_command_capture(command, *, env, cwd, timeout):

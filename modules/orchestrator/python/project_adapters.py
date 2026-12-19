@@ -47,33 +47,6 @@ class UnsupportedProjectType(ValueError):
         super().__init__(detail or f"暂不支持项目类型 {app_type}")
 
 
-def _text_blob(spec: dict) -> str:
-    parts: list[str] = []
-    for key in ("app_type", "architecture", "platform"):
-        value = spec.get(key)
-        if isinstance(value, list):
-            parts.extend(str(item) for item in value)
-        elif value:
-            parts.append(str(value))
-    for row in spec.get("acceptance") or []:
-        if isinstance(row, dict):
-            parts.extend(str(row.get(k) or "") for k in ("criterion", "input", "expected"))
-    for row in spec.get("modules") or []:
-        if isinstance(row, dict):
-            parts.extend(str(row.get(k) or "") for k in ("name", "responsibility"))
-            for interface in row.get("interfaces") or []:
-                if isinstance(interface, dict):
-                    parts.extend(str(interface.get(k) or "") for k in ("name", "caller"))
-    for row in spec.get("decisions") or []:
-        if isinstance(row, dict):
-            parts.extend(str(row.get(k) or "") for k in ("scope", "choice"))
-    return " ".join(parts).lower()
-
-
-def _word(blob: str, word: str) -> bool:
-    return bool(re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", blob))
-
-
 def is_trusted_legacy_standard(spec: dict) -> bool:
     """标准旧规格兼容必须同时匹配可信文件与完整正文哈希，不能只看 spec_id。"""
     if not isinstance(spec, dict):
@@ -148,31 +121,6 @@ def _legacy_standard_type(spec: dict) -> str:
                 return "cli"
         return "cli"
     return ""
-
-
-def detect_project_type(spec: dict) -> str:
-    """Resolve a project type. Explicit ``app_type`` always wins.
-
-    Keyword scoring is kept for legacy specs that predate ``app_type``; new
-    specs freeze the type before this boundary is reached.
-    """
-    explicit = str(spec.get("app_type") or "").strip().lower()
-    if explicit:
-        return explicit
-    legacy = _legacy_standard_type(spec)
-    if legacy:
-        return legacy
-    blob = _text_blob(spec)
-    web_tokens = ("浏览器", "网页", "前端", "后端", "http://", "https://",
-                  "localhost", "路由", "页面", "web app", "web应用", "api 接口")
-    cli_tokens = ("命令行", "终端", "argv", "stdout", "stderr", "cli ")
-    web_score = sum(token in blob for token in web_tokens)
-    cli_score = sum(token in blob for token in cli_tokens)
-    if web_score and web_score > cli_score:
-        return "web"
-    if "图形界面" in blob or _word(blob, "gui"):
-        return "gui" if not web_score else "web"
-    return "cli"
 
 
 # ---------------------------------------------------------------------------

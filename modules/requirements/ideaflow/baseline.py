@@ -391,17 +391,6 @@ DELIVERY_MODE_ALIASES = {
 LAUNCH_MODES = ("command", "file", "http")
 
 
-def _bool_field(raw: dict[str, Any], key: str, path: str) -> bool | None:
-    if key not in raw or raw.get(key) is None:
-        return None
-    value = raw[key]
-    if not isinstance(value, bool):
-        raise ContractError(
-            "INVALID_FIELD", f"{key} 必须是布尔值（true/false），不能是 {type(value).__name__}",
-            f"{path}.{key}")
-    return value
-
-
 def _rel_entry(value: Any, path: str) -> str:
     text = _text(value, path, required=False)
     if not text:
@@ -2713,25 +2702,6 @@ class Baseline:
 
     def issue_target_value(self, issue: dict[str, Any]) -> Any:
         return self._read_target_path(self.issue_target_path(issue))
-
-    def _behavior_ref_value(self, ref: str, *, decisions=None,
-                            decision_table=None) -> Any:
-        ref = str(ref or "")
-        decisions = self.decisions if decisions is None else decisions
-        decision_table = self.decision_table if decision_table is None else decision_table
-        if ref.startswith("BDEC:"):
-            decision_id = ref.split(":", 1)[1]
-            row = next((item for item in decisions
-                        if item.get("id") == decision_id), None)
-            return str(row.get("choice") or "") if row is not None else None
-        if ref.startswith("BDEC-"):
-            row = next((item for item in decisions
-                        if item.get("id") == ref), None)
-            return str(row.get("choice") or "") if row is not None else None
-        if ref.startswith("decision_table."):
-            key = ref.split(".", 1)[1]
-            return str(decision_table.get(key) or "") if key in decision_table else None
-        return None
 
     def open_issues(self) -> list[dict[str, Any]]:
         return [row for row in self.issues

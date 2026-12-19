@@ -318,25 +318,6 @@ def _chunk_paths(interfaces: list, acceptance: list, write_paths: list,
     return parts[:needed]
 
 
-def _chunk_items(items: list, needed: int, total_days: float, kind: str) -> list[dict]:
-    """把 items 均分给 needed 段，每段 label 用首个元素。"""
-    n = len(items)
-    chunk = max(1, int(n / needed + 0.99))  # 向上取整每段大小
-    # 先均分 chunk 数，再调整
-    actual_count = max(1, int((n + chunk - 1) / chunk))
-    parts = []
-    for i in range(0, n, chunk):
-        segment = items[i:i + chunk]
-        idx = i // chunk
-        days = _distribute_days(total_days, actual_count, idx)
-        parts.append({"label": _interface_label(segment),
-                      "interfaces": segment if kind == "接口" else [],
-                      "acceptance_items": segment if kind == "验收" else [],
-                      "write_paths": segment if kind == "写路径" else [],
-                      "days": days})
-    return parts
-
-
 def _interface_label(items: list) -> str:
     if not items:
         return ""
