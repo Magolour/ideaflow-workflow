@@ -37,6 +37,7 @@ try:
 except ValueError:
     _WORKBUDDY_PARALLEL = 3
 _WORKBUDDY_SLOTS = threading.BoundedSemaphore(_WORKBUDDY_PARALLEL)
+_TRANSPORT_STATE = threading.local()
 
 
 @dataclass(frozen=True)
@@ -534,6 +535,7 @@ def call_cli(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
         raise ContractError("CLI_TIMEOUT", f"{role} 的 CLI 调用超过 {profile.timeout:g} 秒", stage) from error
     except OSError as error:
         raise ContractError("CLI_START_FAILED", f"{role} 无法启动 CLI（{type(error).__name__}）", stage) from error
+    _TRANSPORT_STATE.stdout_chars = len(str(result.stdout or ""))
     if resume and result.returncode and profile.protocol == "codex-jsonl" and re.search(
             r"(?:thread|session|rollout) (?:not found|does not exist|has expired)|no rollout found",
             result.stdout, re.I):
@@ -544,12 +546,29 @@ def call_cli(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
             r"session|resume|not found|does not exist|expired",
             (result.stdout or "") + (result.stderr or ""), re.I):
         raise ContractError("CLI_SESSION_EXPIRED", "原会话不可用", stage)
+    def _cli_evidence() -> dict[str, Any]:
+        def _redact(value: Any) -> str:
+            text = re.sub(r"\s+", " ", str(value or "")).strip()
+            text = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-••••", text)
+            return re.sub(
+                r"(?i)(api[_-]?key|token|authorization|bearer|secret)\s*[:=]\s*\S+",
+                r"\1=••••", text)
+        stdout = _redact(result.stdout)
+        stderr = _redact(result.stderr)
+        return {
+            "exit_code": int(result.returncode),
+            "protocol": profile.protocol,
+            "stdout_tail": stdout[-1000:],
+            "stderr_tail": stderr[-1000:],
+            "transport_stdout_chars": len(str(result.stdout or "")),
+        }
     if result.returncode:
         detail = (result.stderr or result.stdout or "").strip()
         detail = re.sub(r"\s+", " ", detail)[-500:]
         raise ContractError("CLI_EXIT_FAILED",
                             f"{role} 的 CLI 退出码为 {result.returncode}"
-                            + (f"：{detail}" if detail else ""), stage)
+                            + (f"：{detail}" if detail else ""), stage,
+                            detail=_cli_evidence())
     try:
         if profile.protocol == "codex-jsonl":
             parsed = _codex_output(result.stdout)
@@ -589,7 +608,10 @@ def call_cli(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
     except ContractError:
         raise
     except (ValueError, AttributeError, TypeError) as error:
-        raise ContractError("CLI_BAD_OUTPUT", f"{role} 的 CLI 标准输出不符合 {profile.protocol} 格式", stage) from error
+        raise ContractError(
+            "CLI_BAD_OUTPUT",
+            f"{role} 的 CLI 标准输出不符合 {profile.protocol} 格式：{type(error).__name__}: {error}",
+            stage, detail=_cli_evidence()) from error
 
 
 _call = call_cli  # preserve existing transport hooks
@@ -608,6 +630,20 @@ class CLIAgent:
         self._audit_lock = threading.Lock()
         self._sessions: dict[tuple[str, str], str] = {}
         self._session_lock = threading.Lock()
+        self._last_state = threading.local()
+
+    @property
+    def last_raw_text(self) -> str:
+        return str(getattr(self._last_state, "raw_text", "") or "")
+
+    @last_raw_text.setter
+    def last_raw_text(self, value: str) -> None:
+        self._last_state.raw_text = str(value or "")
+
+    @property
+    def last_transport_stdout_chars(self) -> int | None:
+        value = getattr(self._last_state, "transport_stdout_chars", None)
+        return value if isinstance(value, int) else None
 
     def bind_run(self, directory: str | Path) -> None:
         self.audit_path = Path(directory) / "ai_calls.jsonl"
@@ -629,16 +665,20 @@ class CLIAgent:
         with self._session_lock:
             session = {"id": self._sessions.get(key)} if reuse else None
 
+        transport_chars: list[int | None] = [None]
+
         def transport(messages, temperature, _json_mode):
             try:
-                return _call(profile, messages, stage=stage, role=role.id,
-                             temperature=temperature, control=self.control, session=session)
+                response = _call(profile, messages, stage=stage, role=role.id,
+                                 temperature=temperature, control=self.control, session=session)
             except ContractError as error:
                 if error.code != "CLI_SESSION_EXPIRED" or session is None:
                     raise
                 session["id"] = None
-                return _call(profile, messages, stage=stage, role=role.id,
-                             temperature=temperature, control=self.control, session=session)
+                response = _call(profile, messages, stage=stage, role=role.id,
+                                 temperature=temperature, control=self.control, session=session)
+            transport_chars[0] = getattr(_TRANSPORT_STATE, "stdout_chars", None)
+            return response
 
         client = LLMAgent(model=profile.model or "CLI 默认模型",
                           retries=profile.retries, extra_body={},
@@ -646,7 +686,11 @@ class CLIAgent:
         client._lock = self._audit_lock
         client.audit_backend = "cli"
         client.audit_profile = profile.profile_id
-        result = client.respond(stage, role, context)
+        try:
+            result = client.respond(stage, role, context)
+        finally:
+            self.last_raw_text = client.last_raw_text
+            self._last_state.transport_stdout_chars = transport_chars[0]
         if session is not None:
             sid = session.get("id")
             with self._session_lock:

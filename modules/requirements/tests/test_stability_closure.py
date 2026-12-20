@@ -247,7 +247,7 @@ class RetryAndProgressTest(unittest.TestCase):
             agent.respond("diverge", role_card("ba"), {"idea": "测试"})
         self.assertEqual(len(calls), 3)
 
-    def test_initial_draft_repair_gets_raw_output_and_field_error(self):
+    def test_initial_draft_repair_gets_field_error_without_full_raw_output(self):
         class CaptureRepair(MockAgent):
             name = "capture-repair"
 
@@ -272,7 +272,10 @@ class RetryAndProgressTest(unittest.TestCase):
         self.assertEqual(result.report["status"], "published")
         self.assertEqual(len(agent.baseline_contexts), 2)
         repair = agent.baseline_contexts[1]
-        self.assertEqual(repair["previous_raw_output"]["requirements"], [])
+        self.assertNotIn("previous_raw_output", repair)
+        self.assertNotIn("previous_parse_result", repair)
+        self.assertEqual(repair["patch_targets"], ["requirements"])
+        self.assertEqual(repair["current_value"], [])
         self.assertEqual(repair["validation_error"]["code"], "INITIAL_DRAFT_INVALID")
         self.assertEqual(repair["validation_error"]["field_path"], "requirements")
         self.assertEqual(repair["validation_error"]["actual_type"], "list")
@@ -639,8 +642,10 @@ class FieldProtocolAndRepairTest(unittest.TestCase):
         self.assertEqual(attempts[0]["code"], "INVALID_FIELD")
         self.assertEqual(attempts[0]["field_path"], "requirements[0].acceptance")
         self.assertEqual(attempts[0]["mode"], "repair")
-        self.assertIn("previous_parse_result", calls[1])
+        self.assertNotIn("previous_parse_result", calls[1])
+        self.assertNotIn("previous_raw_output", calls[1])
         self.assertIn("requirements[0].acceptance", calls[1])
+        self.assertIn("current_value", calls[1])
 
     def test_field_repair_rejects_unrelated_rewrite_and_then_accepts_scoped_fix(self):
         good = mock_baseline_output("做一个加法计算器")
@@ -680,7 +685,9 @@ class FieldProtocolAndRepairTest(unittest.TestCase):
         repair_ctx = agent.contexts[1]
         self.assertEqual(repair_ctx.get("error_field_path"),
                          "requirements[0].acceptance")
-        self.assertIn("previous_parse_result", repair_ctx)
+        self.assertNotIn("previous_parse_result", repair_ctx)
+        self.assertNotIn("previous_raw_output", repair_ctx)
+        self.assertIn("current_value", repair_ctx)
         self.assertIn("expected", repair_ctx.get("validation_error") or {})
         self.assertEqual(result.report["baseline"]["product"]["goal"],
                          good["product"]["goal"])

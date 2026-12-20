@@ -63,8 +63,14 @@ class DeliveryContractPatchTest(unittest.TestCase):
         ctx = patch_contexts[0]
         self.assertEqual(ctx.get("repair_task"), "delivery_contract_patch")
         self.assertEqual(ctx.get("patch_targets"), ["product.delivery_contract"])
-        self.assertEqual(ctx.get("original_draft"), self.raw_draft)
-        self.assertIn("previous_parse_result", ctx)
+        self.assertNotIn("original_draft", ctx)
+        self.assertNotIn("previous_parse_result", ctx)
+        serialized = json.dumps(ctx, ensure_ascii=False)
+        self.assertNotIn('"raw_output"', serialized)
+        self.assertIn("file", (ctx.get("legal_values") or {}).get("launch", []))
+        self.assertIn("http", (ctx.get("legal_values") or {}).get("launch", []))
+        example = ctx.get("patch_example") or {}
+        self.assertIn("product.delivery_contract", example.get("patch") or {})
         self.assertEqual(result.report["status"], "published")
         valid = next(row for row in attempts if row.get("status") == "valid")
         self.assertEqual(valid["patch_output"], {"patch": {

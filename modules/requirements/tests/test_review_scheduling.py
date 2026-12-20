@@ -302,6 +302,150 @@ class ResumeReviewSchedulingTest(unittest.TestCase):
                             for row in baseline.reviews))
 
 
+class ResumeRecoveryRegressionTest(unittest.TestCase):
+    def test_product_issue_retry_does_not_call_requirement_product(self):
+        class ProductRepairAgent(MockAgent):
+            def __init__(self):
+                self.stages = []
+
+            def respond(self, stage, role, context):
+                self.stages.append(stage)
+                if stage == "revise_draft":
+                    issue_ids = list(context.get("issue_ids") or [])
+                    if not issue_ids:
+                        issue_ids = [row.get("id") for row in context.get("issues") or []
+                                     if row.get("id")]
+                    return {"revisions": [{
+                        "issue_id": issue_ids[0], "action": "accept",
+                        "requirement_id": "product",
+                        "product_changes": {"delivery_contract": {
+                            "start": "双击 index.html 打开页面（file:// 源）"}},
+                        "unchanged_refs": [{
+                            "ref": "R-01.acceptance",
+                            "reason": "验收内容不因产品启动描述修订而变化"}],
+                        "reason": "修正产品交付启动描述", "policy": "default"}]}
+                if stage == "verify_fix":
+                    return {"checks": [{
+                        "issue_id": issue_id, "verified": True,
+                        "note": "已核对产品交付描述与需求验收",
+                    } for issue_id in (context.get("issue_ids") or [])]}
+                return MockAgent.respond(self, stage, role, context)
+
+        with tempfile.TemporaryDirectory() as folder:
+            baseline = _baseline(reviews=True)
+            baseline.budget["review_rounds"] = 1
+            issue = baseline._ensure_issue(
+                role_id="tech", round_no=1, requirement_id="product",
+                field_name="flow", kind="defect",
+                text="产品交付启动描述同时给出两种方式",
+                consequence="实现者不知道以哪种启动方式为准",
+                suggestion="固定唯一启动方式",
+                severity="blocking", blocking=True,
+                extra={"target_refs": ["product.delivery_contract", "R-01.acceptance"],
+                       "requirement_refs": ["product", "R-01"]})[0]
+            checkpoint = _checkpoint(folder, baseline)
+            agent = ProductRepairAgent()
+            result = resume_final_gate(checkpoint, agent=agent)
+            published = result.report["baseline"]
+        self.assertEqual(result.report["status"], "published")
+        self.assertIn("revise_draft", agent.stages)
+        resolved = next(row for row in published["issues"] if row["id"] == issue["id"])
+        self.assertEqual(resolved["status"], "resolved")
+        self.assertNotEqual((resolved.get("resolution") or {}).get("verified_by"),
+                            "rule_reevaluation")
+
+    def test_business_conflict_with_valid_acceptance_is_not_auto_closed(self):
+        class StopOnReviseAgent(MockAgent):
+            def __init__(self):
+                self.revise_calls = 0
+
+            def respond(self, stage, role, context):
+                if stage == "revise_draft":
+                    self.revise_calls += 1
+                    raise ContractError("CLI_AUTH_REQUIRED", "stop before retry", "transport")
+                return super().respond(stage, role, context)
+
+        with tempfile.TemporaryDirectory() as folder:
+            baseline = _baseline(reviews=True)
+            baseline.budget["review_rounds"] = 1
+            added = baseline.add_reviews("tech", [{
+                "requirement_id": "R-01", "field": "flow", "kind": "defect",
+                "category": "requirement_defect",
+                "target_refs": ["R-01.acceptance"], "requirement_refs": ["R-01"],
+                "text": "业务冲突：验收文字可判定但不代表业务冲突已经解决",
+                "consequence": "实际业务仍有两个互斥结果",
+                "suggestion": "按业务冲突修订需求字段",
+                "counterexample": "同一输入下实现 A 与实现 B 结果互斥",
+                "severity": "blocking", "blocking": True,
+            }], round_no=1)
+            issue = added[0]
+            checkpoint = _checkpoint(folder, baseline)
+            agent = StopOnReviseAgent()
+            with self.assertRaises(ContractError):
+                resume_final_gate(checkpoint, agent=agent)
+            saved = __import__("json").loads(
+                (checkpoint.parent / "baseline.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(agent.revise_calls, 1)
+        stored = next(row for row in saved["issues"] if row["id"] == issue["id"])
+        self.assertEqual(stored["status"], "open")
+        self.assertIsNone(stored.get("resolution"))
+        self.assertFalse(any(issue["id"] in (entry.get("issue_ids") or [])
+                             for entry in (saved.get("budget") or {}).get("rule_reevaluations") or []))
+
+    def test_legacy_rule_reevaluation_closure_becomes_controlled_review_task(self):
+        class VerifyOnlyAgent(MockAgent):
+            def __init__(self):
+                self.verify_calls = 0
+
+            def respond(self, stage, role, context):
+                if stage == "verify_fix":
+                    self.verify_calls += 1
+                    return {"checks": [{
+                        "issue_id": issue_id, "verified": False,
+                        "note": "受控复核：实际字段仍缺小数点统一规则",
+                    } for issue_id in (context.get("issue_ids") or [])]}
+                return super().respond(stage, role, context)
+
+        with tempfile.TemporaryDirectory() as folder:
+            baseline = _baseline(reviews=True)
+            baseline.budget["review_rounds"] = 1
+            issue = baseline._ensure_issue(
+                role_id="tech", round_no=1, requirement_id="R-01",
+                field_name="flow", kind="defect",
+                text="角色提出的业务冲突", consequence="同一用例结果互斥",
+                suggestion="核对实际字段", severity="blocking", blocking=True,
+                extra={"target_refs": ["R-01.acceptance"],
+                       "requirement_refs": ["R-01"]})[0]
+            issue.update({
+                "system": False,
+                "status": "resolved", "revision_id": "REV-900",
+                "resolution": {"verified_by": "rule_reevaluation",
+                               "note": "旧版自动关闭",
+                               "baseline_version": baseline.version},
+            })
+            baseline.revisions.append({
+                "id": "REV-900", "issue_id": issue["id"], "requirement_id": "R-01",
+                "action": "accept", "changed_fields": ["rules"], "reason": "旧修订",
+                "before": {"rules": ["旧规则"]}, "after": {"rules": ["新规则"]},
+                "baseline_version": baseline.version, "baseline_hash": baseline.hash,
+            })
+            checkpoint = _checkpoint(folder, baseline)
+            agent = VerifyOnlyAgent()
+            with self.assertRaises(ContractError):
+                resume_final_gate(checkpoint, agent=agent)
+            saved = __import__("json").loads(
+                (checkpoint.parent / "baseline.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(agent.verify_calls, 1)
+        stored = next(row for row in saved["issues"] if row["id"] == issue["id"])
+        self.assertIn("legacy_rule_reevaluation", stored)
+        self.assertEqual(stored["resolution_history"][-1]["verified_by"],
+                         "rule_reevaluation")
+        self.assertEqual(stored["controlled_review_task"]["kind"], "controlled_review")
+        self.assertTrue(any(task["issue_id"] == issue["id"]
+                            for task in (saved.get("budget") or {}).get(
+                                "controlled_review_tasks") or []))
+
+
 class NormalPipelineReviewSchedulingTest(unittest.TestCase):
     def test_last_round_revision_reviews_new_version_before_round_limit(self):
         class LastRoundAgent(RecordingReviewAgent):

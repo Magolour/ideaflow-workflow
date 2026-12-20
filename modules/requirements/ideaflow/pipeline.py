@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .agents import (Agent, MockAgent, isolated_context,
+from .agents import (CLI_NON_RETRYABLE_ERRORS, Agent, MockAgent, isolated_context,
                      output_length_observation)
 from .blackboard import Blackboard, EventLog, _question_key, now_iso
 from .call_ledger import call_log_paths, reconcile_call_ledger
@@ -133,6 +133,99 @@ def role_error_detail(error: ContractError | None, *, stage: str,
     return detail
 
 
+def _compact_error_detail(detail: dict[str, Any]) -> dict[str, Any]:
+    """错误详情保留路径/期望/消息，不重复携带原文与大对象。"""
+    compact = deepcopy(detail)
+    for key in ("raw_output", "parse_result", "previous_raw_output",
+                "previous_parse_result", "original_draft"):
+        compact.pop(key, None)
+    value = compact.get("value")
+    if value is not None and len(json.dumps(value, ensure_ascii=False, default=str)) > 2000:
+        compact["value"] = {"truncated": True, "chars": len(str(value))}
+    errors = compact.get("errors")
+    if isinstance(errors, list):
+        compact["errors"] = [_compact_error_detail(item)
+                             if isinstance(item, dict) else item for item in errors]
+    return compact
+
+
+def _field_patch_reference(scope: str, raw_draft: dict[str, Any],
+                           detail: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
+    """生成字段修复所需的当前值、合法值和可通过校验的补丁示例。"""
+    from .baseline import (DELIVERY_ALLOWED_DECISION_FIELDS, DELIVERY_MODE_ALIASES,
+                           LAUNCH_MODES, delivery_field_reference)
+    current = _get_by_path(raw_draft, scope)
+    reference: dict[str, Any] = {"path": scope, "legal_values": {}, "field_guide": {},
+                                 "combinations": []}
+    if scope.startswith("product.delivery_contract"):
+        reference = {"path": scope, **delivery_field_reference()}
+    elif scope == "decision_table.pending_facts":
+        reference["legal_values"] = {"value": "string or string[]"}
+        reference["field_guide"] = {"pending_facts": "待验证事实文本，不能混合对象"}
+    elif scope.startswith("decision_table."):
+        reference["legal_values"] = {"value": "string"}
+    example: Any = None
+    if scope.startswith("product.delivery_contract"):
+        from .baseline import _mock_delivery_contract
+        product = raw_draft.get("product") if isinstance(raw_draft.get("product"), dict) else {}
+        contract = product.get("delivery_contract") if isinstance(product.get("delivery_contract"), dict) else None
+        if not isinstance(contract, dict):
+            contract = _mock_delivery_contract(str(raw_draft.get("idea") or ""), list(raw_draft.get("constraints") or []))
+            contract = deepcopy(contract)
+            contract.pop("source", None)
+            example = {"patch": {"product.delivery_contract": contract}}
+        if isinstance(contract, dict):
+            candidate = deepcopy(contract)
+            app_type = str(candidate.get("app_type") or "").strip().lower()
+            if app_type not in {"cli", "web"}:
+                app_type = "web" if str(candidate.get("interaction") or "").lower() == "web" else "cli"
+                candidate["app_type"] = app_type
+            interaction = str(candidate.get("interaction") or "").strip().lower()
+            if interaction not in {"cli", "web"}:
+                candidate["interaction"] = app_type
+            delivery = DELIVERY_MODE_ALIASES.get(str(candidate.get("delivery") or "").strip().lower())
+            if not delivery:
+                delivery = "single_file" if app_type == "web" else "multi_file"
+                candidate["delivery"] = delivery
+            launch = str(candidate.get("launch") or "").strip().lower()
+            if launch not in LAUNCH_MODES:
+                if app_type == "cli":
+                    launch = "command"
+                elif candidate.get("allows_backend") is True or delivery == "service":
+                    launch = "http"
+                else:
+                    launch = "file"
+                candidate["launch"] = launch
+            if app_type == "web" and candidate.get("launch") == "command":
+                candidate["launch"] = "http" if (candidate.get("allows_backend") is True or delivery == "service") else "file"
+            if app_type == "cli":
+                candidate["launch"] = "command"
+            if not str(candidate.get("entry") or "").strip():
+                candidate["entry"] = "index.html" if app_type == "web" else "main.py"
+            for bool_key in ("allows_backend", "offline", "allows_network",
+                             "allows_external_dependencies"):
+                if not isinstance(candidate.get(bool_key), bool):
+                    candidate[bool_key] = bool_key == "offline"
+            if not isinstance(candidate.get("required_artifacts"), list) or not candidate.get("required_artifacts"):
+                candidate["required_artifacts"] = (
+                    ["index.html"] if app_type == "web" else ["main.py"])
+            existing_decisions = {str(row.get("field")): row for row in candidate.get("decisions") or []
+                                  if isinstance(row, dict) and row.get("field")}
+            for field_name in DELIVERY_ALLOWED_DECISION_FIELDS:
+                if field_name not in existing_decisions:
+                    existing_decisions[field_name] = {
+                        "field": field_name, "source": "reviewed_default",
+                        "reason": f"字段修复示例：{field_name} 采用合法默认值"}
+            candidate["decisions"] = [existing_decisions[name]
+                                      for name in DELIVERY_ALLOWED_DECISION_FIELDS
+                                      if name in existing_decisions]
+            candidate.pop("source", None)
+            example = {"patch": {"product.delivery_contract": candidate}}
+    elif scope == "decision_table.pending_facts":
+        example = {"patch": {scope: "待验证事实说明文本"}}
+    return current, example, reference
+
+
 def role_repair_context(context: dict[str, Any], error: ContractError | None, *,
                         stage: str, source_version: Any = None,
                         task_hint: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
@@ -144,7 +237,7 @@ def role_repair_context(context: dict[str, Any], error: ContractError | None, *,
         repair["previous_raw_output"] = deepcopy(detail["raw_output"])
     if detail.get("parse_result") is not None:
         repair["previous_parse_result"] = deepcopy(detail["parse_result"])
-    repair["validation_error"] = deepcopy(detail)
+    repair["validation_error"] = _compact_error_detail(detail)
     repair["error_code"] = detail.get("underlying_code") or detail.get("code")
     repair["error_field_path"] = detail.get("field_path")
     repair["expected"] = detail.get("expected")
@@ -402,15 +495,22 @@ def recover_initial_draft_with_contract_patch(baseline: Any, agent: Any, *,
                           response=None)
         product = raw_draft.get("product") if isinstance(raw_draft.get("product"), dict) else {}
         if product.get("delivery_contract") is None:
+            _cur, _example, _reference = _field_patch_reference(
+                "product.delivery_contract", raw_draft, {})
             context = deepcopy({
                 "idea": idea, "constraints": list(constraints or []),
                 "repair_task": "delivery_contract_patch",
                 "patch_targets": ["product.delivery_contract"],
-                "original_draft": raw_draft,
-                "previous_parse_result": raw_draft,
+                "current_value": _cur,
+                "field_reference": _reference,
+                "legal_values": _reference.get("allowed_values") or {},
+                "field_guide": _reference.get("field_guide") or {},
+                "combination_constraints": _reference.get("combinations") or [],
+                "patch_example": _example,
                 "repair_error": "恢复运行：只补全缺失的 product.delivery_contract，"
                                 "返回 {\"patch\":{\"product.delivery_contract\":{...}}}，"
-                                "不得返回完整初稿或修改其他字段。",
+                                "不得返回完整初稿或修改其他字段；按 legal_values/field_guide/"
+                                "combination_constraints/patch_example 填全字段。",
             })
             context["_retry_owner"] = "pipeline"
             response = agent.respond("baseline", role_card(SYNTHESIZER.id), context)
@@ -459,19 +559,26 @@ def _recover_field_patch(raw_draft: dict[str, Any], error: ContractError, *,
         repair_task, allow_replace = "delivery_contract_patch", False
     else:
         repair_task, allow_replace = "field_patch", True
+    current_value, patch_example, field_reference = _field_patch_reference(scope, raw_draft, detail)
     context = deepcopy({
         "idea": idea, "constraints": list(constraints or []),
         "repair_task": repair_task,
         "patch_targets": [scope],
         "allow_replace": allow_replace,
-        "original_draft": deepcopy(raw_draft),
-        "previous_parse_result": deepcopy(raw_draft),
-        "validation_error": deepcopy(detail),
+        "current_value": current_value,
+        "field_reference": field_reference,
+        "legal_values": field_reference.get("allowed_values") or field_reference.get("legal_values") or {},
+        "field_guide": field_reference.get("field_guide") or {},
+        "combination_constraints": field_reference.get("combinations") or [],
+        "patch_example": patch_example,
+        "validation_error": _compact_error_detail(detail),
         "error_field_path": detail.get("field_path") or scope,
         "expected": detail.get("expected"),
         "repair_error": (
             "恢复运行：只修复指定错误字段，返回 {\"patch\":{\"" + scope
             + "\":<完整新值>}}，不得返回完整初稿或修改其他字段。"
+            "只依据 current_value、legal_values、field_guide、combination_constraints 和 patch_example 修复；"
+            "禁止猜测非法枚举（如 browser），不得改写用户交付要求。"
             + ("允许替换已有对象。" if allow_replace else "只允许补全缺失字段。")),
         "repair_count": len(recovery_attempts),
     })
@@ -863,7 +970,7 @@ def recover_incomplete_draft_batches(target: str | Path, baseline: Any, board: A
                         error.raw_output = raw_output
                 last_error = error
                 if (attempt < max_attempts and error.code not in non_retryable
-                        and not error.code.startswith("CLI_")):
+                        and error.code not in CLI_NON_RETRYABLE_ERRORS):
                     batch_context, _detail = role_repair_context(
                         batch_context, error, stage="baseline", source_version=0,
                         task_hint=f"需求批次 {bid} 初稿不完整或格式错误，只重写该批次并补齐所有必需字段")
@@ -1284,11 +1391,22 @@ def run(idea: str, *, constraints: list[str] | None = None,
         cache_path: str | Path | None = None,
         target_dir: str | Path | None = None,
         gate_ledger_path: str | Path | None = None,
-        handoff_to_spec: bool = False) -> RunResult:
+        handoff_to_spec: bool = False,
+        discussion_mode: str = "") -> RunResult:
     if not idea.strip():
         raise ContractError("EMPTY_IDEA", "想法不能为空", "idea")
     if max_rounds < 1:
         raise ContractError("INVALID_FIELD", "max_rounds 至少为 1", "max_rounds")
+    mode_setting = (discussion_mode or os.getenv("IDEAFLOW_DISCUSSION_MODE") or "full").strip().lower()
+    if mode_setting not in {"full", "focused"}:
+        raise ContractError("INVALID_ENUM", "discussion_mode 只能是 full 或 focused",
+                            "discussion_mode")
+    focused_mode = mode_setting == "focused"
+
+    def attach_discussion_mode(budget: dict[str, Any]) -> None:
+        budget["discussion_mode"] = mode_setting
+        if focused_mode:
+            budget["skipped_substages"] = ["diverge"]
 
     agent = agent or MockAgent()
     answers = dict(answers or {})
@@ -1321,10 +1439,17 @@ def run(idea: str, *, constraints: list[str] | None = None,
     output_observations: list[dict[str, Any]] = []
 
     def record_output_observation(stage: str, role: Any, context: dict[str, Any],
-                                  raw_text: Any) -> None:
+                                  raw_text: Any, *, response: Any = None,
+                                  transport_stdout_chars: int | None = None,
+                                  raw_available: bool = True) -> None:
         if not isinstance(raw_text, str) or not raw_text.strip():
             return
-        row = output_length_observation(stage, role.id, context, raw_text)
+        row = output_length_observation(
+            stage, role.id, context, raw_text, response=response,
+            transport_stdout_chars=transport_stdout_chars)
+        row["model_content_source"] = "raw_text" if raw_available else "response_json_fallback"
+        if not raw_available:
+            row["model_content_chars"] = None
         row.update({
             "task_id": (context.get("batch_id") or context.get("task_id")
                         or context.get("draft_task") or context.get("repair_task") or stage),
@@ -1376,12 +1501,14 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 sync_call_stats(baseline_ref[0].budget)
         response = agent.respond(stage, role, params)
         raw_text = getattr(agent, "last_raw_text", None)
-        if not isinstance(raw_text, str) or not raw_text.strip():
-            try:
-                raw_text = json.dumps(response, ensure_ascii=False)
-            except (TypeError, ValueError):
-                raw_text = ""
-        record_output_observation(stage, role, context, raw_text)
+        raw_available = isinstance(raw_text, str) and bool(raw_text.strip())
+        if not raw_available:
+            # 原始答复不可得时记录回退来源，不冒充模型实际输出长度。
+            raw_text = json.dumps(response, ensure_ascii=False)
+        record_output_observation(
+            stage, role, context, raw_text, response=response,
+            transport_stdout_chars=getattr(agent, "last_transport_stdout_chars", None),
+            raw_available=raw_available)
         return response
 
     def sync_call_stats(budget: dict[str, Any]) -> None:
@@ -1437,7 +1564,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
         payload["truncated"] = bool(getattr(error, "truncated", False))
         return payload
 
-    def warn(stage: str, role: Any, error: ContractError) -> None:
+    def warn(stage: str, role: Any, error: ContractError, *, exhausted: bool = False) -> None:
         entry = error_payload(error, stage=stage)
         warnings.append({"stage": stage, "role": role.id,
                          "code": error.code, "message": error.message,
@@ -1447,21 +1574,41 @@ def run(idea: str, *, constraints: list[str] | None = None,
                          "value": entry.get("value"),
                          "source_version": entry.get("source_version")})
         detail = f"{error.code} {error.message}".strip()
-        say(f"  ! {role.name} 在 {stage} 阶段失败，恢复耗尽，已记录阻塞：{detail}")
+        state = "恢复耗尽，已记录阻塞" if exhausted else "输出无效，已记录诊断"
+        say(f"  ! {role.name} 在 {stage} 阶段{state}：{detail}")
 
     def _role_claims_count(role_id: str) -> int:
         return sum(1 for row in board.claims if row.get("role") == role_id)
 
-    required_retry_excluded = {
-        "CLI_TIMEOUT", "CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "CLI_CANCELLED",
-        "CLI_CLEANUP_FAILED", "CLI_START_FAILED", "MODEL_AUTH_FAILED", "MODEL_QUOTA",
-        "LLM_NOT_CONFIGURED", "LLM_UNAVAILABLE",
-    }
+    required_retry_excluded = set(CLI_NON_RETRYABLE_ERRORS)
     missing_required_roles: list[dict[str, Any]] = []
+    optional_role_failures: list[dict[str, Any]] = []
+    role_failure_history: list[dict[str, Any]] = []
+
+    def record_role_failure(stage: str, role_id: str, error: ContractError,
+                            *, optional: bool = False,
+                            task_id: str | None = None) -> dict[str, Any]:
+        task = task_id or f"{stage}:{role_id}"
+        entry = {"task_id": task, "stage": stage, "role": role_id,
+                 "code": error.code, "message": error.message, "at": now_iso()}
+        role_failure_history.append(deepcopy(entry))
+        target = optional_role_failures if optional else missing_required_roles
+        target[:] = [row for row in target if row.get("task_id") != task]
+        target.append(entry)
+        return entry
+
+    def clear_role_failure(stage: str, role_id: str, *, task_id: str | None = None) -> None:
+        if task_id:
+            missing_required_roles[:] = [
+                row for row in missing_required_roles if row.get("task_id") != task_id]
+        else:
+            missing_required_roles[:] = [
+                row for row in missing_required_roles
+                if not (row.get("stage") == stage and row.get("role") == role_id)]
 
     def _retry_role_once(stage: str, role: Any, context: dict[str, Any],
                          error: ContractError) -> tuple[dict[str, Any] | None, ContractError | None]:
-        if error.code in required_retry_excluded or error.code.startswith("CLI_"):
+        if error.code in required_retry_excluded:
             return None, error
         repair_context, _detail = role_repair_context(
             context, error, stage=stage, source_version=0,
@@ -1498,11 +1645,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
             raw, retry_error = _retry_role_once(stage, role, context, error)
             if raw is None:
                 final_error = retry_error or error
-                warn(stage, role, final_error)
-                missing_required_roles.append({
-                    "stage": stage, "role": role.id, "code": final_error.code,
-                    "message": final_error.message, "at": now_iso(),
-                })
+                warn(stage, role, final_error, exhausted=True)
+                record_role_failure(stage, role.id, final_error)
                 emit_progress({
                     "type": "role_failed",
                     "phase": "discussion",
@@ -1513,6 +1657,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 return None
         if raw is not None:
             pending_cache[id(raw)] = key
+            clear_role_failure(stage, role.id)
         emit_progress({
             "type": "role_done",
             "phase": "discussion",
@@ -1532,6 +1677,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
             if key:
                 cache[key] = raw
                 save_cache()
+            clear_role_failure(stage, role.id)
         except ContractError as error:
             pending_cache.pop(id(raw), None)
             warn(stage, role, error)
@@ -1593,11 +1739,13 @@ def run(idea: str, *, constraints: list[str] | None = None,
             role = entries[index][0]
             results[index] = outcome
             if outcome.error is not None:
-                warn(stage, role, outcome.error)
-                missing_required_roles.append({
-                    "stage": stage, "role": role.id, "code": outcome.error.code,
-                    "message": outcome.error.message, "at": now_iso(),
-                })
+                if stage == "diverge":
+                    # 可选发散失败只标记建议不可用，不永久阻塞发布门禁；发布审查仍须六角色完整。
+                    warn(stage, role, outcome.error, exhausted=True)
+                    record_role_failure(stage, role.id, outcome.error, optional=True)
+                elif stage not in {"critique", "verify_fix"}:
+                    warn(stage, role, outcome.error, exhausted=True)
+                    record_role_failure(stage, role.id, outcome.error, task_id=None)
                 emit_progress({"type": "role_failed", "phase": "discussion",
                                "substage": board.stage, "role": role.id,
                                "round": board.round})
@@ -1843,30 +1991,43 @@ def run(idea: str, *, constraints: list[str] | None = None,
     emit_progress({"type": "substage_end", "phase": "discussion", "substage": "clarify", "round": 0})
 
     # ---------- 阶段 2：独立发散（互不可见） ----------
-    board.stage = "diverge"
-    board.round = 1
-    events.stage = "diverge"
-    events.round = 1
-    emit_progress({"type": "substage_start", "phase": "discussion", "substage": "diverge", "round": 1})
-    say("独立发散：6 个角色并行、互不可见")
-    diverge_context = _diverge_context(idea, board.constraints, board.decisions)
-    diverge_results = respond_all("diverge", [(role, deepcopy(diverge_context))
-                                              for role in DISCUSSION_ROLES])
-    for role, result in zip(DISCUSSION_ROLES, diverge_results):
-        raw = result.raw
-        if raw is None:
-            continue
-        output = safe_output("diverge", role, raw)
-        if output is None:
-            continue
-        events.emit(role.id, "claims_written",
-                    f"{role.name}：{len(output['claim_ids'])} 条主张、"
-                    f"{len(output['assumption_ids'])} 条假设",
-                    object_type="claim", object_id=",".join(output["claim_ids"]) or "—",
-                    version=board.version)
-        say(f"  · {role.name}：{len(output['claim_ids'])} 条主张")
-    board.checkpoint("diverge")
-    emit_progress({"type": "substage_end", "phase": "discussion", "substage": "diverge", "round": 1})
+    if focused_mode:
+        board.stage = "diverge"
+        board.round = 1
+        events.stage = "diverge"
+        events.round = 1
+        say("focused 模式：独立发散未执行（不显示角色已通过），由六角色审查检查当前需求稿")
+        events.emit("host", "substage_skipped",
+                    "focused 模式：独立发散未执行", object_type="run",
+                    object_id=run_id, version=board.version)
+        record_discussion("diverge_skipped", "focused 模式跳过独立发散", "diverge")
+        emit_progress({"type": "substage_skipped", "phase": "discussion",
+                       "substage": "diverge", "round": 1})
+    else:
+        board.stage = "diverge"
+        board.round = 1
+        events.stage = "diverge"
+        events.round = 1
+        emit_progress({"type": "substage_start", "phase": "discussion", "substage": "diverge", "round": 1})
+        say("独立发散：6 个角色并行、互不可见")
+        diverge_context = _diverge_context(idea, board.constraints, board.decisions)
+        diverge_results = respond_all("diverge", [(role, deepcopy(diverge_context))
+                                                  for role in DISCUSSION_ROLES])
+        for role, result in zip(DISCUSSION_ROLES, diverge_results):
+            raw = result.raw
+            if raw is None:
+                continue
+            output = safe_output("diverge", role, raw)
+            if output is None:
+                continue
+            events.emit(role.id, "claims_written",
+                        f"{role.name}：{len(output['claim_ids'])} 条主张、"
+                        f"{len(output['assumption_ids'])} 条假设",
+                        object_type="claim", object_id=",".join(output["claim_ids"]) or "—",
+                        version=board.version)
+            say(f"  · {role.name}：{len(output['claim_ids'])} 条主张")
+        board.checkpoint("diverge")
+        emit_progress({"type": "substage_end", "phase": "discussion", "substage": "diverge", "round": 1})
 
     # ---------- 阶段 3—4：围绕同一份需求稿的审查—修订—复核闭环 ----------
     from .baseline import (Baseline, POLICY_TEXT, REQUIRED_REVIEW_ROLES,
@@ -1977,11 +2138,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
     draft_started_at = time.time()
     max_initial_calls = int(os.getenv("IDEAFLOW_DISCUSSION_MAX_CALLS", "120") or 120)
     max_initial_seconds = float(os.getenv("IDEAFLOW_DISCUSSION_MAX_SECONDS", "3600") or 3600)
-    non_retryable_cli = {
-        "CLI_TIMEOUT", "CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "CLI_CANCELLED",
-        "CLI_CLEANUP_FAILED", "CLI_START_FAILED", "MODEL_AUTH_FAILED", "MODEL_QUOTA",
-        "LLM_NOT_CONFIGURED", "LLM_UNAVAILABLE",
-    }
+    non_retryable_cli = set(CLI_NON_RETRYABLE_ERRORS)
     batch_size_default = int(os.getenv("IDEAFLOW_BASELINE_BATCH_SIZE", "2") or 2)
 
     def _complete_outline_batches(outline: dict[str, Any]) -> dict[str, Any]:
@@ -2103,8 +2260,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 except ContractError as error:
                     detail = role_error_detail(error, stage="baseline", source_version=0)
                     truncated = bool(detail.get("truncated"))
-                    retryable = (error.code not in non_retryable_cli
-                                 and not error.code.startswith("CLI_"))
+                    retryable = error.code not in non_retryable_cli
                     if truncated and len(ids) > 1:
                         batch["status"] = "split"
                         batch["error"] = deepcopy(detail)
@@ -2219,14 +2375,22 @@ def run(idea: str, *, constraints: list[str] | None = None,
             if patch_mode:
                 attempt_context["repair_task"] = "delivery_contract_patch"
                 attempt_context["patch_targets"] = ["product.delivery_contract"]
-                attempt_context["original_draft"] = deepcopy(draft_original)
-                attempt_context["previous_parse_result"] = deepcopy(draft_original)
-                if last_error.get("raw_text_output"):
-                    attempt_context["previous_raw_output"] = last_error.get("raw_text_output")
+                _cur, _example, _reference = _field_patch_reference(
+                    "product.delivery_contract", draft_original, previous_detail or {})
+                attempt_context["current_value"] = _cur
+                attempt_context["field_reference"] = _reference
+                attempt_context["legal_values"] = _reference.get("allowed_values") or {}
+                attempt_context["field_guide"] = _reference.get("field_guide") or {}
+                attempt_context["combination_constraints"] = _reference.get("combinations") or []
+                attempt_context["patch_example"] = _example
+                for _heavy in ("claims", "assumptions", "decisions", "answers",
+                               "previous_raw_output", "previous_parse_result",
+                               "original_draft", "raw_output"):
+                    attempt_context.pop(_heavy, None)
                 if last_error.get("patch_output") is not None:
                     attempt_context["previous_patch_output"] = deepcopy(last_error.get("patch_output"))
                 if previous_detail:
-                    attempt_context["validation_error"] = previous_detail
+                    attempt_context["validation_error"] = _compact_error_detail(previous_detail)
                     attempt_context["error_field_path"] = previous_detail.get("field_path")
                     attempt_context["allowed_values"] = previous_detail.get("expected")
                 attempt_context["repair_error"] = (
@@ -2266,15 +2430,20 @@ def run(idea: str, *, constraints: list[str] | None = None,
                                if scope == "product.delivery_contract" and existing_contract
                                else "field_patch")
                 if isinstance(original, dict):
-                    attempt_context["original_draft"] = deepcopy(original)
-                    attempt_context["previous_parse_result"] = deepcopy(
-                        last_error.get("parsed_json") or original)
-                if last_error.get("raw_output") is not None:
-                    attempt_context["previous_raw_output"] = deepcopy(last_error.get("raw_output"))
-                elif last_error.get("raw_text_output"):
-                    attempt_context["previous_raw_output"] = last_error.get("raw_text_output")
+                    _cur, _example, _reference = _field_patch_reference(
+                        scope, original, previous_detail or {})
+                    attempt_context["current_value"] = _cur
+                    attempt_context["field_reference"] = _reference
+                    attempt_context["legal_values"] = _reference.get("allowed_values") or {}
+                    attempt_context["field_guide"] = _reference.get("field_guide") or {}
+                    attempt_context["combination_constraints"] = _reference.get("combinations") or []
+                    attempt_context["patch_example"] = _example
+                for _heavy in ("claims", "assumptions", "decisions", "answers",
+                               "previous_raw_output", "previous_parse_result",
+                               "original_draft", "raw_output"):
+                    attempt_context.pop(_heavy, None)
                 if previous_detail:
-                    attempt_context["validation_error"] = deepcopy(previous_detail)
+                    attempt_context["validation_error"] = _compact_error_detail(previous_detail)
                     attempt_context["error_field_path"] = previous_detail.get("field_path") or scope
                     attempt_context["allowed_values"] = previous_detail.get("expected")
                 attempt_context["repair_task"] = repair_task
@@ -2460,7 +2629,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 continue
             else:
                 warn("baseline", SYNTHESIZER, error)
-                provider_blocked = error.code in non_retryable_cli or error.code.startswith("CLI_")
+                provider_blocked = error.code in non_retryable_cli
                 baseline_attempts.append({
                     "attempt": attempt, "status": "timeout" if error.code == "CLI_TIMEOUT" else "call_failed",
                     "code": error.code,
@@ -2716,8 +2885,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
             draft_error_message = f"{error.code}: {error.message}"
             continue
         baseline = candidate
-        if missing_required_roles:
-            baseline.budget["missing_required_roles"] = deepcopy(missing_required_roles)
+        attach_discussion_mode(baseline.budget)
+        baseline.budget["missing_required_roles"] = deepcopy(missing_required_roles)
+        if optional_role_failures:
+            baseline.budget["optional_role_failures"] = deepcopy(optional_role_failures)
+        if role_failure_history:
+            baseline.budget["role_failure_history"] = deepcopy(role_failure_history)
         attach_output_observations(baseline.budget)
         baseline.budget["protocol_retries"] = int(baseline.budget.get("protocol_retries") or 0) + draft_protocol_retries
         baseline.budget["batch_calls"] = int(baseline.budget.get("batch_calls") or 0) + draft_batch_calls
@@ -2746,8 +2919,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
         baseline.status = "stopped"
         baseline.budget["failure_reason"] = "initial_draft_invalid"
         baseline.budget["initial_draft_attempts"] = baseline_attempts
-        if missing_required_roles:
-            baseline.budget["missing_required_roles"] = deepcopy(missing_required_roles)
+        attach_discussion_mode(baseline.budget)
+        baseline.budget["missing_required_roles"] = deepcopy(missing_required_roles)
+        if optional_role_failures:
+            baseline.budget["optional_role_failures"] = deepcopy(optional_role_failures)
+        if role_failure_history:
+            baseline.budget["role_failure_history"] = deepcopy(role_failure_history)
         attach_output_observations(baseline.budget)
         baseline.budget["protocol_retries"] = int(baseline.budget.get("protocol_retries") or 0) + draft_protocol_retries
         baseline.budget["batch_calls"] = int(baseline.budget.get("batch_calls") or 0) + draft_batch_calls
@@ -3018,15 +3195,18 @@ def run(idea: str, *, constraints: list[str] | None = None,
             raw = outcome.raw
             error = outcome.error
             if error is not None or raw is None:
-                if error is not None and (error.code in non_retryable_cli
-                                          or error.code.startswith("CLI_")):
-                    warn("critique", role, error)
-                    missing_required_roles.append({
-                        "stage": "critique", "role": role.id, "code": error.code,
-                        "message": error.message, "at": now_iso(),
-                    })
+                if error is not None and error.code in non_retryable_cli:
+                    warn("critique", role, error, exhausted=True)
+                    record_role_failure("critique", role.id, error,
+                                        task_id=baseline.review_task_key(role.id))
                     record_review_failure(role, error.code, error.message)
-                    continue
+                    baseline.stop_reason = baseline.stop_reason or "external_blocked"
+                    break
+                initial_failure = error or ContractError("NO_REVIEW_OUTPUT", "审查未返回有效结果")
+                if error is not None:
+                    warn("critique", role, error)
+                record_role_failure("critique", role.id, initial_failure,
+                                    task_id=baseline.review_task_key(role.id))
                 # 某个角色失败时只修复该角色一次，不重新发动全角色审查。
                 repair_context, detail = role_repair_context(
                     review_context, error, stage="critique", source_version=baseline.version,
@@ -3037,11 +3217,19 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     if raw is not None:
                         remember("critique", role.id, review_context, raw)
                 except ContractError as retry_error:
-                    warn("critique", role, retry_error)
+                    warn("critique", role, retry_error, exhausted=True)
+                    record_role_failure("critique", role.id, retry_error,
+                                        task_id=baseline.review_task_key(role.id))
                     record_review_failure(role, retry_error.code, retry_error.message)
+                    if retry_error.code in non_retryable_cli:
+                        baseline.stop_reason = baseline.stop_reason or "external_blocked"
+                        break
                     continue
                 if raw is None:
-                    record_review_failure(role, "NO_REVIEW_OUTPUT", "审查未返回有效结果")
+                    failure = ContractError("NO_REVIEW_OUTPUT", "审查修复未返回有效结果")
+                    record_role_failure("critique", role.id, failure,
+                                        task_id=baseline.review_task_key(role.id))
+                    record_review_failure(role, "NO_REVIEW_OUTPUT", "审查修复未返回有效结果")
                     continue
             try:
                 normalized_review = normalize_review_output(
@@ -3057,19 +3245,28 @@ def run(idea: str, *, constraints: list[str] | None = None,
                         task_hint=f"上次 {role.name} 审查输出不合格，只修复该角色")
                     retry_raw = agent_call("critique", role, repair_context, kind="format")
                     if retry_raw is None:
+                        failure = ContractError("NO_REVIEW_OUTPUT", "审查修复未返回有效结果")
+                        record_role_failure("critique", role.id, failure,
+                                            task_id=baseline.review_task_key(role.id))
                         record_review_failure(role, "NO_REVIEW_OUTPUT", "审查修复未返回有效结果")
                         continue
                     normalized_review = normalize_review_output(
                         retry_raw, role_id=role.id, context=review_context)
                     remember("critique", role.id, review_context, retry_raw)
                 except ContractError as retry_error:
-                    warn("critique", role, retry_error)
+                    warn("critique", role, retry_error, exhausted=True)
+                    record_role_failure("critique", role.id, retry_error,
+                                        task_id=baseline.review_task_key(role.id))
                     record_review_failure(role, retry_error.code, retry_error.message)
+                    if retry_error.code in non_retryable_cli:
+                        baseline.stop_reason = baseline.stop_reason or "external_blocked"
+                        break
                     continue
             else:
                 remember("critique", role.id, review_context, raw)
             link_new_issues(baseline.add_reviews(role.id, normalized_review["issues"],
                                                  round_no=cycle_no))
+            clear_role_failure("critique", role.id)
             board.baseline = baseline.to_json()
             checkpoint_baseline()
         bump_calls(1)
@@ -3270,7 +3467,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                             error, stage="revise_draft", source_version=baseline.version)
                         warn("revise_draft", SYNTHESIZER, error)
                         raw_revision = None
-                        if error.code in non_retryable_cli or error.code.startswith("CLI_"):
+                        if error.code in non_retryable_cli:
                             baseline.stop_reason = baseline.stop_reason or "provider_error"
                             break
             else:
@@ -3292,7 +3489,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                         error, stage="revise_draft", source_version=baseline.version)
                     warn("revise_draft", SYNTHESIZER, error)
                     raw_revision = None
-                    if error.code in non_retryable_cli or error.code.startswith("CLI_"):
+                    if error.code in non_retryable_cli:
                         baseline.stop_reason = baseline.stop_reason or "provider_error"
                         break
             if raw_revision is None:
@@ -3432,8 +3629,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                             current_error = error
                             warn("verify_fix", verifier, error)
                     if (attempt == 0 and current_error is not None
-                            and current_error.code not in non_retryable_cli
-                            and not current_error.code.startswith("CLI_")):
+                            and current_error.code not in non_retryable_cli):
                         repair_context, detail = role_repair_context(
                             verify_context, current_error, stage="verify_fix",
                             source_version=baseline.version,
@@ -3471,7 +3667,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                                        or "OUTPUT_BLOCKED")
                     baseline.stop_reason = (
                         "provider_error" if blocked_code in non_retryable_cli
-                        or blocked_code.startswith("CLI_") else "verification_output_blocked")
+                        else "verification_output_blocked")
                     verification_protocol_blocked = baseline.stop_reason != "provider_error"
                     say(f"  · 复核输出仍不合格，保留 pending_verification 不推进业务修订："
                         f"{detail.get('message') or detail.get('code')}")
@@ -3609,6 +3805,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
             "checks": baseline.evaluate_gate().get("checks", []),
         }
     else:
+        attach_discussion_mode(baseline.budget)
+        baseline.budget["missing_required_roles"] = deepcopy(missing_required_roles)
+        if optional_role_failures:
+            baseline.budget["optional_role_failures"] = deepcopy(optional_role_failures)
+        if role_failure_history:
+            baseline.budget["role_failure_history"] = deepcopy(role_failure_history)
         gate_result = baseline.evaluate_gate()
         if not gate_result["passed"] and not baseline.stop_reason:
             classes = set((gate_result.get("failure_classes") or {}).values())
@@ -3620,7 +3822,10 @@ def run(idea: str, *, constraints: list[str] | None = None,
             elif "external_blocked" in classes:
                 baseline.stop_reason = "external_blocked"
             if missing_required_roles:
-                baseline.stop_reason = "missing_required_role"
+                if any(row.get("code") in non_retryable_cli for row in missing_required_roles):
+                    baseline.stop_reason = "external_blocked"
+                else:
+                    baseline.stop_reason = "missing_required_role"
             elif "candidate_pending" in classes or "repair_required" in classes:
                 baseline.stop_reason = "verification_failed"
             elif "review_pending" in classes:

@@ -531,6 +531,11 @@ class Job:
             payload["error"] = self.error
         if include_result and self.result:
             payload["result"] = self.result
+        elif (include_result and self.state in {"running", "awaiting_human"}
+              and self.flow == "spec" and self.run_dir is not None):
+            live = _live_run_payload(self.run_dir)
+            if live:
+                payload["live_result"] = live
         return payload
 
 
@@ -1571,6 +1576,46 @@ def _restore_tradeoffs(snapshot: Any, drafts: list[dict[str, Any]]) -> dict[str,
     except (ContractError, LookupError, TypeError, ValueError, AttributeError, OverflowError):
         # Legacy or incomplete artifacts must not prevent loading the rest of the run.
         return None
+
+
+def _live_run_payload(folder: Path) -> dict[str, Any] | None:
+    """运行中的入口 1 任务：快照/功能清单/草案等产物一落盘就提供给前端显示。"""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return None
+    snapshot = _read_json(folder / "snapshot.json")
+    features = _read_json(folder / "features.json")
+    drafts: list[dict[str, Any]] = []
+    draft_dir = folder / "drafts"
+    if draft_dir.is_dir():
+        for path in sorted(draft_dir.glob("*.json")):
+            row = _read_json(path)
+            if isinstance(row, dict):
+                drafts.append(row)
+    reviews = _read_json(folder / "review.json") or {}
+    spec = _read_json(folder / "spec.json")
+    audit = _read_json(folder / "audit.json")
+    if not any((snapshot, features, drafts, reviews, spec)):
+        return None
+    files: dict[str, str] = {}
+    for key in ("prd", "proposal"):
+        try:
+            path = _document_artifact(folder, key)
+        except Exception:
+            path = None
+        if path is not None:
+            files[key] = path.name
+    return {
+        "run_id": folder.name,
+        "live": True,
+        "snapshot": snapshot,
+        "features": features,
+        "drafts": drafts,
+        "reviews": reviews,
+        "spec": spec,
+        "audit": audit,
+        "files": files,
+    }
 
 
 def load_run(base: Path, run_id: str) -> dict[str, Any] | None:

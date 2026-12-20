@@ -31,6 +31,14 @@ DELIVERY_DECISION_FIELD_SLASH = "/".join(DELIVERY_ALLOWED_DECISION_FIELDS)
 DELIVERY_DECISION_FIELD_TEXT = "、".join(DELIVERY_ALLOWED_DECISION_FIELDS)
 
 
+CLI_NON_RETRYABLE_ERRORS = {
+    "CLI_TIMEOUT", "CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "CLI_CANCELLED",
+    "CLI_CLEANUP_FAILED", "CLI_START_FAILED", "CLI_EXIT_FAILED",
+    "MODEL_AUTH_REQUIRED", "MODEL_AUTH_FAILED", "MODEL_QUOTA",
+    "LLM_NOT_CONFIGURED", "LLM_UNAVAILABLE",
+}
+
+
 class Agent(Protocol):
     name: str
 
@@ -1285,20 +1293,22 @@ _PRODUCT_LIST_FIELDS = {"target_users", "scenarios", "platform", "non_goals",
 
 
 def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
-    """按本批问题目标生成最小协调者协议；未涉及容器不出现在示例中。"""
+    """按目标实体生成最小协调者协议；程序示例必须通过真实校验器自检。"""
     context = context or {}
     issues = [row for row in (context.get("issues") or []) if isinstance(row, dict)]
     if not issues:
         issues = [{"id": "ISS-001", "requirement_id": "R-01"}]
-    containers: list[str] = []
-    field_lines: list[str] = []
-    examples: list[dict[str, Any]] = []
-    issue_ids: list[str] = []
     draft = context.get("requirement_draft") if isinstance(context.get("requirement_draft"), dict) else {}
+    draft_reqs = {str(row.get("id")): row for row in (draft.get("requirements") or [])
+                  if isinstance(row, dict) and row.get("id")}
     decision_ids = [str(row.get("id")) for row in (draft.get("decisions") or [])
                     if isinstance(row, dict) and row.get("id")]
     assumption_ids = [str(row.get("id")) for row in (draft.get("assumptions") or [])
                       if isinstance(row, dict) and row.get("id")]
+    containers: list[str] = []
+    field_lines: list[str] = []
+    examples: list[dict[str, Any]] = []
+    issue_ids: list[str] = []
     need_decision_updates = False
     need_assumption_updates = False
 
@@ -1309,7 +1319,7 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
         rid = str(row.get("requirement_id") or "R-01")
         field_name = str(row.get("field") or "")
         refs = [str(ref) for ref in (row.get("target_refs") or []) if str(ref)]
-        req_fields: list[str] = []
+        fields_by_req: dict[str, list[str]] = {}
         product_fields: list[str] = []
         table_keys: list[str] = []
         need_acceptance = False
@@ -1321,10 +1331,11 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
             nonlocal need_acceptance
             if candidate_field == "acceptance":
                 need_acceptance = True
-            elif candidate_rid != "product" and candidate_field in (
+            elif candidate_rid and candidate_rid != "product" and candidate_field in (
                     _REVISION_SCALAR_FIELDS | _REVISION_LIST_FIELDS):
-                if candidate_field not in req_fields:
-                    req_fields.append(candidate_field)
+                bucket = fields_by_req.setdefault(candidate_rid, [])
+                if candidate_field not in bucket:
+                    bucket.append(candidate_field)
             elif candidate_rid == "product" and candidate_field in (
                     _PRODUCT_SCALAR_FIELDS | _PRODUCT_LIST_FIELDS):
                 if candidate_field not in product_fields:
@@ -1340,8 +1351,7 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
                 add_field("product", ref.split(".", 1)[1].split(".", 1)[0])
             elif re.match(r"^R-\d+\.", ref):
                 base, sub = ref.split(".", 1)
-                if base == rid or rid == "product":
-                    add_field(base, sub.split(".", 1)[0])
+                add_field(base, sub.split(".", 1)[0])
             elif ref.startswith("ASM-"):
                 asm_id = ref.split(".", 1)[0].split(":", 1)[-1]
                 if asm_id and asm_id not in need_assumptions:
@@ -1358,22 +1368,41 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
                 or any(str(ref).startswith("ASM-") for ref in refs)) and assumption_ids:
             need_assumption_updates = True
 
-        example: dict[str, Any] = {
-            "issue_id": issue_id, "action": "accept", "requirement_id": rid,
-        }
-        if req_fields:
-            example["changes"] = {
-                name: ("完整文本" if name in _REVISION_SCALAR_FIELDS else ["完整条目"])
-                for name in req_fields}
-        if need_acceptance:
-            example["acceptance_changes"] = [{
-                "id": "ACC-R-01-01", "action": "update",
-                "text": "完整验收文本，包含动作和可观察预期", "reason": "说明修改目的",
-            }]
+        example: dict[str, Any] = {"issue_id": issue_id, "action": "accept"}
+        req_ids_with_fields = list(fields_by_req)
+        if req_ids_with_fields:
+            if len(req_ids_with_fields) == 1 and rid == req_ids_with_fields[0]:
+                only_rid = req_ids_with_fields[0]
+                example["requirement_id"] = only_rid
+                example["changes"] = {
+                    name: ("完整文本" if name in _REVISION_SCALAR_FIELDS else ["完整条目"])
+                    for name in fields_by_req[only_rid]}
+            else:
+                example["requirement_changes"] = {
+                    target_rid: {
+                        name: ("完整文本" if name in _REVISION_SCALAR_FIELDS else ["完整条目"])
+                        for name in names}
+                    for target_rid, names in fields_by_req.items()}
+                if rid and rid != "product" and rid not in fields_by_req:
+                    example["requirement_id"] = rid
+        elif rid and rid != "product":
+            example["requirement_id"] = rid
         if product_fields:
             example["product_changes"] = {
                 name: ("完整文本" if name in _PRODUCT_SCALAR_FIELDS else ["完整条目"])
                 for name in product_fields}
+        if need_acceptance:
+            target_rid = next(iter(fields_by_req), "") or (rid if rid != "product" else "")
+            req_row = draft_reqs.get(target_rid) if target_rid else None
+            acc_ids = list((req_row or {}).get("acceptance_ids") or [])
+            if acc_ids:
+                example["acceptance_changes"] = [{
+                    "id": str(acc_ids[0]), "action": "update",
+                    "text": "完整验收文本，包含动作和可观察预期", "reason": "说明修改目的"}]
+            else:
+                example["acceptance_changes"] = [{
+                    "action": "add",
+                    "text": "完整验收文本，包含动作和可观察预期", "reason": "补充可判定验收"}]
         if table_keys:
             example["decision_table"] = {key: "完整文本" for key in table_keys}
         if need_assumptions:
@@ -1388,17 +1417,19 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
                 "choice": "唯一选择", "reason": "理由", "policy": "default"}
                 for decision_id in need_decisions]
         elif need_decision_updates and table_keys:
-            containers.extend(key for key in ("decision_updates",) if key not in containers)
+            if "decision_updates" not in containers:
+                containers.append("decision_updates")
         example["proposed_resolution"] = "按本问题要求形成唯一处理方案"
         example["verification"] = "原反例或复核条件如何验证"
         example["reason"] = "本问题的修订依据"
         example["policy"] = "default"
         examples.append(example)
 
-        for name in req_fields:
-            line = f"{name}：{'字符串' if name in _REVISION_SCALAR_FIELDS else '字符串数组'}"
-            if line not in field_lines:
-                field_lines.append(line)
+        for target_rid, names in fields_by_req.items():
+            for name in names:
+                line = f"{name}：{'字符串' if name in _REVISION_SCALAR_FIELDS else '字符串数组'}"
+                if line not in field_lines:
+                    field_lines.append(line)
         for name in product_fields:
             line = (f"product.{name}："
                     f"{'字符串或对象' if name in {'goal', 'delivery_contract'} else '字符串数组'}")
@@ -1447,22 +1478,35 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
         "只处理本批给定问题，逐项返回 revisions；本次必须完整覆盖 issue_ids："
         + "、".join(issue_ids)
         + "，每个 issue_id 恰好返回一项修订，issue_id 只能取这些值。"
+        "需求字段按目标 R-ID 归属：单个需求写 requirement_id+changes；"
+        "同一问题涉及多个需求时写 requirement_changes（对象，键为需求 ID，值为该需求的字段集合），"
+        "禁止把 R-XX 字段挂到 requirement_id=product 或 product_changes。"
+        "product 字段只能放 product_changes；决定、假设、决策表使用对应顶层更新入口。"
         "只允许出现本次协议列出的容器："
         + "、".join(containers)
-        + "。未列出的容器不得输出，目标与需求关联已由程序从 issue_targets 派生，"
-          "不要自行填写 target_refs；未变化字段由程序保留，不能用“同上”“文本不变”代替字段正文。"
+        + "。未列出的容器不得输出；未变化字段由程序保留，不能用“同上”“文本不变”代替字段正文。"
         + ("字段类型：" + "；".join(field_lines) + "。" if field_lines else "")
         + assumption_rule
         + decision_rule
         + ("未修改的 target_refs 必须在顶层 unchanged_refs 中逐项声明，格式为 "
            "[{\"ref\":\"未修改的目标路径\",\"reason\":\"保持一致的依据\"}]，"
            "不能只改其中一个目标而忽略问题关联的其他目标；" if multi_target else "")
-        + "每个修订必须给出真实变化和 reason；product_changes 只允许产品字段，"
-          "assumption_updates、decision_updates、decision_table、acceptance_changes 只能放在修订项顶层。"
+        + "每个修订必须给出真实变化和 reason；assumption_updates、decision_updates、"
+          "decision_table、acceptance_changes 只能放在修订项顶层。"
           "系统拥有的版本、哈希、调用状态与独立复核证明由程序维护，不得填写 acceptance_review、"
           "verified、reviewer 等伪签核字段；协调者只能提交候选等待独立复核。"
     )
     hint = json.dumps({"revisions": examples}, ensure_ascii=False)
+    from .baseline import normalize_revision_output as _validate_revision_output
+    try:
+        _validate_revision_output(json.loads(hint), context=context)
+    except ContractError as error:
+        detail = error.payload() if hasattr(error, "payload") else {
+            "code": error.code, "message": error.message, "field_path": error.path}
+        raise ContractError(
+            "REVISION_PROTOCOL_INVALID",
+            f"程序生成的修订协议示例未通过真实校验：{error.message}", "revision_protocol",
+            detail=detail) from error
     return hint, rule
 
 
@@ -1557,12 +1601,25 @@ def output_budget_prompt(stage: str, context: dict[str, Any] | None = None) -> s
 
 
 def output_length_observation(stage: str, role_id: str, context: dict[str, Any] | None,
-                              raw_text: Any) -> dict[str, Any]:
+                              raw_text: Any, *, response: Any = None,
+                              transport_stdout_chars: int | None = None) -> dict[str, Any]:
     kind, (lower, upper, adjust_above) = output_target_for(stage, context)
     chars = len(str(raw_text or ""))
     overlong = chars > adjust_above
+    patch_chars: int | None = None
+    merged_chars: int | None = None
+    if isinstance(response, (dict, list)):
+        merged_chars = len(json.dumps(response, ensure_ascii=False))
+        if isinstance(response, dict) and "patch" in response:
+            patch_chars = len(json.dumps(response.get("patch"), ensure_ascii=False))
+    if transport_stdout_chars is not None and not isinstance(transport_stdout_chars, int):
+        transport_stdout_chars = None
     return {
         "stage": stage, "task": kind, "role": role_id, "output_chars": chars,
+        "model_content_chars": chars,
+        "patch_chars": patch_chars,
+        "merged_artifact_chars": merged_chars,
+        "transport_stdout_chars": transport_stdout_chars,
         "target_min": lower, "target_max": upper, "adjust_above": adjust_above,
         "within_target": lower <= chars <= upper,
         "overlong": overlong,
@@ -1639,7 +1696,7 @@ class LLMAgent:
         self.json_mode = os.getenv("AI_JSON_MODE", "1").lower() not in ("0", "false")
         self.extra_body = self._load_extra_body() if extra_body is None else extra_body
         self.role_configs = role_configs or {}
-        self.last_raw_text = ""
+        self._last_state = threading.local()
         self._lock = threading.Lock()
 
     @staticmethod
@@ -1712,7 +1769,7 @@ class LLMAgent:
                 if getattr(error, "parse_result", None) is None and last_parsed is not None:
                     error.parse_result = deepcopy(last_parsed)
                 truncated_error = bool(getattr(error, "truncated", False))
-                if error.code.startswith("CLI_") or error.code in non_retryable:
+                if error.code in non_retryable or error.code in CLI_NON_RETRYABLE_ERRORS:
                     self._log(stage, role, attempt, "error", started, usage=reported,
                               error=f"{error.code}: {error.message}",
                               context=context, call_id=call_id, input_chars=input_chars,
@@ -1770,6 +1827,19 @@ class LLMAgent:
         final.truncated = bool(getattr(last_error_obj, "truncated", False))
         raise final
 
+    @property
+    def last_raw_text(self) -> str:
+        return str(getattr(self._last_state, "raw_text", "") or "")
+
+    @last_raw_text.setter
+    def last_raw_text(self, value: str) -> None:
+        self._last_state.raw_text = str(value or "")
+
+    @property
+    def last_transport_stdout_chars(self) -> int | None:
+        value = getattr(self._last_state, "transport_stdout_chars", None)
+        return value if isinstance(value, int) else None
+
     # ---------- 请求与解析 ----------
 
     def _system_prompt(self, stage: str, role: Role,
@@ -1783,9 +1853,13 @@ class LLMAgent:
             f"\n角色行为约定（MD v{doc_hash[:12]}，必须遵守）：\n{doc_text}\n"
             if doc_text else ""
         )
-        return (
+        role_header = (
+            f"你是「{role.name}」。"
+            if doc_text else
             f"你是「{role.name}」。关注点：{role.focus}。"
-            f"必须回答：{'；'.join(role.must_answer)}。禁区：{role.forbidden}。"
+            f"必须回答：{'；'.join(role.must_answer)}。禁区：{role.forbidden}。")
+        return (
+            f"{role_header}"
             f"当前阶段：{stage}。{rule}{behavior}{output_budget_prompt(stage, context)}"
             f"{allowed_reference_prompt(context)}"
             f"{OUTPUT_BREVITY_RULE}{doc_section}"
@@ -1937,12 +2011,8 @@ class LLMAgent:
                                 "UNAUTHORIZED_PATCH",
                                 f"本次只授权修改 {'、'.join(allowed)}，不得包含 {unauthorized[0]}",
                                 f"patch.{unauthorized[0]}", expected=allowed, value=list(patch))
-                        from .pipeline import merge_authorized_patch
-                        merged, _changed = merge_authorized_patch(
-                            context.get("original_draft") or context.get("previous_parse_result") or {},
-                            data, allowed_paths=allowed,
-                            allow_replace=bool(context.get("allow_replace", True)))
-                        return merged
+                        # 模型只返回补丁；合并、授权范围与最终校验由 pipeline 在程序侧完成。
+                        return data
                     # 兼容旧调用返回完整初稿：由 pipeline 按授权范围校验，未授权改写会被拒绝。
                     return data
                 if context.get("draft_task") == "requirement_batch":

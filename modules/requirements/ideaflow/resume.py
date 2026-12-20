@@ -11,7 +11,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
 
-from .agents import Agent, MockAgent
+from .agents import CLI_NON_RETRYABLE_ERRORS, Agent, MockAgent
 from .blackboard import Blackboard, EventLog
 from .convergence import (consensus_from, divergence_map, evaluate_termination,
                           key_opinions, option_support)
@@ -30,11 +30,7 @@ from .question_gate import audit_human_gate
 from .call_ledger import call_log_paths, reconcile_call_ledger
 from .storage import now_iso
 
-_PROVIDER_NONRETRYABLE = {
-    "CLI_TIMEOUT", "CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "CLI_CANCELLED",
-    "CLI_CLEANUP_FAILED", "CLI_START_FAILED", "MODEL_AUTH_REQUIRED", "MODEL_AUTH_FAILED",
-    "MODEL_QUOTA", "LLM_NOT_CONFIGURED", "LLM_UNAVAILABLE",
-}
+_PROVIDER_NONRETRYABLE = set(CLI_NON_RETRYABLE_ERRORS)
 
 
 def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
@@ -177,24 +173,94 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
             board.baseline = baseline.to_json()
             old_stop_reason = "incomplete_initial_draft_regenerated"
         reevaluated_issues: list[str] = []
+        controlled_reviews: list[dict[str, Any]] = []
         rule_version = {"baseline_py_hash": rule_hash}
+        for issue in baseline.issues:
+            task = issue.get("controlled_review_task")
+            resolution = issue.get("resolution")
+            if (isinstance(task, dict) and task.get("status") == "pending"
+                    and issue.get("status") == "resolved"
+                    and isinstance(resolution, dict)
+                    and str(resolution.get("verified_by") or "") != "rule_reevaluation"):
+                task.update({
+                    "status": "verified",
+                    "verified_by": resolution.get("verified_by"),
+                    "verified_at": resolution.get("at"),
+                    "note": resolution.get("note", ""),
+                    "baseline_version": baseline.version,
+                    "baseline_hash": baseline.hash,
+                })
+        # 旧版规则重新评估曾把角色提出的业务冲突按“验收文字可判定”自动关闭；
+        # 保留原关闭记录，转成受控复核任务，按当前版本实际字段核对后再关闭。
+        for issue in baseline.issues:
+            resolution = issue.get("resolution")
+            if not isinstance(resolution, dict):
+                continue
+            if str(resolution.get("verified_by") or "") != "rule_reevaluation":
+                continue
+            prior = deepcopy(resolution)
+            issue.setdefault("resolution_history", []).append(prior)
+            issue["legacy_rule_reevaluation"] = prior
+            issue["resolution"] = None
+            issue["closed_version"] = None
+            issue["closed_hash"] = None
+            latest = None
+            for revision in baseline.revisions:
+                if isinstance(revision, dict) and (
+                        str(revision.get("issue_id") or "") == str(issue.get("id") or "")
+                        or str(issue.get("id") or "") in {
+                            str(item) for item in (revision.get("covered_issue_ids") or [])}):
+                    latest = revision
+            if not issue.get("revision_id") and latest is not None:
+                issue["revision_id"] = latest.get("id")
+            issue["status"] = "pending_verification" if issue.get("revision_id") else "open"
+            task = {
+                "task_id": f"controlled_review:{issue.get('id')}",
+                "issue_id": issue.get("id"),
+                "kind": "controlled_review",
+                "reason": "旧版 rule_reevaluation 自动关闭的角色业务冲突需按当前字段受控复核",
+                "status": "pending",
+                "created_at": now_iso(),
+                "baseline_version": baseline.version,
+                "baseline_hash": baseline.hash,
+            }
+            issue["controlled_review_task"] = task
+            controlled_reviews.append(task)
+        if controlled_reviews:
+            baseline.budget.setdefault("controlled_review_tasks", []).extend(controlled_reviews)
+
+        def _is_system_acceptance_format_issue(issue: dict[str, Any]) -> bool:
+            """仅系统结构检查生成的验收格式问题允许按验收检查器重评；角色业务冲突不在此列。"""
+            if issue.get("system") is not True:
+                return False
+            if issue.get("field") != "acceptance" or issue.get("kind") != "acceptance":
+                return False
+            rid = str(issue.get("requirement_id") or "")
+            if not rid.startswith("R-") or rid == "product":
+                return False
+            refs = [str(ref) for ref in (issue.get("target_refs") or []) if str(ref).strip()]
+            if not refs or any(ref.split(".", 1)[0] != rid for ref in refs):
+                return False
+            return True
+
         for issue in baseline.issues:
             if issue.get("status") != "open":
                 continue
-            refs = [str(item) for item in (issue.get("target_refs") or [])]
-            if issue.get("field") != "acceptance" and not any(
-                    ref.endswith(".acceptance") for ref in refs):
+            if not _is_system_acceptance_format_issue(issue):
                 continue
-            req = baseline.requirement(str(issue.get("requirement_id") or ""))
+            rid = str(issue.get("requirement_id") or "")
+            req = next((row for row in baseline.requirements
+                        if str(row.get("id") or "") == rid), None)
             if not isinstance(req, dict) or not req.get("acceptance"):
                 continue
             if all(is_valid_acceptance(item) for item in req.get("acceptance") or []):
                 issue["status"] = "resolved"
                 issue["closed_version"] = baseline.version
+                issue["closed_hash"] = baseline.hash
                 issue["resolution"] = {
                     "verified_by": "rule_reevaluation",
                     "rule_version": rule_version,
-                    "note": "当前规则重新评估：该需求验收已具备可观察动作与预期，原误报关闭",
+                    "note": "系统验收格式检查按当前检查器重新评估：验收已具备可观察动作与预期，原格式误报关闭",
                     "at": now_iso(),
                     "baseline_version": baseline.version,
                     "baseline_hash": baseline.hash,
@@ -204,20 +270,20 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
             baseline.budget.setdefault("rule_reevaluations", []).append({
                 "at": now_iso(), "rule_version": rule_version,
                 "issue_ids": reevaluated_issues,
-                "basis": "当前验收规则重新判定通过，旧误报不再成立",
+                "basis": "仅系统验收格式检查按当前验收检查器重评通过，角色业务冲突不自动关闭",
             })
         gate_for_recovery = baseline.evaluate_gate()
         if baseline.budget.get("exhausted") or baseline.budget_exceeded():
             recovery_task, recovery_reason = (
                 "budget_exhausted", "累计调用或时间预算已耗尽，需显式追加预算后恢复")
             recovery_executable = False
-        elif baseline.missing_review_roles():
-            recovery_task, recovery_reason = (
-                "protocol_repair", "缺少当前版本的必需角色审查")
-            recovery_executable = True
         elif any(row.get("status") == "pending_verification" for row in baseline.issues):
             recovery_task, recovery_reason = (
-                "missing_verification", "存在待独立复核的问题")
+                "missing_verification", "存在待独立复核的问题，先处理核心问题再补发布审查")
+            recovery_executable = True
+        elif baseline.open_issues() or old_stop_reason == "patch_rejected":
+            recovery_task, recovery_reason = (
+                "patch_repair", "存在未关闭问题或上次补丁被拒绝，先处理核心问题")
             recovery_executable = True
         elif old_stop_reason in {"verification_output_blocked", "protocol_recovery_failed"} \
                 or baseline.budget.get("output_protocol_blocks") \
@@ -225,13 +291,13 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
             recovery_task, recovery_reason = (
                 "protocol_repair", "上次停在输出协议恢复失败，先修复协议输出")
             recovery_executable = True
-        elif baseline.open_issues() or old_stop_reason == "patch_rejected":
+        elif baseline.missing_review_roles():
             recovery_task, recovery_reason = (
-                "patch_repair", "存在未关闭问题或上次补丁被拒绝")
+                "protocol_repair", "缺少当前版本的必需角色审查")
             recovery_executable = True
         elif reevaluated_issues:
             recovery_task, recovery_reason = (
-                "rule_reevaluation", "按当前规则重新评估旧验收误报")
+                "rule_reevaluation", "按当前检查器重新评估系统验收格式误报")
             recovery_executable = True
         else:
             classes = set((gate_for_recovery.get("failure_classes") or {}).values())
@@ -417,8 +483,7 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                             emit({"type": "role_failed", "phase": "discussion",
                                   "substage": "respond", "role": verifier.id,
                                   "round": board.round})
-                            if (attempt == 0 and error.code not in _PROVIDER_NONRETRYABLE
-                                    and not error.code.startswith("CLI_")):
+                            if (attempt == 0 and error.code not in _PROVIDER_NONRETRYABLE):
                                 context, detail = role_repair_context(
                                     context, error, stage="verify_fix",
                                     source_version=baseline.version,
@@ -429,7 +494,7 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                             else:
                                 last_detail = role_error_detail(
                                     error, stage="verify_fix", source_version=baseline.version)
-                                if error.code in _PROVIDER_NONRETRYABLE or error.code.startswith("CLI_"):
+                                if error.code in _PROVIDER_NONRETRYABLE:
                                     break
                     if checks is None:
                         detail = last_detail or role_error_detail(
@@ -446,7 +511,7 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                                            or "OUTPUT_BLOCKED")
                         baseline.stop_reason = (
                             "provider_error" if blocked_code in _PROVIDER_NONRETRYABLE
-                            or blocked_code.startswith("CLI_") else "verification_output_blocked")
+                            else "verification_output_blocked")
                         say(f"  · 复核输出仍不合格，保留 pending_verification 不推进业务修订："
                             f"{detail.get('message') or detail.get('code')}")
                         save_cp()
@@ -783,14 +848,13 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                         last_raw = getattr(error, "raw_output", last_raw)
                         batch_raw = last_raw
                         say(f"协调者修订失败（{'、'.join(group_key)}）：{error.message}")
-                        if (attempt < 2 and error.code not in _PROVIDER_NONRETRYABLE
-                                and not error.code.startswith("CLI_")):
+                        if (attempt < 2 and error.code not in _PROVIDER_NONRETRYABLE):
                             attempt_context, _detail = role_repair_context(
                                 group_context, error, stage="revise_draft",
                                 source_version=source_version,
                                 task_hint="协调者修订输出格式不合格，只修正本批问题与错误字段")
                         else:
-                            if error.code in _PROVIDER_NONRETRYABLE or error.code.startswith("CLI_"):
+                            if error.code in _PROVIDER_NONRETRYABLE:
                                 baseline.stop_reason = "provider_error"
                             break
                 record = {

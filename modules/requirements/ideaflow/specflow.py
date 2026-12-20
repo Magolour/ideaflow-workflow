@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .agents import MockAgent
+from .agents import CLI_NON_RETRYABLE_ERRORS, MockAgent
 from .artifacts import deliver
 from .audit import audit_spec, save_audit
 from .contracts import CONSENSUS_LABEL, ContractError
@@ -22,7 +22,7 @@ from .features import claim_requirements, synthesize
 from .blackboard import Blackboard, EventLog
 from .pipeline import RunResult, run as run_discussion
 from .proposal import render_proposal
-from .prd import prd_ref, save_prd, validate_prd
+from .prd import prd_ref, render_prd, save_prd, validate_prd
 from .pipeline import slugify
 from .race import load_drafts, load_race, run_race, save_race
 from .resume import resume_final_gate
@@ -272,8 +272,9 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                     snapshot.confirmed_at = signed.confirmed_at
                     snapshot.history = signed.history
                     snapshot.created_at = signed.created_at
+            prd_candidate = render_prd(snapshot)
+            validate_prd(snapshot, prd_candidate)
             prd_text = save_prd(snapshot, target)
-            validate_prd(snapshot, prd_text)
         save(snapshot, target)
         if baseline_data:
             write_json(target / "baseline.json", baseline_data)
@@ -417,8 +418,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                     checks = normalize_constraint_review_output(
                         raw, role_id=role_id, context=context)["checks"]
                 except ContractError as error:
-                    if error.code.startswith("CLI_") and error.code in {
-                            "CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "CLI_START_FAILED"}:
+                    if error.code in CLI_NON_RETRYABLE_ERRORS:
                         errors.append(f"{role_id}:{error.code}:{error.message}")
                         break
                     errors.append(f"{role_id}:{error.code}:{error.message}")

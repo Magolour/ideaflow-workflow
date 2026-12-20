@@ -391,6 +391,43 @@ DELIVERY_MODE_ALIASES = {
     "service": "service", "http": "service", "server": "service",
 }
 LAUNCH_MODES = ("command", "file", "http")
+DELIVERY_FIELD_GUIDE: dict[str, str] = {
+    "app_type": "产品类型，只能是 cli 或 web",
+    "interaction": "交互形态，只能是 cli 或 web",
+    "delivery": "交付方式：multi_file/single_file/service",
+    "launch": "用户访问方式，只能是 command/file/http：CLI=command；直接打开静态文件=file；浏览器访问本地服务=http（即使服务由命令启动也属于 http）；browser 不是合法枚举",
+    "start": "如何启动服务或打开产品的说明；服务型 Web 可由命令启动，但 launch 仍是 http",
+    "entry": "工程入口文件路径，例如 index.html 或 main.py",
+    "allows_backend": "是否允许后端服务（true/false）",
+    "offline": "是否支持离线运行（true/false）",
+    "allows_network": "是否允许网络请求（true/false）",
+    "allows_external_dependencies": "是否允许外部依赖（true/false）",
+    "required_artifacts": "必需产物路径的字符串数组",
+}
+
+
+def delivery_field_reference() -> dict[str, Any]:
+    """字段修复、错误详情和提示共用的交付契约合法值/组合约束。"""
+    return {
+        "allowed_values": {
+            "app_type": ["cli", "web"],
+            "interaction": ["cli", "web"],
+            "delivery": sorted(set(DELIVERY_MODE_ALIASES.values())),
+            "launch": list(LAUNCH_MODES),
+            "allows_backend": [True, False],
+            "offline": [True, False],
+            "allows_network": [True, False],
+            "allows_external_dependencies": [True, False],
+        },
+        "field_guide": dict(DELIVERY_FIELD_GUIDE),
+        "combinations": [
+            "app_type=cli 时 launch 必须为 command",
+            "app_type=web 时 launch 只能是 file（静态页面）或 http（浏览器访问本地服务），不能是 command",
+            "launch=file 时 allows_backend 必须为 false，且不能依赖网络服务",
+            "launch=http 表示用户通过浏览器访问本地服务；start 描述如何启动服务，不等于 launch=command",
+            "browser 不是合法枚举值，不要猜测替换用户交付要求",
+        ],
+    }
 
 
 def _rel_entry(value: Any, path: str) -> str:
@@ -562,8 +599,9 @@ def normalize_delivery_contract(raw: Any, *, idea: str = "",
         if field == "launch":
             if not isinstance(value, str) or value.strip().lower() not in LAUNCH_MODES:
                 raise ContractError("INVALID_ENUM",
-                                    f"不支持的启动方式：{value!r}（允许 {list(LAUNCH_MODES)}）",
-                                    f"{path}.launch")
+                                    f"不支持的启动方式：{value!r}（允许 {list(LAUNCH_MODES)}；launch 是用户访问方式：CLI=command，静态页面=file，浏览器访问本地服务=http，browser 不是合法值）",
+                                    f"{path}.launch", expected=list(LAUNCH_MODES),
+                                    actual_type=type(value).__name__, value=value)
             return value.strip().lower()
         if field == "entry":
             return _rel_entry(value, f"{path}.entry")
@@ -776,8 +814,9 @@ def validate_frozen_delivery_contract(raw: Any, *, context: str = "") -> dict[st
         raise ContractError("MISSING_DELIVERY_CONTRACT", "冻结交付契约缺少 entry", f"{path}.entry")
     launch = str(raw.get("launch") or "").strip().lower()
     if launch and launch not in LAUNCH_MODES:
-        raise ContractError("INVALID_ENUM", f"不支持的启动方式：{raw.get('launch')!r}",
-                            f"{path}.launch")
+        raise ContractError("INVALID_ENUM", f"不支持的启动方式：{raw.get('launch')!r}（允许 {list(LAUNCH_MODES)}；launch 是用户访问方式，browser 不是合法值）",
+                            f"{path}.launch", expected=list(LAUNCH_MODES),
+                            actual_type=type(raw.get('launch')).__name__, value=raw.get('launch'))
     allowed_sources = {"user_requirement", "reviewed_default", "legacy_standard"}
     source = str(raw.get("source") or "").strip()
     if source not in allowed_sources:
@@ -2427,6 +2466,37 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
         changes = dict(changes or {})
         # 来源/身份由程序维护；模型即便在修订里填写 sources 也不能改写来源。
         changes.pop("sources", None)
+        raw_requirement_changes = row.get("requirement_changes")
+        requirement_changes: dict[str, dict[str, Any]] = {}
+        if raw_requirement_changes not in (None, {}):
+            if not isinstance(raw_requirement_changes, dict):
+                raise ContractError("INVALID_FIELD", "requirement_changes 必须是按需求 ID 分组的对象",
+                                    f"{path}.requirement_changes")
+            for raw_rid, raw_fields in raw_requirement_changes.items():
+                target_rid = str(raw_rid or "").strip()
+                if target_rid not in requirement_ids:
+                    raise ContractError("UNKNOWN_REQUIREMENT",
+                                        f"requirement_changes 引用了不存在的需求 {target_rid}",
+                                        f"{path}.requirement_changes.{target_rid}")
+                if not isinstance(raw_fields, dict) or not raw_fields:
+                    raise ContractError("INVALID_FIELD",
+                                        "requirement_changes 每个需求必须给出非空字段对象",
+                                        f"{path}.requirement_changes.{target_rid}")
+                cleaned_fields: dict[str, Any] = {}
+                for key, value in raw_fields.items():
+                    if key == "acceptance":
+                        raise ContractError(
+                            "INVALID_FIELD",
+                            "验收修改不能整表写入 requirement_changes；请使用 acceptance_changes "
+                            "按稳定验收 ID 更新或 acceptance_mapping",
+                            f"{path}.requirement_changes.{target_rid}.acceptance")
+                    if key not in REQUIREMENT_FIELDS or key == "sources":
+                        raise ContractError(
+                            "INVALID_FIELD",
+                            f"requirement_changes.{target_rid} 不支持字段 {key}",
+                            f"{path}.requirement_changes.{target_rid}.{key}")
+                    cleaned_fields[key] = deepcopy(value)
+                requirement_changes[target_rid] = cleaned_fields
         product_changes = row.get("product_changes") or {}
         if not isinstance(product_changes, dict):
             raise ContractError("INVALID_FIELD", "product_changes 必须是对象", f"{path}.product_changes")
@@ -2455,18 +2525,6 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
                 product_changes = {**prod_part, **product_changes}
             if req_part:
                 target = inferred_req if inferred_req in requirement_ids and inferred_req != "product" else ""
-                if not target:
-                    blob = _change_text(req_part)
-                    mentioned: set[str] = set()
-                    for match in re.finditer(r"(?<![A-Z0-9])R-?0*(\d{1,2})(?!\d)", blob):
-                        candidate = f"R-{int(match.group(1)):02d}"
-                        if candidate in requirement_ids:
-                            mentioned.add(candidate)
-                    if not mentioned:
-                        mentioned = {rid for rid in requirement_ids
-                                     if re.search(rf"(?<![A-Z0-9]){re.escape(rid)}(?!\d)", blob)}
-                    if len(mentioned) == 1:
-                        target = next(iter(mentioned))
                 if target:
                     requirement_id = target
                     changes = req_part
@@ -2474,7 +2532,8 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
                     raise ContractError(
                         "INVALID_FIELD",
                         f"product 修订不能包含需求字段 {'、'.join(sorted(req_part))}"
-                        f"（issue={issue_id}）；请按问题所属需求编号（R-01 等）拆成对应修订，"
+                        f"（issue={issue_id}）；请使用 requirement_changes 按需求 ID 分组，"
+                        "或按问题所属需求编号（R-01 等）提交修订；"
                         "product 只能修改产品字段；修改已有全局决定请使用顶层 "
                         "decision_updates（action=update，id 填已有决定编号），"
                         "不能写进 changes.decisions",
@@ -2499,6 +2558,16 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
                 f"requirement_id={requirement_id or '（空）'}；需求字段请填写问题所属需求编号，"
                 "只有 requirement_id=product 才能改产品字段）",
                 f"{path}.changes.{unknown_fields[0]}")
+        if requirement_changes and changes and requirement_id in requirement_changes:
+            overlap = set(changes) & set(requirement_changes[requirement_id])
+            if overlap:
+                raise ContractError(
+                    "INVALID_FIELD",
+                    f"requirement_changes.{requirement_id} 与 changes 重复字段 {'、'.join(sorted(overlap))}",
+                    f"{path}.requirement_changes.{requirement_id}")
+            requirement_changes[requirement_id] = {
+                **requirement_changes[requirement_id], **changes}
+            changes = {}
         # 模型常把整条需求复制进每个修订项；去掉与当前基线相同的字段，避免重复覆盖与伪冲突。
         if changes and requirement_id != "product":
             base_req = draft_requirements.get(requirement_id) or {}
@@ -2509,6 +2578,17 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
                     continue
                 filtered[key] = value
             changes = filtered
+        if requirement_changes:
+            for target_rid, fields_map in list(requirement_changes.items()):
+                base_req = draft_requirements.get(target_rid) or {}
+                filtered_req = {
+                    key: value for key, value in fields_map.items()
+                    if not (key in base_req and base_req.get(key) == _normalize_change_value(key, value))
+                }
+                if filtered_req:
+                    requirement_changes[target_rid] = filtered_req
+                else:
+                    requirement_changes.pop(target_rid, None)
         if product_changes and draft_product:
             cleaned_product: dict[str, Any] = {}
             for key, value in product_changes.items():
@@ -2685,6 +2765,7 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
         revisions.append({
             "issue_id": issue_id, "action": action, "requirement_id": requirement_id,
             "changes": changes, "new_requirement": new_requirement,
+            "requirement_changes": requirement_changes,
             "product_changes": product_changes,
             "assumption_updates": _normalize_assumption_updates(
                 row.get("assumption_updates"), f"{path}.assumption_updates"),
@@ -4424,7 +4505,200 @@ class Baseline:
         batch_decisions = deepcopy(self.decisions)
         batch_decision_table = deepcopy(self.decision_table)
         batch_records: list[dict[str, Any]] = []
+        # requirement_changes 按目标需求展开为内部子修订；同一原子组全部成功或整体回滚。
+        expanded_revisions: list[dict[str, Any]] = []
         for row in revisions:
+            req_changes = row.get("requirement_changes") or {}
+            if not isinstance(req_changes, dict) or not req_changes:
+                expanded_revisions.append(row)
+                continue
+            atomic_key = f"reqchanges:{row.get('issue_id')}:{id(row)}"
+            issue_ref = next((item for item in self.issues
+                              if str(item.get("id")) == str(row.get("issue_id"))), {})
+            issue_targets = [str(ref) for ref in (issue_ref.get("target_refs") or []) if str(ref)]
+            covered_rids = {str(rid) for rid in req_changes}
+            nonreq_changed = any(row.get(key) for key in (
+                "product_changes", "assumption_updates", "decision_updates",
+                "decision_table", "acceptance_changes"))
+            acceptance_target = ""
+            if row.get("acceptance_changes"):
+                candidate_rids = list(dict.fromkeys(
+                    ref.split(".", 1)[0] for ref in issue_targets
+                    if ref.endswith(".acceptance") and ref.split(".", 1)[0] in covered_rids))
+                if len(candidate_rids) == 1:
+                    acceptance_target = candidate_rids[0]
+            first = True
+            for target_rid, fields_map in req_changes.items():
+                target_rid = str(target_rid)
+                sub = deepcopy(row)
+                sub.pop("requirement_changes", None)
+                sub["requirement_id"] = target_rid
+                sub["changes"] = deepcopy(fields_map)
+                if acceptance_target and target_rid != acceptance_target:
+                    sub.pop("acceptance_changes", None)
+                if not first:
+                    for key in ("product_changes", "assumption_updates",
+                                "decision_updates", "decision_table",
+                                "acceptance_changes", "acceptance_mapping",
+                                "conditions", "new_requirement"):
+                        if (key == "acceptance_changes" and acceptance_target
+                                and target_rid == acceptance_target):
+                            continue
+                        sub.pop(key, None)
+                existing_unchanged = list(sub.get("unchanged_refs") or [])
+                existing_refs = {str(item.get("ref")) for item in existing_unchanged
+                                 if isinstance(item, dict)}
+                for ref in issue_targets:
+                    base = ref.split(".", 1)[0]
+                    covered_by_sibling = (
+                        base in covered_rids and base != target_rid
+                        and base != "product" and not ref.startswith(("product.", "decision_table."))
+                    )
+                    covered_by_nonreq = (not first and nonreq_changed
+                                         and ref.startswith(("product", "decision_table", "ASM-", "BDEC-")))
+                    if (covered_by_sibling or covered_by_nonreq) and ref not in existing_refs:
+                        existing_unchanged.append({
+                            "ref": ref,
+                            "reason": "由同一修订的 requirement_changes 一并修改"})
+                        existing_refs.add(ref)
+                sub["unchanged_refs"] = existing_unchanged
+                sub["_atomic_group"] = atomic_key
+                expanded_revisions.append(sub)
+                first = False
+        revisions = expanded_revisions
+
+        def _planned_refs(row: dict[str, Any]) -> set[str]:
+            refs: set[str] = set()
+            issue_ref = next((item for item in self.issues
+                              if str(item.get("id")) == str(row.get("issue_id"))), {})
+            req_id = str(row.get("requirement_id") or "")
+            if not req_id and issue_ref.get("requirement_id") != "product":
+                req_id = str(issue_ref.get("requirement_id") or "")
+            req_changes = dict(row.get("changes") or {})
+            product_changes = dict(row.get("product_changes") or {})
+            if req_id == "product" and req_changes:
+                product_changes.update(req_changes)
+                req_changes = {}
+            for key in req_changes:
+                if req_id:
+                    refs.add(f"{req_id}.{key}")
+            for key in product_changes:
+                refs.add("product")
+                refs.add(f"product.{key}")
+                if key == "delivery_contract":
+                    refs.add("product.delivery_contract")
+            for key in (row.get("decision_table") or {}):
+                refs.add(f"decision_table.{key}")
+            for item in row.get("assumption_updates") or []:
+                if isinstance(item, dict) and item.get("id"):
+                    aid = str(item.get("id"))
+                    refs.add(aid)
+                    refs.add(f"ASM-{aid}")
+                    refs.add(f"ASM:{aid}")
+            for item in row.get("decision_updates") or []:
+                if isinstance(item, dict) and item.get("id"):
+                    did = str(item.get("id"))
+                    refs.add(did)
+                    refs.add(f"BDEC-{did}")
+                    refs.add(f"BDEC:{did}")
+            if row.get("acceptance_changes"):
+                if req_id and req_id != "product":
+                    refs.add(f"{req_id}.acceptance")
+                refs.update(str(ref) for ref in (issue_ref.get("target_refs") or [])
+                            if str(ref).endswith(".acceptance"))
+            return refs
+
+        def _planned_covers(ref: str, planned: set[str]) -> bool:
+            if ref in planned or ref.split(".", 1)[0] in planned:
+                return True
+            if ref.startswith(("ASM-", "ASM:")):
+                aid = ref.split(".", 1)[0].split(":", 1)[-1]
+                return any(aid in item for item in planned)
+            if ref.startswith(("BDEC-", "BDEC:")):
+                did = ref.split(".", 1)[0].split(":", 1)[-1]
+                return any(did in item for item in planned)
+            return False
+
+        # 同一问题组在本次提交中的多条修订共用一个原子组：整组一起提交或整体回滚，
+        # 覆盖判断按整组最终差异进行，同组其他条已修改的目标字段不再算遗漏。
+        for row in revisions:
+            issue_ref = next((item for item in self.issues
+                              if str(item.get("id")) == str(row.get("issue_id"))), None)
+            group = self.group_for_issue(str(issue_ref.get("id"))) if issue_ref else None
+            group_key = str((group or {}).get("id") or row.get("issue_id") or "")
+            row["_atomic_group"] = f"group:{group_key}"
+        group_order: dict[str, int] = {}
+        for index, row in enumerate(revisions):
+            group_order.setdefault(str(row.get("_atomic_group")), index)
+        revisions.sort(key=lambda row: group_order[str(row.get("_atomic_group"))])
+        group_planned: dict[str, list[tuple[int, set[str]]]] = {}
+        planned_by_row: dict[int, set[str]] = {}
+        for row in revisions:
+            refs = _planned_refs(row)
+            planned_by_row[id(row)] = refs
+            group_planned.setdefault(str(row.get("_atomic_group")), []).append((id(row), refs))
+        sibling_planned: dict[int, set[str]] = {}
+        for entries in group_planned.values():
+            for row_id, _refs in entries:
+                combined: set[str] = set()
+                for other_id, other_refs in entries:
+                    if other_id != row_id:
+                        combined.update(other_refs)
+                sibling_planned[row_id] = combined
+
+        atomic_snapshots: dict[str, dict[str, Any]] = {}
+        atomic_meta: dict[str, dict[str, Any]] = {}
+        failed_atomic: set[str] = set()
+
+        def _rollback_atomic(atomic_key: str, current_detail: dict[str, Any]) -> None:
+            snapshot = atomic_snapshots.pop(atomic_key, None)
+            meta = atomic_meta.pop(atomic_key, None)
+            if snapshot is None or meta is None:
+                return
+            failed_atomic.add(atomic_key)
+            no_prior_commit = (
+                meta["applied_index"] == len(applied)
+                and meta["pending_index"] == len(pending)
+                and meta["record_index"] == len(batch_records))
+            removed_ids = list(applied[meta["applied_index"]:])
+            del applied[meta["applied_index"]:]
+            del pending[meta["pending_index"]:]
+            del batch_records[meta["record_index"]:]
+            touched_keys.clear()
+            touched_keys.update(meta["touched"])
+            if no_prior_commit:
+                # 首个修订即失败时只恢复该问题字段，避免替换 __dict__ 中断调用方已持有的对象引用。
+                failed_id = str(current_detail.get("issue_id") or "")
+                prior = next((row for row in (snapshot.get("issues") or [])
+                              if str(row.get("id") or "") == failed_id), None)
+                current_issue = next((row for row in self.issues
+                                      if str(row.get("id") or "") == failed_id), None)
+                if prior is not None and current_issue is not None:
+                    current_issue.clear()
+                    current_issue.update(deepcopy(prior))
+            else:
+                self.__dict__.update(deepcopy(snapshot))
+            for prev_issue_id in removed_ids:
+                rejected.append({
+                    "issue_id": prev_issue_id,
+                    "reason": "同组修订原子应用失败，已回滚",
+                    "code": "ATOMIC_ROLLBACK", "path": "requirement_changes",
+                    "field": "requirement_changes",
+                    "baseline_version": batch_version, "baseline_hash": batch_hash,
+                })
+            rejected.append(current_detail)
+
+        for row in revisions:
+            atomic_key = row.get("_atomic_group")
+            if atomic_key in failed_atomic:
+                continue
+            if atomic_key and atomic_key not in atomic_snapshots:
+                atomic_snapshots[atomic_key] = deepcopy(self.__dict__)
+                atomic_meta[atomic_key] = {
+                    "applied_index": len(applied), "pending_index": len(pending),
+                    "record_index": len(batch_records), "touched": set(touched_keys),
+                    "changed": set(),
+                }
             try:
                 issue = self.issue(row["issue_id"])
             except ContractError:
@@ -4492,13 +4766,17 @@ class Baseline:
                     or row.get("assumption_updates") or row.get("decision_updates")
                     or row.get("decision_table") or row.get("conditions")
                     or row.get("acceptance_changes")):
-                rejected.append({
+                detail = {
                     "issue_id": issue["id"], "reason": "接受异议但没有修改当前需求稿",
                     "code": "NO_CHANGE", "path": "changes", "field": "changes",
                     "allowed": list(REQUIREMENT_FIELDS) + list(PRODUCT_FIELDS),
                     "baseline_version": batch_version, "baseline_hash": batch_hash,
-                })
+                }
                 issue["last_rejection"] = "接受异议但没有修改当前需求稿，问题保持打开"
+                if atomic_key:
+                    _rollback_atomic(atomic_key, detail)
+                else:
+                    rejected.append(detail)
                 continue
 
             old_version, old_hash = batch_version, batch_hash
@@ -4772,24 +5050,28 @@ class Baseline:
                 checked_refs: dict[str, dict[str, Any]] = {}
                 missing_unchanged: list[str] = []
                 changed_any = False
+                row_siblings = sibling_planned.get(id(row), set())
                 for ref in target_refs:
                     before_value = self._read_target_path(ref)
                     after_value = _after_value(ref)
                     if before_value is None and after_value is None:
                         continue
                     changed = before_value != after_value
-                    if changed:
-                        changed_any = True
+                    covered_by_sibling = _planned_covers(ref, row_siblings)
+                    reason_text = unchanged_reasons.get(ref, "")
+                    if changed or covered_by_sibling:
+                        changed_any = changed_any or changed or covered_by_sibling
+                    elif ref in unchanged_reasons and reason_text:
+                        pass
                     else:
-                        reason_text = unchanged_reasons.get(ref, "")
-                        if ref in unchanged_reasons and not reason_text:
-                            missing_unchanged.append(ref)
-                        elif ref not in unchanged_reasons:
-                            missing_unchanged.append(ref)
+                        missing_unchanged.append(ref)
+                    if covered_by_sibling and not reason_text:
+                        reason_text = "由同一问题组的其他有效修订一并修改，交实际复核确认"
                     checked_refs[ref] = {
                         "before": deepcopy(before_value), "after": deepcopy(after_value),
                         "changed": changed,
-                        "consistent_reason": unchanged_reasons.get(ref, ""),
+                        "covered_by_sibling": covered_by_sibling,
+                        "consistent_reason": reason_text,
                     }
                 if checked_refs and not changed_any:
                     primary_ref = target_refs[0] if target_refs else (target_path or "target_refs")
@@ -4893,7 +5175,10 @@ class Baseline:
                 if delivery_target:
                     before_contract = (product_before or {}).get("delivery_contract") or {}
                     after_contract = (product_after or {}).get("delivery_contract") or {}
-                    if not after_contract or after_contract == before_contract:
+                    changed_by_sibling = bool(
+                        atomic_key
+                        and "product.delivery_contract" in atomic_meta.get(atomic_key, {}).get("changed", set()))
+                    if (not after_contract or after_contract == before_contract) and not changed_by_sibling:
                         raise ContractError(
                             "PATCH_EFFECT_MISMATCH",
                             "原问题目标 product.delivery_contract 没有发生实际变化；"
@@ -4933,6 +5218,16 @@ class Baseline:
                 for condition in row.get("conditions") or []:
                     self._add_condition(condition, requirement_id=req_id, issue_id=issue["id"])
                 touched_keys.update(keys_for_revision)
+                if atomic_key:
+                    changed_refs = atomic_meta.get(atomic_key, {}).setdefault("changed", set())
+                    if ((product_after or {}).get("delivery_contract")
+                            != (product_before or {}).get("delivery_contract")):
+                        changed_refs.add("product.delivery_contract")
+                    if req_after is not None and req_before != req_after and req_id:
+                        for key in ("acceptance", "trigger", "normal_flow", "rules",
+                                    "exceptions", "preconditions"):
+                            if req_before.get(key) != req_after.get(key):
+                                changed_refs.add(f"{req_id}.{key}")
                 record_before = req_batch_before if req_batch_before is not None else req_before
                 record = self._new_revision(
                     issue, action="accept", requirement_id=req_id, reason=reason,
@@ -4990,8 +5285,10 @@ class Baseline:
                 self.add_decision(scope=f"问题 {issue['id']}", choice="接受并修订当前需求稿",
                                   reason=reason, policy=policy, issue_id=issue["id"],
                                   requirement_id=req_id)
-                applied.append(issue["id"])
-                pending.append(issue["id"])
+                if issue["id"] not in applied:
+                    applied.append(issue["id"])
+                if issue["id"] not in pending:
+                    pending.append(issue["id"])
             except ContractError as error:
                 path = str(getattr(error, "path", "") or "")
                 field_name = path.split(".")[-1] if path else ""
@@ -5004,9 +5301,12 @@ class Baseline:
                 diff = getattr(error, "detail", None)
                 if diff:
                     detail["diff"] = diff
-                rejected.append(detail)
                 issue["last_rejection"] = error.message
                 issue["last_rejection_detail"] = detail
+                if atomic_key:
+                    _rollback_atomic(atomic_key, detail)
+                else:
+                    rejected.append(detail)
                 continue
         if applied:
             self.version = batch_version + 1
@@ -5709,6 +6009,25 @@ class Baseline:
                 return True
         return False
 
+    def issue_group_revisions(self, issue: dict[str, Any]) -> list[dict[str, Any]]:
+        """收集当前问题组全部有效修订，不再只取 issue.revision_id 的最后一条。"""
+        group = self.group_for_issue(str(issue.get("id") or "")) or {}
+        group_ids = {str(issue.get("id") or "")}
+        group_ids.update(str(item) for item in (group.get("issue_ids") or []))
+        group_ids.update(str(item) for item in (issue.get("group_issue_ids") or []))
+        revisions: list[dict[str, Any]] = []
+        for candidate in self.revisions:
+            if not isinstance(candidate, dict):
+                continue
+            covered = {str(item) for item in (candidate.get("covered_issue_ids") or [])}
+            if str(candidate.get("issue_id") or "") in group_ids or covered & group_ids:
+                revisions.append(candidate)
+        revision = next((row for row in self.revisions
+                         if str(row.get("id") or "") == str(issue.get("revision_id") or "")), None)
+        if revision is not None and revision not in revisions:
+            revisions.append(revision)
+        return revisions
+
     def apply_verifications(self, checks: list[dict[str, Any]], *, role_id: str) -> dict[str, Any]:
         resolved = 0
         failed = 0
@@ -5720,8 +6039,8 @@ class Baseline:
                 continue
             if issue.get("status") != "pending_verification":
                 continue
-            revision = next((row for row in self.revisions
-                             if row["id"] == issue.get("revision_id")), None)
+            revisions = self.issue_group_revisions(issue)
+            revision = revisions[-1] if revisions else None
             if check.get("verified"):
                 issue["status"] = "resolved"
                 issue["closed_version"] = self.version
@@ -5756,12 +6075,19 @@ class Baseline:
                                 "resolved_through_issue_id": issue["id"],
                                 "note": check.get("note", ""),
                             }
-                if revision is not None:
-                    revision["verified"] = {
+                for item in revisions:
+                    item["verified"] = {
                         "role": role_id, "note": check.get("note", ""),
                         "baseline_version": self.version, "baseline_hash": self.hash,
                         "at": now_iso(),
                     }
+                controlled = issue.get("controlled_review_task")
+                if isinstance(controlled, dict):
+                    controlled.update({
+                        "status": "verified", "verified_by": role_id,
+                        "verified_at": now_iso(), "note": check.get("note", ""),
+                        "baseline_version": self.version, "baseline_hash": self.hash,
+                    })
                 resolved += 1
             else:
                 issue["status"] = "open"
@@ -5793,8 +6119,25 @@ class Baseline:
                     "at": now_iso(),
                 }
                 issue["last_verification"] = record
+                controlled = issue.get("controlled_review_task")
+                if isinstance(controlled, dict):
+                    controlled.update({
+                        "status": "requires_repair", "checked_by": role_id,
+                        "checked_at": now_iso(), "note": check.get("note", ""),
+                        "baseline_version": self.version, "baseline_hash": self.hash,
+                    })
                 issue.setdefault("failed_fixes", []).append({
                     **record,
+                    "revision_ids": [str(item.get("id")) for item in revisions if item.get("id")],
+                    "revisions": [{
+                        "id": item.get("id"), "issue_id": item.get("issue_id"),
+                        "requirement_id": item.get("requirement_id"),
+                        "changed_fields": list(item.get("changed_fields") or []),
+                        "before": deepcopy(item.get("before")),
+                        "after": deepcopy(item.get("after")),
+                        "product_before": deepcopy(item.get("product_before")),
+                        "product_after": deepcopy(item.get("product_after")),
+                    } for item in revisions],
                     "before": deepcopy((revision or {}).get("before")),
                     "after": deepcopy((revision or {}).get("after")),
                     "changed_fields": list((revision or {}).get("changed_fields") or []),
@@ -6666,25 +7009,91 @@ class Baseline:
         if issue.get("target_path"):
             refs.append(str(issue["target_path"]))
         result: dict[str, Any] = {}
-        row = next((item for item in self.requirements
-                    if str(item.get("id")) == requirement_id), None)
-        if row:
-            keep_keys = ("id", "name", "text", "user_goal", "rules", "acceptance",
-                         "exceptions", "preconditions", "trigger", "normal_flow")
-            result["requirement"] = {key: deepcopy(row[key]) for key in keep_keys
-                                     if key in row}
-        if requirement_id == "product" or any(ref.startswith("product") for ref in refs):
+        req_ids: list[str] = []
+        for rid in [*[str(item) for item in (issue.get("requirement_refs") or [])],
+                    requirement_id]:
+            if rid.startswith("R-") and rid != "product" and rid not in req_ids:
+                req_ids.append(rid)
+        for ref in refs:
+            base = ref.split(".", 1)[0]
+            if base.startswith("R-") and base not in req_ids:
+                req_ids.append(base)
+        keep_keys = ("id", "name", "text", "user_goal", "rules", "acceptance",
+                     "exceptions", "preconditions", "trigger", "normal_flow",
+                     "actors", "external_dependencies")
+        related: dict[str, dict[str, Any]] = {}
+        for rid in req_ids:
+            row = next((item for item in self.requirements
+                        if str(item.get("id")) == rid), None)
+            if not row:
+                continue
+            related[rid] = {key: deepcopy(row[key]) for key in keep_keys if key in row}
+        if related:
+            result["related_requirements"] = deepcopy(related)
+            primary = related.get(requirement_id)
+            if primary is not None:
+                result["requirement"] = deepcopy(primary)
+            else:
+                result["requirement"] = deepcopy(next(iter(related.values())))
+        if requirement_id == "product" or any(ref == "product" or ref.startswith("product.")
+                                              for ref in refs):
             result["product"] = {key: deepcopy(self.product[key])
                                  for key in PRODUCT_FIELDS if key in (self.product or {})}
         if any(ref.startswith("decision_table.") for ref in refs) or requirement_id == "product":
             result["decision_table"] = deepcopy(self.decision_table or {})
-        if any(ref.startswith("ASM-") for ref in refs):
+        if any(ref.startswith(("ASM-", "ASM:")) for ref in refs):
+            asm_ids = {ref.split(".", 1)[0].split(":", 1)[-1] for ref in refs
+                       if ref.startswith(("ASM-", "ASM:"))}
             result["assumptions"] = [
                 {key: deepcopy(value) for key, value in item.items()
                  if key in {"id", "text", "verify_by", "status", "source"}}
                 for item in self.effective_assumptions()
-                if any(ref.startswith(str(item.get("id") or "")) for ref in refs)]
+                if str(item.get("id") or "") in asm_ids]
+        decision_ids = {ref.split(".", 1)[0].split(":", 1)[-1] for ref in refs
+                        if ref.startswith(("BDEC-", "BDEC:"))}
+        if decision_ids:
+            result["decisions"] = [
+                {key: deepcopy(value) for key, value in item.items()
+                 if key in {"id", "scope", "choice", "reason", "policy", "status",
+                            "satisfies", "superseded_by", "source"}}
+                for item in self.decisions
+                if str(item.get("id") or "") in decision_ids]
         return result
+
+    def target_current_value(self, ref: str) -> Any:
+        """按结构化引用返回当前生效值，区分 product、R-ID、decision_table 等实体。"""
+        ref = str(ref or "").strip()
+        if not ref:
+            return None
+        if ref == "product":
+            return deepcopy(self.product or {})
+        if ref.startswith("product."):
+            current: Any = self.product or {}
+            for part in ref.split(".")[1:]:
+                if not isinstance(current, dict) or part not in current:
+                    return None
+                current = current[part]
+            return deepcopy(current)
+        if ref.startswith("decision_table."):
+            return deepcopy((self.decision_table or {}).get(ref.split(".", 1)[1]))
+        if ref.startswith(("ASM-", "ASM:")):
+            aid = ref.split(".", 1)[0].split(":", 1)[-1]
+            row = next((item for item in self.effective_assumptions()
+                        if str(item.get("id") or "") == aid), None)
+            return deepcopy(row)
+        if ref.startswith(("BDEC-", "BDEC:")):
+            did = ref.split(".", 1)[0].split(":", 1)[-1]
+            row = next((item for item in self.decisions
+                        if str(item.get("id") or "") == did), None)
+            return deepcopy(row)
+        if ref.startswith("R-"):
+            base, _, field = ref.partition(".")
+            row = next((item for item in self.requirements
+                        if str(item.get("id") or "") == base), None)
+            if row is None:
+                return None
+            return deepcopy(row.get(field) if field else row)
+        return deepcopy(self._read_target_path(ref))
 
     def task_view_verification(self, issues: list[dict[str, Any]], *,
                                idea: str = "") -> dict[str, Any]:
@@ -6696,27 +7105,53 @@ class Baseline:
         cases: list[dict[str, Any]] = []
         revision_by_id = {str(row.get("id")): row for row in self.revisions
                           if isinstance(row, dict) and row.get("id")}
+
+        def _compact_revision(revision: dict[str, Any]) -> dict[str, Any]:
+            return {
+                key: deepcopy(revision.get(key))
+                for key in ("id", "issue_id", "requirement_id", "action",
+                            "changed_fields", "reason",
+                            "product_before", "product_after", "assumption_updates",
+                            "decision_updates", "decision_table", "acceptance_changes",
+                            "acceptance_mapping", "acceptance_review", "unchanged_refs",
+                            "conditions", "new_requirement", "target_refs",
+                            "requirement_refs", "version_before", "hash_before",
+                            "baseline_version", "baseline_hash")
+                if key in revision and revision.get(key) not in (None, "", [], {})
+            }
+
         for issue in issues:
-            revision = revision_by_id.get(str(issue.get("revision_id") or ""))
             group = self.group_for_issue(str(issue.get("id") or "")) or {}
-            compact_revision = None
-            revision_before = None
-            revision_after = None
-            if isinstance(revision, dict):
-                revision_before = deepcopy(revision.get("before"))
-                revision_after = deepcopy(revision.get("after"))
-                compact_revision = {
-                    key: deepcopy(revision.get(key))
-                    for key in ("id", "issue_id", "requirement_id", "action",
-                                "changed_fields", "reason",
-                                "product_before", "product_after", "assumption_updates",
-                                "decision_updates", "decision_table", "acceptance_changes",
-                                "acceptance_mapping", "acceptance_review", "unchanged_refs",
-                                "conditions", "new_requirement", "target_refs",
-                                "requirement_refs", "version_before", "hash_before",
-                                "baseline_version", "baseline_hash")
-                    if key in revision and revision.get(key) not in (None, "", [], {})
-                }
+            group_ids = {str(issue.get("id") or "")}
+            group_ids.update(str(item) for item in (group.get("issue_ids") or []))
+            group_ids.update(str(item) for item in (issue.get("group_issue_ids") or []))
+            group_revisions: list[dict[str, Any]] = []
+            for candidate in self.revisions:
+                if not isinstance(candidate, dict):
+                    continue
+                covered = {str(item) for item in (candidate.get("covered_issue_ids") or [])}
+                if (str(candidate.get("issue_id") or "") in group_ids
+                        or covered & group_ids):
+                    group_revisions.append(candidate)
+            revision = revision_by_id.get(str(issue.get("revision_id") or ""))
+            if revision is not None and revision not in group_revisions:
+                group_revisions.append(revision)
+            revision = group_revisions[-1] if group_revisions else revision
+            compact_revision = _compact_revision(revision) if isinstance(revision, dict) else None
+            revision_before = deepcopy(revision.get("before")) if isinstance(revision, dict) else None
+            revision_after = deepcopy(revision.get("after")) if isinstance(revision, dict) else None
+            revision_entries = [{
+                "revision": _compact_revision(entry),
+                "requirement_before": deepcopy(entry.get("before")),
+                "requirement_after": deepcopy(entry.get("after")),
+                "product_before": deepcopy(entry.get("product_before")),
+                "product_after": deepcopy(entry.get("product_after")),
+            } for entry in group_revisions]
+            target_refs = [str(ref) for ref in (issue.get("target_refs") or [])
+                           if str(ref).strip()]
+            if issue.get("target_path") and str(issue.get("target_path")) not in target_refs:
+                target_refs.append(str(issue.get("target_path")))
+            target_current = {ref: self.target_current_value(ref) for ref in target_refs}
             must_preserve = self.revision_must_preserve(issue)
             issue_view = self.task_view_issue(issue, include_closure=False)
             for drop_key in ("suggestion", "consequence", "severity", "role", "round",
@@ -6730,8 +7165,12 @@ class Baseline:
                     "must_preserve": must_preserve,
                 },
                 "revision": compact_revision,
+                "revision_ids": [str(entry.get("id")) for entry in group_revisions
+                                 if entry.get("id")],
+                "revisions": revision_entries,
                 "requirement_before": revision_before,
                 "requirement_after": revision_after,
+                "target_current_values": target_current,
                 "affected_current_rules": self.affected_current_rules(issue),
                 "group_id": group.get("id"),
                 "group_issue_ids": list(group.get("issue_ids") or []),

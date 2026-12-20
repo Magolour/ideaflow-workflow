@@ -480,7 +480,7 @@ class AdvancedClosedLoopTest(unittest.TestCase):
         for role_id in ("ba", "user", "tech", "innovation", "risk", "skeptic", "synthesizer"):
             text, digest = role_doc(role_id)
             self.assertEqual(len(digest), 64)
-            for heading in ("职责边界", "输入", "输出", "允许行为", "禁止行为", "阻断标准", "结束条件"):
+            for heading in ("职责", "检查范围", "权限", "结束条件"):
                 self.assertIn(heading, text)
         versions = role_doc_versions()
         self.assertEqual(set(versions), {"ba", "user", "tech", "innovation", "risk", "skeptic", "synthesizer"})

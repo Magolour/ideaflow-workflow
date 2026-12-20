@@ -244,14 +244,19 @@ def save_prd(snapshot: Any, root: str | Path) -> str:
 
 
 def validate_prd(snapshot: Any, text: str) -> None:
-    """发布门禁：PRD 必须包含全部需求的验收条件，且没有泛化兜底文案。"""
-    from .baseline import GENERIC_ACCEPTANCE
+    """发布门禁：逐条结构化验收必须可判定并出现在 PRD，不扫描全文正文关键词。"""
+    from .baseline import is_valid_acceptance
 
-    if GENERIC_ACCEPTANCE.search(text):
-        raise ContractError("PRD_GENERIC_ACCEPTANCE", "PRD 仍包含泛化验收兜底", "prd")
     for item in snapshot.requirements:
-        for value in item.get("acceptance") or []:
-            if str(value).strip() and str(value).strip() not in text:
+        values = [str(value).strip() for value in (item.get("acceptance") or [])
+                  if str(value).strip()]
+        if not values or any(not is_valid_acceptance(value) for value in values):
+            raise ContractError(
+                "PRD_GENERIC_ACCEPTANCE",
+                f"需求 {item.get('id', '')} 的验收条件仍是占位或泛化描述",
+                f"{item.get('id', '')}.acceptance")
+        for value in values:
+            if value not in text:
                 raise ContractError("PRD_ACCEPTANCE_MISMATCH",
                                     f"PRD 缺少 {item['id']} 的验收条件", "prd")
 

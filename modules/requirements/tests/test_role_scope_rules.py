@@ -42,16 +42,17 @@ class RolePublicRulesTest(unittest.TestCase):
     def test_role_specific_scope_is_tightened(self):
         skeptic_text, _ = role_doc("skeptic")
         self.assertNotIn("每轮至少攻击", skeptic_text)
+        self.assertNotIn("不只输出附和", skeptic_text)
         self.assertIn("允许明确通过", skeptic_text)
         self.assertNotIn("每轮至少攻击", role_card("skeptic").forbidden)
         self.assertIn("没有真实反例时返回空列表通过", role_card("skeptic").forbidden)
-        self.assertIn("不默认扩大本版范围", role_doc("innovation")[0])
-        self.assertIn("修订阶段仅处理分配问题", role_doc("innovation")[0])
-        self.assertIn("不穷举所有边界", role_doc("risk")[0])
-        self.assertIn("不把算法、框架选型不断塞进需求", role_doc("tech")[0])
-        self.assertIn("不反复追问目标用户和普通默认细节", role_doc("ba")[0])
-        self.assertIn("不把个人偏好升级为需求", role_doc("user")[0])
-        self.assertIn("不重写整份基线，不删除无关验收，不替其他角色签核",
+        self.assertIn("增强建议归档，不阻断", role_doc("innovation")[0])
+        self.assertIn("不在修订阶段重新展开范围讨论", role_doc("innovation")[0])
+        self.assertIn("不穷举全部输入", role_doc("risk")[0])
+        self.assertIn("区分 launch/start/entry", role_doc("tech")[0])
+        self.assertIn("发布前检查被引用规则是否真实定义", role_doc("ba")[0])
+        self.assertIn("不增加个人偏好", role_doc("user")[0])
+        self.assertIn("不关闭问题、不替角色签核、不生成系统证明",
                       role_doc("synthesizer")[0])
 
     def test_prompt_contains_public_rules_and_loaded_role_doc_hash(self):

@@ -823,6 +823,14 @@ function advanceReqPhaseWatch(job, view, stage) {
   }
   if (job.state === "running" && reqPhaseWatch.stage !== livePhaseStage) {
     const previousStage = reqPhaseWatch.stage;
+    const order = { discussion: 0, snapshot: 1, draft: 2, review: 3, spec: 4 };
+    if (job.live_result && job.live_result.snapshot
+        && previousStage === "discussion" && (order[livePhaseStage] || 0) > 1) {
+      // 快照已落盘：先让快照页面展示内容并标记完成，再进入草案/评审/规格。
+      reqPhaseWatch.stage = "snapshot";
+      if (view === "process" && stage === previousStage) return "snapshot";
+      return "";
+    }
     reqPhaseWatch.stage = livePhaseStage;
     if (view === "process" && stage === previousStage) return livePhaseStage;
   }
@@ -879,7 +887,7 @@ async function loadJob(force = true) {
     restoredFromStorage = false;
     S.job = (data && data.job) || null;
     S.jobId = (S.job && S.job.id) || jobId;
-    S.jobResult = (S.job && S.job.result) || null;
+    S.jobResult = (S.job && (S.job.result || S.job.live_result)) || null;
     setError("job", null);
     /* 需求分析进行中随 live_progress.phase 自动切到当前阶段，避免讨论结束后仍停在旧实时面板。
        只在阶段真正推进、且用户仍停在上一阶段页面时跟随；用户主动翻到其他阶段、总览或记录页时
@@ -897,8 +905,10 @@ async function loadJob(force = true) {
       selectStage("discussion");
       return;
     }
-    /* /api/job 的 result 不含 consensus_matrix；按契约补一次 /api/run 拿矩阵与完整规格 */
-    const doneRunId = S.jobResult && S.jobResult.run_id;
+    /* /api/job 的 result 不含 consensus_matrix；按契约补一次 /api/run 拿矩阵与完整规格。
+       运行中的 live_result 只提供已落盘快照/草案，避免每 2 秒读取完整运行详情。 */
+    const livePartial = Boolean(S.jobResult && S.jobResult.live && S.job && S.job.state === "running");
+    const doneRunId = !livePartial && S.jobResult && S.jobResult.run_id;
     if (doneRunId) {
       try {
         const detail = await getJson(`/api/run?id=${encodeURIComponent(doneRunId)}`);
@@ -1881,22 +1891,26 @@ function computeStages() {
       at: firstAt("snapshot_created"),
       blocked: awaitingAnswer ? `等待人工处理：${reqPending.length} 项待答，阻断 ${reqBlocking} 项` : null,
     });
-    const snapStepDone = snapshotDone || lpDoneSteps.has("snapshot");
-    const snapStepRunning = !snapStepDone && lpRunning && (lpStep === "snapshot" || lpStep === "features" || (!lp && jobState === "running"));
+    /* 快照阶段先展示实际快照内容，再标记完成；后续步骤必须等待快照内容就绪。 */
+    const snapStepDone = snapshotDone;
+    const snapStepRunning = !snapStepDone && lpRunning
+      && (lpStep === "snapshot" || lpStep === "features" || lpDoneSteps.has("snapshot")
+          || (!lp && jobState === "running"));
     Object.assign(by("snapshot"), {
       state: snapStepDone ? "done" : (errStage === "snapshot" ? "failed" : (snapStepRunning ? "running" : "pending")),
       meta: snapshotDone ? `${items.length} 条目` : (errStage === "snapshot" ? "失败" : (snapStepRunning ? "解析中" : "未开始")),
       count: items.length, at: firstAt("snapshot_created"),
     });
-    const draftDone = drafts.length >= 2 || lpDoneSteps.has("drafts");
-    const draftRunning = !draftDone && (lpStep === "drafts" || (snapshotDone && lpRunning));
+    const draftDone = drafts.length >= 2 || (snapshotDone && lpDoneSteps.has("drafts"));
+    const draftRunning = !draftDone && snapshotDone && lpRunning
+      && (lpStep === "drafts" || drafts.length > 0 || lpDoneSteps.has("drafts"));
     Object.assign(by("draft"), {
       state: draftDone ? "done" : (errStage === "draft" ? "failed" : (draftRunning ? "running" : "pending")),
       meta: drafts.length ? `${drafts.length} 组 · ${drafts.reduce((n, d) => n + (d.attempts || 0), 0)} 次重试` : (errStage === "draft" ? "失败" : (draftRunning ? "出案中" : "未开始")),
       at: null,
     });
-    const reviewDone = !!result.reviews || lpDoneSteps.has("review");
-    const reviewRunning = !reviewDone && (lpStep === "review" || (drafts.length >= 2 && lpRunning));
+    const reviewDone = !!result.reviews || (snapshotDone && lpDoneSteps.has("review"));
+    const reviewRunning = !reviewDone && snapshotDone && (lpStep === "review" || (drafts.length >= 2 && lpRunning));
     Object.assign(by("review"), {
       state: reviewDone ? "done" : (errStage === "review" ? "failed" : (reviewRunning ? "running" : "pending")),
       meta: result.reviews ? "已评审" : (errStage === "review" ? "失败" : (reviewRunning ? "评审中" : "未开始")),
@@ -1909,7 +1923,7 @@ function computeStages() {
     const specLabel = {
       confirmed: "已确认", awaiting_human: "待确认", blocked: "有阻断", draft: "草稿",
     }[specStatus] || specStatus;
-    const specStepRunning = !specStatus && lpRunning && (lpStep === "spec" || lpStep === "audit");
+    const specStepRunning = !specStatus && snapshotDone && lpRunning && (lpStep === "spec" || lpStep === "audit");
     Object.assign(by("spec"), {
       state: specStatus ? (specStatus === "awaiting_human" ? "waiting"
         : (specStatus === "confirmed" ? "done" : (specStatus === "blocked" ? "failed" : "running")))
