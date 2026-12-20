@@ -35,7 +35,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, unquote
 
 import change_control
 import delivery_packet
@@ -761,6 +761,15 @@ class RealtimeAgent:
         self.waiting_on: dict | None = None
         self.started = False
         self.last_error = ""
+        self.plan_attempts_path = self.out_dir / "plan_attempts.json"
+        self.plan_generation: dict | None = None
+        if self.plan_attempts_path.is_file():
+            try:
+                loaded = json.loads(self.plan_attempts_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.plan_generation = loaded
+            except (OSError, ValueError):
+                self.plan_generation = None
         self.seq = self._last_seq()
         self.log: list[dict] = []
         self.decisions: list[dict] = []
@@ -1426,9 +1435,34 @@ class RealtimeAgent:
         return {"state": self.enrich_progress(payload["state"]),
                 "edges": payload["edges"], "at": payload["at"]}
 
+    def _record_plan_generation(self, attempts: list[dict], *, started_at: str,
+                                status: str, error: Exception | None = None,
+                                plan_id: str | None = None,
+                                spec_ref: dict | None = None,
+                                request_meta: dict | None = None) -> None:
+        record = {
+            "run_id": self.run_id,
+            "started_at": started_at,
+            "finished_at": now_iso(),
+            "status": status,
+            "error": str(error) if error else "",
+            "plan_id": plan_id or "",
+            "spec_ref": spec_ref,
+            "request_meta": dict(request_meta or {}),
+            "attempts": attempts,
+        }
+        self.plan_generation = record
+        try:
+            target = self.plan_attempts_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(record, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+        except OSError:
+            pass
+
     # ----- 启动 -----
 
-    def start(self, data, raw: bytes) -> dict:
+    def start(self, data, raw: bytes, request_meta: dict | None = None) -> dict:
         with self.lock:
             if self.global_paused and self._project:
                 raise RuntimeError("请先恢复工程")
@@ -1454,9 +1488,22 @@ class RealtimeAgent:
             list_version = self.list_version
             cli_provider = self._cli
             instance_id = self.instance_id
+        attempt_log: list[dict] = []
+        plan_started_at = now_iso()
         try:
-            entry = parse_start(data, req_out, list_version,
-                                use_llm=use_llm, provider=cli_provider)
+            try:
+                entry = parse_start(data, req_out, list_version,
+                                    use_llm=use_llm, provider=cli_provider,
+                                    attempt_log=attempt_log)
+            except Exception as exc:
+                self._record_plan_generation(attempt_log, started_at=plan_started_at,
+                                             status="failed", error=exc,
+                                             request_meta=request_meta)
+                raise
+            self._record_plan_generation(
+                attempt_log, started_at=plan_started_at, status="ok",
+                plan_id=entry.plan_id, spec_ref=(entry.plan or {}).get("spec_ref"),
+                request_meta=request_meta)
             tasks, spec_obj = entry.tasks, entry.spec
             if self.checkpoint_store and spec_obj and spec_obj.get("status") == "confirmed":
                 with self.lock:
@@ -4131,6 +4178,7 @@ class RealtimeAgent:
             **self._progress_stats(),
             "analysis": self.analysis_summary,
             "last_error": self.last_error,
+            "plan_generation": self.plan_generation,
             "tasks": [
                 {"task_id": t["task_id"], "name": t["name"], "status": t["status"],
                  "kind": t.get("kind") or "code",
@@ -4375,6 +4423,11 @@ class RealtimeAgent:
                     self._change_previews = {}
                     self._prepare_revision = False
                     self.model_calls = 0
+                    self.plan_generation = None
+                    try:
+                        self.plan_attempts_path.unlink()
+                    except OSError:
+                        pass
                     self.replay_dir.mkdir(parents=True, exist_ok=True)
                     return {"reset": True, "status": "created", "archived_to": str(archived)}
                 return {"reset": False, "status": "created",
@@ -4419,6 +4472,11 @@ class RealtimeAgent:
             self.spec_version = "v1.0"
             self.list_version = "v1.0"
             self.graph_id = "G-v1.0"
+            self.plan_generation = None
+            try:
+                self.plan_attempts_path.unlink()
+            except OSError:
+                pass
             self.codegen = True      # 新的一轮恢复默认：允许生成与依赖分析
             self.auto_deps = True
             self.run_files_from = 0.0
@@ -4811,7 +4869,8 @@ class AgentHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self._send_error(400, "INVALID_PROJECT", str(exc))
                 except CLIError as exc:
-                    return self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc)})
+                    return self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc),
+                                            "plan_generation": getattr(getattr(self, "agent", None), "plan_generation", None)})
                 except RuntimeError as exc:
                     return self._send_error(409, "PROJECT_BUSY", str(exc))
                 except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
@@ -5066,7 +5125,19 @@ class AgentHandler(BaseHTTPRequestHandler):
                 deps = (self.headers.get("X-IdeFlow-Deps") or "").strip().lower()
                 if deps in {"0", "false", "off", "no"}:
                     self.agent.auto_deps = False
-                progress = self.agent.start(data, raw)
+                request_meta = {}
+                for header, key in (
+                        ("X-IdeaFlow-Project", "project_id"),
+                        ("X-IdeaFlow-Run-Id", "run_id"),
+                        ("X-IdeaFlow-Spec-Id", "spec_id"),
+                        ("X-IdeaFlow-Spec-Version", "spec_version"),
+                        ("X-IdeaFlow-Spec-Hash", "spec_hash"),
+                        ("X-IdeaFlow-Plan-Attempt", "attempt")):
+                    value = (self.headers.get(header) or "").strip()
+                    if value:
+                        request_meta[key] = (unquote(value)
+                                             if key == "run_id" else value)
+                progress = self.agent.start(data, raw, request_meta=request_meta)
                 self._send(200, {"accepted": True, "progress": progress})
             elif parsed.path == "/api/reset":
                 self._send(200, self.agent.reset())
@@ -5089,7 +5160,8 @@ class AgentHandler(BaseHTTPRequestHandler):
             else:
                 self._send(404, {"error": "not found"})
         except CLIError as exc:
-            self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc)})
+            self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc),
+                             "plan_generation": getattr(self.agent, "plan_generation", None)})
         except SpecGateError as exc:
             self._send(exc.status, {"error": exc.code, "message": str(exc), "details": exc.details})
         except GraphEditError as exc:

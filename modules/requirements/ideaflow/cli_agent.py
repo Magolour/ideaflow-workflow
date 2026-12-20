@@ -480,8 +480,15 @@ def call_cli(profile: CliProfile, messages: list[dict[str, str]], *, stage: str,
                        + _text_prompt(messages))
         request = json.dumps({"event": "user", "message": {"content": prompt_text}},
                              ensure_ascii=False) + "\n"
-    elif profile.protocol in ("claude-jsonl", "gemini-jsonl", "qwen-jsonl"):
+    elif profile.protocol in ("claude-jsonl", "gemini-jsonl"):
         command += ["-p", "--output-format", "stream-json", "--verbose"]
+        if profile.model:
+            command += ["--model", profile.model]
+        if resume:
+            command += ["--resume", resume]
+        request = _text_prompt(messages)
+    elif profile.protocol == "qwen-jsonl":
+        command += ["-p", "--output-format", "stream-json"]
         if profile.model:
             command += ["--model", profile.model]
         if resume:

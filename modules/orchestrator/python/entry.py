@@ -120,12 +120,13 @@ def requirement_to_spec(requirement: str, out_dir: Path) -> dict:
     return spec
 
 
-def _build_plan(spec: dict, use_llm: bool, provider=None) -> dict:
+def _build_plan(spec: dict, use_llm: bool, provider=None, attempt_log=None) -> dict:
     """生成计划；默认追加测试与评审任务，IDE_FLOW_TEST_TASKS=0 可关闭。"""
     with_tests = os.getenv("IDE_FLOW_TEST_TASKS", "1") != "0"
     if use_llm:
         return plan_from_spec_llm(spec, with_test_tasks=with_tests, provider=provider,
-                                  backend="cli" if provider else "api")
+                                  backend="cli" if provider else "api",
+                                  attempt_log=attempt_log)
     return plan_from_spec(spec, with_test_tasks=with_tests)
 
 
@@ -143,7 +144,7 @@ def validate_imported_spec(data) -> dict:
 
 
 def parse_start(data, requirements_output: Path, list_version: str,
-                use_llm: bool = False, provider=None) -> StartEntry:
+                use_llm: bool = False, provider=None, attempt_log=None) -> StartEntry:
     spec = None
     requirement = ""
     summary = ""
@@ -159,7 +160,7 @@ def parse_start(data, requirements_output: Path, list_version: str,
         validate_spec_review(spec)
         stage_context.validate_spec_delivery(spec)
         try:
-            plan = _build_plan(spec, use_llm, provider)
+            plan = _build_plan(spec, use_llm, provider, attempt_log=attempt_log)
         except ValueError as exc:
             raise ValueError(f"设计规格无法生成计划：{exc}") from None
     elif isinstance(data, dict) and not data.get("tasks"):
@@ -168,7 +169,7 @@ def parse_start(data, requirements_output: Path, list_version: str,
             spec = requirement_to_spec(requirement, requirements_output)
             stage_context.validate_spec_delivery(spec)
             try:
-                plan = _build_plan(spec, use_llm, provider)
+                plan = _build_plan(spec, use_llm, provider, attempt_log=attempt_log)
             except ValueError as exc:
                 raise ValueError(f"需求规格无法生成计划：{exc}") from None
             summary = f"需求模块生成 {spec['spec_id']} v{spec['version']}"

@@ -30,7 +30,9 @@ TYPE_SEVERITY = {
     "CONSTRAINT_UNCERTAIN": "major",
     "CONSTRAINT_RISK": "major",
     "CONSTRAINT_UNVERIFIED": "major",
-    "ACCEPTANCE_NOT_MEASURABLE": "major",
+    "ACCEPTANCE_NOT_MEASURABLE": "blocking",
+    "ACCEPTANCE_SOURCE_INVALID": "blocking",
+    "ACCEPTANCE_CONFLICT": "blocking",
     "MAPPING_INCONSISTENT": "major",
     "NON_GOAL_OVERLAP": "major",
     "DECISION_NO_REASON": "blocking",
@@ -51,7 +53,9 @@ TYPE_LABEL = {
     "CONSTRAINT_UNCERTAIN": "约束与方案关系待定向复核",
     "CONSTRAINT_RISK": "人力与并行度不匹配",
     "CONSTRAINT_UNVERIFIED": "约束没有核对方式",
-    "ACCEPTANCE_NOT_MEASURABLE": "验收条件不可度量",
+    "ACCEPTANCE_NOT_MEASURABLE": "验收条件不可判定",
+    "ACCEPTANCE_SOURCE_INVALID": "验收来源或编号不一致",
+    "ACCEPTANCE_CONFLICT": "验收预期存在冲突",
     "MAPPING_INCONSISTENT": "需求与模块映射不一致",
     "NON_GOAL_OVERLAP": "非目标与方案范围重叠",
     "DECISION_NO_REASON": "决策缺少理由",
@@ -65,16 +69,56 @@ MEASURABLE = re.compile(
     r"\d+\s*(?:%|台|步|小时|分钟|天|人|次|条|ms|秒)|[≤≥<>]|通过率|成功率|阈值|100%|"
     r"输入样例|预期输出|逐项一致|断言|测试用例|输入\s*[:：]|预期\s*[:：]")
 
+# 可判定的可观察结果：页面状态、数据变化、错误提示、禁止操作、持久化结果。
+# 仅在验收缺少结构化 expected 时作为候选识别；有结构化动作/预期时直接以结构化字段为准。
+OBSERVABLE_OUTCOME = re.compile(
+    r"显示|展示|出现|呈现|进入|返回|输出|打印|提示|报错|错误|拒绝|阻止|拦截|阻断|"
+    r"成功|失败|保存|保留|仍在|不变|更新|新增|移除|删除|增加|减少|清空|恢复|刷新|"
+    r"持久化|跳转|重定向|加载|列出|包含|一致|等于|校验|允许|禁止|不可|禁用|可点击|"
+    r"可访问|可见|为空|非空|通过|写入|读取|记录|状态|名单|列表|页面|按钮|数据|关闭|开启",
+    re.I)
+
+# 只看感受、程度或空泛“预期”，没有可观察结果。
+VAGUE_OUTCOME = re.compile(r"尽快|体验|友好|流畅|美观|合理|尽量|适当|优化|完善|达到预期|良好")
+
+
+def _acceptance_decidability(row: dict[str, Any]) -> tuple[bool, str, str]:
+    """判断一条验收是否具备可判定条件：优先结构化字段，关键词只做候选识别。"""
+    expected = str(row.get("expected") or "").strip()
+    input_text = str(row.get("input") or "").strip()
+    action = str(row.get("action") or "").strip()
+    criterion = str(row.get("criterion") or "").strip()
+    status = str(row.get("parse_status") or "").strip()
+    if status == "ambiguous":
+        return False, "ambiguous", (str(row.get("ambiguity_reason") or "").strip()
+                                     or "验收文本无法可靠分离动作与预期，需补全或定向复核")
+    if expected:
+        if not (input_text or action or row.get("preconditions")):
+            return False, "missing_input", "验收有预期但缺少输入或操作步骤"
+        # 结构化预期仍在，但验收描述被替换成空泛表述：原文与契约不一致，仍需修订。
+        if (criterion and VAGUE_OUTCOME.search(criterion)
+                and not OBSERVABLE_OUTCOME.search(criterion)
+                and expected not in criterion):
+            return False, "vague", "验收描述为空泛表述，且未包含结构化预期"
+        return True, "structured", ""
+    # 历史规格只有 criterion 文本：用可观察结果识别候选，不直接靠业务关键词放行空泛描述。
+    if MEASURABLE.search(criterion):
+        return True, "legacy", ""
+    if OBSERVABLE_OUTCOME.search(criterion) and not VAGUE_OUTCOME.search(criterion):
+        return True, "legacy", ""
+    return False, "vague", "验收缺少可观察、可比较的预期结果"
+
 
 def _issue(rows: list[dict[str, Any]], issue_type: str, message: str, *,
            requirement_ids: list[str] | None = None,
            constraint_ids: list[str] | None = None,
-           fix_hint: str = "") -> None:
+           fix_hint: str = "",
+           severity: str | None = None) -> None:
     rows.append({
         "id": f"AUD-{len(rows) + 1:02d}",
         "type": issue_type,
         "label": TYPE_LABEL[issue_type],
-        "severity": TYPE_SEVERITY[issue_type],
+        "severity": severity or TYPE_SEVERITY[issue_type],
         "message": message,
         "requirement_ids": requirement_ids or [],
         "constraint_ids": constraint_ids or [],
@@ -309,14 +353,77 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
                constraint_ids=[cid], fix_hint="写明如何验证该约束")
 
     measurable = 0
+    ambiguous = 0
+    seen_acceptance: dict[str, dict[str, Any]] = {}
+    seen_source: dict[str, dict[str, Any]] = {}
     for row in spec.acceptance:
-        if MEASURABLE.search(row["criterion"]):
+        row_id = str(row.get("id") or "")
+        source_id = str(row.get("source_acceptance_id") or "")
+        # 同编号/同来源的验收不能被悄悄替换成不同预期。
+        checks = [(row_id, seen_acceptance, "验收编号")]
+        if source_id:
+            checks.append((source_id, seen_source, "来源验收编号"))
+        for key, table, label in checks:
+            if not key:
+                continue
+            previous = table.get(key)
+            if previous is None:
+                table[key] = row
+                continue
+            prev_expected = str(previous.get("expected") or "").strip()
+            prev_input = str(previous.get("input") or "").strip()
+            prev_criterion = str(previous.get("criterion") or "").strip()
+            if (prev_expected != str(row.get("expected") or "").strip()
+                    or prev_input != str(row.get("input") or "").strip()
+                    or prev_criterion != str(row.get("criterion") or "").strip()):
+                _issue(issues, "ACCEPTANCE_CONFLICT",
+                       f"{label} {key} 存在不同验收预期：{prev_criterion[:40]} / "
+                       f"{str(row.get('criterion') or '')[:40]}",
+                       requirement_ids=[row["requirement_id"]],
+                       fix_hint="核对冻结验收原文，同一编号只能绑定同一业务预期")
+            elif label == "验收编号" and previous is not row:
+                _issue(issues, "ACCEPTANCE_CONFLICT",
+                       f"验收编号 {key} 重复出现",
+                       requirement_ids=[row["requirement_id"]],
+                       fix_hint="为重复验收分配独立编号")
+        if str(row.get("origin") or "") == "frozen_requirement":
+            source = row.get("source") if isinstance(row.get("source"), dict) else {}
+            if not source_id or (source.get("requirement_id") and
+                                 str(source.get("requirement_id")) != row["requirement_id"]):
+                _issue(issues, "ACCEPTANCE_SOURCE_INVALID",
+                       f"{row['id']} 缺少可追溯的冻结验收来源编号",
+                       requirement_ids=[row["requirement_id"]],
+                       fix_hint="从冻结基线的验收索引补齐 source_acceptance_id")
+            raw = str(row.get("raw") or "")
+            if raw:
+                from .spec import _parse_acceptance_text
+                parsed = _parse_acceptance_text(raw)
+                if parsed["parse_status"] == "structured":
+                    if (str(row.get("expected") or "").strip()
+                            and str(row.get("expected") or "").strip() != parsed["expected"]):
+                        _issue(issues, "ACCEPTANCE_CONFLICT",
+                               f"{row['id']} 的预期与冻结验收原文不一致",
+                               requirement_ids=[row["requirement_id"]],
+                               fix_hint="恢复冻结验收原文的预期，或走需求修订与新版本冻结")
+                    if (str(row.get("input") or "").strip()
+                            and str(row.get("input") or "").strip() != parsed["input"]):
+                        _issue(issues, "ACCEPTANCE_CONFLICT",
+                               f"{row['id']} 的输入/操作与冻结验收原文不一致",
+                               requirement_ids=[row["requirement_id"]],
+                               fix_hint="恢复冻结验收原文的输入/操作，或走需求修订与新版本冻结")
+        ok, kind, reason = _acceptance_decidability(row)
+        if ok:
             measurable += 1
         else:
+            if kind == "ambiguous":
+                ambiguous += 1
             _issue(issues, "ACCEPTANCE_NOT_MEASURABLE",
-                   f"{row['id']} 的验收条件缺少可度量口径：{row['criterion']}",
+                   f"{row['id']} 不满足可判定条件（{reason}）："
+                   f"{row.get('criterion') or row.get('raw') or ''}",
                    requirement_ids=[row["requirement_id"]],
-                   fix_hint="补充阈值、数量或判定方式")
+                   fix_hint=("补全动作/输入与预期后重新校验，歧义项进入定向复核"
+                             if kind != "missing_input"
+                             else "补充输入或操作步骤，不得只用套话填充预期"))
 
     for non_goal in spec.non_goals:
         choice = str(non_goal.get("choice", ""))
@@ -332,6 +439,14 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
         "minor": sum(1 for row in issues if row["severity"] == "minor"),
     }
     counts["total"] = len(issues)
+    uncertain_constraint = any(row["type"] == "CONSTRAINT_UNCERTAIN" for row in issues)
+    passed = counts["blocking"] == 0 and not uncertain_constraint
+    if not passed:
+        verdict = "needs_revision"
+    elif counts["major"] or counts["minor"]:
+        verdict = "passed_with_notes"
+    else:
+        verdict = "passed"
     return {
         "spec_ref": {"spec_id": spec.spec_id, "version": spec.version,
                      "hash": spec.hash},
@@ -339,15 +454,17 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
                          "version": snapshot.version, "hash": snapshot.hash},
         "issues": issues,
         "counts": counts,
-        "passed": counts["blocking"] == 0 and not any(
-            row["type"] == "CONSTRAINT_UNCERTAIN" for row in issues),
+        "passed": passed,
+        "verdict": verdict,
+        "ready_for_coding": verdict != "needs_revision",
         "checks": {
             "coverage": {"requirements": coverage_total,
                          "with_decision": covered_decisions,
                          "with_module": covered_modules,
                          "with_acceptance": covered_acceptance},
             "constraints": {"total": len(snapshot.constraints), "verified": verified},
-            "acceptance": {"total": len(spec.acceptance), "measurable": measurable},
+            "acceptance": {"total": len(spec.acceptance), "measurable": measurable,
+                           "ambiguous": ambiguous},
         },
     }
 

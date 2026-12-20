@@ -1,0 +1,452 @@
+{
+  "raw_draft": {
+    "product": {
+      "goal": "为普通用户提供一款可直接在浏览器中打开使用的轻量级四则运算器，以简洁的按钮式交互完成加、减、乘、除计算，不依赖任何后端服务与第三方SDK。",
+      "target_users": [
+        "需要快速进行基础加减乘除计算的大众用户（学生、日常办公人员等）",
+        "需要反复练习口算的小学生及辅导家长"
+      ],
+      "scenarios": [
+        "用户在页面中输入数字和运算符，点击 '=' 得到计算结果",
+        "学生在移动端浏览器上临时做几道口算题练习",
+        "用户在无安装计算器App的设备上通过浏览器快速计算"
+      ],
+      "platform": [
+        "运行环境：支持 ES2015+ 的现代浏览器（Chrome 90+/Safari 15+/Firefox 90+）",
+        "无 IE11 兼容要求",
+        "无后端服务、数据库、第三方 SDK 依赖",
+        "适配桌面浏览器和手机浏览器两种屏幕尺寸"
+      ],
+      "non_goals": [
+        {
+          "item": "括号优先级与表达式解析",
+          "reason": "首版仅支持单次简单二元或链式按键计算，不含 '(' ')' 嵌套逻辑"
+        },
+        {
+          "item": "运算历史记录与本地存储",
+          "reason": "首版不预设计算历史保存功能，后续根据用户数据验证决定是否引入"
+        },
+        {
+          "item": "语音输入 / 手写识别等多模态输入",
+          "reason": "核心交互场景为键盘快速输入，多模态会降低操作效率且缺乏真实需求支撑"
+        },
+        {
+          "item": "任意精度大数库 / Decimal 库集成",
+          "reason": "首版采用 JavaScript Number + toFixed 方案覆盖常规场景，超大整数或超高精度留作后续迭代"
+        },
+        {
+          "item": "进度追踪、错题本、限时挑战等游戏化功能",
+          "reason": "MVP 阶段聚焦基础计算能力；数据追踪类增值特性在 MVP 上线后根据留存数据决定是否追加"
+        },
+        {
+          "item": "云端同步、协作计算或 AI 辅助",
+          "reason": "项目定位为纯前端离线工具，不涉及账号与云服务"
+        }
+      ],
+      "launch_conditions": [
+        "各目标浏览器版本上通过页面展示测试，无明显布局错乱"
+      ]
+    },
+    "decision_table": {
+      "input_form": "按钮式计算器 UI（数字键 0-9、小数点 '.'、运算符 '+ - * /'、等号 '='、清除 'C'），每次按键逐位输入，不支持自由文本表达式输入（如 '3+4*2'）。",
+      "scope": "必须：整数输入、小数输入、加减乘除四则运算、除零错误处理、无效输入过滤。不包含：括号、优先级、分数、表达式解析、历史记录。",
+      "error_handling": "除数为零显示 'Error' 而非 Infinity；连续点号如 '2.5.3' 拦截只保留最后一个点；空输入提交视为无效并提示 '请输入有效数字'；非数字字符自动过滤；不中断程序运行。",
+      "output_rules": "输出精度默认保留 8 位小数，超出部分自动舍入；去除末尾多余的零使结果更紧凑（parseFloat(toFixed(8))）；结果为整数时直接显示整数形式。",
+      "pending_facts": []
+    },
+    "requirements": [
+      {
+        "name": "REQ-001 基本四则运算",
+        "text": "系统应支持用户通过按钮依次输入两个数字和一个运算符（加、减、乘、除），按下等号后给出计算结果。",
+        "user_goal": "完成一次基础算术计算并获得准确结果。",
+        "priority": "must",
+        "actors": [
+          "用户"
+        ],
+        "preconditions": [
+          "用户在支持 ES2015+ 的现代浏览器中打开了 index.html 页面",
+          "页面已完整加载，计算器 UI 处于可用状态"
+        ],
+        "external_dependencies": [],
+        "trigger": "用户点击数字键和运算符键后按下等号键。",
+        "normal_flow": [
+          "用户首次输入第一个操作数（支持整数和小数）",
+          "用户选择一个运算符（+、-、*、/ 之一）",
+          "用户输入第二个操作数（支持整数和小数）",
+          "用户点击等号键 '='",
+          "系统执行对应运算",
+          "系统将结果呈现在显示屏上"
+        ],
+        "exceptions": [
+          "输入过程中用户误操作可点击 'C' 键清空重新输入",
+          "若第二个操作数为 0 且运算符为除法，显示 'Error' 错误提示"
+        ],
+        "rules": [
+          "浮点数运算需通过 (a * b).toFixed(10) → parseFloat() 策略消除尾数误差（如 0.1 + 0.2 = 0.3 而非 0.30000000000000004）",
+          "输出结果保留最多 8 位小数，去除尾部多余零",
+          "每轮仅处理一个完整运算，不可链式连算"
+        ],
+        "acceptance": [
+          "输入：操作数='3', 运算符='+', 操作数='5', 按下 '=' → 预期：显示 '8'",
+          "输入：操作数='10', 运算符='-', 操作数='4.5', 按下 '=' → 预期：显示 '5.5'",
+          "输入：操作数='6', 运算符='*', 操作数='7', 按下 '=' → 预期：显示 '42'",
+          "输入：操作数='20', 运算符='/', 操作数='3', 按下 '=' → 预期：显示 '6.66666667'",
+          "输入：操作数='1', 运算符='/', 操作数='0', 按下 '=' → 预期：显示 'Error'"
+        ],
+        "sources": [
+          "idea"
+        ],
+        "decisions": [
+          "DEC-001"
+        ],
+        "assumptions": [
+          "ASM-001",
+          "ASM-002"
+        ]
+      },
+      {
+        "name": "REQ-002 错误输入处理",
+        "text": "系统应对非法或异常输入做前置过滤并在界面上给出友好错误提示，不中断程序运行。",
+        "user_goal": "用户输入不规范内容时仍能获得清晰反馈并可继续操作。",
+        "priority": "must",
+        "actors": [
+          "用户"
+        ],
+        "preconditions": [
+          "计算器 UI 处于可用状态"
+        ],
+        "external_dependencies": [],
+        "trigger": "用户输入包含非数字字符、多个小数点、空输入或触发除零。",
+        "normal_flow": [
+          "用户输入内容经实时过滤检查",
+          "发现异常时给出对应的错误提示"
+        ],
+        "exceptions": [],
+        "rules": [
+          "连续输入多个小数点 '.' 时只保留最后一次输入的点位",
+          "直接按下运算符或等号而未输入操作数时，视为空输入，显示 '请输入有效数字'",
+          "除数为零时显示 'Error' 而非 'Infinity' 或 NaN",
+          "非数字字符在输入阶段即被过滤，不会出现在显示屏上"
+        ],
+        "acceptance": [
+          "输入：'2.5.3' → 预期：最终显示 '2.5'（只保留最后一个点位置）",
+          "输入：直接按下 '+' → 预期：显示 '请输入有效数字'",
+          "输入：操作数='5', 运算符='/', 操作数='0' → 预期：显示 'Error'"
+        ],
+        "sources": [
+          "CLM-005"
+        ],
+        "decisions": [],
+        "assumptions": [
+          "ASM-003"
+        ]
+      },
+      {
+        "name": "REQ-003 清除与重置",
+        "text": "用户可通过 'C' 键清除当前全部输入和显示，回到初始空状态。",
+        "user_goal": "用户可以一键清除当前计算过程重新开始。",
+        "priority": "must",
+        "actors": [
+          "用户"
+        ],
+        "preconditions": [
+          "计算器 UI 处于可用状态"
+        ],
+        "external_dependencies": [],
+        "trigger": "用户点击 'C' 键。",
+        "normal_flow": [
+          "用户点击 'C' 键",
+          "显示屏内容清空并恢复为默认占位文字（如 '0'）"
+        ],
+        "exceptions": [],
+        "rules": [
+          "清除操作不影响程序运行状态"
+        ],
+        "acceptance": [
+          "输入：'3+5'（未按等号）→ 点击 'C' → 预期：显示回 '0' 或空白占位符"
+        ],
+        "sources": [
+          "idea"
+        ],
+        "decisions": [],
+        "assumptions": []
+      },
+      {
+        "name": "REQ-004 响应式布局适配",
+        "text": "计算器界面应自适应桌面浏览器和手机浏览器两种屏幕尺寸，确保按钮可正常点击、结果显示不被截断。",
+        "user_goal": "用户在桌面端和移动端都能获得可用的操作体验。",
+        "priority": "should",
+        "actors": [
+          "用户"
+        ],
+        "preconditions": [
+          "页面在现代浏览器中加载完毕"
+        ],
+        "external_dependencies": [],
+        "trigger": "N/A（运行时自动生效）",
+        "normal_flow": [
+          "系统在桌面分辨率下以网格布局展示按钮和操作区",
+          "系统在移动分辨率下自动缩放按钮大小和排列密度以适应窄屏"
+        ],
+        "exceptions": [],
+        "rules": [
+          "手机屏幕上按钮触控区域至少 44×44px"
+        ],
+        "acceptance": [
+          "在 Chrome DevTools 模拟 iPhone 14 尺寸（390x844）打开页面 → 预期：所有按钮可见可点，无横向滚动条",
+          "在 1920x1080 分辨率浏览器窗口打开页面 → 预期：计算器居中显示，布局完整"
+        ],
+        "sources": [
+          "ASM-003"
+        ],
+        "decisions": [],
+        "assumptions": [
+          "ASM-003"
+        ]
+      },
+      {
+        "name": "REQ-005 精度控制",
+        "text": "系统对所有浮点数运算结果应用精度消歧策略，保证相同数学运算在不同浏览器下输出一致。",
+        "user_goal": "用户获取的计算结果不因 JS 浮点精度问题出现差异。",
+        "priority": "must",
+        "actors": [
+          "用户",
+          "系统"
+        ],
+        "preconditions": [
+          "用户已完成输入并按下等号"
+        ],
+        "external_dependencies": [],
+        "trigger": "运算结果涉及浮点数时自动触发精度处理。",
+        "normal_flow": [
+          "系统对原始运算结果调用 toFixed(10) 再 parseFloat()",
+          "对返回结果格式化至最多 8 位小数",
+          "将处理后结果展示在屏幕上"
+        ],
+        "exceptions": [],
+        "rules": [
+          "使用 (value).toFixed(10) → parseFloat() 消除尾数误差",
+          "进一步格式化：parseFloat(result.toFixed(8)) 限制最多 8 位小数",
+          "整数结果直接显示整数形式不带小数点"
+        ],
+        "acceptance": [
+          "输入：操作数='0.1', 运算符='+', 操作数='0.2' → 预期：显示 '0.3'（而非 '0.30000000000000004'）",
+          "输入：操作数='1', 运算符='/', 操作数='3' → 预期：显示 '0.33333333'",
+          "输入：操作数='999999999999', 运算符='*', 操作数='0.000001' → 预期：显示合理精度的结果（约 '999999.999999'）"
+        ],
+        "sources": [
+          "CLM-004",
+          "CLM-001"
+        ],
+        "decisions": [],
+        "assumptions": [
+          "ASM-001",
+          "ASM-002",
+          "ASM-004"
+        ]
+      },
+      {
+        "name": "REQ-006 纯静态部署",
+        "text": "项目以纯 HTML/CSS/JS 单文件或多文件形式交付，无需构建工具、无需服务器即可运行。",
+        "user_goal": "用户下载或访问后即可直接使用，无需配置复杂环境。",
+        "priority": "must",
+        "actors": [
+          "用户",
+          "开发者"
+        ],
+        "preconditions": [],
+        "external_dependencies": [],
+        "trigger": "N/A（部署形态约束）",
+        "normal_flow": [],
+        "exceptions": [],
+        "rules": [
+          "所有逻辑封装在 index.html + style.css + app.js 中",
+          "直接双击 index.html 或通过 file:// 协议打开即可使用"
+        ],
+        "acceptance": [
+          "下载项目文件 → 双击 index.html → 预期：计算器正常加载并可执行全部计算功能"
+        ],
+        "sources": [
+          "CLM-003"
+        ],
+        "decisions": [],
+        "assumptions": [
+          "ASM-005"
+        ]
+      }
+    ],
+    "assumptions": [
+      {
+        "text": "默认优先支持整数和小数输入，分数运算留作后续迭代。",
+        "verify_by": "上线后统计用户实际输入失败率，决定是否需要增加分数支持。"
+      },
+      {
+        "text": "默认采用按钮式计算器 UI（数字键 + 运算符键 + 等号），不预设计算历史记录功能。",
+        "verify_by": "通过用户操作数据验证是否有保存历史的需求；若有则在 scope 外追加。"
+      },
+      {
+        "text": "默认适配桌面浏览器和手机浏览器两种屏幕尺寸。",
+        "verify_by": "在主流分辨率和设备模拟器上进行页面展示测试。"
+      },
+      {
+        "text": "用户群体为一般大众（学生/日常场景），非嵌入式或金融级高精度需求。",
+        "verify_by": "与用户确认后修改 user 画像和需求描述。"
+      },
+      {
+        "text": "运算范围为 IEEE 754 双精度浮点数可覆盖的常规场景，不需要任意精度大数。",
+        "verify_by": "用户声明是否需要处理超大整数或极高精度小数；若不则需要引入 Decimal 库并更新范围。"
+      },
+      {
+        "text": "需求仅包含一次完整的二元四则运算（A op B），不含括号优先级和表达式解析。",
+        "verify_by": "与产品确认输入语法范围；若包含括号则需要引入表达式解析库或手写 parser 并变更 scope。"
+      },
+      {
+        "text": "输出精度保留最多 8 位小数，去除尾部多余零使结果更紧凑。",
+        "verify_by": "在 POC 阶段手动测试 0.1+0.2、1/3 等边界用例验证效果；若不满意则调整位数。"
+      },
+      {
+        "text": "部署目标为支持 ES2015+ 的现代浏览器，无 IE11 兼容要求。",
+        "verify_by": "确认目标浏览器版本矩阵。"
+      },
+      {
+        "text": "无后端服务、数据库、第三方 SDK 依赖。",
+        "verify_by": "检查是否有记录运算历史、用户账号或云端统计等扩展需求；若有则在 scope 外移除或标记为非目标。"
+      },
+      {
+        "text": "项目可以在不依赖任何后端服务的前提下完成全部功能（纯前端实现）。",
+        "verify_by": "确认不需要云端历史记录同步、协作计算或 AI 辅助功能；若需要则在 non_goals 中标注。"
+      }
+    ],
+    "decisions": [
+      {
+        "scope": "交互模式 — 按钮式 vs 自由文本",
+        "choice": "按钮式计算器 UI（数字键 + 运算符键 + 等号）",
+        "reason": "四则运算器的通用认知是类似手机计算器的逐步输入方式；自由文本表达式输入会引入括号、优先级等未定义规则，超出 MVP 范围。",
+        "policy": "reviewed_default"
+      },
+      {
+        "scope": "输出精度",
+        "choice": "最多 8 位小数，去尾零",
+        "reason": "8 位在绝大多数日常场景足够精确，同时避免过长小数的阅读困扰；符合 IEEE 754 常规使用场景定位。",
+        "policy": "reviewed_default"
+      },
+      {
+        "scope": "除法除零处理",
+        "choice": "显示 'Error' 而非 Infinity",
+        "reason": "给普通用户的错误提示更具可读性，避免暴露技术细节。",
+        "policy": "reviewed_default"
+      },
+      {
+        "scope": "部署方式",
+        "choice": "纯前端单页（index.html + style.css + app.js），file:// 协议直接打开",
+        "reason": "用户明确要求 Web 形式；最小化复杂度、最快速度上线的方案是无后端直接打开；与 '无第三方依赖' 一致。",
+        "policy": "reviewed_default"
+      },
+      {
+        "scope": "精度消歧策略",
+        "choice": "(value).toFixed(10) → parseFloat() 消除 JS 浮点尾数误差",
+        "reason": "JavaScript 经典 0.1+0.2 问题的标准解法；相比引入 Decimal 库显著降低实现成本，且足以覆盖大众场景。",
+        "policy": "reviewed_default"
+      }
+    ]
+  },
+  "delivery_contract": {
+    "app_type": "web",
+    "capability": "static_web",
+    "supported": true,
+    "interaction": "web",
+    "delivery": "multi_file",
+    "entry": "index.html",
+    "start": "浏览器打开 index.html（file://）",
+    "launch": "file",
+    "offline": true,
+    "allows_backend": false,
+    "allows_network": false,
+    "allows_external_dependencies": false,
+    "required_artifacts": [
+      "index.html",
+      "style.css",
+      "app.js"
+    ],
+    "user_io": {},
+    "error_semantics": "",
+    "references": {},
+    "source": "reviewed_default",
+    "declared_source": "",
+    "decisions": [
+      {
+        "field": "app_type",
+        "value": "web",
+        "source": "reviewed_default",
+        "reason": "用户明确 'Web 形式'，结合 '无需后端服务' 的约束，选择纯静态 Web（而非 Node CLI）。"
+      },
+      {
+        "field": "interaction",
+        "value": "web",
+        "source": "reviewed_default",
+        "reason": "四则运算器的通用认知是按钮式计算器 UI（类似手机计算器），自由文本表达式会引入括号/优先级等未定义规则。"
+      },
+      {
+        "field": "delivery",
+        "value": "multi_file",
+        "source": "reviewed_default",
+        "reason": "用户无构建工具/打包需求，最小复杂度方案为多文件（index.html + style.css + app.js），可直接双击打开。"
+      },
+      {
+        "field": "launch",
+        "value": "file",
+        "source": "reviewed_default",
+        "reason": "纯静态多文件无需服务器，按启动方式约定：静态页面的用户访问方式为 file。"
+      },
+      {
+        "field": "entry",
+        "value": "index.html",
+        "source": "reviewed_default",
+        "reason": "标准 Web 入口文件命名为 index.html，便于直接双击打开。"
+      },
+      {
+        "field": "allows_backend",
+        "value": false,
+        "source": "reviewed_default",
+        "reason": "用户未提后端需求，且上下文明确声明 '无后端服务依赖'，默认不允许。"
+      },
+      {
+        "field": "offline",
+        "value": true,
+        "source": "reviewed_default",
+        "reason": "纯前端实现，所有逻辑运行在浏览器内，天然支持离线使用。"
+      },
+      {
+        "field": "allows_network",
+        "value": false,
+        "source": "reviewed_default",
+        "reason": "项目定位离线工具，无需网络请求（API 调用/数据上报等）。"
+      },
+      {
+        "field": "allows_external_dependencies",
+        "value": false,
+        "source": "reviewed_default",
+        "reason": "用户要求无第三方 SDK，精度处理用原生 JS toFixed() 解决，不需外部依赖。"
+      },
+      {
+        "field": "required_artifacts",
+        "value": [
+          "index.html",
+          "style.css",
+          "app.js"
+        ],
+        "source": "reviewed_default",
+        "reason": "基于多文件交付默认值：HTML 结构文件、CSS 样式文件、JS 逻辑文件分别对应 index.html/style.css/app.js。"
+      },
+      {
+        "field": "start",
+        "value": "浏览器打开 index.html（file://）",
+        "source": "reviewed_default",
+        "reason": "非 Web 服务型应用，无法提供启动命令，留空以避免误导。"
+      }
+    ],
+    "reviewed": false,
+    "review_status": "pending_review",
+    "review": {}
+  }
+}

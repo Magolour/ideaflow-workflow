@@ -95,6 +95,9 @@ def _default_live_progress() -> dict[str, Any]:
         "round": 0,
         "spec_step": "",
         "completed_spec_steps": [],
+        "current_action": "",
+        "output_repair": "",
+        "batches": {"total": 0, "done": [], "current": "", "failed": ""},
     }
 
 
@@ -110,6 +113,14 @@ def _copy_live_progress(lp: dict[str, Any]) -> dict[str, Any]:
         "round": int(lp.get("round") or 0),
         "spec_step": lp.get("spec_step", ""),
         "completed_spec_steps": list(lp.get("completed_spec_steps") or []),
+        "current_action": lp.get("current_action", ""),
+        "output_repair": lp.get("output_repair", ""),
+        "batches": {
+            "total": int((lp.get("batches") or {}).get("total") or 0),
+            "done": list((lp.get("batches") or {}).get("done") or []),
+            "current": (lp.get("batches") or {}).get("current", ""),
+            "failed": (lp.get("batches") or {}).get("failed", ""),
+        },
     }
 
 
@@ -429,14 +440,59 @@ class Job:
                     lp["completed_spec_steps"].append(step)
                 if step == "done":
                     lp["spec_step"] = "done"
+            elif etype == "batch_start":
+                batches = lp.setdefault("batches", {"total": 0, "done": [], "current": "", "failed": ""})
+                batches["total"] = int(event.get("batch_total") or batches.get("total") or 0)
+                batches["current"] = str(event.get("batch_id") or "")
+                batches["failed"] = ""
+                lp["current_action"] = f"需求初稿批次 {batches['current']} 请求中"
+            elif etype == "batch_done":
+                batches = lp.setdefault("batches", {"total": 0, "done": [], "current": "", "failed": ""})
+                bid = str(event.get("batch_id") or "")
+                if bid and bid not in batches["done"]:
+                    batches["done"].append(bid)
+                batches["total"] = int(event.get("batch_total") or batches.get("total") or 0)
+                if batches.get("current") == bid:
+                    batches["current"] = ""
+                lp["current_action"] = f"需求初稿批次 {bid} 已完成"
+            elif etype == "output_repair":
+                lp["output_repair"] = str(event.get("action") or "输出修复中")
+                lp["current_action"] = lp["output_repair"]
+            elif etype == "role_missing":
+                lp["current_action"] = f"角色缺失：{event.get('role', '')}"
+            elif etype == "provider_blocked":
+                batches = lp.setdefault("batches", {"total": 0, "done": [], "current": "", "failed": ""})
+                batches["failed"] = str(event.get("batch_id") or event.get("role") or "")
+                lp["current_action"] = str(event.get("action") or "调用超时，已保存恢复位置")
 
         if lock is None:
             _apply()
             return
         with lock:
-            before = (self.live_progress["phase"], self.live_progress["spec_step"], self.live_progress["round"])
+            before = json.dumps({
+                "phase": self.live_progress.get("phase"),
+                "spec_step": self.live_progress.get("spec_step"),
+                "round": self.live_progress.get("round"),
+                "substage": self.live_progress.get("substage"),
+                "active": self.live_progress.get("active_roles"),
+                "done": self.live_progress.get("done_roles"),
+                "failed": self.live_progress.get("failed_roles"),
+                "batches": self.live_progress.get("batches"),
+                "action": self.live_progress.get("current_action"),
+            }, ensure_ascii=False, sort_keys=True)
             _apply()
-            if before != (self.live_progress["phase"], self.live_progress["spec_step"], self.live_progress["round"]):
+            after = json.dumps({
+                "phase": self.live_progress.get("phase"),
+                "spec_step": self.live_progress.get("spec_step"),
+                "round": self.live_progress.get("round"),
+                "substage": self.live_progress.get("substage"),
+                "active": self.live_progress.get("active_roles"),
+                "done": self.live_progress.get("done_roles"),
+                "failed": self.live_progress.get("failed_roles"),
+                "batches": self.live_progress.get("batches"),
+                "action": self.live_progress.get("current_action"),
+            }, ensure_ascii=False, sort_keys=True)
+            if before != after:
                 self.persist()
 
     def view(self, *, include_result: bool = True, store: "JobStore | None" = None) -> dict[str, Any]:
@@ -601,6 +657,9 @@ class JobStore:
                 if job._cancelled:
                     job.state = "cancelled"
                     job.finished_at = time.time()
+                    job.live_progress["active_roles"] = []
+                    job.live_progress["current_action"] = "已停止"
+                    job.persist()
 
         job._worker = threading.Thread(target=work, daemon=True)
         job._worker.start()
@@ -754,6 +813,14 @@ class JobStore:
             "repair_count": 0,
             "elapsed_ms": round(((time.time() - job.started_at) * 1000)),
             "offline_template": job.backend == "mock",
+            "recovery_task": "",
+            "recovery_reason": "",
+            "recovery_executed": None,
+            "recovery_blocked_reason": "",
+            "failed_stage": "",
+            "revision_candidates": [],
+            "budget_exhausted": False,
+            "retry_allowed": False,
         }
         if code in {"INTERNAL_ERROR", "RESULT_ERROR"}:
             details["failure_class"] = "internal_error"
@@ -784,6 +851,20 @@ class JobStore:
                     details["current_action"] = details["stop_reason"] or code
                     details["baseline_version"] = baseline.get("version")
                     budget = baseline.get("budget") or {}
+                    details["budget_exhausted"] = bool(
+                        budget.get("exhausted")
+                        or str(baseline.get("stop_reason") or "") == "budget_exhausted")
+                    recovery_info = budget.get("recovery") if isinstance(budget.get("recovery"), dict) else {}
+                    details["recovery_task"] = str(recovery_info.get("recovery_task") or "")
+                    details["recovery_reason"] = str(recovery_info.get("recovery_reason") or "")
+                    details["recovery_executed"] = recovery_info.get("executed")
+                    details["recovery_blocked_reason"] = str(recovery_info.get("blocked_reason") or "")
+                    details["failed_stage"] = str(budget.get("failed_stage") or "")
+                    details["revision_candidates"] = [
+                        {"issue_ids": row.get("issue_ids"), "status": row.get("status"),
+                         "validation": row.get("validation")}
+                        for row in (budget.get("revision_candidates") or [])
+                        if isinstance(row, dict)]
                     details["total_calls"] = int(budget.get("total_calls") or 0)
                     details["attempt"] = int(budget.get("attempt") or 1)
                     details["cumulative_active_seconds"] = float(
@@ -817,11 +898,18 @@ class JobStore:
                             "no_progress": "本轮没有有效进展，已暂停",
                             "budget_exhausted": "预算已耗尽",
                             "round_limit": "达到配置的轮次上限",
+                            "review_defects_pending": "审查发现新缺陷，待修订",
+                            "review_failed_pending": "审查发现新缺陷，待修订",
                             "internal_error": "内部检查或接线异常",
                             "external_blocked": "外部条件未落实",
                             "provider_error": "模型/认证/余额故障",
                             "environment_blocked": "运行环境不可用",
                             "initial_draft_invalid": "需求初稿无效",
+                            "missing_required_role": "必需角色恢复耗尽，已保存阻塞",
+                            "verification_output_blocked": "复核输出无效，保留待复核阻塞",
+                            "protocol_recovery_failed": "协议恢复失败，保留阻塞",
+                            "patch_rejected": "补丁被拒绝，尚未修改需求稿",
+                            "no_progress": "本轮没有有效进展",
                         }.get(details["stop_reason"], details["stop_reason"])
             except (OSError, ValueError, TypeError):
                 pass
@@ -831,6 +919,9 @@ class JobStore:
             details["current_action"] = message[:160]
         if job.backend == "mock":
             details["offline_template"] = True
+        details["retry_allowed"] = bool(
+            details.get("recoverable") and not details.get("budget_exhausted")
+            and details.get("failure_class") != "provider_error")
         return details
 
     def retry(self, job: Job, *, expected_state_version: int | None = None,
@@ -862,6 +953,22 @@ class JobStore:
                            or (job.flow == "spec" and self._retry_cache(job) is not None))
             if not recoverable:
                 raise ContractError("NO_CHECKPOINT", "该任务没有可恢复的检查点或模型输出缓存", "job_id")
+            if job.checkpoint is not None and Path(job.checkpoint).is_file():
+                try:
+                    checkpoint_data = read_json(Path(job.checkpoint))
+                    baseline = ((checkpoint_data.get("board") or {}).get("baseline")
+                                if isinstance(checkpoint_data, dict) else None)
+                    if isinstance(baseline, dict):
+                        budget = baseline.get("budget") or {}
+                        if budget.get("exhausted") or str(baseline.get("stop_reason") or "") == "budget_exhausted":
+                            raise ContractError(
+                                "BUDGET_EXHAUSTED",
+                                "当前累计预算已耗尽，不能普通重试；需先显式追加预算，再执行恢复任务",
+                                "job_id")
+                except ContractError:
+                    raise
+                except (OSError, ValueError, TypeError):
+                    pass
             job.state = "running"
             job.error = None
             job.finished_at = None
@@ -1392,6 +1499,22 @@ def _discussion_view(board: dict[str, Any] | None, events: list[dict[str, Any]])
     from .specflow import DISCUSSION_STAGES
 
     seen = {row.get("stage") for row in events if row.get("stage")}
+    baseline_obj = board.get("baseline") if isinstance(board.get("baseline"), dict) else {}
+    published = bool(
+        baseline_obj.get("status") == "published" or baseline_obj.get("published_at")
+        or (board.get("consensus") or {}).get("state") == "consensus")
+
+    def stage_done(key: str) -> bool:
+        if published or key in seen:
+            return True
+        if key == "baseline":
+            return bool(baseline_obj)
+        if key == "critique":
+            return bool(board.get("reviews"))
+        if key == "respond":
+            return bool(baseline_obj or board.get("issues"))
+        return False
+
     claims = list(board.get("claims") or [])
     objections = list(board.get("objections") or [])
     roles = []
@@ -1407,7 +1530,7 @@ def _discussion_view(board: dict[str, Any] | None, events: list[dict[str, Any]])
     return {
         "stage": board.get("stage"),
         "round": board.get("round"),
-        "stages": [{"key": key, "label": label, "done": key in seen}
+        "stages": [{"key": key, "label": label, "done": stage_done(key)}
                    for key, label in DISCUSSION_STAGES],
         "roles": roles,
         "claims": claims,

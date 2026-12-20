@@ -1,0 +1,2774 @@
+{
+  "schema_version": "1.0",
+  "baseline_id": "BL-001",
+  "version": 3,
+  "hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+  "status": "published",
+  "idea": "我想做一个web形式的四则运算器",
+  "constraints": [],
+  "product": {
+    "goal": "提供一个通过浏览器打开即可使用的四则运算器，支持加、减、乘、除基本运算，无需安装或登录。",
+    "target_users": [
+      "需要临时、快速四则运算且不愿为单次计算安装 App 的用户（基于假设，待验证）"
+    ],
+    "scenarios": [
+      "购物合计",
+      "AA 分账",
+      "简单核对等临时性计算场景（基于假设，待验证）"
+    ],
+    "scenario_records": [
+      {
+        "id": "SCN-01",
+        "actor": "",
+        "trigger": "",
+        "action": "购物合计",
+        "outcome": "",
+        "qualifiers": [],
+        "source_refs": [
+          "legacy_text"
+        ],
+        "text": "购物合计",
+        "aliases": [],
+        "review_required": false,
+        "review_reasons": []
+      },
+      {
+        "id": "SCN-02",
+        "actor": "",
+        "trigger": "",
+        "action": "AA 分账",
+        "outcome": "",
+        "qualifiers": [],
+        "source_refs": [
+          "legacy_text"
+        ],
+        "text": "AA 分账",
+        "aliases": [],
+        "review_required": false,
+        "review_reasons": []
+      },
+      {
+        "id": "SCN-03",
+        "actor": "",
+        "trigger": "",
+        "action": "简单核对等临时性计算场景",
+        "outcome": "",
+        "qualifiers": [
+          "基于假设，待验证"
+        ],
+        "source_refs": [
+          "legacy_text"
+        ],
+        "text": "简单核对等临时性计算场景（基于假设，待验证）",
+        "aliases": [],
+        "review_required": false,
+        "review_reasons": []
+      }
+    ],
+    "scenario_id_map": {},
+    "scenario_review_items": [],
+    "platform": [
+      "现代浏览器（具备运行 JavaScript 的环境），可通过本地文件 file:// 或静态服务打开页面"
+    ],
+    "non_goals": [
+      {
+        "item": "连续表达式求值（完整表达式解析、括号、运算符优先级）",
+        "reason": "首版按两数+单一运算符实现以消除顺序计算与表达式优先级的互斥分歧，规避优先级/括号带来的正确性风险；未采纳完整表达式解析器（CLM-016/CLM-017 的两种多运算符语义不适用）。"
+      },
+      {
+        "item": "科学运算（幂运算、括号表达式、函数）",
+        "reason": "四则运算仅含 +、-、×、÷；科学运算超出本版范围。"
+      },
+      {
+        "item": "计算历史 / 表达式历史",
+        "reason": "创新角色建议的 MVP 增强项（CLM-011），本版聚焦核心四则运算，未采纳，归档为后续候选。"
+      },
+      {
+        "item": "语音输入算式、AI 自然语言解析、炫酷主题动画",
+        "reason": "CLM-012 认定为伪创新，不提升算得快/算得准的核心任务，未采纳并归档。"
+      },
+      {
+        "item": "后端服务、账号登录、联网能力、多人协作/实时共享",
+        "reason": "纯前端静态单文件即可满足目标；CLM-008 明确无后端/第三方依赖，web 形式不隐含协作/共享/实时需求。"
+      },
+      {
+        "item": "沿用 JavaScript 默认精度显示（0.1+0.2 显示为 0.30000000000000004）",
+        "reason": "与算得准目标冲突，会被用户判定为算错（CLM-014）；本版改用十进制格式化输出，该基线口径归档。"
+      },
+      {
+        "item": "截断式小数输出（如 2÷3 显示为 0.6666666666、1÷6 显示为 0.1666666666）",
+        "reason": "与四舍五入策略竞争，本版选四舍五入为唯一生效值；截断策略未采纳，归档为历史建议。"
+      }
+    ],
+    "launch_conditions": [],
+    "delivery_contract": {
+      "app_type": "web",
+      "capability": "static_web",
+      "supported": true,
+      "interaction": "web",
+      "delivery": "single_file",
+      "entry": "index.html",
+      "start": "浏览器直接打开 index.html（file:// 打开方式）",
+      "launch": "file",
+      "offline": true,
+      "allows_backend": false,
+      "allows_network": false,
+      "allows_external_dependencies": false,
+      "required_artifacts": [
+        "index.html"
+      ],
+      "user_io": {},
+      "error_semantics": "",
+      "references": {},
+      "source": "reviewed_default",
+      "declared_source": "",
+      "decisions": [
+        {
+          "field": "app_type",
+          "value": "web",
+          "source": "user_requirement",
+          "reason": "原始需求明确提出 web形式的四则运算器，形态为 web。"
+        },
+        {
+          "field": "interaction",
+          "value": "web",
+          "source": "reviewed_default",
+          "reason": "web形式在浏览器内完成输入输出，交互为 web，无命令行入口。；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+        },
+        {
+          "field": "delivery",
+          "value": "single_file",
+          "source": "reviewed_default",
+          "reason": "原始需求未指定交付形态；按最小可执行方案选 single_file（CLM-007 单个静态 HTML + 原生 JS，无框架/构建/后端）。"
+        },
+        {
+          "field": "launch",
+          "value": "file",
+          "source": "reviewed_default",
+          "reason": "静态页面按 file:// 打开，launch=file；非命令入口、非 http 服务；程序不据关键词推断交付形态。"
+        },
+        {
+          "field": "entry",
+          "value": "index.html",
+          "source": "reviewed_default",
+          "reason": "单文件静态页面入口约定为 index.html。"
+        },
+        {
+          "field": "allows_backend",
+          "value": false,
+          "source": "reviewed_default",
+          "reason": "四则运算纯前端计算，CLM-007 明确无后端。"
+        },
+        {
+          "field": "offline",
+          "value": true,
+          "source": "reviewed_default",
+          "reason": "单文件静态页面本地运行，无需联网即可使用。"
+        },
+        {
+          "field": "allows_network",
+          "value": false,
+          "source": "reviewed_default",
+          "reason": "无网络请求需求，默认不触发联网。"
+        },
+        {
+          "field": "allows_external_dependencies",
+          "value": false,
+          "source": "reviewed_default",
+          "reason": "CLM-008：首版不依赖任何第三方服务、账号、密钥、资质或接口契约。"
+        },
+        {
+          "field": "required_artifacts",
+          "value": [
+            "index.html"
+          ],
+          "source": "reviewed_default",
+          "reason": "交付物为单个静态 HTML 文件 index.html。"
+        },
+        {
+          "field": "start",
+          "value": "浏览器直接打开 index.html（file:// 打开方式）",
+          "source": "reviewed_default",
+          "reason": "静态页面无服务进程，记录 file:// 打开方式：浏览器直接打开 index.html。"
+        }
+      ],
+      "reviewed": false,
+      "review_status": "pending_review",
+      "review": {}
+    },
+    "engineering_tasks": [
+      {
+        "id": "ENG-001",
+        "issue_id": "ISS-005",
+        "category": "implementation_risk",
+        "summary": "关键假设 ASM-024 仍以『浮点沿用 JavaScript 默认精度显示』作为验收基线，与已生效的 decision_table.output_rules、R-02.rules 及 ACC-R-02-06『0.1+0.2 显示 0.3』直接冲突：同一输入 0.1+0.2 在 ASM-024 下期望 0.30000000000000004，在 output_rules 下期望 0.3，两套互斥口径并存于需求稿。",
+        "consequence": "若实现或验收方按 ASM-024 的 verify_by『用 1÷0 与 0.1+0.2 核对展示效果』执行，会把 0.30000000000000004 当作预期，与 ACC-R-02-06 冲突；同一输入出现两个互斥预期，验收无法判定、实现分叉。该残留被 REV-002 核验明确标注但以『不影响本问题验收可判定性』暂未并入，至今未同步。",
+        "suggestion": "按已生效的 BDEC-004/output_rules 同步 ASM-024：文本中『浮点沿用 JavaScript 默认精度显示』改为『十进制格式化输出（最大小数位 10 位、四舍五入、去尾零）』，verify_by 改为『0.1+0.2 显示 0.3、2÷3 显示 0.6666666667』，与 ACC-R-02-06 对齐；不改写硬约束，仅做假设同步。",
+        "target_refs": [
+          "decision_table.output_rules",
+          "R-02.rules",
+          "R-02.acceptance"
+        ],
+        "requirement_refs": [
+          "R-02"
+        ],
+        "acceptance_refs": [
+          "R-02.acceptance"
+        ],
+        "decision_refs": [],
+        "evidence": "输入 A=0.1、运算符=+、B=0.2：ASM-024 基线期望『沿用 JS 默认精度』→ 0.30000000000000004；decision_table.output_rules 与 ACC-R-02-06 期望 → 0.3。两者互斥，无规则可同时满足；若该假设不成立，方案仍有 output_rules 的十进制格式化口径可验收，故方案不空，但假设文本必须同步。",
+        "evidence_refs": [
+          "ASM-024",
+          "BDEC-004",
+          "ASM-013",
+          "R-02"
+        ],
+        "verification": "在对应实现、设计与测试任务中关闭并附可复核证据",
+        "status": "open",
+        "closing_evidence_required": true,
+        "task_type": "implementation",
+        "rule_status": "implementation",
+        "source_version": 3,
+        "source_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+        "at": "2026-12-19T14:11:28+08:00"
+      },
+      {
+        "id": "ENG-002",
+        "issue_id": "ISS-006",
+        "category": "implementation_risk",
+        "summary": "残留假设 ASM-003 的 verify_by『输入数字并选择运算后，确认页面显示计算结果』未含『点击计算按钮』步骤，且 R-01.acceptance 的 ACC-R-01-01『进入可计算状态，结果为 19』对是否显示结果表述含糊，与已生效的 R-02.trigger『用户点击页面上的『计算』按钮触发计算』及 ACC-R-02-10『仅录入而未点击按钮时页面不显示计算结果』口径不一致。",
+        "consequence": "按 ASM-003.verify_by 验收会在仅录入 A=12、+、B=7 后期望页面显示 19，而 ACC-R-02-10 明确此时不显示结果；同一输入出现『应显示』与『不应显示』两种验收预期，触发方式在假设/输入验收层再次分叉。该项被 REV-003 核验标注为『建议后续同步』但未并入。",
+        "suggestion": "同步 ASM-003.verify_by 为『输入数字、选择运算并点击『计算』按钮后确认页面显示结果』；将 ACC-R-01-01 的『结果为 19』明确为『进入可计算状态；点击计算按钮后按 R-02 显示 19』。与已解决的 ISS-003 根因不同：ISS-003 修正的是 R-02.trigger 二选一本身，此处是残留假设与 R-01 验收文案未随 REV-003 同步，故不沿用 ISS-003 编号重复阻断。",
+        "target_refs": [
+          "R-01.acceptance",
+          "R-02.acceptance",
+          "decision_table.input_form"
+        ],
+        "requirement_refs": [
+          "R-01",
+          "R-02"
+        ],
+        "acceptance_refs": [
+          "R-01.acceptance",
+          "R-02.acceptance"
+        ],
+        "decision_refs": [],
+        "evidence": "输入 A=12、运算符=+、B=7 但不点击『计算』按钮：ASM-003.verify_by 与 ACC-R-01-01『结果为 19』暗示应显示 19；R-02.trigger 与 ACC-R-02-10 明确此时不显示结果。两者互斥。",
+        "evidence_refs": [
+          "ASM-003",
+          "BDEC-011",
+          "BDEC-008",
+          "R-01"
+        ],
+        "verification": "在对应实现、设计与测试任务中关闭并附可复核证据",
+        "status": "open",
+        "closing_evidence_required": true,
+        "task_type": "implementation",
+        "rule_status": "implementation",
+        "source_version": 3,
+        "source_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+        "at": "2026-12-19T14:11:28+08:00"
+      }
+    ]
+  },
+  "requirements": [
+    {
+      "id": "R-01",
+      "name": "R1 操作数与运算符输入",
+      "text": "用户在页面输入两个数字（操作数 A、B）并选择运算符（+、-、×、÷）。",
+      "user_goal": "表达一次两步四则运算",
+      "priority": "must",
+      "actors": [
+        "终端用户"
+      ],
+      "preconditions": [
+        "用户已在浏览器打开计算器页面"
+      ],
+      "external_dependencies": [],
+      "trigger": "用户在数字输入框填入数值并选择运算符",
+      "normal_flow": [
+        "用户输入操作数 A",
+        "用户选择运算符",
+        "用户输入操作数 B"
+      ],
+      "exceptions": [
+        "输入为空或非数字时不执行计算，给出可读错误提示，页面保持可用"
+      ],
+      "rules": [
+        "仅接受 +、-、×、÷ 四种运算符",
+        "支持整数与小数",
+        "仅支持两数单运算符，不解析连续表达式"
+      ],
+      "acceptance": [
+        "输入：A=12、运算符=+、B=7 → 预期：进入可计算状态，结果为 19",
+        "输入：A=0.1、运算符=+、B=0.2 → 预期：进入可计算状态，结果为 0.3",
+        "输入：A 为空、运算符=+、B=7 → 预期：显示可读错误提示，不显示数值结果，页面保持可用"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "acceptance_ids": [
+        "ACC-R-01-01",
+        "ACC-R-01-02",
+        "ACC-R-01-03"
+      ]
+    },
+    {
+      "id": "R-02",
+      "name": "R2 四则运算与结果显示",
+      "text": "系统对用户录入的两数按选定运算符计算，并在页面显示格式化后的结果。",
+      "user_goal": "得到正确、可读的计算结果",
+      "priority": "must",
+      "actors": [
+        "终端用户"
+      ],
+      "preconditions": [
+        "操作数 A、B 与运算符已录入完成"
+      ],
+      "external_dependencies": [],
+      "trigger": "用户点击页面上的『计算』按钮触发计算",
+      "normal_flow": [
+        "系统读取操作数与运算符",
+        "按运算符执行对应运算",
+        "将结果以十进制格式化后显示在页面"
+      ],
+      "exceptions": [
+        "除数为零时不输出 Infinity/NaN，给出可读错误提示且页面保持可用",
+        "非法或空输入不执行计算"
+      ],
+      "rules": [
+        "加、减、乘直接计算",
+        "除法在 B=0 时进入异常分支",
+        "结果采用十进制格式化输出，最大小数位固定为 10 位、四舍五入、去除末尾无意义的 0；绝对值 ≥1e21 或 0<|结果|<1e-7 时改用科学计数法显示并保留 10 位有效数字；非有限结果（Infinity/NaN）按异常处理，不显示 Infinity/NaN"
+      ],
+      "acceptance": [
+        "输入：A=12、运算符=+、B=7 → 预期：页面显示 19",
+        "输入：A=9、运算符=-、B=5 → 预期：页面显示 4",
+        "输入：A=6、运算符=×、B=7 → 预期：页面显示 42",
+        "输入：A=8、运算符=÷、B=2 → 预期：页面显示 4",
+        "输入：A=1、运算符=÷、B=3 → 预期：显示按格式化规则的结果（如 0.3333333333），不为 Infinity/NaN",
+        "输入：A=0.1、运算符=+、B=0.2 → 预期：页面显示 0.3，而非 0.30000000000000004",
+        "输入：A=2、运算符=÷、B=3 → 预期：页面显示 0.6666666667（四舍五入保留 10 位小数，不显示 0.6666666666）",
+        "输入：A=1、运算符=÷、B=6 → 预期：页面显示 0.1666666667（四舍五入保留 10 位小数，不显示 0.1666666666）",
+        "输入：A=999999999999、运算符=×、B=999999999999 → 预期：以科学计数法显示并保留 10 位有效数字，不显示展开的十进制长串，也不显示 Infinity/NaN",
+        "输入：A=12、运算符=+、B=7，点击『计算』按钮 → 预期：页面显示 19；仅录入而未点击按钮时页面不显示计算结果"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "acceptance_ids": [
+        "ACC-R-02-01",
+        "ACC-R-02-02",
+        "ACC-R-02-03",
+        "ACC-R-02-04",
+        "ACC-R-02-05",
+        "ACC-R-02-06",
+        "ACC-R-02-07",
+        "ACC-R-02-08",
+        "ACC-R-02-09",
+        "ACC-R-02-10"
+      ]
+    },
+    {
+      "id": "R-03",
+      "name": "R3 异常输入与边界处理",
+      "text": "对除数为零、非法输入、空输入等异常给出确定性错误提示，页面不失效。",
+      "user_goal": "在异常输入下仍获得可判定反馈，不产生错误结果或崩溃",
+      "priority": "must",
+      "actors": [
+        "终端用户"
+      ],
+      "preconditions": [
+        "用户已打开页面并录入算式"
+      ],
+      "external_dependencies": [],
+      "trigger": "用户提交含除零、非法或空输入的算式",
+      "normal_flow": [
+        "系统识别异常类型",
+        "在页面显示对应的可读错误提示",
+        "保留页面可继续输入状态"
+      ],
+      "exceptions": [
+        "除数为零：提示除数不能为零",
+        "空输入：提示请输入数字",
+        "非数字输入：提示请输入有效数字"
+      ],
+      "rules": [
+        "任何异常均不输出 Infinity/NaN 等无意义结果",
+        "异常后页面保持可用，不清空后续输入能力"
+      ],
+      "acceptance": [
+        "输入：A=1、运算符=÷、B=0 → 预期：显示除数不能为零的错误提示，页面仍可继续输入",
+        "输入：A 为空、运算符=÷、B=2 → 预期：显示请输入数字的错误提示，不显示数值结果",
+        "输入：A=abc、运算符=+、B=2 → 预期：显示请输入有效数字的错误提示，页面不崩溃"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "acceptance_ids": [
+        "ACC-R-03-01",
+        "ACC-R-03-02",
+        "ACC-R-03-03"
+      ]
+    },
+    {
+      "id": "R-04",
+      "name": "R4 中文界面文案",
+      "text": "页面按钮、提示与标签使用中文。",
+      "user_goal": "中文用户可理解并使用界面",
+      "priority": "should",
+      "actors": [
+        "终端用户"
+      ],
+      "preconditions": [
+        "页面已加载"
+      ],
+      "external_dependencies": [],
+      "trigger": "页面渲染",
+      "normal_flow": [
+        "以中文渲染按钮、标签与错误提示"
+      ],
+      "exceptions": [
+        "界面在所有输入状态（含异常/边界状态）下均以中文文案呈现，不因计算异常而回退为英文错误码或代码标识符（如 Error、NaN、Infinity、undefined）",
+        "浏览器默认语言非中文或缺少中文字体时仍以中文文本渲染界面（依赖系统字体回退），不显示空白或英文替代文案"
+      ],
+      "rules": [
+        "界面文案统一中文"
+      ],
+      "acceptance": [
+        "输入：打开页面 → 预期：按钮、标签、提示均为中文，无英文界面文案",
+        "输入：A=1、运算符=÷、B=0 → 预期：显示中文错误提示『除数不能为零』，无英文错误码或 Error/NaN/Infinity 字样",
+        "输入：A 为空、运算符=+、B=7 → 预期：显示中文错误提示『请输入数字』，不显示英文提示"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "acceptance_ids": [
+        "ACC-R-04-01",
+        "ACC-R-04-02",
+        "ACC-R-04-03"
+      ]
+    }
+  ],
+  "assumptions": [
+    {
+      "id": "ASM-001",
+      "text": "产品以网页形式在浏览器中打开即可使用，无需安装或登录。",
+      "verify_by": "在浏览器中打开页面，确认可直接访问并使用，无需登录。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-002",
+      "text": "核心功能为加、减、乘、除四则运算，用户输入两个数字并选择运算符后得到结果。",
+      "verify_by": "分别执行加、减、乘、除各一次并核对结果正确性。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-003",
+      "text": "输入方式为页面上的数字输入框与运算符选择，结果在页面上显示。",
+      "verify_by": "输入数字并选择运算后，确认页面显示计算结果。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-004",
+      "text": "支持整数与小数运算。",
+      "verify_by": "分别输入整数和小数进行运算并核对结果。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-005",
+      "text": "除数为零、非法或空输入等异常需给出确定性错误提示，而非输出无意义结果或崩溃。",
+      "verify_by": "用 1÷0、空输入、非数字输入等用例验证系统有可判定的反馈输出且页面仍可用。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-006",
+      "text": "按单次两步计算处理（两个操作数、一个运算符），暂不做连续表达式求值。",
+      "verify_by": "执行一次两步运算确认可用，并确认输入长表达式时不会导致页面异常。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-007",
+      "text": "界面文案使用中文。",
+      "verify_by": "检查页面按钮、提示与标签均为中文。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-008",
+      "text": "暂不包含计算历史、科学运算或结果分享等附加功能。",
+      "verify_by": "核对页面功能范围，确认仅有四则运算与结果显示。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-009",
+      "text": "四则运算仅含 +、-、×、÷ 四种基本运算，不含幂运算、括号表达式或函数等科学计算能力。",
+      "verify_by": "对照功能清单核对是否只需基本四则；若需要括号/优先级/幂运算，则更新范围边界并补充对应验收用例。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-010",
+      "text": "目标用户为需要临时、快速四则运算且不愿为单次计算安装 App 的用户（如购物合计、AA 分账、简单核对），且此类场景频次足以支撑使用。",
+      "verify_by": "通过用户访谈或问卷明确主要打开场景与频次，并用埋点记录真实使用路径与来源。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-011",
+      "text": "用户可能因打开浏览器、查找/输入网址、等待加载这一额外步骤而放弃使用网页计算器，倾向选择系统自带计算器（CLM-006）。",
+      "verify_by": "可用性测试对比网页计算器与系统计算器的任务完成时长与放弃率，并用漏斗分析定位流失步骤。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-012",
+      "text": "平台前置：目标浏览器具备运行现代 JavaScript 的环境，可通过本地文件或静态服务打开页面。",
+      "verify_by": "在目标浏览器打开静态页面，执行一次加法与一次除法，确认结果正常显示。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-013",
+      "text": "实现采用常见 Web 前端栈，数值以 IEEE 754 双精度表示，存在除零返回 Infinity/NaN 与 0.1+0.2 长尾小数的固有风险，需通过错误捕获与格式化处理。",
+      "verify_by": "检查技术选型与目标浏览器数值类型；用 1/0 与 0.1+0.2 两个用例实测，确认既非 Infinity/NaN 也无未处理长尾小数。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-014",
+      "text": "web形式仅指浏览器可访问，不隐含多人协作/实时共享需求。",
+      "verify_by": "核对原始需求是否出现协作/共享/实时字样，若无则确认该假设。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-015",
+      "text": "目标用户与使用场景尚未明确，按 DEC-001 标为假设继续；差异化主张为何不用系统自带计算器未被原始需求证实。",
+      "verify_by": "在需求基线补充目标用户/场景描述，并据此复核差异化主张是否仍成立。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-016",
+      "text": "少数意见（skeptic）：核心语义存在顺序计算(1+2×3=9)与表达式优先级(1+2×3=7)互斥；本版通过仅支持两数单运算符规避该分歧，未采纳任一多运算符语义。",
+      "verify_by": "确认输入形式仅支持两数单运算符，长表达式不产生结果也不导致页面异常。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-017",
+      "text": "少数意见（skeptic）：实际终端用户未出现在输入中，其设备形态（移动/桌面）、输入方式、精度预期、可访问性需求均无代表。",
+      "verify_by": "补充终端用户代表访谈，确认设备形态、精度预期与可访问性需求。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-018",
+      "text": "创新角色建议先做单页、键盘/按钮即时出结果、带表达式历史的 MVP；表达式历史本版未采纳，归档为后续候选。",
+      "verify_by": "确认首版功能清单不含表达式历史，并将其记录为后续候选增强。",
+      "status": "unverified",
+      "source": "baseline"
+    },
+    {
+      "id": "ASM-019",
+      "text": "除数为零时给出明确的错误提示，而不是让页面失效。",
+      "verify_by": "输入除数为零的算式，确认出现可读的错误提示且页面仍可用。",
+      "status": "unverified",
+      "source": "discussion"
+    },
+    {
+      "id": "ASM-020",
+      "text": "目标诉求是通过浏览器提供无需安装的计算能力，完成加、减、乘、除基本运算。",
+      "verify_by": "以 12+7=19 等典型任务在浏览器中实测能否达成，并对照系统自带计算器的能力确认差异化目标是否被项目目标采纳。",
+      "status": "unverified",
+      "source": "discussion"
+    },
+    {
+      "id": "ASM-021",
+      "text": "'四则运算'仅含 +、-、×、÷ 四种基本运算，不含幂运算、括号表达式或函数等科学计算能力。",
+      "verify_by": "对照功能清单核对是否只需基本四则；若需要括号/优先级/幂运算，则更新范围边界并补充对应验收用例。",
+      "status": "unverified",
+      "source": "discussion"
+    },
+    {
+      "id": "ASM-022",
+      "text": "目标用户在需要快速、临时四则运算且不想安装 App 的场景下才会打开网页计算器，且此类场景频次足以支撑使用。",
+      "verify_by": "通过用户访谈或问卷明确主要打开场景与频次，并用埋点记录真实使用路径与来源。",
+      "status": "unverified",
+      "source": "discussion"
+    },
+    {
+      "id": "ASM-023",
+      "text": "用户会因“打开浏览器→查找/输入网址→等待加载”这一额外步骤而放弃使用网页计算器，倾向选择系统自带计算器。",
+      "verify_by": "可用性测试对比网页计算器与系统计算器的任务完成时长与放弃率，并用漏斗分析定位流失步骤。",
+      "status": "unverified",
+      "source": "discussion"
+    },
+    {
+      "id": "ASM-024",
+      "text": "需求未定义除零与浮点显示口径，按 DEC-001 暂以“除零返回明确错误提示、浮点沿用 JavaScript 默认精度显示”写入假设基线，不阻塞。",
+      "verify_by": "用 1÷0 与 0.1+0.2 两组用例核对展示效果，与需求基线不符时调整口径并同步需求稿与 assumptions。",
+      "status": "unverified",
+      "source": "discussion"
+    },
+    {
+      "id": "ASM-025",
+      "text": "目标用户与使用场景尚未明确（DEC-001 将'缺少用户独有事'标为假设继续）。",
+      "verify_by": "在需求基线补充一段目标用户/场景描述，并据此复核差异化主张是否仍成立。",
+      "status": "unverified",
+      "source": "discussion"
+    },
+    {
+      "id": "ASM-026",
+      "text": "'web形式'仅指浏览器可访问，不隐含多人协作/实时共享需求。",
+      "verify_by": "核对原始需求是否出现协作/共享/实时字样，若无则确认该假设。",
+      "status": "unverified",
+      "source": "discussion"
+    },
+    {
+      "id": "ASM-027",
+      "text": "实现采用常见 Web 前端栈，数值以 IEEE 754 双精度表示（故存在除零返回 Infinity/NaN 与 0.1+0.2 长尾小数的固有风险）。",
+      "verify_by": "检查技术选型与目标浏览器数值类型；用 1/0 与 0.1+0.2 两个用例在目标浏览器实测，确认既非 Infinity/NaN 也无未处理长尾小数。",
+      "status": "unverified",
+      "source": "discussion"
+    },
+    {
+      "id": "ASM-028",
+      "text": "首版输入形式按『两数 + 单一运算符』实现，而非完整表达式解析器，从而规避运算符优先级与括号带来的额外正确性风险。",
+      "verify_by": "在需求稿与验收基线中确认输入形式定义；若后续改为表达式解析，须补充优先级与括号用例作为新的验收项。",
+      "status": "unverified",
+      "source": "discussion"
+    },
+    {
+      "id": "ASM-029",
+      "text": "DEC-001 所依赖的关键假设：在无用户澄清的情况下，仅凭'web 四则运算器'这一描述即可选定唯一、可验收的运算语义与边界行为。",
+      "verify_by": "由协调者按统一政策为运算语义（顺序计算 vs 表达式优先级）、除零处理、数值精度/溢出三项各选定唯一生效值并写入需求稿与 decision_table；三项均可唯一选定且不影响验收则假设成立，否则该假设被推翻并回到需求基线记录。",
+      "status": "unverified",
+      "source": "discussion"
+    }
+  ],
+  "decisions": [
+    {
+      "id": "BDEC-001",
+      "scope": "DEC-001 澄清 Q-001：缺少用户独有事",
+      "choice": "按默认假设继续（讨论内自动决策，不阻塞）",
+      "reason": "缺少用户独有事实时标为假设继续，由需求基线记录并复核；目标用户/场景以假设形式写入 assumptions 而非阻塞项。",
+      "policy": "default",
+      "decision_key": "",
+      "requirement_id": "",
+      "issue_id": ""
+    },
+    {
+      "id": "BDEC-002",
+      "scope": "运算语义与输入形式",
+      "choice": "两数 + 单一运算符（+、-、×、÷），不解析表达式、括号与优先级",
+      "reason": "按满足明确目标的最小可执行方案，消除顺序计算(1+2×3=9)与表达式优先级(1+2×3=7)的互斥分歧，规避优先级/括号的正确性风险；CLM-016/CLM-017 的多运算符语义因此不适用。",
+      "policy": "default",
+      "decision_key": "",
+      "requirement_id": "",
+      "issue_id": ""
+    },
+    {
+      "id": "BDEC-003",
+      "scope": "除零与非法输入处理",
+      "choice": "捕获除零与非法/空输入，返回可读错误提示，不输出 Infinity/NaN，页面保持可用",
+      "reason": "CLM-013：未定义除零路径会输出 Infinity/NaN 或崩溃并引发验收分歧，首版必须处理，从而形成可判定验收。",
+      "policy": "default",
+      "decision_key": "",
+      "requirement_id": "",
+      "issue_id": ""
+    },
+    {
+      "id": "BDEC-004",
+      "scope": "数值精度与显示口径",
+      "choice": "十进制格式化输出，最大小数位固定为 10 位、四舍五入、去除末尾无意义的 0（0.1+0.2 显示 0.3；2÷3 显示 0.6666666667；1÷6 显示 0.1666666667）；绝对值 ≥1e21 或 0<|结果|<1e-7 时改用科学计数法显示并保留 10 位有效数字；非有限结果（Infinity/NaN）按异常处理，不显示 Infinity/NaN",
+      "reason": "CLM-014/ASM-013 与 ISS-002/ISS-004：原『约 10 位』非精确值且未定义舍入策略与溢出，导致 2÷3 等循环小数在截断/四舍五入下结果不同且验收不可判定；按统一政策选定四舍五入+固定 10 位+科学计数法阈值为唯一生效值，截断策略归档 non_goals。",
+      "policy": "default",
+      "decision_key": "",
+      "requirement_id": "",
+      "issue_id": "ISS-002",
+      "at": "2026-12-19T14:05:27+08:00"
+    },
+    {
+      "id": "BDEC-005",
+      "scope": "交付形态",
+      "choice": "single_file 静态 HTML + 原生 JS，launch=file，浏览器直接打开",
+      "reason": "CLM-007 最小技术方案；web 形式不隐含后端/网络/服务型 Web；程序不据关键词推断交付形态，组合无冲突。",
+      "policy": "default",
+      "decision_key": "",
+      "requirement_id": "",
+      "issue_id": ""
+    },
+    {
+      "id": "BDEC-006",
+      "scope": "观点合并与分开保留",
+      "choice": "合并：将输入方式、结果显示、错误反馈等重复描述聚合成统一输入与显示口径；将 CLM-013 除零与 CLM-014 精度合并为异常与输出口径决策。分开保留：CLM-016/CLM-017 的核心语义分歧、CLM-018 终端用户缺位、CLM-010/CLM-011 创新建议各自独立归档，不与已确认决定混写。",
+      "reason": "去重聚类的同时不删除少数意见，保证可追溯。",
+      "policy": "default",
+      "decision_key": "",
+      "requirement_id": "",
+      "issue_id": ""
+    },
+    {
+      "id": "BDEC-007",
+      "scope": "少数意见与重大风险归档",
+      "choice": "CLM-013 除零、CLM-014 精度、CLM-015 验收不可判定、CLM-016/017 语义分歧、CLM-018 用户缺位、CLM-012 伪创新均已写入 requirements/assumptions/non_goals/验收条件；未删除任何少数意见。",
+      "reason": "满足少数意见和重大风险都写进方案的要求，并保留来源。",
+      "policy": "default",
+      "decision_key": "",
+      "requirement_id": "",
+      "issue_id": ""
+    },
+    {
+      "id": "BDEC-008",
+      "scope": "普通细节唯一生效默认值",
+      "choice": "输入形式、支持范围、错误处理、输出口径四项均由协调者按最小可执行方案选定唯一值并写入 decision_table 正文，未采纳项进入 non_goals 或 assumptions。",
+      "reason": "避免各角色各自生成冲突默认，不留待人工裁决的二元分歧。",
+      "policy": "default",
+      "decision_key": "",
+      "requirement_id": "",
+      "issue_id": ""
+    },
+    {
+      "id": "BDEC-009",
+      "scope": "问题 ISS-001",
+      "choice": "接受并修订当前需求稿",
+      "reason": "合并/分开：GRP-001 为独立根因（R-04.exceptions 空数组），与 GRP-002（精度口径）、GRP-003（触发方式）根因不同，分开保留；R-04 文案边界与 R-03 异常语义可合并理解，但本修订只补 R-04 文案边界，不改写 R-03。少数意见与重大风险：R-04 边界意见已写入 exceptions/acceptance 正文，未删除。唯一可调整默认值：界面异常态文案统一中文、不回退英文。",
+      "policy": "default",
+      "issue_id": "ISS-001",
+      "requirement_id": "R-04",
+      "at": "2026-12-19T14:05:27+08:00"
+    },
+    {
+      "id": "BDEC-010",
+      "scope": "问题 ISS-002",
+      "choice": "接受并修订当前需求稿",
+      "reason": "与四舍五入策略竞争，本版选四舍五入为唯一生效值；截断策略未采纳，归档为历史建议。",
+      "policy": "default",
+      "issue_id": "ISS-002",
+      "requirement_id": "R-02",
+      "at": "2026-12-19T14:05:27+08:00"
+    },
+    {
+      "id": "BDEC-011",
+      "scope": "问题 ISS-003",
+      "choice": "接受并修订当前需求稿",
+      "reason": "ISS-003 属 GRP-003（组内唯一报告，统一一次修订）。上次修订把 R-01.normal_flow 列入 target_refs 却既未改动也未写仍一致依据，被 PATCH_EFFECT_MISMATCH 退回；本次按 BDEC-008 统一政策为普通细节选定唯一生效值并真正改写冲突字段 R-02.trigger、decision_table.input_form，并在 R-02.acceptance 补一条可判定触发动作的用例（原 9 条全保留、覆盖未降低），对未改动的 R-01.normal_flow 逐项写明仍一致依据，满足退回要求。合并/分开：把旧的『点击按钮/自动计算』二选一合并为单一『点击计算按钮』；与 GRP-001（R-04 文案边界）、GRP-002（精度口径，含 ISS-002/ISS-004）根因不同，分别保留不混写。少数意见与重大风险已保留在 ASM-016/017/018 与 non_goals、验收中，未删除。唯一可调整默认值：触发方式=点击『计算』按钮，固化于 decision_table.input_form。未改写任何硬约束；普通产品取舍不列为待人工裁决或阻塞。",
+      "policy": "default",
+      "issue_id": "ISS-003",
+      "requirement_id": "R-02",
+      "at": "2026-12-19T14:08:24+08:00"
+    }
+  ],
+  "decision_table": {
+    "input_form": "两数 + 单一运算符（+、-、×、÷）；不解析完整表达式，不支持括号、运算符优先级与连续运算；首版按单次两步计算；计算由用户点击页面『计算』按钮触发，不在输入过程中自动计算。",
+    "scope": "支持整数与小数的加、减、乘、除四则运算；不支持科学运算（幂/括号/函数）、计算历史、结果分享、后端/联网/协作共享。",
+    "error_handling": "除数为零、非法或空输入给出确定性可读错误提示，不输出 Infinity/NaN、不崩溃，页面保持可用；异常后保留继续输入能力。",
+    "output_rules": "结果以十进制格式化输出：最大小数位固定为 10 位，采用四舍五入（round half up），并去除末尾无意义的 0（0.1+0.2 显示 0.3，不显示 0.30000000000000004；2÷3 显示 0.6666666667，不显示 0.6666666666；1÷6 显示 0.1666666667）。当结果绝对值 ≥ 1e21 或 0 < |结果| < 1e-7 时改用科学计数法显示并保留 10 位有效数字。若运算结果非有限（溢出为 Infinity 或 NaN），按异常处理给出可读错误提示，不显示 Infinity/NaN。",
+    "pending_facts": "待验证：目标用户、使用场景与频次（CLM-004/CLM-018）；入口步骤流失假设（CLM-006）；终端用户设备形态、精度预期与可访问性需求（CLM-018）；差异化主张是否被项目采纳。以上记入 assumptions，不阻塞首版。"
+  },
+  "history_suggestions": [
+    {
+      "kind": "decision",
+      "id": "BDEC-004",
+      "text": "数值精度与显示口径：十进制格式化输出，限定最大小数位（约 10 位）并去除末尾无意义的 0（0.1+0.2 显示 0.3）",
+      "outcome": "superseded",
+      "reason": "与四舍五入策略竞争，本版选四舍五入为唯一生效值；截断策略未采纳，归档为历史建议。",
+      "replaced_by": "十进制格式化输出，最大小数位固定为 10 位、四舍五入、去除末尾无意义的 0（0.1+0.2 显示 0.3；2÷3 显示 0.6666666667；1÷6 显示 0.1666666667）；绝对值 ≥1e21 或 0<|结果|<1e-7 时改用科学计数法显示并保留 10 位有效数字；非有限结果（Infinity/NaN）按异常处理，不显示 Infinity/NaN",
+      "issue_id": "ISS-002",
+      "superseded_in_version": 2
+    },
+    {
+      "kind": "decision_table",
+      "key": "output_rules",
+      "text": "结果以十进制格式化输出，限定最大小数位（约 10 位）并去除末尾无意义的 0（如 0.1+0.2 显示 0.3，避免 0.30000000000000004）；不沿用 JS 默认精度显示。",
+      "outcome": "superseded",
+      "reason": "与四舍五入策略竞争，本版选四舍五入为唯一生效值；截断策略未采纳，归档为历史建议。",
+      "replaced_by": "结果以十进制格式化输出：最大小数位固定为 10 位，采用四舍五入（round half up），并去除末尾无意义的 0（0.1+0.2 显示 0.3，不显示 0.30000000000000004；2÷3 显示 0.6666666667，不显示 0.6666666666；1÷6 显示 0.1666666667）。当结果绝对值 ≥ 1e21 或 0 < |结果| < 1e-7 时改用科学计数法显示并保留 10 位有效数字。若运算结果非有限（溢出为 Infinity 或 NaN），按异常处理给出可读错误提示，不显示 Infinity/NaN。",
+      "issue_id": "ISS-002",
+      "superseded_in_version": 2
+    },
+    {
+      "kind": "decision_table",
+      "key": "input_form",
+      "text": "两数 + 单一运算符（+、-、×、÷）；不解析完整表达式，不支持括号、运算符优先级与连续运算；首版按单次两步计算。",
+      "outcome": "superseded",
+      "reason": "ISS-003 属 GRP-003（组内唯一报告，统一一次修订）。上次修订把 R-01.normal_flow 列入 target_refs 却既未改动也未写仍一致依据，被 PATCH_EFFECT_MISMATCH 退回；本次按 BDEC-008 统一政策为普通细节选定唯一生效值并真正改写冲突字段 R-02.trigger、decision_table.input_form，并在 R-02.acceptance 补一条可判定触发动作的用例（原 9 条全保留、覆盖未降低），对未改动的 R-01.normal_flow 逐项写明仍一致依据，满足退回要求。合并/分开：把旧的『点击按钮/自动计算』二选一合并为单一『点击计算按钮』；与 GRP-001（R-04 文案边界）、GRP-002（精度口径，含 ISS-002/ISS-004）根因不同，分别保留不混写。少数意见与重大风险已保留在 ASM-016/017/018 与 non_goals、验收中，未删除。唯一可调整默认值：触发方式=点击『计算』按钮，固化于 decision_table.input_form。未改写任何硬约束；普通产品取舍不列为待人工裁决或阻塞。",
+      "replaced_by": "两数 + 单一运算符（+、-、×、÷）；不解析完整表达式，不支持括号、运算符优先级与连续运算；首版按单次两步计算；计算由用户点击页面『计算』按钮触发，不在输入过程中自动计算。",
+      "issue_id": "ISS-003",
+      "superseded_in_version": 3
+    }
+  ],
+  "role_docs": {
+    "ba": "31b6d847c95cdcecef7c6309b212c4858422b2add60d4af1a4470000108df65a",
+    "user": "0721632d63e014b77e6a052203388d8a4d804879d9ca6d840febbdfdd59bbf5f",
+    "tech": "2c48c74834ecac846f51a9270aa38d2a0e4e3beb7633081924195315ac0242f2",
+    "innovation": "a77e9946edc554600e885b252f012ca0b252519a90ba879c57db24a5a5bfbffd",
+    "risk": "b5861e1e6ff19ed706bc96b61fb0646bfc48ac754823793176f904b1e2fa12e8",
+    "skeptic": "e7da374a394e1c257b15fb2d448743cd832269c56cc7cabb58f4ec2acb3251ff",
+    "synthesizer": "684866eb8ca7a0845f2d7ad33ba7c14afb4e3dc1e52f5b65b78ecf68a2ff48dc"
+  },
+  "conditions": [],
+  "issues": [
+    {
+      "id": "ISS-001",
+      "role": "system",
+      "round": 1,
+      "requirement_id": "R-04",
+      "field": "exceptions",
+      "kind": "boundary",
+      "text": "缺少异常与边界规则",
+      "consequence": "异常输入或边界状态没有明确处理，验收无法判定",
+      "suggestion": "补充异常输入、边界条件与对应处理规则",
+      "severity": "blocking",
+      "blocking": true,
+      "status": "resolved",
+      "opened_version": 1,
+      "opened_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "revision_id": "REV-001",
+      "resolution": {
+        "verified_by": "ba",
+        "note": "REV-001 针对原问题（R-04.exceptions 为空、异常/边界状态无明确处理、验收不可判定）：R-04.exceptions 由 [] 变为 2 条可执行规则（所有输入状态含异常/边界均以中文呈现、不回退 Error/NaN/Infinity/undefined 等英文错误码；非中文默认语言或缺中文字体时依赖系统字体回退仍渲染中文），R-04.acceptance 由 1 条增至 3 条，新增『1÷0→中文『除数不能为零』且无英文错误码』与『空输入→中文『请输入数字』不显示英文』两条可判定用例。原 ACC-R-04-01 保留，覆盖未降低；R-04.rules『界面文案统一中文』按 unchanged_refs 保持不变且与新规则一致；错误文案与 R-03.exceptions（除数不能为零/请输入数字）对齐，未重复或改写异常语义。需求稿与根因字段 R-04.exceptions 均发生实质变化且覆盖原反例，原『验收无法判定』消除。",
+        "baseline_version": 2,
+        "baseline_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a",
+        "revision_id": "REV-001",
+        "at": "2026-12-19T14:06:51+08:00"
+      },
+      "system": true,
+      "category": "requirement_defect",
+      "target_field": "exceptions",
+      "target_path": "R-04.exceptions",
+      "target_refs": [
+        "R-04.exceptions"
+      ],
+      "requirement_refs": [
+        "R-04"
+      ],
+      "counterexample": "缺少异常与边界规则；影响：异常输入或边界状态没有明确处理，验收无法判定",
+      "evidence_refs": [],
+      "verification": "",
+      "related_reports": [],
+      "fix_attempts": 0,
+      "failed_fixes": [],
+      "diagnosis": null,
+      "objection_id": "OBJ-001",
+      "group_id": "GRP-001",
+      "group_root_rule": "共享规则/字段 R-04.exceptions",
+      "group_issue_ids": [
+        "ISS-001"
+      ],
+      "guidance": {
+        "target_refs": [
+          "R-04.exceptions",
+          "R-04.acceptance",
+          "R-04.rules"
+        ],
+        "proposed_resolution": "为 R-04 补齐界面文案在异常/边界状态下的唯一中文呈现规则：任何输入状态（含异常/边界）均以中文文案呈现，不回退为英文错误码或代码标识符（Error/NaN/Infinity/undefined）；浏览器默认语言非中文或缺少中文字体时仍以中文文本渲染（依赖系统字体回退），不显示空白或英文替代。保留原有『界面文案统一中文』规则不变，并在 R-04.acceptance 增加中文错误提示验收项。",
+        "verification": "原反例『缺少异常与边界规则、异常输入或边界状态验收无法判定』：R-04.exceptions 由空数组变为 2 条可执行边界规则，R-04.acceptance 新增除零/空输入的中文错误提示用例；验收时按『输入 1÷0 显示中文『除数不能为零』且无英文错误码』判定，原不可判定消除。",
+        "requirement_refs": [
+          "R-04",
+          "R-03"
+        ],
+        "unchanged_refs": [
+          {
+            "ref": "R-04.rules",
+            "reason": "『界面文案统一中文』仍与新增边界规则一致；异常输入主体已在 R-03 与 decision_table.error_handling 定义，此处只补 R-04 文案边界，不改写规则、不重复错误语义。"
+          }
+        ],
+        "revision_id": "REV-001",
+        "baseline_version": 2
+      },
+      "closed_version": 2,
+      "closed_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a"
+    },
+    {
+      "id": "ISS-002",
+      "role": "ba",
+      "round": 1,
+      "requirement_id": "R-02",
+      "field": "acceptance",
+      "kind": "boundary",
+      "category": "requirement_defect",
+      "text": "十进制格式化输出未定义舍入策略（四舍五入 vs 截断），且 decision_table.output_rules 的最大小数位写作'约 10 位'而非精确值",
+      "consequence": "循环小数用例在不同实现下结果不同（2÷3：截断得 0.6666666666、四舍五入得 0.6666666667），而现有验收仅覆盖 1÷3=0.3333333333（第 11 位为 3，两种策略结果相同），无法区分策略，导致此类输入验收无法判定、实现分叉",
+      "suggestion": "在 decision_table.output_rules 明确舍入策略（四舍五入或截断）与精确最大小数位（如 10 位），并在 R-02.acceptance 补充能区分两种策略的用例（如 2÷3）作为验收基线",
+      "severity": "major",
+      "blocking": true,
+      "status": "resolved",
+      "opened_version": 1,
+      "opened_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "target_field": "acceptance",
+      "target_path": "R-02.acceptance",
+      "target_refs": [
+        "decision_table.output_rules",
+        "R-02.acceptance"
+      ],
+      "requirement_refs": [
+        "R-02"
+      ],
+      "counterexample": "输入：A=2、运算符=÷、B=3 → 截断实现输出 0.6666666666，四舍五入实现输出 0.6666666667；两者都不违反现有 rules 与 ACC-R-02-05，但输出不同，无法判定哪种通过",
+      "evidence_refs": [
+        "CLM-014",
+        "BDEC-004",
+        "ASM-013"
+      ],
+      "verification": "",
+      "root_cause_key": "",
+      "related_reports": [
+        {
+          "role": "tech",
+          "round": 1,
+          "text": "decision_table.output_rules 与 R-02 仅规定『限定最大小数位（约 10 位）并去除末尾无意义的 0』，未定义非有限小数的舍入策略（四舍五入 vs 截断），且『约 10 位』非精确值；R-02 验收用例只覆盖 1÷3、0.1+0.2 这类逐位相同或有限小数，无法判定 2÷3 等结果的期望值",
+          "counterexample": "输入 A=2、运算符=÷、B=3：截断得 0.6666666666，四舍五入得 0.6666666667，现有规则无法唯一确定预期结果",
+          "evidence_refs": [
+            "CLM-014",
+            "BDEC-004",
+            "ASM-013"
+          ],
+          "opened_version": 1,
+          "opened_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e"
+        },
+        {
+          "role": "risk",
+          "round": 1,
+          "text": "输出精度规则不可判定：decision_table.output_rules 用『约 10 位』且 ACC-R-02-05 用『如 0.3333333333』作为预期，既未固定确切小数位数，也未规定四舍五入还是截断；BDEC-004 只写了近似值与示例，未收敛为唯一口径，导致 1÷3 之外的无限小数结果（如 2÷3）没有唯一预期值。",
+          "counterexample": "A=2、运算符=÷、B=3：实现甲按四舍五入输出 0.6666666667，实现乙按截断输出 0.6666666666，实现丙按 9 位输出 0.6666666667 之外的 0.666666667；ACC-R-02-05 仅写『如 0.3333333333』，无法判定哪个通过。",
+          "evidence_refs": [
+            "CLM-009",
+            "CLM-014",
+            "BDEC-004",
+            "ASM-013"
+          ],
+          "opened_version": 1,
+          "opened_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e"
+        },
+        {
+          "role": "risk",
+          "round": 1,
+          "text": "未定义大数/科学计数法边界：CLM-009 已指出需定义科学计数法阈值，但 decision_table.output_rules 只约束最大小数位，未规定超出 JS 安全整数或落入科学计数法（如 1e21、1e-7）时的展示口径，scope 中的『不支持科学运算』仅指幂/函数，未覆盖此显示边界。",
+          "counterexample": "A=999999999999、运算符=×、B=999999999999：JS 默认输出 9.999999999999999e+23；实现甲显示科学计数法，实现乙展开为 999999999999000000000000，实现丙提示数值过大；无验收用例判定谁通过。",
+          "evidence_refs": [
+            "CLM-009",
+            "ASM-013"
+          ],
+          "opened_version": 1,
+          "opened_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e"
+        }
+      ],
+      "revision_id": "REV-002",
+      "resolution": {
+        "verified_by": "ba",
+        "note": "REV-002 针对原问题（精度口径不唯一、2÷3 在截断 0.6666666666 与四舍五入 0.6666666667 间无法判定、大数科学计数法未定义）：R-02.rules 第 3 条改写为『最大小数位固定 10 位、四舍五入、去尾零；|结果|≥1e21 或 0<|结果|<1e-7 用科学计数法保留 10 位有效数字；非有限按异常处理不显示 Infinity/NaN』；decision_table.output_rules 同步为同一精确口径；R-02.acceptance 由 6 条增至 9 条，新增 2÷3→0.6666666667（明确不显示 0.6666666666）、1÷6→0.1666666667（不显示 0.1666666666）、大数以科学计数法显示（不展开、非 Infinity/NaN）三条，正好命中原反例并区分截断/四舍五入；原 6 条验收全部保留，覆盖未降低。数值核对无误（2÷3 四舍五入 10 位=0.6666666667，1÷6=0.1666666667）。BDEC-004 经 decision_updates 更新为精确口径，旧 BDEC-004 与旧 output_rules 在 history_suggestions 标记 superseded，截断策略归档 product.non_goals；需求稿（R-02.rules/acceptance）与冲突来源（output_rules/BDEC-004）均实质变化并覆盖问题。另：新发现（不并入本结论）——ASM-024 仍写『浮点沿用 JavaScript 默认精度显示』且本次 assumption_updates 为空，按其 verify_by 应同步为新十进制格式化口径，该残留不影响本问题验收可判定性。",
+        "baseline_version": 2,
+        "baseline_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a",
+        "revision_id": "REV-002",
+        "at": "2026-12-19T14:06:51+08:00"
+      },
+      "fix_attempts": 0,
+      "failed_fixes": [],
+      "diagnosis": null,
+      "rule_status": "missing",
+      "objection_id": "OBJ-002",
+      "group_id": "GRP-002",
+      "group_root_rule": "共享规则/字段 R-02.acceptance、decision_table.output_rules",
+      "group_issue_ids": [
+        "ISS-002",
+        "ISS-004"
+      ],
+      "guidance": {
+        "target_refs": [
+          "decision_table.output_rules",
+          "R-02.acceptance",
+          "R-02.rules"
+        ],
+        "proposed_resolution": "统一 GRP-002（ISS-002 与 ISS-004 同一根因）：在 decision_table.output_rules 把『约 10 位』改为确定整数 10 位、明确四舍五入（round half up）与去尾零，并补溢出/大数口径（绝对值≥1e21 或 0<|结果|<1e-7 用科学计数法保留 10 位有效数字；非有限 Infinity/NaN 按异常处理不显示）；同步改写 R-02.rules，并在 R-02.acceptance 增加能区分截断与四舍五入的 2÷3、1÷6 用例及大数科学计数法用例；BDEC-004 同步更新为精确口径，截断策略归档 non_goals。",
+        "verification": "原反例 2÷3（截断 0.6666666666 vs 四舍五入 0.6666666667）、1÷6（0.1666666666 vs 0.1666666667）及大数展开分歧：规则已固定最大小数位=10、四舍五入、科学计数法阈值与非有限处理；新增验收『2÷3→0.6666666667』『1÷6→0.1666666667』『大数以科学计数法显示』后，截断实现与展开长串实现不再通过验收，分歧消除。",
+        "requirement_refs": [
+          "R-02"
+        ],
+        "unchanged_refs": [],
+        "revision_id": "REV-002",
+        "baseline_version": 2
+      },
+      "closed_version": 2,
+      "closed_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a"
+    },
+    {
+      "id": "ISS-003",
+      "role": "user",
+      "round": 1,
+      "requirement_id": "R-02",
+      "field": "flow",
+      "kind": "boundary",
+      "category": "requirement_defect",
+      "text": "计算触发方式在 R-02.trigger 以『用户点击计算按钮（或输入完成后触发计算）』给出两种互斥操作，协调者未选定唯一值；R-01.normal_flow 止于『用户输入操作数 B』，未包含触发步骤。用户录完两个操作数后无法确定是否需要点击『计算』按钮，操作路径不完整。",
+      "consequence": "同一输入（A=12、运算符=+、B=7）在『有计算按钮需点击』与『无按钮自动计算』两种实现下 UI 与操作步骤不同，造成实现分叉；ACC-R-02-01~06 均未规定触发方式，该触发步骤的验收无法判定。",
+      "suggestion": "由协调者按统一政策将触发方式选为唯一生效值（如统一『点击计算按钮』或统一『输入完成后自动计算』），写入 R-02.trigger、R-01.normal_flow 并在 decision_table 新增 trigger 键；同步补充一步明确触发动作的验收用例，不保留『或』造成分叉。",
+      "severity": "major",
+      "blocking": true,
+      "status": "resolved",
+      "opened_version": 1,
+      "opened_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "target_field": "flow",
+      "target_path": "",
+      "target_refs": [
+        "R-02.trigger",
+        "R-01.normal_flow"
+      ],
+      "requirement_refs": [
+        "R-02",
+        "R-01"
+      ],
+      "counterexample": "用户依次输入 A=12、运算符=+、B=7 后：实现甲提供『计算』按钮、须点击后才显示 19；实现乙在 B 输入完成即自动显示 19。两者操作路径与界面不同，且现有验收用例未规定触发方式，无法判定哪种实现通过验收。",
+      "evidence_refs": [
+        "CLM-003",
+        "ASM-003"
+      ],
+      "verification": "",
+      "root_cause_key": "",
+      "related_reports": [
+        {
+          "role": "tech",
+          "round": 1,
+          "text": "R-02.trigger 写作『用户点击计算按钮（或输入完成后触发计算）』，给出两种互斥触发方式；R-01.normal_flow 仅描述录入 A、运算符、B，未含计算按钮步骤。触发方式未唯一确定",
+          "counterexample": "按『输入完成后自动触发』实现：用户输入 A=1 时即触发计算并显示结果，继续输入 1.5 时在『1.』阶段触发空/非法输入错误闪烁；按『点击按钮』实现需额外按钮，R-01.normal_flow 无此步骤。两种实现均符合现有文字描述",
+          "evidence_refs": [
+            "ASM-003",
+            "ASM-005",
+            "BDEC-008"
+          ],
+          "opened_version": 1,
+          "opened_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e"
+        },
+        {
+          "role": "risk",
+          "round": 1,
+          "text": "触发方式残留二选一：R-02.trigger 写『用户点击计算按钮（或输入完成后触发计算）』，括号保留两种互斥触发，且 R-01.normal_flow 未出现计算按钮，两者不一致；BDEC-008 要求普通细节由协调者按统一政策选定唯一生效值，此处未收敛。",
+          "counterexample": "用户输入 A=12、+、B=7 后：实现甲无按钮、输入 B 即显示 19，实现乙需点击『计算』按钮才显示 19；两种行为均符合现有文字描述，无法判定。",
+          "evidence_refs": [
+            "R-01",
+            "R-02",
+            "BDEC-008"
+          ],
+          "opened_version": 1,
+          "opened_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e"
+        }
+      ],
+      "revision_id": "REV-003",
+      "resolution": {
+        "verified_by": "user",
+        "note": "逐项核对 REV-003 对 ISS-003 的修订。原问题：R-02.trigger 以『用户点击计算按钮（或输入完成后触发计算）』给出两种互斥触发，R-01.normal_flow 止于录入 B 未含触发步骤，用户录完两数后无法确定是否点击按钮、操作路径不可判定。修订核对：(1) R-02.trigger 改为唯一『用户点击页面上的『计算』按钮触发计算』，删除『或输入完成后触发计算』分支，真正改写冲突字段；(2) R-02.acceptance 原 9 条(ACC-R-02-01~09)全部保留、覆盖未降低，新增第 10 条『点击按钮后才显示 19；仅录入而未点击按钮时页面不显示计算结果』，使自动触发的实现乙不通过、点击实现甲通过，原反例消除；(3) decision_table.input_form 追加『不在输入过程中自动计算』，与 trigger 同口径；(4) 上次因 PATCH_EFFECT_MISMATCH 被退回的 R-01.normal_flow 本次未改动，但按职责边界(录入止于输入 B、触发归 R-02)在 unchanged_refs 写明仍一致依据，退回点已消除。关联一致性：R-02.rules、exceptions、decision_table.error_handling 与 product 字段无冲突；BDEC-011 与统一政策 BDEC-008 同步；验收 9→10 未降低覆盖。用户视角：操作路径由不确定收敛为唯一(输入 A→选运算符→输入 B→点击『计算』→显示结果)，核心流程可完成且可验收；目标用户与场景仍为待验证假设，未伪造用户结论，假设与事实已分离。结论：需求稿及冲突来源均发生实质变化并覆盖原问题与反例，verified=true。另(新发现，不并入本结论)：一项未改动的输入类假设其 verify_by 仍写『输入数字并选择运算后确认显示结果』未含点击步骤，建议后续同步，但不影响本问题验收可判定性。",
+        "baseline_version": 3,
+        "baseline_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+        "revision_id": "REV-003",
+        "at": "2026-12-19T14:09:21+08:00"
+      },
+      "fix_attempts": 0,
+      "failed_fixes": [],
+      "diagnosis": null,
+      "rule_status": "missing",
+      "objection_id": "OBJ-003",
+      "group_id": "GRP-003",
+      "group_root_rule": "共享规则/字段 R-01.normal_flow、R-02.trigger",
+      "group_issue_ids": [
+        "ISS-003"
+      ],
+      "last_rejection": "修订未覆盖关联目标引用且未说明仍一致依据：R-01.normal_flow",
+      "last_rejection_detail": {
+        "issue_id": "ISS-003",
+        "reason": "修订未覆盖关联目标引用且未说明仍一致依据：R-01.normal_flow",
+        "code": "PATCH_EFFECT_MISMATCH",
+        "path": "R-01.normal_flow",
+        "field": "normal_flow",
+        "allowed": [],
+        "baseline_version": 1,
+        "baseline_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+        "diff": {
+          "target_path": "R-01.normal_flow",
+          "target_refs": [
+            "R-02.trigger",
+            "R-01.normal_flow",
+            "R-02.acceptance",
+            "decision_table.input_form"
+          ],
+          "before": [
+            "用户输入操作数 A",
+            "用户选择运算符",
+            "用户输入操作数 B"
+          ],
+          "after": [
+            "用户输入操作数 A",
+            "用户选择运算符",
+            "用户输入操作数 B"
+          ],
+          "missing_refs": [
+            "R-01.normal_flow"
+          ],
+          "refs": {
+            "R-02.trigger": {
+              "before": "用户点击计算按钮（或输入完成后触发计算）",
+              "after": "用户点击页面上的『计算』按钮触发计算",
+              "changed": true,
+              "consistent_reason": ""
+            },
+            "R-01.normal_flow": {
+              "before": [
+                "用户输入操作数 A",
+                "用户选择运算符",
+                "用户输入操作数 B"
+              ],
+              "after": [
+                "用户输入操作数 A",
+                "用户选择运算符",
+                "用户输入操作数 B"
+              ],
+              "changed": false,
+              "consistent_reason": ""
+            },
+            "R-02.acceptance": {
+              "before": [
+                "输入：A=12、运算符=+、B=7 → 预期：页面显示 19",
+                "输入：A=9、运算符=-、B=5 → 预期：页面显示 4",
+                "输入：A=6、运算符=×、B=7 → 预期：页面显示 42",
+                "输入：A=8、运算符=÷、B=2 → 预期：页面显示 4",
+                "输入：A=1、运算符=÷、B=3 → 预期：显示按格式化规则的结果（如 0.3333333333），不为 Infinity/NaN",
+                "输入：A=0.1、运算符=+、B=0.2 → 预期：页面显示 0.3，而非 0.30000000000000004",
+                "输入：A=2、运算符=÷、B=3 → 预期：页面显示 0.6666666667（四舍五入保留 10 位小数，不显示 0.6666666666）",
+                "输入：A=1、运算符=÷、B=6 → 预期：页面显示 0.1666666667（四舍五入保留 10 位小数，不显示 0.1666666666）",
+                "输入：A=999999999999、运算符=×、B=999999999999 → 预期：以科学计数法显示并保留 10 位有效数字，不显示展开的十进制长串，也不显示 Infinity/NaN"
+              ],
+              "after": [
+                "输入：A=12、运算符=+、B=7 → 预期：页面显示 19",
+                "输入：A=9、运算符=-、B=5 → 预期：页面显示 4",
+                "输入：A=6、运算符=×、B=7 → 预期：页面显示 42",
+                "输入：A=8、运算符=÷、B=2 → 预期：页面显示 4",
+                "输入：A=1、运算符=÷、B=3 → 预期：显示按格式化规则的结果（如 0.3333333333），不为 Infinity/NaN",
+                "输入：A=0.1、运算符=+、B=0.2 → 预期：页面显示 0.3，而非 0.30000000000000004",
+                "输入：A=2、运算符=÷、B=3 → 预期：页面显示 0.6666666667（四舍五入保留 10 位小数，不显示 0.6666666666）",
+                "输入：A=1、运算符=÷、B=6 → 预期：页面显示 0.1666666667（四舍五入保留 10 位小数，不显示 0.1666666666）",
+                "输入：A=999999999999、运算符=×、B=999999999999 → 预期：以科学计数法显示并保留 10 位有效数字，不显示展开的十进制长串，也不显示 Infinity/NaN",
+                "输入：A=12、运算符=+、B=7，点击『计算』按钮 → 预期：页面显示 19；仅录入而未点击按钮时页面不显示计算结果"
+              ],
+              "changed": true,
+              "consistent_reason": ""
+            },
+            "decision_table.input_form": {
+              "before": "两数 + 单一运算符（+、-、×、÷）；不解析完整表达式，不支持括号、运算符优先级与连续运算；首版按单次两步计算。",
+              "after": "两数 + 单一运算符（+、-、×、÷）；不解析完整表达式，不支持括号、运算符优先级与连续运算；首版按单次两步计算；计算由用户点击页面『计算』按钮触发，不在输入过程中自动计算。",
+              "changed": true,
+              "consistent_reason": ""
+            }
+          },
+          "counterexample": "用户依次输入 A=12、运算符=+、B=7 后：实现甲提供『计算』按钮、须点击后才显示 19；实现乙在 B 输入完成即自动显示 19。两者操作路径与界面不同，且现有验收用例未规定触发方式，无法判定哪种实现通过验收。"
+        }
+      },
+      "guidance": {
+        "target_refs": [
+          "R-02.trigger",
+          "R-01.normal_flow",
+          "R-02.acceptance",
+          "decision_table.input_form"
+        ],
+        "proposed_resolution": "按 BDEC-008 统一政策把计算触发方式收敛为唯一生效值『点击页面『计算』按钮』：(1) R-02.trigger 由『用户点击计算按钮（或输入完成后触发计算）』改写为『用户点击页面上的『计算』按钮触发计算』，删除『或输入完成后触发计算』分支；(2) R-02.acceptance 在保留原 9 条（ACC-R-02-01~09）基础上新增第 10 条『输入 A=12、运算符=+、B=7，点击『计算』按钮 → 页面显示 19；仅录入而未点击按钮时页面不显示计算结果』；(3) decision_table.input_form 追加『计算由用户点击页面『计算』按钮触发，不在输入过程中自动计算』；(4) R-01.normal_flow 仅描述操作数/运算符录入，止于录入 B 符合其职责边界，触发步骤归 R-02，保持不变并在 unchanged_refs 写明仍一致依据。",
+        "verification": "原反例：A=12、+、B=7 下实现乙（录入 B 即自动显示 19）与实现甲（须点击按钮才显示 19）均符合旧描述，无法判定。修订后 R-02.trigger 仅允许点击『计算』按钮触发；新增验收『仅录入而未点击按钮时页面不显示计算结果』使自动触发的实现乙不通过、点击后显示 19 的实现甲通过；decision_table.input_form 固化同一口径。R-01.normal_flow 未改但作为录入流程与 R-02 触发规则不冲突，触发语义已唯一，反例消除。",
+        "requirement_refs": [
+          "R-01",
+          "R-02"
+        ],
+        "unchanged_refs": [
+          {
+            "ref": "R-01.normal_flow",
+            "reason": "R-01 的职责边界是操作数 A、运算符、操作数 B 的录入流程，止于『用户输入操作数 B』符合输入步骤定义；计算触发属于 R-02 的运算流程，已由 R-02.trigger（点击『计算』按钮）、R-02.acceptance 第 10 条与 decision_table.input_form 明确规定为唯一触发方式。R-01.normal_flow 保持不变与整体流程仍一致，不构成操作路径二义，故无需改动。"
+          }
+        ],
+        "revision_id": "REV-003",
+        "baseline_version": 3
+      },
+      "closed_version": 3,
+      "closed_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647"
+    },
+    {
+      "id": "ISS-004",
+      "role": "skeptic",
+      "round": 1,
+      "requirement_id": "R-02",
+      "field": "constraint",
+      "kind": "boundary",
+      "category": "requirement_defect",
+      "text": "关键假设 ASM-029/BDEC-001（仅凭'web 四则运算器'描述即可为数值精度选定唯一可验收值）未成立：decision_table.output_rules 把最大小数位写成'约 10 位'，未给确定整数、未定义舍入方式与溢出处理，输出口径仍不唯一。",
+      "consequence": "除不尽除法（1÷3、1÷6 等）输出无法判定：实现 A 用 10 位截断得 0.1666666666、实现 B 用 10 位四舍五入得 0.1666666667，均符合'约 10 位'，ACC-R-02-05 无法裁定通过；若该假设不成立，方案只剩输入形式与范围，输出仍不可验收。",
+      "suggestion": "将 output_rules 的'约 10 位'改为确定整数（如最大小数位=10），明确舍入方式（如四舍五入）与溢出处理；同步把 ACC-R-02-05 的'如 0.3333333333'改为确定期望值。",
+      "severity": "blocking",
+      "blocking": true,
+      "status": "resolved",
+      "opened_version": 1,
+      "opened_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "target_field": "constraint",
+      "target_path": "",
+      "target_refs": [
+        "decision_table.output_rules",
+        "R-02.acceptance"
+      ],
+      "requirement_refs": [
+        "R-02"
+      ],
+      "counterexample": "输入 A=1、运算符=÷、B=6：实现 A 输出 0.1666666666（截断），实现 B 输出 0.1666666667（四舍五入），两者都在'约 10 位'口径内，无规则可判定谁对。",
+      "evidence_refs": [
+        "ASM-029",
+        "CLM-016",
+        "CLM-014",
+        "BDEC-004",
+        "CLM-009"
+      ],
+      "verification": "",
+      "root_cause_key": "",
+      "related_reports": [],
+      "revision_id": "REV-002",
+      "resolution": {
+        "verified_by": "ba",
+        "note": "REV-002 针对原问题（精度口径不唯一、2÷3 在截断 0.6666666666 与四舍五入 0.6666666667 间无法判定、大数科学计数法未定义）：R-02.rules 第 3 条改写为『最大小数位固定 10 位、四舍五入、去尾零；|结果|≥1e21 或 0<|结果|<1e-7 用科学计数法保留 10 位有效数字；非有限按异常处理不显示 Infinity/NaN』；decision_table.output_rules 同步为同一精确口径；R-02.acceptance 由 6 条增至 9 条，新增 2÷3→0.6666666667（明确不显示 0.6666666666）、1÷6→0.1666666667（不显示 0.1666666666）、大数以科学计数法显示（不展开、非 Infinity/NaN）三条，正好命中原反例并区分截断/四舍五入；原 6 条验收全部保留，覆盖未降低。数值核对无误（2÷3 四舍五入 10 位=0.6666666667，1÷6=0.1666666667）。BDEC-004 经 decision_updates 更新为精确口径，旧 BDEC-004 与旧 output_rules 在 history_suggestions 标记 superseded，截断策略归档 product.non_goals；需求稿（R-02.rules/acceptance）与冲突来源（output_rules/BDEC-004）均实质变化并覆盖问题。另：新发现（不并入本结论）——ASM-024 仍写『浮点沿用 JavaScript 默认精度显示』且本次 assumption_updates 为空，按其 verify_by 应同步为新十进制格式化口径，该残留不影响本问题验收可判定性。",
+        "baseline_version": 2,
+        "baseline_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a",
+        "revision_id": "REV-002",
+        "at": "2026-12-19T14:06:51+08:00",
+        "group_id": "GRP-002",
+        "resolved_through_issue_id": "ISS-002"
+      },
+      "fix_attempts": 0,
+      "failed_fixes": [],
+      "diagnosis": null,
+      "rule_status": "missing",
+      "objection_id": "OBJ-004",
+      "group_id": "GRP-002",
+      "group_root_rule": "共享规则/字段 R-02.acceptance、decision_table.output_rules",
+      "group_issue_ids": [
+        "ISS-002",
+        "ISS-004"
+      ],
+      "group_primary_issue_id": "ISS-002",
+      "closed_version": 2,
+      "closed_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a"
+    },
+    {
+      "id": "ISS-005",
+      "role": "skeptic",
+      "round": 3,
+      "requirement_id": "R-02",
+      "field": "general",
+      "kind": "general",
+      "category": "implementation_risk",
+      "text": "关键假设 ASM-024 仍以『浮点沿用 JavaScript 默认精度显示』作为验收基线，与已生效的 decision_table.output_rules、R-02.rules 及 ACC-R-02-06『0.1+0.2 显示 0.3』直接冲突：同一输入 0.1+0.2 在 ASM-024 下期望 0.30000000000000004，在 output_rules 下期望 0.3，两套互斥口径并存于需求稿。",
+      "consequence": "若实现或验收方按 ASM-024 的 verify_by『用 1÷0 与 0.1+0.2 核对展示效果』执行，会把 0.30000000000000004 当作预期，与 ACC-R-02-06 冲突；同一输入出现两个互斥预期，验收无法判定、实现分叉。该残留被 REV-002 核验明确标注但以『不影响本问题验收可判定性』暂未并入，至今未同步。",
+      "suggestion": "按已生效的 BDEC-004/output_rules 同步 ASM-024：文本中『浮点沿用 JavaScript 默认精度显示』改为『十进制格式化输出（最大小数位 10 位、四舍五入、去尾零）』，verify_by 改为『0.1+0.2 显示 0.3、2÷3 显示 0.6666666667』，与 ACC-R-02-06 对齐；不改写硬约束，仅做假设同步。",
+      "severity": "major",
+      "blocking": false,
+      "status": "handed_off",
+      "opened_version": 3,
+      "opened_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+      "target_field": "general",
+      "target_path": "",
+      "target_refs": [
+        "decision_table.output_rules",
+        "R-02.rules",
+        "R-02.acceptance"
+      ],
+      "requirement_refs": [
+        "R-02"
+      ],
+      "counterexample": "输入 A=0.1、运算符=+、B=0.2：ASM-024 基线期望『沿用 JS 默认精度』→ 0.30000000000000004；decision_table.output_rules 与 ACC-R-02-06 期望 → 0.3。两者互斥，无规则可同时满足；若该假设不成立，方案仍有 output_rules 的十进制格式化口径可验收，故方案不空，但假设文本必须同步。",
+      "evidence_refs": [
+        "ASM-024",
+        "BDEC-004",
+        "ASM-013",
+        "R-02"
+      ],
+      "verification": "",
+      "root_cause_key": "",
+      "related_reports": [],
+      "revision_id": null,
+      "resolution": {
+        "disposition": "implementation_task",
+        "task_id": "ENG-001",
+        "note": "实现风险转入下游工程任务，不要求改写需求",
+        "at": "2026-12-19T14:11:28+08:00"
+      },
+      "fix_attempts": 0,
+      "failed_fixes": [],
+      "diagnosis": null,
+      "task_id": "ENG-001",
+      "rule_status": "implementation",
+      "objection_id": "OBJ-005"
+    },
+    {
+      "id": "ISS-006",
+      "role": "skeptic",
+      "round": 3,
+      "requirement_id": "R-01",
+      "field": "general",
+      "kind": "general",
+      "category": "implementation_risk",
+      "text": "残留假设 ASM-003 的 verify_by『输入数字并选择运算后，确认页面显示计算结果』未含『点击计算按钮』步骤，且 R-01.acceptance 的 ACC-R-01-01『进入可计算状态，结果为 19』对是否显示结果表述含糊，与已生效的 R-02.trigger『用户点击页面上的『计算』按钮触发计算』及 ACC-R-02-10『仅录入而未点击按钮时页面不显示计算结果』口径不一致。",
+      "consequence": "按 ASM-003.verify_by 验收会在仅录入 A=12、+、B=7 后期望页面显示 19，而 ACC-R-02-10 明确此时不显示结果；同一输入出现『应显示』与『不应显示』两种验收预期，触发方式在假设/输入验收层再次分叉。该项被 REV-003 核验标注为『建议后续同步』但未并入。",
+      "suggestion": "同步 ASM-003.verify_by 为『输入数字、选择运算并点击『计算』按钮后确认页面显示结果』；将 ACC-R-01-01 的『结果为 19』明确为『进入可计算状态；点击计算按钮后按 R-02 显示 19』。与已解决的 ISS-003 根因不同：ISS-003 修正的是 R-02.trigger 二选一本身，此处是残留假设与 R-01 验收文案未随 REV-003 同步，故不沿用 ISS-003 编号重复阻断。",
+      "severity": "minor",
+      "blocking": false,
+      "status": "handed_off",
+      "opened_version": 3,
+      "opened_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+      "target_field": "general",
+      "target_path": "",
+      "target_refs": [
+        "R-01.acceptance",
+        "R-02.acceptance",
+        "decision_table.input_form"
+      ],
+      "requirement_refs": [
+        "R-01",
+        "R-02"
+      ],
+      "counterexample": "输入 A=12、运算符=+、B=7 但不点击『计算』按钮：ASM-003.verify_by 与 ACC-R-01-01『结果为 19』暗示应显示 19；R-02.trigger 与 ACC-R-02-10 明确此时不显示结果。两者互斥。",
+      "evidence_refs": [
+        "ASM-003",
+        "BDEC-011",
+        "BDEC-008",
+        "R-01"
+      ],
+      "verification": "",
+      "root_cause_key": "",
+      "related_reports": [],
+      "revision_id": null,
+      "resolution": {
+        "disposition": "implementation_task",
+        "task_id": "ENG-002",
+        "note": "实现风险转入下游工程任务，不要求改写需求",
+        "at": "2026-12-19T14:11:28+08:00"
+      },
+      "fix_attempts": 0,
+      "failed_fixes": [],
+      "diagnosis": null,
+      "task_id": "ENG-002",
+      "rule_status": "implementation",
+      "objection_id": "OBJ-006"
+    }
+  ],
+  "revisions": [
+    {
+      "id": "REV-001",
+      "issue_id": "ISS-001",
+      "action": "accept",
+      "requirement_id": "R-04",
+      "round": 1,
+      "reason": "合并/分开：GRP-001 为独立根因（R-04.exceptions 空数组），与 GRP-002（精度口径）、GRP-003（触发方式）根因不同，分开保留；R-04 文案边界与 R-03 异常语义可合并理解，但本修订只补 R-04 文案边界，不改写 R-03。少数意见与重大风险：R-04 边界意见已写入 exceptions/acceptance 正文，未删除。唯一可调整默认值：界面异常态文案统一中文、不回退英文。",
+      "policy": "default",
+      "changed_fields": [
+        "exceptions",
+        "acceptance"
+      ],
+      "before": {
+        "id": "R-04",
+        "name": "R4 中文界面文案",
+        "text": "页面按钮、提示与标签使用中文。",
+        "user_goal": "中文用户可理解并使用界面",
+        "priority": "should",
+        "actors": [
+          "终端用户"
+        ],
+        "preconditions": [
+          "页面已加载"
+        ],
+        "external_dependencies": [],
+        "trigger": "页面渲染",
+        "normal_flow": [
+          "以中文渲染按钮、标签与错误提示"
+        ],
+        "exceptions": [],
+        "rules": [
+          "界面文案统一中文"
+        ],
+        "acceptance": [
+          "输入：打开页面 → 预期：按钮、标签、提示均为中文，无英文界面文案"
+        ],
+        "sources": [
+          "idea"
+        ],
+        "decisions": [],
+        "assumptions": [],
+        "acceptance_ids": [
+          "ACC-R-04-01"
+        ]
+      },
+      "after": {
+        "id": "R-04",
+        "name": "R4 中文界面文案",
+        "text": "页面按钮、提示与标签使用中文。",
+        "user_goal": "中文用户可理解并使用界面",
+        "priority": "should",
+        "actors": [
+          "终端用户"
+        ],
+        "preconditions": [
+          "页面已加载"
+        ],
+        "external_dependencies": [],
+        "trigger": "页面渲染",
+        "normal_flow": [
+          "以中文渲染按钮、标签与错误提示"
+        ],
+        "exceptions": [
+          "界面在所有输入状态（含异常/边界状态）下均以中文文案呈现，不因计算异常而回退为英文错误码或代码标识符（如 Error、NaN、Infinity、undefined）",
+          "浏览器默认语言非中文或缺少中文字体时仍以中文文本渲染界面（依赖系统字体回退），不显示空白或英文替代文案"
+        ],
+        "rules": [
+          "界面文案统一中文"
+        ],
+        "acceptance": [
+          "输入：打开页面 → 预期：按钮、标签、提示均为中文，无英文界面文案",
+          "输入：A=1、运算符=÷、B=0 → 预期：显示中文错误提示『除数不能为零』，无英文错误码或 Error/NaN/Infinity 字样",
+          "输入：A 为空、运算符=+、B=7 → 预期：显示中文错误提示『请输入数字』，不显示英文提示"
+        ],
+        "sources": [
+          "idea"
+        ],
+        "decisions": [],
+        "assumptions": [],
+        "acceptance_ids": [
+          "ACC-R-04-01",
+          "ACC-R-04-02",
+          "ACC-R-04-03"
+        ]
+      },
+      "version_before": 1,
+      "hash_before": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "baseline_version": 2,
+      "baseline_hash": "024ba962a8057e784d348103737c2a7d11317971a7b487b368a3106ae2ad9c8a",
+      "verified": {
+        "role": "ba",
+        "note": "REV-001 针对原问题（R-04.exceptions 为空、异常/边界状态无明确处理、验收不可判定）：R-04.exceptions 由 [] 变为 2 条可执行规则（所有输入状态含异常/边界均以中文呈现、不回退 Error/NaN/Infinity/undefined 等英文错误码；非中文默认语言或缺中文字体时依赖系统字体回退仍渲染中文），R-04.acceptance 由 1 条增至 3 条，新增『1÷0→中文『除数不能为零』且无英文错误码』与『空输入→中文『请输入数字』不显示英文』两条可判定用例。原 ACC-R-04-01 保留，覆盖未降低；R-04.rules『界面文案统一中文』按 unchanged_refs 保持不变且与新规则一致；错误文案与 R-03.exceptions（除数不能为零/请输入数字）对齐，未重复或改写异常语义。需求稿与根因字段 R-04.exceptions 均发生实质变化且覆盖原反例，原『验收无法判定』消除。",
+        "baseline_version": 2,
+        "baseline_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a",
+        "at": "2026-12-19T14:06:51+08:00"
+      },
+      "created_at": "2026-12-19T14:05:27+08:00",
+      "product_before": null,
+      "product_after": null,
+      "assumption_updates": [],
+      "decision_updates": [],
+      "decision_table": {},
+      "patch_target": "requirement:R-04",
+      "expected_patch": {
+        "exceptions": [
+          "界面在所有输入状态（含异常/边界状态）下均以中文文案呈现，不因计算异常而回退为英文错误码或代码标识符（如 Error、NaN、Infinity、undefined）",
+          "浏览器默认语言非中文或缺少中文字体时仍以中文文本渲染界面（依赖系统字体回退），不显示空白或英文替代文案"
+        ]
+      },
+      "group_id": "GRP-001",
+      "covered_issue_ids": [
+        "ISS-001"
+      ]
+    },
+    {
+      "id": "REV-002",
+      "issue_id": "ISS-002",
+      "action": "accept",
+      "requirement_id": "R-02",
+      "round": 1,
+      "reason": "与四舍五入策略竞争，本版选四舍五入为唯一生效值；截断策略未采纳，归档为历史建议。",
+      "policy": "default",
+      "changed_fields": [
+        "rules",
+        "acceptance",
+        "product:non_goals",
+        "decision:BDEC-004~",
+        "decision_table:output_rules"
+      ],
+      "before": {
+        "id": "R-02",
+        "name": "R2 四则运算与结果显示",
+        "text": "系统对用户录入的两数按选定运算符计算，并在页面显示格式化后的结果。",
+        "user_goal": "得到正确、可读的计算结果",
+        "priority": "must",
+        "actors": [
+          "终端用户"
+        ],
+        "preconditions": [
+          "操作数 A、B 与运算符已录入完成"
+        ],
+        "external_dependencies": [],
+        "trigger": "用户点击计算按钮（或输入完成后触发计算）",
+        "normal_flow": [
+          "系统读取操作数与运算符",
+          "按运算符执行对应运算",
+          "将结果以十进制格式化后显示在页面"
+        ],
+        "exceptions": [
+          "除数为零时不输出 Infinity/NaN，给出可读错误提示且页面保持可用",
+          "非法或空输入不执行计算"
+        ],
+        "rules": [
+          "加、减、乘直接计算",
+          "除法在 B=0 时进入异常分支",
+          "结果采用十进制格式化输出，限定最大小数位并去除末尾无意义的 0"
+        ],
+        "acceptance": [
+          "输入：A=12、运算符=+、B=7 → 预期：页面显示 19",
+          "输入：A=9、运算符=-、B=5 → 预期：页面显示 4",
+          "输入：A=6、运算符=×、B=7 → 预期：页面显示 42",
+          "输入：A=8、运算符=÷、B=2 → 预期：页面显示 4",
+          "输入：A=1、运算符=÷、B=3 → 预期：显示按格式化规则的结果（如 0.3333333333），不为 Infinity/NaN",
+          "输入：A=0.1、运算符=+、B=0.2 → 预期：页面显示 0.3，而非 0.30000000000000004"
+        ],
+        "sources": [
+          "idea"
+        ],
+        "decisions": [],
+        "assumptions": [],
+        "acceptance_ids": [
+          "ACC-R-02-01",
+          "ACC-R-02-02",
+          "ACC-R-02-03",
+          "ACC-R-02-04",
+          "ACC-R-02-05",
+          "ACC-R-02-06"
+        ]
+      },
+      "after": {
+        "id": "R-02",
+        "name": "R2 四则运算与结果显示",
+        "text": "系统对用户录入的两数按选定运算符计算，并在页面显示格式化后的结果。",
+        "user_goal": "得到正确、可读的计算结果",
+        "priority": "must",
+        "actors": [
+          "终端用户"
+        ],
+        "preconditions": [
+          "操作数 A、B 与运算符已录入完成"
+        ],
+        "external_dependencies": [],
+        "trigger": "用户点击计算按钮（或输入完成后触发计算）",
+        "normal_flow": [
+          "系统读取操作数与运算符",
+          "按运算符执行对应运算",
+          "将结果以十进制格式化后显示在页面"
+        ],
+        "exceptions": [
+          "除数为零时不输出 Infinity/NaN，给出可读错误提示且页面保持可用",
+          "非法或空输入不执行计算"
+        ],
+        "rules": [
+          "加、减、乘直接计算",
+          "除法在 B=0 时进入异常分支",
+          "结果采用十进制格式化输出，最大小数位固定为 10 位、四舍五入、去除末尾无意义的 0；绝对值 ≥1e21 或 0<|结果|<1e-7 时改用科学计数法显示并保留 10 位有效数字；非有限结果（Infinity/NaN）按异常处理，不显示 Infinity/NaN"
+        ],
+        "acceptance": [
+          "输入：A=12、运算符=+、B=7 → 预期：页面显示 19",
+          "输入：A=9、运算符=-、B=5 → 预期：页面显示 4",
+          "输入：A=6、运算符=×、B=7 → 预期：页面显示 42",
+          "输入：A=8、运算符=÷、B=2 → 预期：页面显示 4",
+          "输入：A=1、运算符=÷、B=3 → 预期：显示按格式化规则的结果（如 0.3333333333），不为 Infinity/NaN",
+          "输入：A=0.1、运算符=+、B=0.2 → 预期：页面显示 0.3，而非 0.30000000000000004",
+          "输入：A=2、运算符=÷、B=3 → 预期：页面显示 0.6666666667（四舍五入保留 10 位小数，不显示 0.6666666666）",
+          "输入：A=1、运算符=÷、B=6 → 预期：页面显示 0.1666666667（四舍五入保留 10 位小数，不显示 0.1666666666）",
+          "输入：A=999999999999、运算符=×、B=999999999999 → 预期：以科学计数法显示并保留 10 位有效数字，不显示展开的十进制长串，也不显示 Infinity/NaN"
+        ],
+        "sources": [
+          "idea"
+        ],
+        "decisions": [],
+        "assumptions": [],
+        "acceptance_ids": [
+          "ACC-R-02-01",
+          "ACC-R-02-02",
+          "ACC-R-02-03",
+          "ACC-R-02-04",
+          "ACC-R-02-05",
+          "ACC-R-02-06",
+          "ACC-R-02-07",
+          "ACC-R-02-08",
+          "ACC-R-02-09"
+        ]
+      },
+      "version_before": 1,
+      "hash_before": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "baseline_version": 2,
+      "baseline_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a",
+      "verified": {
+        "role": "ba",
+        "note": "REV-002 针对原问题（精度口径不唯一、2÷3 在截断 0.6666666666 与四舍五入 0.6666666667 间无法判定、大数科学计数法未定义）：R-02.rules 第 3 条改写为『最大小数位固定 10 位、四舍五入、去尾零；|结果|≥1e21 或 0<|结果|<1e-7 用科学计数法保留 10 位有效数字；非有限按异常处理不显示 Infinity/NaN』；decision_table.output_rules 同步为同一精确口径；R-02.acceptance 由 6 条增至 9 条，新增 2÷3→0.6666666667（明确不显示 0.6666666666）、1÷6→0.1666666667（不显示 0.1666666666）、大数以科学计数法显示（不展开、非 Infinity/NaN）三条，正好命中原反例并区分截断/四舍五入；原 6 条验收全部保留，覆盖未降低。数值核对无误（2÷3 四舍五入 10 位=0.6666666667，1÷6=0.1666666667）。BDEC-004 经 decision_updates 更新为精确口径，旧 BDEC-004 与旧 output_rules 在 history_suggestions 标记 superseded，截断策略归档 product.non_goals；需求稿（R-02.rules/acceptance）与冲突来源（output_rules/BDEC-004）均实质变化并覆盖问题。另：新发现（不并入本结论）——ASM-024 仍写『浮点沿用 JavaScript 默认精度显示』且本次 assumption_updates 为空，按其 verify_by 应同步为新十进制格式化口径，该残留不影响本问题验收可判定性。",
+        "baseline_version": 2,
+        "baseline_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a",
+        "at": "2026-12-19T14:06:51+08:00"
+      },
+      "created_at": "2026-12-19T14:05:27+08:00",
+      "product_before": {
+        "goal": "提供一个通过浏览器打开即可使用的四则运算器，支持加、减、乘、除基本运算，无需安装或登录。",
+        "target_users": [
+          "需要临时、快速四则运算且不愿为单次计算安装 App 的用户（基于假设，待验证）"
+        ],
+        "scenarios": [
+          "购物合计",
+          "AA 分账",
+          "简单核对等临时性计算场景（基于假设，待验证）"
+        ],
+        "scenario_records": [
+          {
+            "id": "SCN-01",
+            "actor": "",
+            "trigger": "",
+            "action": "购物合计",
+            "outcome": "",
+            "qualifiers": [],
+            "source_refs": [
+              "legacy_text"
+            ],
+            "text": "购物合计",
+            "aliases": [],
+            "review_required": false,
+            "review_reasons": []
+          },
+          {
+            "id": "SCN-02",
+            "actor": "",
+            "trigger": "",
+            "action": "AA 分账",
+            "outcome": "",
+            "qualifiers": [],
+            "source_refs": [
+              "legacy_text"
+            ],
+            "text": "AA 分账",
+            "aliases": [],
+            "review_required": false,
+            "review_reasons": []
+          },
+          {
+            "id": "SCN-03",
+            "actor": "",
+            "trigger": "",
+            "action": "简单核对等临时性计算场景",
+            "outcome": "",
+            "qualifiers": [
+              "基于假设，待验证"
+            ],
+            "source_refs": [
+              "legacy_text"
+            ],
+            "text": "简单核对等临时性计算场景（基于假设，待验证）",
+            "aliases": [],
+            "review_required": false,
+            "review_reasons": []
+          }
+        ],
+        "scenario_id_map": {},
+        "scenario_review_items": [],
+        "platform": [
+          "现代浏览器（具备运行 JavaScript 的环境），可通过本地文件 file:// 或静态服务打开页面"
+        ],
+        "non_goals": [
+          {
+            "item": "连续表达式求值（完整表达式解析、括号、运算符优先级）",
+            "reason": "首版按两数+单一运算符实现以消除顺序计算与表达式优先级的互斥分歧，规避优先级/括号带来的正确性风险；未采纳完整表达式解析器（CLM-016/CLM-017 的两种多运算符语义不适用）。"
+          },
+          {
+            "item": "科学运算（幂运算、括号表达式、函数）",
+            "reason": "四则运算仅含 +、-、×、÷；科学运算超出本版范围。"
+          },
+          {
+            "item": "计算历史 / 表达式历史",
+            "reason": "创新角色建议的 MVP 增强项（CLM-011），本版聚焦核心四则运算，未采纳，归档为后续候选。"
+          },
+          {
+            "item": "语音输入算式、AI 自然语言解析、炫酷主题动画",
+            "reason": "CLM-012 认定为伪创新，不提升算得快/算得准的核心任务，未采纳并归档。"
+          },
+          {
+            "item": "后端服务、账号登录、联网能力、多人协作/实时共享",
+            "reason": "纯前端静态单文件即可满足目标；CLM-008 明确无后端/第三方依赖，web 形式不隐含协作/共享/实时需求。"
+          },
+          {
+            "item": "沿用 JavaScript 默认精度显示（0.1+0.2 显示为 0.30000000000000004）",
+            "reason": "与算得准目标冲突，会被用户判定为算错（CLM-014）；本版改用十进制格式化输出，该基线口径归档。"
+          }
+        ],
+        "launch_conditions": [],
+        "delivery_contract": {
+          "app_type": "web",
+          "capability": "static_web",
+          "supported": true,
+          "interaction": "web",
+          "delivery": "single_file",
+          "entry": "index.html",
+          "start": "浏览器直接打开 index.html（file:// 打开方式）",
+          "launch": "file",
+          "offline": true,
+          "allows_backend": false,
+          "allows_network": false,
+          "allows_external_dependencies": false,
+          "required_artifacts": [
+            "index.html"
+          ],
+          "user_io": {},
+          "error_semantics": "",
+          "references": {},
+          "source": "reviewed_default",
+          "declared_source": "",
+          "decisions": [
+            {
+              "field": "app_type",
+              "value": "web",
+              "source": "user_requirement",
+              "reason": "原始需求明确提出 web形式的四则运算器，形态为 web。"
+            },
+            {
+              "field": "interaction",
+              "value": "web",
+              "source": "reviewed_default",
+              "reason": "web形式在浏览器内完成输入输出，交互为 web，无命令行入口。；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+            },
+            {
+              "field": "delivery",
+              "value": "single_file",
+              "source": "reviewed_default",
+              "reason": "原始需求未指定交付形态；按最小可执行方案选 single_file（CLM-007 单个静态 HTML + 原生 JS，无框架/构建/后端）。"
+            },
+            {
+              "field": "launch",
+              "value": "file",
+              "source": "reviewed_default",
+              "reason": "静态页面按 file:// 打开，launch=file；非命令入口、非 http 服务；程序不据关键词推断交付形态。"
+            },
+            {
+              "field": "entry",
+              "value": "index.html",
+              "source": "reviewed_default",
+              "reason": "单文件静态页面入口约定为 index.html。"
+            },
+            {
+              "field": "allows_backend",
+              "value": false,
+              "source": "reviewed_default",
+              "reason": "四则运算纯前端计算，CLM-007 明确无后端。"
+            },
+            {
+              "field": "offline",
+              "value": true,
+              "source": "reviewed_default",
+              "reason": "单文件静态页面本地运行，无需联网即可使用。"
+            },
+            {
+              "field": "allows_network",
+              "value": false,
+              "source": "reviewed_default",
+              "reason": "无网络请求需求，默认不触发联网。"
+            },
+            {
+              "field": "allows_external_dependencies",
+              "value": false,
+              "source": "reviewed_default",
+              "reason": "CLM-008：首版不依赖任何第三方服务、账号、密钥、资质或接口契约。"
+            },
+            {
+              "field": "required_artifacts",
+              "value": [
+                "index.html"
+              ],
+              "source": "reviewed_default",
+              "reason": "交付物为单个静态 HTML 文件 index.html。"
+            },
+            {
+              "field": "start",
+              "value": "浏览器直接打开 index.html（file:// 打开方式）",
+              "source": "reviewed_default",
+              "reason": "静态页面无服务进程，记录 file:// 打开方式：浏览器直接打开 index.html。"
+            }
+          ],
+          "reviewed": false,
+          "review_status": "pending_review",
+          "review": {}
+        }
+      },
+      "product_after": {
+        "goal": "提供一个通过浏览器打开即可使用的四则运算器，支持加、减、乘、除基本运算，无需安装或登录。",
+        "target_users": [
+          "需要临时、快速四则运算且不愿为单次计算安装 App 的用户（基于假设，待验证）"
+        ],
+        "scenarios": [
+          "购物合计",
+          "AA 分账",
+          "简单核对等临时性计算场景（基于假设，待验证）"
+        ],
+        "scenario_records": [
+          {
+            "id": "SCN-01",
+            "actor": "",
+            "trigger": "",
+            "action": "购物合计",
+            "outcome": "",
+            "qualifiers": [],
+            "source_refs": [
+              "legacy_text"
+            ],
+            "text": "购物合计",
+            "aliases": [],
+            "review_required": false,
+            "review_reasons": []
+          },
+          {
+            "id": "SCN-02",
+            "actor": "",
+            "trigger": "",
+            "action": "AA 分账",
+            "outcome": "",
+            "qualifiers": [],
+            "source_refs": [
+              "legacy_text"
+            ],
+            "text": "AA 分账",
+            "aliases": [],
+            "review_required": false,
+            "review_reasons": []
+          },
+          {
+            "id": "SCN-03",
+            "actor": "",
+            "trigger": "",
+            "action": "简单核对等临时性计算场景",
+            "outcome": "",
+            "qualifiers": [
+              "基于假设，待验证"
+            ],
+            "source_refs": [
+              "legacy_text"
+            ],
+            "text": "简单核对等临时性计算场景（基于假设，待验证）",
+            "aliases": [],
+            "review_required": false,
+            "review_reasons": []
+          }
+        ],
+        "scenario_id_map": {},
+        "scenario_review_items": [],
+        "platform": [
+          "现代浏览器（具备运行 JavaScript 的环境），可通过本地文件 file:// 或静态服务打开页面"
+        ],
+        "non_goals": [
+          {
+            "item": "连续表达式求值（完整表达式解析、括号、运算符优先级）",
+            "reason": "首版按两数+单一运算符实现以消除顺序计算与表达式优先级的互斥分歧，规避优先级/括号带来的正确性风险；未采纳完整表达式解析器（CLM-016/CLM-017 的两种多运算符语义不适用）。"
+          },
+          {
+            "item": "科学运算（幂运算、括号表达式、函数）",
+            "reason": "四则运算仅含 +、-、×、÷；科学运算超出本版范围。"
+          },
+          {
+            "item": "计算历史 / 表达式历史",
+            "reason": "创新角色建议的 MVP 增强项（CLM-011），本版聚焦核心四则运算，未采纳，归档为后续候选。"
+          },
+          {
+            "item": "语音输入算式、AI 自然语言解析、炫酷主题动画",
+            "reason": "CLM-012 认定为伪创新，不提升算得快/算得准的核心任务，未采纳并归档。"
+          },
+          {
+            "item": "后端服务、账号登录、联网能力、多人协作/实时共享",
+            "reason": "纯前端静态单文件即可满足目标；CLM-008 明确无后端/第三方依赖，web 形式不隐含协作/共享/实时需求。"
+          },
+          {
+            "item": "沿用 JavaScript 默认精度显示（0.1+0.2 显示为 0.30000000000000004）",
+            "reason": "与算得准目标冲突，会被用户判定为算错（CLM-014）；本版改用十进制格式化输出，该基线口径归档。"
+          },
+          {
+            "item": "截断式小数输出（如 2÷3 显示为 0.6666666666、1÷6 显示为 0.1666666666）",
+            "reason": "与四舍五入策略竞争，本版选四舍五入为唯一生效值；截断策略未采纳，归档为历史建议。"
+          }
+        ],
+        "launch_conditions": [],
+        "delivery_contract": {
+          "app_type": "web",
+          "capability": "static_web",
+          "supported": true,
+          "interaction": "web",
+          "delivery": "single_file",
+          "entry": "index.html",
+          "start": "浏览器直接打开 index.html（file:// 打开方式）",
+          "launch": "file",
+          "offline": true,
+          "allows_backend": false,
+          "allows_network": false,
+          "allows_external_dependencies": false,
+          "required_artifacts": [
+            "index.html"
+          ],
+          "user_io": {},
+          "error_semantics": "",
+          "references": {},
+          "source": "reviewed_default",
+          "declared_source": "",
+          "decisions": [
+            {
+              "field": "app_type",
+              "value": "web",
+              "source": "user_requirement",
+              "reason": "原始需求明确提出 web形式的四则运算器，形态为 web。"
+            },
+            {
+              "field": "interaction",
+              "value": "web",
+              "source": "reviewed_default",
+              "reason": "web形式在浏览器内完成输入输出，交互为 web，无命令行入口。；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+            },
+            {
+              "field": "delivery",
+              "value": "single_file",
+              "source": "reviewed_default",
+              "reason": "原始需求未指定交付形态；按最小可执行方案选 single_file（CLM-007 单个静态 HTML + 原生 JS，无框架/构建/后端）。"
+            },
+            {
+              "field": "launch",
+              "value": "file",
+              "source": "reviewed_default",
+              "reason": "静态页面按 file:// 打开，launch=file；非命令入口、非 http 服务；程序不据关键词推断交付形态。"
+            },
+            {
+              "field": "entry",
+              "value": "index.html",
+              "source": "reviewed_default",
+              "reason": "单文件静态页面入口约定为 index.html。"
+            },
+            {
+              "field": "allows_backend",
+              "value": false,
+              "source": "reviewed_default",
+              "reason": "四则运算纯前端计算，CLM-007 明确无后端。"
+            },
+            {
+              "field": "offline",
+              "value": true,
+              "source": "reviewed_default",
+              "reason": "单文件静态页面本地运行，无需联网即可使用。"
+            },
+            {
+              "field": "allows_network",
+              "value": false,
+              "source": "reviewed_default",
+              "reason": "无网络请求需求，默认不触发联网。"
+            },
+            {
+              "field": "allows_external_dependencies",
+              "value": false,
+              "source": "reviewed_default",
+              "reason": "CLM-008：首版不依赖任何第三方服务、账号、密钥、资质或接口契约。"
+            },
+            {
+              "field": "required_artifacts",
+              "value": [
+                "index.html"
+              ],
+              "source": "reviewed_default",
+              "reason": "交付物为单个静态 HTML 文件 index.html。"
+            },
+            {
+              "field": "start",
+              "value": "浏览器直接打开 index.html（file:// 打开方式）",
+              "source": "reviewed_default",
+              "reason": "静态页面无服务进程，记录 file:// 打开方式：浏览器直接打开 index.html。"
+            }
+          ],
+          "reviewed": false,
+          "review_status": "pending_review",
+          "review": {}
+        }
+      },
+      "assumption_updates": [],
+      "decision_updates": [
+        {
+          "action": "update",
+          "id": "BDEC-004",
+          "scope": "数值精度与显示口径",
+          "choice": "十进制格式化输出，最大小数位固定为 10 位、四舍五入、去除末尾无意义的 0（0.1+0.2 显示 0.3；2÷3 显示 0.6666666667；1÷6 显示 0.1666666667）；绝对值 ≥1e21 或 0<|结果|<1e-7 时改用科学计数法显示并保留 10 位有效数字；非有限结果（Infinity/NaN）按异常处理，不显示 Infinity/NaN",
+          "reason": "CLM-014/ASM-013 与 ISS-002/ISS-004：原『约 10 位』非精确值且未定义舍入策略与溢出，导致 2÷3 等循环小数在截断/四舍五入下结果不同且验收不可判定；按统一政策选定四舍五入+固定 10 位+科学计数法阈值为唯一生效值，截断策略归档 non_goals。",
+          "policy": "default",
+          "decision_key": "",
+          "requirement_id": ""
+        }
+      ],
+      "decision_table": {
+        "output_rules": "结果以十进制格式化输出：最大小数位固定为 10 位，采用四舍五入（round half up），并去除末尾无意义的 0（0.1+0.2 显示 0.3，不显示 0.30000000000000004；2÷3 显示 0.6666666667，不显示 0.6666666666；1÷6 显示 0.1666666667）。当结果绝对值 ≥ 1e21 或 0 < |结果| < 1e-7 时改用科学计数法显示并保留 10 位有效数字。若运算结果非有限（溢出为 Infinity 或 NaN），按异常处理给出可读错误提示，不显示 Infinity/NaN。"
+      },
+      "patch_target": "requirement:R-02",
+      "expected_patch": {
+        "rules": [
+          "加、减、乘直接计算",
+          "除法在 B=0 时进入异常分支",
+          "结果采用十进制格式化输出，最大小数位固定为 10 位、四舍五入、去除末尾无意义的 0；绝对值 ≥1e21 或 0<|结果|<1e-7 时改用科学计数法显示并保留 10 位有效数字；非有限结果（Infinity/NaN）按异常处理，不显示 Infinity/NaN"
+        ]
+      },
+      "group_id": "GRP-002",
+      "covered_issue_ids": [
+        "ISS-002",
+        "ISS-004"
+      ]
+    },
+    {
+      "id": "REV-003",
+      "issue_id": "ISS-003",
+      "action": "accept",
+      "requirement_id": "R-02",
+      "round": 1,
+      "reason": "ISS-003 属 GRP-003（组内唯一报告，统一一次修订）。上次修订把 R-01.normal_flow 列入 target_refs 却既未改动也未写仍一致依据，被 PATCH_EFFECT_MISMATCH 退回；本次按 BDEC-008 统一政策为普通细节选定唯一生效值并真正改写冲突字段 R-02.trigger、decision_table.input_form，并在 R-02.acceptance 补一条可判定触发动作的用例（原 9 条全保留、覆盖未降低），对未改动的 R-01.normal_flow 逐项写明仍一致依据，满足退回要求。合并/分开：把旧的『点击按钮/自动计算』二选一合并为单一『点击计算按钮』；与 GRP-001（R-04 文案边界）、GRP-002（精度口径，含 ISS-002/ISS-004）根因不同，分别保留不混写。少数意见与重大风险已保留在 ASM-016/017/018 与 non_goals、验收中，未删除。唯一可调整默认值：触发方式=点击『计算』按钮，固化于 decision_table.input_form。未改写任何硬约束；普通产品取舍不列为待人工裁决或阻塞。",
+      "policy": "default",
+      "changed_fields": [
+        "trigger",
+        "acceptance",
+        "decision_table:input_form"
+      ],
+      "before": {
+        "id": "R-02",
+        "name": "R2 四则运算与结果显示",
+        "text": "系统对用户录入的两数按选定运算符计算，并在页面显示格式化后的结果。",
+        "user_goal": "得到正确、可读的计算结果",
+        "priority": "must",
+        "actors": [
+          "终端用户"
+        ],
+        "preconditions": [
+          "操作数 A、B 与运算符已录入完成"
+        ],
+        "external_dependencies": [],
+        "trigger": "用户点击计算按钮（或输入完成后触发计算）",
+        "normal_flow": [
+          "系统读取操作数与运算符",
+          "按运算符执行对应运算",
+          "将结果以十进制格式化后显示在页面"
+        ],
+        "exceptions": [
+          "除数为零时不输出 Infinity/NaN，给出可读错误提示且页面保持可用",
+          "非法或空输入不执行计算"
+        ],
+        "rules": [
+          "加、减、乘直接计算",
+          "除法在 B=0 时进入异常分支",
+          "结果采用十进制格式化输出，最大小数位固定为 10 位、四舍五入、去除末尾无意义的 0；绝对值 ≥1e21 或 0<|结果|<1e-7 时改用科学计数法显示并保留 10 位有效数字；非有限结果（Infinity/NaN）按异常处理，不显示 Infinity/NaN"
+        ],
+        "acceptance": [
+          "输入：A=12、运算符=+、B=7 → 预期：页面显示 19",
+          "输入：A=9、运算符=-、B=5 → 预期：页面显示 4",
+          "输入：A=6、运算符=×、B=7 → 预期：页面显示 42",
+          "输入：A=8、运算符=÷、B=2 → 预期：页面显示 4",
+          "输入：A=1、运算符=÷、B=3 → 预期：显示按格式化规则的结果（如 0.3333333333），不为 Infinity/NaN",
+          "输入：A=0.1、运算符=+、B=0.2 → 预期：页面显示 0.3，而非 0.30000000000000004",
+          "输入：A=2、运算符=÷、B=3 → 预期：页面显示 0.6666666667（四舍五入保留 10 位小数，不显示 0.6666666666）",
+          "输入：A=1、运算符=÷、B=6 → 预期：页面显示 0.1666666667（四舍五入保留 10 位小数，不显示 0.1666666666）",
+          "输入：A=999999999999、运算符=×、B=999999999999 → 预期：以科学计数法显示并保留 10 位有效数字，不显示展开的十进制长串，也不显示 Infinity/NaN"
+        ],
+        "sources": [
+          "idea"
+        ],
+        "decisions": [],
+        "assumptions": [],
+        "acceptance_ids": [
+          "ACC-R-02-01",
+          "ACC-R-02-02",
+          "ACC-R-02-03",
+          "ACC-R-02-04",
+          "ACC-R-02-05",
+          "ACC-R-02-06",
+          "ACC-R-02-07",
+          "ACC-R-02-08",
+          "ACC-R-02-09"
+        ]
+      },
+      "after": {
+        "id": "R-02",
+        "name": "R2 四则运算与结果显示",
+        "text": "系统对用户录入的两数按选定运算符计算，并在页面显示格式化后的结果。",
+        "user_goal": "得到正确、可读的计算结果",
+        "priority": "must",
+        "actors": [
+          "终端用户"
+        ],
+        "preconditions": [
+          "操作数 A、B 与运算符已录入完成"
+        ],
+        "external_dependencies": [],
+        "trigger": "用户点击页面上的『计算』按钮触发计算",
+        "normal_flow": [
+          "系统读取操作数与运算符",
+          "按运算符执行对应运算",
+          "将结果以十进制格式化后显示在页面"
+        ],
+        "exceptions": [
+          "除数为零时不输出 Infinity/NaN，给出可读错误提示且页面保持可用",
+          "非法或空输入不执行计算"
+        ],
+        "rules": [
+          "加、减、乘直接计算",
+          "除法在 B=0 时进入异常分支",
+          "结果采用十进制格式化输出，最大小数位固定为 10 位、四舍五入、去除末尾无意义的 0；绝对值 ≥1e21 或 0<|结果|<1e-7 时改用科学计数法显示并保留 10 位有效数字；非有限结果（Infinity/NaN）按异常处理，不显示 Infinity/NaN"
+        ],
+        "acceptance": [
+          "输入：A=12、运算符=+、B=7 → 预期：页面显示 19",
+          "输入：A=9、运算符=-、B=5 → 预期：页面显示 4",
+          "输入：A=6、运算符=×、B=7 → 预期：页面显示 42",
+          "输入：A=8、运算符=÷、B=2 → 预期：页面显示 4",
+          "输入：A=1、运算符=÷、B=3 → 预期：显示按格式化规则的结果（如 0.3333333333），不为 Infinity/NaN",
+          "输入：A=0.1、运算符=+、B=0.2 → 预期：页面显示 0.3，而非 0.30000000000000004",
+          "输入：A=2、运算符=÷、B=3 → 预期：页面显示 0.6666666667（四舍五入保留 10 位小数，不显示 0.6666666666）",
+          "输入：A=1、运算符=÷、B=6 → 预期：页面显示 0.1666666667（四舍五入保留 10 位小数，不显示 0.1666666666）",
+          "输入：A=999999999999、运算符=×、B=999999999999 → 预期：以科学计数法显示并保留 10 位有效数字，不显示展开的十进制长串，也不显示 Infinity/NaN",
+          "输入：A=12、运算符=+、B=7，点击『计算』按钮 → 预期：页面显示 19；仅录入而未点击按钮时页面不显示计算结果"
+        ],
+        "sources": [
+          "idea"
+        ],
+        "decisions": [],
+        "assumptions": [],
+        "acceptance_ids": [
+          "ACC-R-02-01",
+          "ACC-R-02-02",
+          "ACC-R-02-03",
+          "ACC-R-02-04",
+          "ACC-R-02-05",
+          "ACC-R-02-06",
+          "ACC-R-02-07",
+          "ACC-R-02-08",
+          "ACC-R-02-09",
+          "ACC-R-02-10"
+        ]
+      },
+      "version_before": 2,
+      "hash_before": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a",
+      "baseline_version": 3,
+      "baseline_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+      "verified": {
+        "role": "user",
+        "note": "逐项核对 REV-003 对 ISS-003 的修订。原问题：R-02.trigger 以『用户点击计算按钮（或输入完成后触发计算）』给出两种互斥触发，R-01.normal_flow 止于录入 B 未含触发步骤，用户录完两数后无法确定是否点击按钮、操作路径不可判定。修订核对：(1) R-02.trigger 改为唯一『用户点击页面上的『计算』按钮触发计算』，删除『或输入完成后触发计算』分支，真正改写冲突字段；(2) R-02.acceptance 原 9 条(ACC-R-02-01~09)全部保留、覆盖未降低，新增第 10 条『点击按钮后才显示 19；仅录入而未点击按钮时页面不显示计算结果』，使自动触发的实现乙不通过、点击实现甲通过，原反例消除；(3) decision_table.input_form 追加『不在输入过程中自动计算』，与 trigger 同口径；(4) 上次因 PATCH_EFFECT_MISMATCH 被退回的 R-01.normal_flow 本次未改动，但按职责边界(录入止于输入 B、触发归 R-02)在 unchanged_refs 写明仍一致依据，退回点已消除。关联一致性：R-02.rules、exceptions、decision_table.error_handling 与 product 字段无冲突；BDEC-011 与统一政策 BDEC-008 同步；验收 9→10 未降低覆盖。用户视角：操作路径由不确定收敛为唯一(输入 A→选运算符→输入 B→点击『计算』→显示结果)，核心流程可完成且可验收；目标用户与场景仍为待验证假设，未伪造用户结论，假设与事实已分离。结论：需求稿及冲突来源均发生实质变化并覆盖原问题与反例，verified=true。另(新发现，不并入本结论)：一项未改动的输入类假设其 verify_by 仍写『输入数字并选择运算后确认显示结果』未含点击步骤，建议后续同步，但不影响本问题验收可判定性。",
+        "baseline_version": 3,
+        "baseline_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+        "at": "2026-12-19T14:09:21+08:00"
+      },
+      "created_at": "2026-12-19T14:08:24+08:00",
+      "product_before": null,
+      "product_after": null,
+      "assumption_updates": [],
+      "decision_updates": [],
+      "decision_table": {
+        "input_form": "两数 + 单一运算符（+、-、×、÷）；不解析完整表达式，不支持括号、运算符优先级与连续运算；首版按单次两步计算；计算由用户点击页面『计算』按钮触发，不在输入过程中自动计算。"
+      },
+      "patch_target": "requirement:R-02",
+      "expected_patch": {
+        "trigger": "用户点击页面上的『计算』按钮触发计算"
+      },
+      "group_id": "GRP-003",
+      "covered_issue_ids": [
+        "ISS-003"
+      ]
+    }
+  ],
+  "reviews": [
+    {
+      "role": "ba",
+      "round": 1,
+      "baseline_version": 1,
+      "baseline_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "issue_ids": [
+        "ISS-002"
+      ],
+      "reviewed_at": "2026-12-19T14:03:39+08:00",
+      "verdict": "issues"
+    },
+    {
+      "role": "user",
+      "round": 1,
+      "baseline_version": 1,
+      "baseline_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "issue_ids": [
+        "ISS-003"
+      ],
+      "reviewed_at": "2026-12-19T14:03:39+08:00",
+      "verdict": "issues"
+    },
+    {
+      "role": "tech",
+      "round": 1,
+      "baseline_version": 1,
+      "baseline_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "issue_ids": [],
+      "reviewed_at": "2026-12-19T14:03:39+08:00",
+      "verdict": "clean"
+    },
+    {
+      "role": "innovation",
+      "round": 1,
+      "baseline_version": 1,
+      "baseline_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "issue_ids": [],
+      "reviewed_at": "2026-12-19T14:03:39+08:00",
+      "verdict": "clean"
+    },
+    {
+      "role": "risk",
+      "round": 1,
+      "baseline_version": 1,
+      "baseline_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "issue_ids": [],
+      "reviewed_at": "2026-12-19T14:03:39+08:00",
+      "verdict": "clean"
+    },
+    {
+      "role": "skeptic",
+      "round": 1,
+      "baseline_version": 1,
+      "baseline_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+      "issue_ids": [
+        "ISS-004"
+      ],
+      "reviewed_at": "2026-12-19T14:03:39+08:00",
+      "verdict": "issues"
+    },
+    {
+      "role": "ba",
+      "round": 3,
+      "baseline_version": 3,
+      "baseline_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+      "issue_ids": [],
+      "reviewed_at": "2026-12-19T14:11:28+08:00",
+      "verdict": "clean"
+    },
+    {
+      "role": "user",
+      "round": 3,
+      "baseline_version": 3,
+      "baseline_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+      "issue_ids": [],
+      "reviewed_at": "2026-12-19T14:11:28+08:00",
+      "verdict": "clean"
+    },
+    {
+      "role": "tech",
+      "round": 3,
+      "baseline_version": 3,
+      "baseline_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+      "issue_ids": [],
+      "reviewed_at": "2026-12-19T14:11:28+08:00",
+      "verdict": "clean"
+    },
+    {
+      "role": "innovation",
+      "round": 3,
+      "baseline_version": 3,
+      "baseline_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+      "issue_ids": [],
+      "reviewed_at": "2026-12-19T14:11:28+08:00",
+      "verdict": "clean"
+    },
+    {
+      "role": "risk",
+      "round": 3,
+      "baseline_version": 3,
+      "baseline_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+      "issue_ids": [],
+      "reviewed_at": "2026-12-19T14:11:28+08:00",
+      "verdict": "clean"
+    },
+    {
+      "role": "skeptic",
+      "round": 3,
+      "baseline_version": 3,
+      "baseline_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+      "issue_ids": [
+        "ISS-005",
+        "ISS-006"
+      ],
+      "reviewed_at": "2026-12-19T14:11:28+08:00",
+      "verdict": "issues"
+    }
+  ],
+  "actions": [],
+  "budget": {
+    "review_rounds": 2,
+    "revision_calls": 2,
+    "verification_calls": 2,
+    "limit": 6,
+    "exhausted": false,
+    "configured_max_rounds": 2,
+    "round_limit_source": "default 6",
+    "total_calls": 24,
+    "draft_attempts": 1,
+    "max_seconds": 3600.0,
+    "max_total_calls": 120,
+    "first_started_at": 1797660042.996887,
+    "cumulative_active_seconds": 0.0,
+    "attempt": 1,
+    "attempt_started_at": 1797660042.996887,
+    "started_at": 1797660042.996887,
+    "attempts": [
+      {
+        "attempt": 1,
+        "started_at": "2026-12-19T14:00:42+08:00",
+        "started_epoch": 1797660042.996887,
+        "cumulative_active_seconds": 0.0,
+        "total_calls": 0,
+        "reason": "start"
+      }
+    ],
+    "cache_hits": 0,
+    "calls_by_stage": {
+      "clarify": 1,
+      "diverge": 6,
+      "baseline": 1,
+      "critique": 12,
+      "revise_draft": 2,
+      "verify_fix": 2
+    },
+    "format_repairs": 0,
+    "business_repairs": 4,
+    "persisted_active_seconds": 645.191,
+    "issue_target_backfills": [
+      {
+        "issue_id": "ISS-003",
+        "target_refs": [
+          "R-02.trigger",
+          "R-01.normal_flow"
+        ],
+        "source": "behavior_refs"
+      },
+      {
+        "issue_id": "ISS-004",
+        "target_refs": [
+          "decision_table.output_rules",
+          "R-02.acceptance"
+        ],
+        "source": "behavior_refs"
+      },
+      {
+        "issue_id": "ISS-005",
+        "target_refs": [
+          "decision_table.output_rules",
+          "R-02.rules",
+          "R-02.acceptance"
+        ],
+        "source": "behavior_refs"
+      },
+      {
+        "issue_id": "ISS-006",
+        "target_refs": [
+          "R-01.acceptance",
+          "R-02.acceptance",
+          "decision_table.input_form"
+        ],
+        "source": "behavior_refs"
+      }
+    ],
+    "revision_rejections": [
+      {
+        "round": 1,
+        "attempt": 1,
+        "rejected": [
+          {
+            "issue_id": "ISS-003",
+            "reason": "修订未覆盖关联目标引用且未说明仍一致依据：R-01.normal_flow",
+            "code": "PATCH_EFFECT_MISMATCH",
+            "path": "R-01.normal_flow",
+            "field": "normal_flow",
+            "allowed": [],
+            "baseline_version": 1,
+            "baseline_hash": "67c0006b66c82d038cd901e177900b11ff4dc67e3f450c5a2e055ad6c214fa1e",
+            "diff": {
+              "target_path": "R-01.normal_flow",
+              "target_refs": [
+                "R-02.trigger",
+                "R-01.normal_flow",
+                "R-02.acceptance",
+                "decision_table.input_form"
+              ],
+              "before": [
+                "用户输入操作数 A",
+                "用户选择运算符",
+                "用户输入操作数 B"
+              ],
+              "after": [
+                "用户输入操作数 A",
+                "用户选择运算符",
+                "用户输入操作数 B"
+              ],
+              "missing_refs": [
+                "R-01.normal_flow"
+              ],
+              "refs": {
+                "R-02.trigger": {
+                  "before": "用户点击计算按钮（或输入完成后触发计算）",
+                  "after": "用户点击页面上的『计算』按钮触发计算",
+                  "changed": true,
+                  "consistent_reason": ""
+                },
+                "R-01.normal_flow": {
+                  "before": [
+                    "用户输入操作数 A",
+                    "用户选择运算符",
+                    "用户输入操作数 B"
+                  ],
+                  "after": [
+                    "用户输入操作数 A",
+                    "用户选择运算符",
+                    "用户输入操作数 B"
+                  ],
+                  "changed": false,
+                  "consistent_reason": ""
+                },
+                "R-02.acceptance": {
+                  "before": [
+                    "输入：A=12、运算符=+、B=7 → 预期：页面显示 19",
+                    "输入：A=9、运算符=-、B=5 → 预期：页面显示 4",
+                    "输入：A=6、运算符=×、B=7 → 预期：页面显示 42",
+                    "输入：A=8、运算符=÷、B=2 → 预期：页面显示 4",
+                    "输入：A=1、运算符=÷、B=3 → 预期：显示按格式化规则的结果（如 0.3333333333），不为 Infinity/NaN",
+                    "输入：A=0.1、运算符=+、B=0.2 → 预期：页面显示 0.3，而非 0.30000000000000004",
+                    "输入：A=2、运算符=÷、B=3 → 预期：页面显示 0.6666666667（四舍五入保留 10 位小数，不显示 0.6666666666）",
+                    "输入：A=1、运算符=÷、B=6 → 预期：页面显示 0.1666666667（四舍五入保留 10 位小数，不显示 0.1666666666）",
+                    "输入：A=999999999999、运算符=×、B=999999999999 → 预期：以科学计数法显示并保留 10 位有效数字，不显示展开的十进制长串，也不显示 Infinity/NaN"
+                  ],
+                  "after": [
+                    "输入：A=12、运算符=+、B=7 → 预期：页面显示 19",
+                    "输入：A=9、运算符=-、B=5 → 预期：页面显示 4",
+                    "输入：A=6、运算符=×、B=7 → 预期：页面显示 42",
+                    "输入：A=8、运算符=÷、B=2 → 预期：页面显示 4",
+                    "输入：A=1、运算符=÷、B=3 → 预期：显示按格式化规则的结果（如 0.3333333333），不为 Infinity/NaN",
+                    "输入：A=0.1、运算符=+、B=0.2 → 预期：页面显示 0.3，而非 0.30000000000000004",
+                    "输入：A=2、运算符=÷、B=3 → 预期：页面显示 0.6666666667（四舍五入保留 10 位小数，不显示 0.6666666666）",
+                    "输入：A=1、运算符=÷、B=6 → 预期：页面显示 0.1666666667（四舍五入保留 10 位小数，不显示 0.1666666666）",
+                    "输入：A=999999999999、运算符=×、B=999999999999 → 预期：以科学计数法显示并保留 10 位有效数字，不显示展开的十进制长串，也不显示 Infinity/NaN",
+                    "输入：A=12、运算符=+、B=7，点击『计算』按钮 → 预期：页面显示 19；仅录入而未点击按钮时页面不显示计算结果"
+                  ],
+                  "changed": true,
+                  "consistent_reason": ""
+                },
+                "decision_table.input_form": {
+                  "before": "两数 + 单一运算符（+、-、×、÷）；不解析完整表达式，不支持括号、运算符优先级与连续运算；首版按单次两步计算。",
+                  "after": "两数 + 单一运算符（+、-、×、÷）；不解析完整表达式，不支持括号、运算符优先级与连续运算；首版按单次两步计算；计算由用户点击页面『计算』按钮触发，不在输入过程中自动计算。",
+                  "changed": true,
+                  "consistent_reason": ""
+                }
+              },
+              "counterexample": "用户依次输入 A=12、运算符=+、B=7 后：实现甲提供『计算』按钮、须点击后才显示 19；实现乙在 B 输入完成即自动显示 19。两者操作路径与界面不同，且现有验收用例未规定触发方式，无法判定哪种实现通过验收。"
+            }
+          }
+        ]
+      }
+    ],
+    "retry_log": [
+      {
+        "what": "patch",
+        "why": [
+          "修订未覆盖关联目标引用且未说明仍一致依据：R-01.normal_flow"
+        ],
+        "reused": [
+          "review_results",
+          "baseline_requirements",
+          "unrejected_decisions"
+        ]
+      }
+    ],
+    "progress_log": [
+      {
+        "round": 1,
+        "version_before": 1,
+        "version_after": 2,
+        "effective": true,
+        "issues_resolved": 3,
+        "candidates_concluded": 0
+      },
+      {
+        "round": 2,
+        "version_before": 2,
+        "version_after": 3,
+        "effective": true,
+        "issues_resolved": 4,
+        "candidates_concluded": 0
+      }
+    ],
+    "effective_progress": true
+  },
+  "published_by": "agent_consensus",
+  "published_at": "2026-12-19T14:11:28+08:00",
+  "gate": {
+    "passed": true,
+    "stop": false,
+    "baseline_id": "BL-001",
+    "baseline_version": 3,
+    "baseline_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647",
+    "checks": [
+      {
+        "key": "baseline_present",
+        "label": "存在选定的需求基线",
+        "passed": true,
+        "detail": "4 条需求"
+      },
+      {
+        "key": "unique_scope",
+        "label": "已选定唯一本版产品范围",
+        "passed": true,
+        "detail": "基线需求即唯一正式范围"
+      },
+      {
+        "key": "explicit_coverage",
+        "label": "用户明确要求全部有对应落实",
+        "passed": true,
+        "detail": "全部明确要求已映射"
+      },
+      {
+        "key": "flows_complete",
+        "label": "必要用户流程完整",
+        "passed": true,
+        "detail": "参与者、触发方式、正常流程与异常规则齐全"
+      },
+      {
+        "key": "acceptance_decidable",
+        "label": "各需求具备可判定的验收条件",
+        "passed": true,
+        "detail": "验收条件均含可观察结果"
+      },
+      {
+        "key": "hard_constraints",
+        "label": "每条硬约束候选都有对应的有效复核结论",
+        "passed": true,
+        "detail": "硬约束保持不变且无候选冲突"
+      },
+      {
+        "key": "unique_decisions",
+        "label": "每项有效决定只有一个生效值",
+        "passed": true,
+        "detail": "decision_key 均只有一个生效值"
+      },
+      {
+        "key": "contradictory_behaviors",
+        "label": "同一前提与动作没有互斥结论",
+        "passed": true,
+        "detail": "未发现冲突候选或互斥行为约定"
+      },
+      {
+        "key": "issues_closed",
+        "label": "没有未解决的核心/阻断问题",
+        "passed": true,
+        "detail": "阻断及核心行为问题均已修订并复核"
+      },
+      {
+        "key": "no_blocked",
+        "label": "没有无法满足的必要条件",
+        "passed": true,
+        "detail": "没有阻塞项"
+      },
+      {
+        "key": "facts_verified",
+        "label": "技术事实争议已有可核对证据",
+        "passed": true,
+        "detail": "事实争议均已核验或无事实待验证项"
+      },
+      {
+        "key": "no_human_pending_decisions",
+        "label": "没有留给人工裁决的待办取舍",
+        "passed": true,
+        "detail": "全部普通取舍已由协调者自动裁决"
+      },
+      {
+        "key": "references_valid",
+        "label": "需求引用编号均存在",
+        "passed": true,
+        "detail": "未发现悬空需求引用"
+      },
+      {
+        "key": "delivery_contract_valid",
+        "label": "交付契约类型与约束合法",
+        "passed": true,
+        "detail": "交付契约字段与类型合法"
+      },
+      {
+        "key": "delivery_contract_reviewed",
+        "label": "默认交付决定有当前版本审查依据",
+        "passed": true,
+        "detail": "交付契约来源清晰且有当前版本审查依据"
+      },
+      {
+        "key": "conditions_resolved",
+        "label": "开发所需外部依赖均已落实",
+        "passed": true,
+        "detail": "外部依赖均已落实或无需额外依赖"
+      },
+      {
+        "key": "role_reviews",
+        "label": "必需角色完成当前版本审查",
+        "passed": true,
+        "detail": "全部必需角色已审查"
+      },
+      {
+        "key": "review_version_bound",
+        "label": "审查绑定的内容哈希匹配",
+        "passed": true,
+        "detail": "基线 v3 · 534c6e4ebfef"
+      },
+      {
+        "key": "stale_reviews_ignored",
+        "label": "旧版本评审不计入当前版本",
+        "passed": true,
+        "detail": "已忽略 6 条旧版本记录"
+      },
+      {
+        "key": "budget",
+        "label": "预算未耗尽或无需继续修订",
+        "passed": true,
+        "detail": "预算充足"
+      }
+    ],
+    "failures": [],
+    "failure_classes": {},
+    "next_action": "",
+    "reasons": [],
+    "checked_at": "2026-12-19T14:11:28+08:00"
+  },
+  "stop_reason": "",
+  "constraint_review_candidates": [],
+  "fact_checks": [],
+  "issue_backlog": [],
+  "issue_groups": [
+    {
+      "id": "GRP-001",
+      "primary_issue_id": "ISS-001",
+      "issue_ids": [
+        "ISS-001"
+      ],
+      "root_rule": "共享规则/字段 R-04.exceptions",
+      "root_cause_key": "",
+      "reports": [
+        {
+          "issue_id": "ISS-001",
+          "role": "system",
+          "requirement_id": "R-04",
+          "field": "exceptions",
+          "target_refs": [
+            "R-04.exceptions"
+          ],
+          "text": "缺少异常与边界规则",
+          "consequence": "异常输入或边界状态没有明确处理，验收无法判定",
+          "counterexample": "缺少异常与边界规则；影响：异常输入或边界状态没有明确处理，验收无法判定"
+        }
+      ],
+      "counterexamples": [
+        "缺少异常与边界规则；影响：异常输入或边界状态没有明确处理，验收无法判定"
+      ],
+      "roles": [
+        "system"
+      ],
+      "proposed_resolution": "",
+      "verification": "",
+      "status": "resolved",
+      "version": 1,
+      "revision_id": "REV-001",
+      "resolved_version": 2,
+      "resolved_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a"
+    },
+    {
+      "id": "GRP-002",
+      "primary_issue_id": "ISS-002",
+      "issue_ids": [
+        "ISS-002",
+        "ISS-004"
+      ],
+      "root_rule": "共享规则/字段 R-02.acceptance、decision_table.output_rules",
+      "root_cause_key": "",
+      "reports": [
+        {
+          "issue_id": "ISS-002",
+          "role": "ba",
+          "requirement_id": "R-02",
+          "field": "acceptance",
+          "target_refs": [
+            "decision_table.output_rules",
+            "R-02.acceptance"
+          ],
+          "text": "十进制格式化输出未定义舍入策略（四舍五入 vs 截断），且 decision_table.output_rules 的最大小数位写作'约 10 位'而非精确值",
+          "consequence": "循环小数用例在不同实现下结果不同（2÷3：截断得 0.6666666666、四舍五入得 0.6666666667），而现有验收仅覆盖 1÷3=0.3333333333（第 11 位为 3，两种策略结果相同），无法区分策略，导致此类输入验收无法判定、实现分叉",
+          "counterexample": "输入：A=2、运算符=÷、B=3 → 截断实现输出 0.6666666666，四舍五入实现输出 0.6666666667；两者都不违反现有 rules 与 ACC-R-02-05，但输出不同，无法判定哪种通过"
+        },
+        {
+          "issue_id": "ISS-004",
+          "role": "skeptic",
+          "requirement_id": "R-02",
+          "field": "constraint",
+          "target_refs": [
+            "decision_table.output_rules",
+            "R-02.acceptance"
+          ],
+          "text": "关键假设 ASM-029/BDEC-001（仅凭'web 四则运算器'描述即可为数值精度选定唯一可验收值）未成立：decision_table.output_rules 把最大小数位写成'约 10 位'，未给确定整数、未定义舍入方式与溢出处理，输出口径仍不唯一。",
+          "consequence": "除不尽除法（1÷3、1÷6 等）输出无法判定：实现 A 用 10 位截断得 0.1666666666、实现 B 用 10 位四舍五入得 0.1666666667，均符合'约 10 位'，ACC-R-02-05 无法裁定通过；若该假设不成立，方案只剩输入形式与范围，输出仍不可验收。",
+          "counterexample": "输入 A=1、运算符=÷、B=6：实现 A 输出 0.1666666666（截断），实现 B 输出 0.1666666667（四舍五入），两者都在'约 10 位'口径内，无规则可判定谁对。"
+        }
+      ],
+      "counterexamples": [
+        "输入：A=2、运算符=÷、B=3 → 截断实现输出 0.6666666666，四舍五入实现输出 0.6666666667；两者都不违反现有 rules 与 ACC-R-02-05，但输出不同，无法判定哪种通过",
+        "输入 A=1、运算符=÷、B=6：实现 A 输出 0.1666666666（截断），实现 B 输出 0.1666666667（四舍五入），两者都在'约 10 位'口径内，无规则可判定谁对。"
+      ],
+      "roles": [
+        "ba",
+        "skeptic"
+      ],
+      "proposed_resolution": "",
+      "verification": "",
+      "status": "resolved",
+      "version": 1,
+      "revision_id": "REV-002",
+      "resolved_version": 2,
+      "resolved_hash": "06de922f546091258c6383c41f0404324387b92c06fde537eada23f108f8b58a"
+    },
+    {
+      "id": "GRP-003",
+      "primary_issue_id": "ISS-003",
+      "issue_ids": [
+        "ISS-003"
+      ],
+      "root_rule": "共享规则/字段 R-01.normal_flow、R-02.trigger",
+      "root_cause_key": "",
+      "reports": [
+        {
+          "issue_id": "ISS-003",
+          "role": "user",
+          "requirement_id": "R-02",
+          "field": "flow",
+          "target_refs": [
+            "R-02.trigger",
+            "R-01.normal_flow"
+          ],
+          "text": "计算触发方式在 R-02.trigger 以『用户点击计算按钮（或输入完成后触发计算）』给出两种互斥操作，协调者未选定唯一值；R-01.normal_flow 止于『用户输入操作数 B』，未包含触发步骤。用户录完两个操作数后无法确定是否需要点击『计算』按钮，操作路径不完整。",
+          "consequence": "同一输入（A=12、运算符=+、B=7）在『有计算按钮需点击』与『无按钮自动计算』两种实现下 UI 与操作步骤不同，造成实现分叉；ACC-R-02-01~06 均未规定触发方式，该触发步骤的验收无法判定。",
+          "counterexample": "用户依次输入 A=12、运算符=+、B=7 后：实现甲提供『计算』按钮、须点击后才显示 19；实现乙在 B 输入完成即自动显示 19。两者操作路径与界面不同，且现有验收用例未规定触发方式，无法判定哪种实现通过验收。"
+        }
+      ],
+      "counterexamples": [
+        "用户依次输入 A=12、运算符=+、B=7 后：实现甲提供『计算』按钮、须点击后才显示 19；实现乙在 B 输入完成即自动显示 19。两者操作路径与界面不同，且现有验收用例未规定触发方式，无法判定哪种实现通过验收。"
+      ],
+      "roles": [
+        "user"
+      ],
+      "proposed_resolution": "",
+      "verification": "",
+      "status": "resolved",
+      "version": 2,
+      "revision_id": "REV-003",
+      "resolved_version": 3,
+      "resolved_hash": "534c6e4ebfefbd945df65e0cadb3df8d5b3ddee34ef2e22b69ab3f2e81fc8647"
+    }
+  ]
+}

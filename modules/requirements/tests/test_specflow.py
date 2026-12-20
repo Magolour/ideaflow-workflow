@@ -103,6 +103,14 @@ class SpecFlowTest(unittest.TestCase):
             self.assertTrue(any(item["type"] == "requirement" and item.get("normal_flow")
                                 and item.get("acceptance") for item in result.snapshot.items))
 
+    def test_discussion_stage_list_matches_live_pipeline_substages(self) -> None:
+        from ideaflow.specflow import DISCUSSION_STAGES
+        self.assertEqual([key for key, _ in DISCUSSION_STAGES],
+                         ["clarify", "diverge", "baseline", "critique", "respond", "gate"])
+        labels = dict(DISCUSSION_STAGES)
+        self.assertEqual(labels["baseline"], "需求初稿")
+        self.assertEqual(labels["gate"], "门禁与发布")
+
     def test_discussion_is_off_by_default(self) -> None:
         agent = RecordingAgent()
         with tempfile.TemporaryDirectory() as folder:

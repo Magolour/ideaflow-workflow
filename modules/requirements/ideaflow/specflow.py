@@ -643,8 +643,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
 
 
 DISCUSSION_STAGES = (
-    ("clarify", "澄清"), ("diverge", "独立发散"),
-    ("critique", "当前稿审查"), ("respond", "修订与复核"),
+    ("clarify", "需求澄清"), ("diverge", "独立发散"), ("baseline", "需求初稿"),
+    ("critique", "审查需求稿"), ("respond", "修订与复核"), ("gate", "门禁与发布"),
 )
 
 
@@ -663,11 +663,28 @@ def _discussion_payload(board: Any, discussion: Any) -> dict[str, Any] | None:
             "claims": len(claims), "objections": len(objections),
             "stances": len(stance), "participated": bool(claims),
         })
+    baseline_obj = getattr(board, "baseline", None)
+    published = bool(
+        (isinstance(baseline_obj, dict)
+         and (baseline_obj.get("status") == "published" or baseline_obj.get("published_at")))
+        or board.consensus_state() == "consensus")
+
+    def stage_done(key: str) -> bool:
+        if published or key in seen:
+            return True
+        if key == "baseline":
+            return bool(baseline_obj)
+        if key == "critique":
+            return bool(getattr(board, "reviews", None))
+        if key == "respond":
+            return bool(baseline_obj or getattr(board, "issues", None))
+        return False
+
     return {
         "stage": board.stage,
         "round": board.round,
         "baseline": getattr(board, "baseline", None),
-        "stages": [{"key": key, "label": label, "done": key in seen}
+        "stages": [{"key": key, "label": label, "done": stage_done(key)}
                    for key, label in DISCUSSION_STAGES],
         "roles": role_rows,
         "claims": board.claims,

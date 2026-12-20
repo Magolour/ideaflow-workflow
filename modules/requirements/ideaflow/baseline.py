@@ -18,6 +18,8 @@ from .contracts import ContractError
 from .storage import content_hash, now_iso
 
 REQUIRED_REVIEW_ROLES = ("ba", "user", "tech", "innovation", "risk", "skeptic")
+REVIEW_PROTOCOL_VERSION = "critique-v2"
+MAX_REVIEW_TASK_PASSES = 1
 POLICIES = (
     "hard_constraint", "default", "scope", "tradeoff", "assumption",
     "out_of_scope", "blocked",
@@ -989,6 +991,19 @@ def normalize_requirement(row: dict[str, Any], *, req_id: str | None = None,
         "decisions": _text_list(cleaned_decisions, f"{base}.decisions"),
         "assumptions": _text_list(row.get("assumptions"), f"{base}.assumptions"),
     }
+    result["acceptance_ids"] = acceptance_item_ids({
+        "id": result.get("id"), "acceptance": result["acceptance"],
+        "acceptance_ids": row.get("acceptance_ids") or [],
+        "acceptance_id_seq": row.get("acceptance_id_seq") or 0,
+        "acceptance_history": row.get("acceptance_history") or [],
+    })
+    result["acceptance_id_seq"] = _acceptance_seq({
+        "id": result.get("id"), "acceptance_ids": result["acceptance_ids"],
+        "acceptance_id_seq": row.get("acceptance_id_seq") or 0,
+        "acceptance_history": row.get("acceptance_history") or [],
+    })
+    if row.get("acceptance_history"):
+        result["acceptance_history"] = deepcopy(row.get("acceptance_history") or [])
     for key in ("name", "text", "user_goal", "trigger", "normal_flow", "exceptions",
                 "rules", "acceptance", "preconditions", "external_dependencies",
                 "sources", "decisions", "assumptions"):
@@ -1264,9 +1279,29 @@ def _mock_delivery_contract(idea: str, constraints: list[str] | None = None,
     }
 
 
+def _pending_facts_text(value: Any, path: str,
+                        conversions: list[dict[str, Any]] | None = None) -> str:
+    """pending_facts 保持文本类型；纯字符串数组无损合并并保留原值，其他类型进入字段修复。"""
+    if isinstance(value, list):
+        if all(isinstance(item, str) for item in value):
+            parts = [item.strip() for item in value if item.strip()]
+            text = "；".join(parts) or "无"
+            if conversions is not None:
+                conversions.append({
+                    "field": path, "original": deepcopy(value), "converted": text,
+                    "rule": "string_array_joined",
+                })
+            return text
+        raise ContractError(
+            "INVALID_FIELD", "pending_facts 只能是文本或纯字符串数组，对象或混合类型需字段修复",
+            path, expected="string or string[]", actual_type=type(value).__name__, value=value)
+    return _text(value, path)
+
+
 def _normalize_decision_table(raw: Any, requirements: list[dict[str, Any]],
                               product: dict[str, Any],
-                              assumptions: list[dict[str, Any]]) -> dict[str, str]:
+                              assumptions: list[dict[str, Any]],
+                              conversions: list[dict[str, Any]] | None = None) -> dict[str, str]:
     source = raw if isinstance(raw, dict) else {}
     generated = {
         "input_form": "；".join(product.get("platform") or []) or "按各需求触发方式与正常流程执行",
@@ -1281,8 +1316,14 @@ def _normalize_decision_table(raw: Any, requirements: list[dict[str, Any]],
     }
     table = dict(generated)
     for key in DECISION_TABLE_KEYS:
-        if key in source and str(source.get(key) or "").strip():
-            table[key] = _text(source[key], f"decision_table.{key}")
+        if key in source and source.get(key) is not None:
+            raw_value = source[key]
+            if key == "pending_facts":
+                text = _pending_facts_text(raw_value, f"decision_table.{key}", conversions)
+            else:
+                text = _text(raw_value, f"decision_table.{key}", required=False)
+            if text.strip():
+                table[key] = text
     for key, value in source.items():
         if key not in table and isinstance(value, str) and value.strip():
             table[str(key)] = value.strip()
@@ -1346,15 +1387,24 @@ def normalize_baseline_output(raw: Any, *, idea: str, constraints: list[str] | N
                 "outcome": str(row.get("outcome") or "not_adopted"),
                 "reason": _text(row.get("reason"), "history_suggestions.reason", required=False),
             })
+    table_conversions: list[dict[str, Any]] = []
     baseline = Baseline(
         idea=idea.strip(), constraints=all_constraints, product=product,
         requirements=requirements, assumptions=assumptions, decisions=decisions,
         decision_table=_normalize_decision_table(raw.get("decision_table"),
-                                                 requirements, product, assumptions),
+                                                 requirements, product, assumptions,
+                                                 table_conversions),
         history_suggestions=history,
     )
     actions = raw.get("actions") if isinstance(raw.get("actions"), list) else []
     baseline.actions = [str(item) for item in actions if str(item).strip()]
+    if table_conversions:
+        baseline.budget["decision_table_conversions"] = table_conversions
+        for item in table_conversions:
+            cleanup_log.append({
+                "path": item["field"], "action": item["rule"],
+                "original": deepcopy(item["original"]), "converted": item["converted"],
+            })
     if cleanup_log:
         baseline.budget["normalization_cleanups"] = cleanup_log
     return baseline
@@ -1399,6 +1449,164 @@ def validate_initial_draft(baseline: "Baseline") -> list[str]:
         if not isinstance(contract.get("decisions"), list) or not contract.get("decisions"):
             problems.append("交付契约缺少逐项字段来源/默认理由")
     return list(dict.fromkeys(problems))
+
+
+def normalize_requirement_index(rows: Any) -> list[dict[str, str]]:
+    if not isinstance(rows, list) or not rows:
+        raise ContractError("INVALID_FIELD", "requirement_index 必须是非空数组",
+                            "requirement_index", expected="non-empty array",
+                            actual_type=type(rows).__name__, value=rows)
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for index, row in enumerate(rows):
+        path = f"requirement_index[{index}]"
+        if isinstance(row, str):
+            text = row.strip()
+            match = re.match(r"^(R-\d{2,})\s*[:：-]?\s*(.*)$", text)
+            rid = match.group(1) if match else f"R-{index + 1:02d}"
+            name = (match.group(2) if match else text).strip() or f"需求 {index + 1}"
+            row = {"id": rid, "name": name}
+        if not isinstance(row, dict):
+            raise ContractError("INVALID_FIELD", "需求索引项必须是对象", path)
+        rid = str(row.get("id") or "").strip()
+        if not re.fullmatch(r"R-\d{2,}", rid):
+            raise ContractError("INVALID_FIELD", "需求索引编号必须形如 R-01", f"{path}.id",
+                                expected="R-01", value=row.get("id"))
+        if rid in seen:
+            raise ContractError("DUPLICATE_REQUIREMENT", f"需求索引编号重复：{rid}",
+                                f"{path}.id", value=rid)
+        seen.add(rid)
+        name = _text(row.get("name") or row.get("title") or row.get("text"),
+                     f"{path}.name", required=False) or rid
+        priority = row.get("priority") if row.get("priority") in PRIORITIES else "should"
+        result.append({"id": rid, "name": name[:80], "priority": priority})
+    return result
+
+
+def requirement_row_complete(row: Any) -> bool:
+    if not isinstance(row, dict) or not str(row.get("id") or "").strip():
+        return False
+    if not str(row.get("text") or row.get("name") or "").strip():
+        return False
+    acceptance = row.get("acceptance")
+    flow = row.get("normal_flow")
+    return (isinstance(acceptance, list) and bool([x for x in acceptance if str(x).strip()])
+            and isinstance(flow, list) and bool([x for x in flow if str(x).strip()]))
+
+
+def requirement_draft_missing_fields(row: Any) -> list[str]:
+    """初稿需求必须带完整正文字段与类型；修订补丁可与初稿使用不同规则。"""
+    if not isinstance(row, dict):
+        return ["requirements"]
+    missing: list[str] = []
+    for field_name in ("name", "text", "actors", "trigger", "normal_flow",
+                       "exceptions", "rules", "acceptance"):
+        if field_name not in row:
+            missing.append(field_name)
+            continue
+        value = row.get(field_name)
+        if field_name in {"actors", "normal_flow", "exceptions", "rules", "acceptance"}:
+            if not isinstance(value, list):
+                missing.append(field_name)
+            elif field_name in {"actors", "normal_flow", "acceptance"} and not [
+                    item for item in value if str(item).strip()]:
+                missing.append(field_name)
+        elif not str(value or "").strip():
+            missing.append(field_name)
+    return missing
+
+
+def normalize_baseline_outline_output(data: Any, *,
+                                      context: dict[str, Any] | None = None) -> dict[str, Any]:
+    """校验初稿骨架/单批输出；完整初稿继续走原有 normalize_baseline_output。"""
+    if not isinstance(data, dict):
+        raise ContractError("INVALID_OUTPUT", "初稿骨架必须是对象", "baseline")
+    index = data.get("requirement_index")
+    requirements = data.get("requirements")
+    if index is None:
+        if isinstance(requirements, list):
+            return data
+        raise ContractError("INITIAL_DRAFT_INVALID",
+                            "初稿必须提供 requirement_index 或 requirements",
+                            "requirement_index", expected="non-empty array",
+                            actual_type=type(index).__name__)
+    if not isinstance(data.get("product"), dict):
+        raise ContractError("INVALID_BASELINE", "初稿骨架必须包含 product 对象", "product",
+                            expected="object", actual_type=type(data.get("product")).__name__)
+    if requirements is not None and not isinstance(requirements, list):
+        raise ContractError("INVALID_FIELD", "requirements 必须是数组", "requirements",
+                            expected="array", actual_type=type(requirements).__name__)
+    result = deepcopy(data)
+    result["requirement_index"] = normalize_requirement_index(index)
+    result["requirements"] = list(requirements or [])
+    if not isinstance(result.get("decision_table"), dict):
+        result["decision_table"] = {}
+    return result
+
+
+def normalize_baseline_batch_output(data: Any, *,
+                                    context: dict[str, Any]) -> dict[str, Any]:
+    """批次只能返回授权需求编号的字段，不得修改产品形态或全局决定。"""
+    if not isinstance(data, dict):
+        raise ContractError("INVALID_OUTPUT", "需求批次输出必须是对象", "requirements")
+    if "batch" in data and isinstance(data["batch"], dict) and "requirements" not in data:
+        data = data["batch"]
+    extra = sorted(set(data) - {"requirements", "batch_id"})
+    if extra:
+        raise ContractError(
+            "UNAUTHORIZED_PATCH",
+            f"需求批次只能返回 requirements，不得包含 {extra[0]}",
+            extra[0], expected=["requirements"], value=list(data))
+    expected_batch = str(context.get("batch_id") or "").strip()
+    if data.get("batch_id") and expected_batch and str(data["batch_id"]) != expected_batch:
+        raise ContractError("BATCH_ID_MISMATCH",
+                            f"批次编号应为 {expected_batch}", "batch_id",
+                            expected=expected_batch, value=data.get("batch_id"))
+    allowed_ids = [str(item) for item in (context.get("batch_requirement_ids") or [])]
+    rows = data.get("requirements")
+    if not isinstance(rows, list) or not rows:
+        raise ContractError("INVALID_OUTPUT", "批次必须返回非空 requirements",
+                            "requirements", expected=allowed_ids,
+                            actual_type=type(rows).__name__)
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, row in enumerate(rows):
+        path = f"requirements[{index}]"
+        if not isinstance(row, dict):
+            raise ContractError("INVALID_FIELD", "批次需求条目必须是对象", path,
+                                expected="object", actual_type=type(row).__name__)
+        rid = str(row.get("id") or "").strip()
+        if not rid:
+            raise ContractError("MISSING_FIELD", "批次需求缺少 id", f"{path}.id",
+                                expected="R-01", actual_type=type(row.get("id")).__name__)
+        if allowed_ids and rid not in allowed_ids:
+            raise ContractError("UNAUTHORIZED_PATCH",
+                                f"批次不得修改未授权需求 {rid}", f"{path}.id",
+                                expected=allowed_ids, value=rid)
+        if rid in seen:
+            raise ContractError("DUPLICATE_REQUIREMENT", f"批次内需求编号重复：{rid}",
+                                f"{path}.id", value=rid)
+        seen.add(rid)
+        missing_fields = requirement_draft_missing_fields(row)
+        if missing_fields:
+            raise ContractError(
+                "INCOMPLETE_REQUIREMENT",
+                f"需求批次 {rid} 的初稿条目缺少必需字段或类型错误：{'、'.join(missing_fields)}",
+                f"{path}.{missing_fields[0]}",
+                expected=["name", "text", "actors", "trigger", "normal_flow",
+                          "exceptions", "rules", "acceptance"],
+                value=missing_fields)
+        result.append(row)
+    missing = [item for item in allowed_ids if item not in seen]
+    if missing:
+        raise ContractError("BATCH_INCOMPLETE",
+                            f"批次遗漏需求：{'、'.join(missing)}", "requirements",
+                            expected=allowed_ids, value=sorted(seen))
+    out = deepcopy(data)
+    out["requirements"] = result
+    if expected_batch:
+        out["batch_id"] = expected_batch
+    return out
 
 
 def _ref_tokens(ref: str) -> list[Any]:
@@ -1464,6 +1672,184 @@ def _draft_path_exists(draft: dict[str, Any], ref: str) -> bool:
     return False
 
 
+def _canonicalize_short_ref(ref: str, draft: dict[str, Any] | None) -> str:
+    """将唯一且明确存在的短引用规范成完整路径，歧义引用保持原样交给校验拒绝。"""
+    if not draft or not isinstance(ref, str):
+        return ref
+    text = ref.strip()
+    if text.startswith("decision_table:"):
+        text = "decision_table." + text.split(":", 1)[1]
+    if text.startswith(("product.", "decision_table.", "R-", "ASM-", "BDEC")):
+        return text
+    candidates: list[str] = []
+    product = draft.get("product") if isinstance(draft.get("product"), dict) else {}
+    table = draft.get("decision_table") if isinstance(draft.get("decision_table"), dict) else {}
+    if text in PRODUCT_FIELDS and text in product:
+        candidates.append(f"product.{text}")
+    if text in DECISION_TABLE_KEYS and text in table:
+        candidates.append(f"decision_table.{text}")
+    return candidates[0] if len(candidates) == 1 else text
+
+
+def target_catalog(context: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """统一目标目录：每个合法目标明确所属需求、类型和允许用途。"""
+    draft = context.get("requirement_draft") if isinstance(context.get("requirement_draft"), dict) else {}
+    catalog: dict[str, dict[str, Any]] = {}
+    for row in draft.get("requirements") or []:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        req_id = str(row.get("id"))
+        catalog[req_id] = {
+            "requirement_id": req_id, "kind": "requirement",
+            "allowed_uses": ["requirement_refs", "target_refs"],
+        }
+        for field_name in REQUIREMENT_FIELDS:
+            if field_name in row:
+                catalog[f"{req_id}.{field_name}"] = {
+                    "requirement_id": req_id, "kind": "requirement_field",
+                    "field": field_name, "allowed_uses": ["target_refs"],
+                }
+    product = draft.get("product") if isinstance(draft.get("product"), dict) else {}
+    if product:
+        catalog["product"] = {
+            "requirement_id": "product", "kind": "product",
+            "allowed_uses": ["requirement_refs", "target_refs"],
+        }
+        for field_name in PRODUCT_FIELDS:
+            if field_name in product:
+                catalog[f"product.{field_name}"] = {
+                    "requirement_id": "product", "kind": "product_field",
+                    "field": field_name, "allowed_uses": ["target_refs"],
+                }
+    table = draft.get("decision_table") if isinstance(draft.get("decision_table"), dict) else {}
+    for key in table:
+        catalog[f"decision_table.{key}"] = {
+            "requirement_id": "product", "kind": "decision_table",
+            "field": str(key), "allowed_uses": ["target_refs"],
+        }
+    for decision in draft.get("decisions") or []:
+        if not isinstance(decision, dict) or not decision.get("id"):
+            continue
+        decision_id = str(decision["id"])
+        catalog[decision_id] = {
+            "requirement_id": "product", "kind": "decision",
+            "allowed_uses": ["target_refs", "evidence_refs"],
+        }
+    for assumption in draft.get("assumptions") or []:
+        if not isinstance(assumption, dict) or not assumption.get("id"):
+            continue
+        assumption_id = str(assumption["id"])
+        catalog[assumption_id] = {
+            "requirement_id": "product", "kind": "assumption",
+            "allowed_uses": ["target_refs", "evidence_refs"],
+        }
+    return catalog
+
+
+def allowed_references(context: dict[str, Any]) -> dict[str, Any]:
+    """由实际上下文推导提示与校验共用的合法引用集合，避免维护两套枚举。"""
+    if context.get("task_view") == "verification":
+        draft = context.get("requirement_draft") if isinstance(context.get("requirement_draft"), dict) else {}
+        catalog = target_catalog(context)
+        return {
+            "issue_ids": list(context.get("issue_ids") or []),
+            "readonly_issue_ids": list(context.get("other_issue_ids_readonly") or []),
+            "requirements": [str(row.get("id")) for row in (draft.get("requirements") or [])
+                             if isinstance(row, dict) and row.get("id")],
+            "target_catalog": catalog,
+        }
+    draft = context.get("requirement_draft") if isinstance(context.get("requirement_draft"), dict) else {}
+    requirements = [row for row in (draft.get("requirements") or []) if isinstance(row, dict)]
+    product = draft.get("product") if isinstance(draft.get("product"), dict) else {}
+    req_ids = [str(row.get("id")) for row in requirements if row.get("id")]
+    catalog = target_catalog(context)
+    targets = [path for path, info in catalog.items()
+               if info.get("kind") in {"requirement_field", "product_field", "decision_table"}]
+    evidence = list(req_ids)
+    for claim in context.get("claims") or []:
+        if isinstance(claim, dict) and claim.get("id"):
+            evidence.append(str(claim["id"]))
+    for key in ("decisions", "assumptions", "issues", "revisions"):
+        for row in draft.get(key) or []:
+            if isinstance(row, dict) and row.get("id"):
+                evidence.append(str(row["id"]))
+    return {
+        "requirements": req_ids + (["product"] if product else []),
+        "target_catalog": catalog,
+        "target_refs": list(dict.fromkeys(targets)),
+        "requirement_refs": req_ids + (["product"] if product else []),
+        "evidence_refs": list(dict.fromkeys(evidence)),
+        "issue_ids": [str(row["id"]) for row in (draft.get("issues") or [])
+                      if isinstance(row, dict) and row.get("id")]
+                  + [str(item) for item in (context.get("issue_ids") or [])],
+        "revision_ids": [str(row["id"]) for row in (draft.get("revisions") or [])
+                         if isinstance(row, dict) and row.get("id")],
+    }
+
+
+def _derive_reference(raw: Any, known: set[str], context: dict[str, Any],
+                      path: str) -> tuple[str, dict[str, Any] | None]:
+    """把唯一可归属的目标路径派生为需求/产品引用，并返回规范化记录。
+
+    未知或歧义引用直接拒绝，不挂到第一条需求，也不静默删除。
+    """
+    ref = str(raw or "").strip()
+    if ref in known:
+        return ref, None
+    catalog = ((context.get("allowed_references") or {}).get("target_catalog")
+               if isinstance(context.get("allowed_references"), dict) else None)
+    if not isinstance(catalog, dict):
+        catalog = target_catalog(context)
+    info = catalog.get(ref)
+    if (isinstance(info, dict)
+            and info.get("kind") in {"requirement_field", "product_field", "decision_table"}
+            and str(info.get("requirement_id") or "") in known):
+        target = str(info["requirement_id"])
+        if target != ref:
+            return target, {"from": ref, "to": target, "kind": info.get("kind", "target"),
+                            "reason": "由合法目标目录唯一确定所属需求"}
+        return target, None
+    if ref.startswith("product.") and "product" in known:
+        field_name = ref.split(".", 1)[1].split(".", 1)[0]
+        if field_name in PRODUCT_FIELDS:
+            return "product", {"from": ref, "to": "product", "kind": "product_field",
+                               "reason": "由 product 字段路径唯一确定所属对象"}
+        raise ContractError("UNKNOWN_TARGET_REF",
+                            f"引用的目标条目不存在：{ref}", path,
+                            expected=sorted(known), actual_type=type(ref).__name__, value=ref)
+    if ref.startswith("decision_table.") and "product" in known:
+        key = ref.split(".", 1)[1].split(".", 1)[0]
+        if key in DECISION_TABLE_KEYS:
+            return "product", {"from": ref, "to": "product", "kind": "decision_table",
+                               "reason": "决定表字段属于全局产品决定"}
+        raise ContractError("UNKNOWN_TARGET_REF",
+                            f"引用的目标条目不存在：{ref}", path,
+                            expected=sorted(known), actual_type=type(ref).__name__, value=ref)
+    match = re.match(r"^(R-\d+)\.([A-Za-z_][A-Za-z0-9_]*)$", ref)
+    if match:
+        base, field_name = match.group(1), match.group(2)
+        if base in known and field_name in REQUIREMENT_FIELDS:
+            return base, {"from": ref, "to": base, "kind": "requirement_field",
+                          "reason": "由需求字段路径唯一确定所属需求"}
+        raise ContractError("UNKNOWN_REQUIREMENT",
+                            f"问题引用了不存在的需求 {ref}", path,
+                            expected=sorted(known), actual_type=type(ref).__name__, value=ref)
+    match = re.match(r"^(R-\d+)$", ref)
+    if match:
+        base = match.group(1)
+        if base in known:
+            return base, None
+        raise ContractError("UNKNOWN_REQUIREMENT",
+                            f"问题引用了不存在的需求 {ref}", path,
+                            expected=sorted(known), actual_type=type(ref).__name__, value=ref)
+    if ref.startswith(("ASM-", "ISS-", "REV-")):
+        raise ContractError("INVALID_REFERENCE_KIND",
+                            f"过程证据或主张编号不能当作需求引用：{ref}", path,
+                            expected=sorted(known), actual_type=type(ref).__name__, value=ref)
+    raise ContractError("UNKNOWN_REQUIREMENT", f"问题引用了不存在的需求 {ref}", path,
+                        expected=sorted(known), actual_type=type(ref).__name__, value=ref)
+
+
 def _validate_ref_list(value: Any, path: str, *, draft: dict[str, Any] | None = None,
                        allowed_bare: set[str] | None = None) -> list[str]:
     if value is None:
@@ -1480,11 +1866,11 @@ def _validate_ref_list(value: Any, path: str, *, draft: dict[str, Any] | None = 
             raise ContractError("INVALID_FIELD", "引用必须是非空字符串", f"{path}[{index}]",
                                 expected="non-empty string", actual_type=type(item).__name__,
                                 value=item)
-        ref = item.strip()
+        ref = _canonicalize_short_ref(item.strip(), draft)
         if allowed_bare and ref in allowed_bare:
             pass
         elif draft is not None:
-            if not _draft_path_exists(draft, ref):
+            if ref.startswith(("ISS-", "REV-")) or not _draft_path_exists(draft, ref):
                 raise ContractError("UNKNOWN_TARGET_REF",
                                     f"引用的目标条目不存在：{ref}", f"{path}[{index}]",
                                     expected="existing requirement/product/decision reference",
@@ -1530,88 +1916,331 @@ def normalize_review_output(raw: Any, *, role_id: str, context: dict[str, Any]) 
     if not isinstance(rows, list):
         raise ContractError("INVALID_FIELD", "issues 必须是数组", "issues")
     issues: list[dict[str, Any]] = []
+    draft_for_prepass = context.get("requirement_draft") or {}
+    transfer_errors: list[dict[str, Any]] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        path = f"issues[{index}]"
+        rule_status = str(row.get("rule_status") or "").strip()
+        kind_value = str(row.get("kind") or "").strip()
+        if not (rule_status in {"determined", "implementation"}
+                or kind_value in {"test_case", "rule_covered", "behavior_test"}):
+            continue
+        try:
+            rule_refs = _validate_ref_list(
+                row.get("rule_refs"), f"{path}.rule_refs",
+                draft=draft_for_prepass or None)
+            if not rule_refs:
+                raise ContractError("RULE_EVIDENCE_REQUIRED",
+                                    "转交测试/实现任务必须给出所依据的当前规则引用",
+                                    f"{path}.rule_refs", expected="existing rule/decision refs")
+        except ContractError as exc:
+            transfer_errors.append({
+                "code": exc.code, "message": exc.message,
+                "field_path": exc.path or f"{path}.rule_refs",
+                "expected": exc.expected, "actual_type": exc.actual_type,
+                "value": exc.value,
+            })
+        try:
+            _text(row.get("unique_expectation") or row.get("derivation")
+                  or row.get("expected_result"), f"{path}.unique_expectation")
+        except ContractError as exc:
+            transfer_errors.append({
+                "code": "RULE_EVIDENCE_REQUIRED",
+                "message": exc.message or "转交测试/实现任务必须给出唯一预期",
+                "field_path": exc.path or f"{path}.unique_expectation",
+                "expected": "unique_expectation", "actual_type": exc.actual_type,
+                "value": exc.value,
+            })
+        raw_pre = row.get("preconditions")
+        try:
+            if isinstance(raw_pre, str):
+                pre_values = [raw_pre.strip()] if raw_pre.strip() else []
+            else:
+                pre_values = _text_list(raw_pre, f"{path}.preconditions")
+            if not pre_values:
+                raise ContractError("RULE_EVIDENCE_REQUIRED",
+                                    "转交测试/实现任务必须说明适用前提",
+                                    f"{path}.preconditions", expected="non-empty preconditions")
+        except ContractError as exc:
+            transfer_errors.append({
+                "code": exc.code, "message": exc.message,
+                "field_path": exc.path or f"{path}.preconditions",
+                "expected": exc.expected, "actual_type": exc.actual_type,
+                "value": exc.value,
+            })
+        if not str(row.get("verification") or "").strip():
+            transfer_errors.append({
+                "code": "RULE_EVIDENCE_REQUIRED",
+                "message": "转交测试/实现任务必须给出核验方式",
+                "field_path": f"{path}.verification",
+                "expected": "non-empty verification", "actual_type": "str",
+                "value": row.get("verification"),
+            })
+    issues: list[dict[str, Any]] = []
+    normalizations: list[dict[str, Any]] = []
+    aggregate: list[dict[str, Any]] = list(transfer_errors)
+
+    def _error_record(exc: ContractError, default_path: str) -> list[dict[str, Any]]:
+        nested = getattr(exc, "errors", None)
+        if not nested and isinstance(getattr(exc, "detail", None), dict):
+            nested = exc.detail.get("errors")
+        if nested:
+            return [deepcopy(item) for item in nested if isinstance(item, dict)]
+        return [{
+            "code": exc.code, "message": exc.message,
+            "field_path": getattr(exc, "path", None) or default_path,
+            "expected": getattr(exc, "expected", None),
+            "actual_type": getattr(exc, "actual_type", None),
+            "value": getattr(exc, "value", None),
+        }]
+
     for index, row in enumerate(rows):
         path = f"issues[{index}]"
         if not isinstance(row, dict):
-            raise ContractError("INVALID_FIELD", "审查问题必须是对象", path)
-        requirement_id = str(row.get("requirement_id") or row.get("target") or "").strip()
-        if not requirement_id:
-            requirement_id = "product"
-        if requirement_id not in known:
-            if requirement_id.startswith(("CLM-", "OPT-", "OBJ-", "Q-")):
-                fallback_ids = sorted(item for item in known if item != "product")
-                requirement_id = fallback_ids[0] if fallback_ids else "product"
-            else:
-                raise ContractError("UNKNOWN_REQUIREMENT",
-                                    f"问题引用了不存在的需求 {requirement_id}",
-                                    f"{path}.requirement_id")
-        text = _text(row.get("text"), f"{path}.text")
-        consequence = _text(row.get("consequence") or row.get("impact"), f"{path}.consequence")
-        suggestion = (_text(row.get("suggestion") or row.get("fix") or row.get("recommendation"),
-                            f"{path}.suggestion", required=False)
-                      or f"按问题修订：{text}")
+            aggregate.append({"code": "INVALID_FIELD", "message": "审查问题必须是对象",
+                              "field_path": path, "expected": "object",
+                              "actual_type": type(row).__name__, "value": row})
+            continue
+        row_errors: list[dict[str, Any]] = []
+        row_norms: list[dict[str, Any]] = []
+
+        def record(exc: ContractError, default_path: str) -> None:
+            row_errors.extend(_error_record(exc, default_path))
+
+        raw_requirement = str(row.get("requirement_id") or row.get("target") or "").strip()
+        requirement_id = ""
+        if raw_requirement:
+            try:
+                requirement_id, norm = _derive_reference(
+                    raw_requirement, known, context, f"{path}.requirement_id")
+                if norm:
+                    row_norms.append({"field": "requirement_id", **norm})
+            except ContractError as exc:
+                record(exc, f"{path}.requirement_id")
+        text = ""
+        try:
+            text = _text(row.get("text"), f"{path}.text")
+        except ContractError as exc:
+            record(exc, f"{path}.text")
+        consequence = ""
+        try:
+            consequence = _text(row.get("consequence") or row.get("impact"),
+                                f"{path}.consequence")
+        except ContractError as exc:
+            record(exc, f"{path}.consequence")
+        suggestion = ""
+        try:
+            suggestion = (_text(row.get("suggestion") or row.get("fix") or row.get("recommendation"),
+                                f"{path}.suggestion", required=False)
+                          or f"按问题修订：{text}")
+        except ContractError as exc:
+            record(exc, f"{path}.suggestion")
         severity = _severity(row.get("severity"), row.get("blocking"))
-        field_name = _text(row.get("field") or "general", f"{path}.field")
-        category = _issue_category(row, path)
+        field_name = "general"
+        try:
+            field_name = _text(row.get("field") or "general", f"{path}.field")
+        except ContractError as exc:
+            record(exc, f"{path}.field")
+        rule_status = str(row.get("rule_status") or "").strip()
+        if rule_status and rule_status not in {
+                "determined", "missing", "contradiction", "implementation"}:
+            record(ContractError(
+                "INVALID_ENUM",
+                "rule_status 只能是 determined/missing/contradiction/implementation",
+                f"{path}.rule_status",
+                expected=["determined", "missing", "contradiction", "implementation"],
+                actual_type=type(rule_status).__name__, value=rule_status),
+                f"{path}.rule_status")
+        category = "requirement_defect"
+        try:
+            category = _issue_category(row, path)
+        except ContractError as exc:
+            record(exc, f"{path}.category")
+        if rule_status in {"determined", "implementation"}:
+            category = "implementation_risk"
+        elif rule_status in {"missing", "contradiction"}:
+            category = "requirement_defect"
+        if str(row.get("kind") or "").strip() in {"test_case", "rule_covered", "behavior_test"}:
+            category = "implementation_risk"
         draft = context.get("requirement_draft") or {}
         canonical_path = _canonical_issue_path(requirement_id, field_name)
         raw_targets = row.get("target_refs")
+        target_refs: list[str] = []
         if raw_targets in (None, [], ""):
             if canonical_path and (not draft or _draft_path_exists(draft, canonical_path)):
                 target_refs = [canonical_path]
-            else:
+            elif requirement_id:
                 target_refs = [requirement_id]
         else:
-            target_refs = _validate_ref_list(raw_targets, f"{path}.target_refs",
-                                             draft=draft if draft else None)
+            try:
+                target_refs = _validate_ref_list(
+                    raw_targets, f"{path}.target_refs", draft=draft if draft else None)
+            except ContractError as exc:
+                record(exc, f"{path}.target_refs")
         raw_reqs = row.get("requirement_refs")
+        requirement_refs: list[str] = []
         if raw_reqs in (None, [], ""):
-            requirement_refs = [requirement_id]
+            if requirement_id:
+                requirement_refs = [requirement_id]
         else:
-            requirement_refs = _validate_ref_list(
-                raw_reqs, f"{path}.requirement_refs",
-                allowed_bare=known, draft=None)
-        for ref in requirement_refs:
-            if ref not in known:
-                raise ContractError("UNKNOWN_REQUIREMENT",
-                                    f"问题引用了不存在的需求 {ref}",
-                                    f"{path}.requirement_refs",
-                                    expected=sorted(known),
-                                    actual_type=type(ref).__name__, value=ref)
-        counterexample = _text(row.get("counterexample") or row.get("evidence_text"),
-                               f"{path}.counterexample", required=False)
+            raw_list = [raw_reqs] if isinstance(raw_reqs, str) else raw_reqs
+            if not isinstance(raw_list, list):
+                record(ContractError("INVALID_FIELD", "引用列表必须是字符串数组",
+                                     f"{path}.requirement_refs",
+                                     expected="array of strings",
+                                     actual_type=type(raw_reqs).__name__, value=raw_reqs),
+                       f"{path}.requirement_refs")
+            else:
+                for ref_index, item in enumerate(raw_list):
+                    ref_path = f"{path}.requirement_refs[{ref_index}]"
+                    if not isinstance(item, str) or not item.strip():
+                        record(ContractError("INVALID_FIELD", "引用必须是非空字符串", ref_path,
+                                             expected="non-empty string",
+                                             actual_type=type(item).__name__, value=item),
+                               ref_path)
+                        continue
+                    try:
+                        derived, norm = _derive_reference(item, known, context, ref_path)
+                        if derived not in requirement_refs:
+                            requirement_refs.append(derived)
+                        if norm:
+                            row_norms.append({"field": f"requirement_refs[{ref_index}]", **norm})
+                    except ContractError as exc:
+                        record(exc, ref_path)
+        if not raw_requirement and not requirement_id:
+            candidates: set[str] = set()
+            for item in requirement_refs:
+                if item in known:
+                    candidates.add(item)
+            for item in target_refs:
+                try:
+                    derived, _norm = _derive_reference(item, known, context, f"{path}.target_refs")
+                    if derived in known:
+                        candidates.add(derived)
+                except ContractError:
+                    pass
+            if len(candidates) == 1:
+                requirement_id = next(iter(candidates))
+                row_norms.append({
+                    "field": "requirement_id", "from": "target_refs/requirement_refs",
+                    "to": requirement_id, "kind": "derived_requirement",
+                    "reason": "由唯一合法目标或需求引用派生需求编号",
+                })
+            else:
+                requirement_id = "product"
+        if requirement_id and requirement_id not in known:
+            record(ContractError("UNKNOWN_REQUIREMENT",
+                                 f"问题引用了不存在的需求 {requirement_id}",
+                                 f"{path}.requirement_id", expected=sorted(known),
+                                 actual_type=type(requirement_id).__name__,
+                                 value=requirement_id), f"{path}.requirement_id")
+        counterexample = ""
+        try:
+            counterexample = _text(row.get("counterexample") or row.get("evidence_text"),
+                                   f"{path}.counterexample", required=False)
+        except ContractError as exc:
+            record(exc, f"{path}.counterexample")
         evidence_raw = row.get("evidence_refs")
         if evidence_raw is None and isinstance(row.get("evidence"), list):
             evidence_raw = row.get("evidence")
-        evidence_refs = _text_list(evidence_raw, f"{path}.evidence_refs")
-        if not counterexample and not evidence_refs:
-            raise ContractError(
+        evidence_refs: list[str] = []
+        try:
+            evidence_refs = _text_list(evidence_raw, f"{path}.evidence_refs")
+        except ContractError as exc:
+            record(exc, f"{path}.evidence_refs")
+        if not counterexample and not evidence_refs and not row_errors:
+            record(ContractError(
                 "EVIDENCE_REQUIRED",
                 "新增问题必须给出具体反例或可核对证据（counterexample 或 evidence_refs）",
-                f"{path}.counterexample", expected="concrete counterexample or evidence_refs")
+                f"{path}.counterexample", expected="concrete counterexample or evidence_refs"),
+                f"{path}.counterexample")
         evidence_known = set(known)
         for claim in context.get("claims") or []:
             if isinstance(claim, dict) and claim.get("id"):
                 evidence_known.add(str(claim["id"]))
         if draft:
-            for decision in draft.get("decisions") or []:
-                if isinstance(decision, dict) and decision.get("id"):
-                    evidence_known.add(str(decision["id"]))
-            for assumption in draft.get("assumptions") or []:
-                if isinstance(assumption, dict) and assumption.get("id"):
-                    evidence_known.add(str(assumption["id"]))
-        for index, ref in enumerate(evidence_refs):
+            for section in ("decisions", "assumptions", "issues", "revisions"):
+                for saved_row in draft.get(section) or []:
+                    if isinstance(saved_row, dict) and saved_row.get("id"):
+                        evidence_known.add(str(saved_row["id"]))
+            evidence_known.update(str(item) for item in (context.get("issue_ids") or []))
+        for ref_index, ref in enumerate(evidence_refs):
             if ref in evidence_known or (draft and _draft_path_exists(draft, ref)):
                 continue
-            raise ContractError("UNKNOWN_EVIDENCE_REF",
-                                f"证据引用不存在：{ref}", f"{path}.evidence_refs[{index}]",
-                                expected="existing claim/requirement/decision ref",
-                                actual_type=type(ref).__name__, value=ref)
-        # 阻断由程序按类别与已验证引用决定，不直接采信模型自报 severity/blocking。
+            record(ContractError("UNKNOWN_EVIDENCE_REF",
+                                 f"证据引用不存在：{ref}", f"{path}.evidence_refs[{ref_index}]",
+                                 expected="existing claim/requirement/decision ref",
+                                 actual_type=type(ref).__name__, value=ref),
+                   f"{path}.evidence_refs[{ref_index}]")
+        rule_refs: list[str] = []
+        unique_expectation = ""
+        rule_preconditions: list[str] = []
+        kind_value = str(row.get("kind") or "").strip()
+        is_transfer = (rule_status in {"determined", "implementation"}
+                       or kind_value in {"test_case", "rule_covered", "behavior_test"})
+        if is_transfer:
+            try:
+                if isinstance(row.get("rule_refs"), list):
+                    rule_refs = _validate_ref_list(row.get("rule_refs"), f"{path}.rule_refs",
+                                                   draft=draft or None)
+                else:
+                    raise ContractError("RULE_EVIDENCE_REQUIRED",
+                                        "转交测试/实现任务必须给出所依据的当前规则引用",
+                                        f"{path}.rule_refs", expected="existing rule/decision refs")
+                if not rule_refs:
+                    raise ContractError("RULE_EVIDENCE_REQUIRED",
+                                        "转交测试/实现任务必须给出所依据的当前规则引用",
+                                        f"{path}.rule_refs", expected="existing rule/decision refs")
+            except ContractError as exc:
+                record(exc, f"{path}.rule_refs")
+            try:
+                unique_expectation = _text(
+                    row.get("unique_expectation") or row.get("derivation")
+                    or row.get("expected_result"), f"{path}.unique_expectation")
+            except ContractError as exc:
+                record(exc, f"{path}.unique_expectation")
+            try:
+                raw_pre = row.get("preconditions")
+                if isinstance(raw_pre, str):
+                    rule_preconditions = [raw_pre.strip()] if raw_pre.strip() else []
+                else:
+                    rule_preconditions = _text_list(raw_pre, f"{path}.preconditions")
+                if not rule_preconditions:
+                    raise ContractError("RULE_EVIDENCE_REQUIRED",
+                                        "转交测试/实现任务必须说明适用前提",
+                                        f"{path}.preconditions",
+                                        expected="non-empty preconditions")
+            except ContractError as exc:
+                record(exc, f"{path}.preconditions")
+            if not str(row.get("verification") or "").strip():
+                record(ContractError("RULE_EVIDENCE_REQUIRED",
+                                     "转交测试/实现任务必须给出核验方式",
+                                     f"{path}.verification",
+                                     expected="non-empty verification",
+                                     actual_type="str", value=row.get("verification")),
+                       f"{path}.verification")
+        origin = str(row.get("origin") or "").strip()
+        if origin and origin not in {"residual", "reopened", "independent"}:
+            record(ContractError("INVALID_ENUM", "origin 只能是 residual/reopened/independent",
+                                 f"{path}.origin",
+                                 expected=["residual", "reopened", "independent"],
+                                 actual_type=type(origin).__name__, value=origin),
+                   f"{path}.origin")
+        related_issue_id = str(row.get("related_issue_id") or "").strip()
+        if related_issue_id and draft and related_issue_id not in {
+                str(item.get("id")) for item in (draft.get("issues") or []) if isinstance(item, dict)}:
+            record(ContractError("UNKNOWN_ISSUE", f"关联问题不存在：{related_issue_id}",
+                                 f"{path}.related_issue_id", value=related_issue_id),
+                   f"{path}.related_issue_id")
+        if row_errors:
+            aggregate.extend(row_errors)
+            continue
         blocking = category == "requirement_defect"
         if category in {"optional_enhancement", "implementation_risk"}:
             blocking = False
-        issues.append({
+        issue = {
             "requirement_id": requirement_id,
             "field": field_name,
             "kind": str(row.get("kind") or field_name or "defect"),
@@ -1625,6 +2254,13 @@ def normalize_review_output(raw: Any, *, role_id: str, context: dict[str, Any]) 
             "evidence_refs": evidence_refs,
             "target_refs": target_refs,
             "requirement_refs": requirement_refs,
+            "origin": str(row.get("origin") or "").strip(),
+            "related_issue_id": str(row.get("related_issue_id") or "").strip(),
+            "rule_status": rule_status,
+            "rule_refs": rule_refs,
+            "unique_expectation": unique_expectation,
+            "preconditions": rule_preconditions,
+            "root_cause_key": str(row.get("root_cause_key") or "").strip(),
             "verification": _text(row.get("verification"), f"{path}.verification",
                                   required=False),
             "environment": _text(row.get("environment"), f"{path}.environment",
@@ -1635,8 +2271,39 @@ def normalize_review_output(raw: Any, *, role_id: str, context: dict[str, Any]) 
             "evidence_location": _text(row.get("evidence_location"),
                                        f"{path}.evidence_location", required=False),
             "scope": _text(row.get("scope"), f"{path}.scope", required=False),
-        })
-    return {"role": role_id, "issues": issues}
+        }
+        if row_norms:
+            issue["ref_normalizations"] = row_norms
+            normalizations.extend({"issue_index": index, **item} for item in row_norms)
+        issues.append(issue)
+    if aggregate:
+        unique: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for item in aggregate:
+            key = (str(item.get("field_path") or ""), str(item.get("code") or ""),
+                   str(item.get("message") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(item)
+        first_error = unique[0]
+        summary = "；".join(
+            f"{item.get('field_path') or 'issues'}：{item.get('message') or ''}"
+            for item in unique[:10])
+        prefix = ("转交测试/实现任务协议字段不完整（一次汇总）："
+                  if transfer_errors else "审查输出存在协议错误（一次汇总）：")
+        aggregated = ContractError(
+            first_error.get("code") or "INVALID_FIELD",
+            prefix + summary,
+            first_error.get("field_path") or "issues",
+            expected=first_error.get("expected"),
+            actual_type=first_error.get("actual_type"),
+            value=first_error.get("value"),
+            detail={"errors": unique},
+        )
+        aggregated.errors = unique
+        raise aggregated
+    return {"role": role_id, "issues": issues, "ref_normalizations": normalizations}
 
 
 def _normalize_assumption_updates(rows: Any, path: str) -> list[dict[str, Any]]:
@@ -1650,16 +2317,20 @@ def _normalize_assumption_updates(rows: Any, path: str) -> list[dict[str, Any]]:
         if not isinstance(row, dict):
             raise ContractError("INVALID_FIELD", "假设更新必须是对象", row_path)
         action = str(row.get("action") or "update").strip()
-        if action not in {"add", "update", "remove"}:
-            raise ContractError("INVALID_ENUM", "假设更新 action 必须是 add/update/remove", f"{row_path}.action")
+        if action not in {"add", "update", "remove", "supersede"}:
+            raise ContractError("INVALID_ENUM", "假设更新 action 必须是 add/update/remove/supersede",
+                                f"{row_path}.action")
         item: dict[str, Any] = {"action": action}
-        if action in {"update", "remove"}:
+        if action in {"update", "remove", "supersede"}:
             item["id"] = _text(row.get("id"), f"{row_path}.id")
         else:
             item["id"] = str(row.get("id") or "").strip()
         if action in {"add", "update"}:
             item["text"] = _text(row.get("text"), f"{row_path}.text")
             item["verify_by"] = _text(row.get("verify_by"), f"{row_path}.verify_by", required=False) or "在实现或验收前验证"
+        if action in {"remove", "supersede", "update"}:
+            item["replaced_by"] = str(row.get("replaced_by") or row.get("superseded_by") or "").strip()
+            item["reason"] = str(row.get("reason") or "").strip()
         updates.append(item)
     return updates
 
@@ -1733,7 +2404,23 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
         action = _text(row.get("action") or "accept", f"{path}.action")
         if action not in ACTIONS:
             raise ContractError("INVALID_ENUM", f"action 必须是 {'/'.join(ACTIONS)} 之一", f"{path}.action")
+        if row.get("acceptance_review") not in (None, {}) and context.get("coordinator_protocol"):
+            raise ContractError(
+                "AUTHORIZATION_REQUIRED",
+                "协调者只能提交候选或申请复核，不得写入 acceptance_review/verified/reviewer 等独立复核证明",
+                f"{path}.acceptance_review")
         requirement_id = str(row.get("requirement_id") or "").strip()
+        ref_norms: list[dict[str, Any]] = []
+        if requirement_id and requirement_id not in requirement_ids | {"product"}:
+            try:
+                derived, norm = _derive_reference(
+                    requirement_id, requirement_ids | {"product"}, context,
+                    f"{path}.requirement_id")
+                requirement_id = derived
+                if norm:
+                    ref_norms.append({"field": "requirement_id", **norm})
+            except ContractError:
+                pass
         changes = row.get("changes") or {}
         if changes is not None and not isinstance(changes, dict):
             raise ContractError("INVALID_FIELD", "changes 必须是对象", f"{path}.changes")
@@ -1746,8 +2433,14 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
         product_changes = dict(product_changes)
         bad_product = [key for key in product_changes if key not in PRODUCT_FIELDS]
         if bad_product:
-            raise ContractError("INVALID_FIELD", f"不支持修改产品字段 {bad_product[0]}",
-                                f"{path}.product_changes.{bad_product[0]}")
+            raise ContractError(
+                "INVALID_FIELD",
+                f"不支持修改产品字段 {bad_product[0]}；product_changes 只允许 "
+                f"{'、'.join(PRODUCT_FIELDS)}；assumption_updates、decision_updates、"
+                "decision_table、conditions 必须放在修订项顶层，不能嵌入 product_changes；"
+                "修改已有全局决定请使用顶层 decision_updates（action=update，id 填已有决定编号）",
+                f"{path}.product_changes.{bad_product[0]}")
+        product_changes = dict(product_changes)
         # 模型偶尔会把需求字段挂在 requirement_id=product 的修订下；按问题归属或文本引用的需求编号回填。
         issue_row = issue_lookup.get(issue_id) or {}
         inferred_req = str(issue_row.get("requirement_id") or "").strip()
@@ -1782,9 +2475,20 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
                         "INVALID_FIELD",
                         f"product 修订不能包含需求字段 {'、'.join(sorted(req_part))}"
                         f"（issue={issue_id}）；请按问题所属需求编号（R-01 等）拆成对应修订，"
-                        "product 只能修改产品字段",
+                        "product 只能修改产品字段；修改已有全局决定请使用顶层 "
+                        "decision_updates（action=update，id 填已有决定编号），"
+                        "不能写进 changes.decisions",
                         f"{path}.changes")
             else:
+                leftovers = [key for key in changes
+                             if key not in REQUIREMENT_FIELDS and key not in PRODUCT_FIELDS]
+                if leftovers:
+                    raise ContractError(
+                        "INVALID_FIELD",
+                        f"product 的 changes 不接受字段 {leftovers[0]}（issue={issue_id}）；"
+                        "decision_table、decision_updates、assumption_updates 必须放在修订项顶层，"
+                        "product 的 changes 只能写产品字段",
+                        f"{path}.changes.{leftovers[0]}", value=leftovers[0])
                 changes = {}
         allowed_fields = PRODUCT_FIELDS if requirement_id == "product" else REQUIREMENT_FIELDS
         unknown_fields = [key for key in changes if key not in allowed_fields]
@@ -1843,14 +2547,73 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
                     "required": bool(condition.get("required", True)),
                     "status": condition.get("status") if condition.get("status") in {"open", "satisfied", "dropped"} else "open",
                 })
+        acceptance_changes = _normalize_acceptance_ops(
+            row.get("acceptance_changes"), f"{path}.acceptance_changes",
+            draft_requirements.get(requirement_id) or {})
+        acceptance_review = {}
+        raw_review = row.get("acceptance_review")
+        if raw_review not in (None, {}):
+            if not isinstance(raw_review, dict):
+                raise ContractError("INVALID_FIELD", "acceptance_review 必须是对象",
+                                    f"{path}.acceptance_review")
+            reviewer = str(raw_review.get("reviewer") or "").strip()
+            if raw_review.get("verified") is not True or reviewer not in REQUIRED_REVIEW_ROLES:
+                raise ContractError("INVALID_ACCEPTANCE_REVIEW",
+                                    "验收变更复核必须由有效审查角色确认 verified=true",
+                                    f"{path}.acceptance_review", expected=list(REQUIRED_REVIEW_ROLES),
+                                    value=raw_review)
+            if expected_version is not None and raw_review.get("baseline_version") is not None                     and str(raw_review.get("baseline_version")) != str(expected_version):
+                raise ContractError("STALE_BASELINE", "验收复核绑定的基线版本已过期",
+                                    f"{path}.acceptance_review.baseline_version")
+            if expected_hash and raw_review.get("baseline_hash")                     and str(raw_review.get("baseline_hash")) != str(expected_hash):
+                raise ContractError("STALE_BASELINE", "验收复核绑定的基线哈希不匹配",
+                                    f"{path}.acceptance_review.baseline_hash")
+            acceptance_review = {
+                "verified": True, "reviewer": reviewer,
+                "note": _text(raw_review.get("note"), f"{path}.acceptance_review.note",
+                              required=False),
+                "baseline_version": raw_review.get("baseline_version"),
+                "baseline_hash": str(raw_review.get("baseline_hash") or ""),
+            }
+        acceptance_mapping = []
+        for c_index, item in enumerate(row.get("acceptance_mapping") or []):
+            map_path = f"{path}.acceptance_mapping[{c_index}]"
+            if not isinstance(item, dict):
+                raise ContractError("INVALID_FIELD", "acceptance_mapping 每项必须是对象",
+                                    map_path, expected="object")
+            source_value = (item.get("from") if item.get("from") is not None
+                            else item.get("from_id") if item.get("from_id") is not None
+                            else item.get("old") if item.get("old") is not None
+                            else item.get("source"))
+            target_value = (item.get("to") if item.get("to") is not None
+                            else item.get("to_text") if item.get("to_text") is not None
+                            else item.get("new") if item.get("new") is not None
+                            else item.get("replacement"))
+            if not str(source_value or "").strip() or not str(target_value or "").strip():
+                raise ContractError("INVALID_FIELD",
+                                    "acceptance_mapping 每项需要 from 与 to",
+                                    map_path, expected={"from": "string", "to": "string"})
+            acceptance_mapping.append({
+                "from": _text(source_value, f"{map_path}.from"),
+                "to": _text(target_value, f"{map_path}.to"),
+                "reason": _text(item.get("reason"), f"{map_path}.reason",
+                                required=True),
+            })
         decision_table = row.get("decision_table") or {}
         if not isinstance(decision_table, dict):
             raise ContractError("INVALID_FIELD", "decision_table 必须是对象", f"{path}.decision_table")
         decision_table = {
-            str(key).strip(): _text(value, f"{path}.decision_table.{key}")
+            str(key).strip(): (
+                _pending_facts_text(value, f"{path}.decision_table.{key}")
+                if str(key).strip() == "pending_facts"
+                else _text(value, f"{path}.decision_table.{key}")
+            )
             for key, value in decision_table.items()
             if str(key).strip()
-            and str(draft_decision_table.get(str(key).strip()) or "") != str(_text(value, f"{path}.decision_table.{key}"))
+            and str(draft_decision_table.get(str(key).strip()) or "") != str(
+                _pending_facts_text(value, f"{path}.decision_table.{key}")
+                if str(key).strip() == "pending_facts"
+                else _text(value, f"{path}.decision_table.{key}"))
         }
         reason_text = _text(row.get("reason"), f"{path}.reason")
         draft_for_refs = draft_payload if isinstance(draft_payload, dict) and draft_payload else None
@@ -1868,14 +2631,36 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
             if not fallback_requirements and requirement_id:
                 fallback_requirements = [requirement_id]
             raw_requirement_refs = fallback_requirements
-        requirement_refs = _validate_ref_list(
-            raw_requirement_refs, f"{path}.requirement_refs",
-            allowed_bare=requirement_ids | {"product"}, draft=draft_for_refs)
+        raw_ref_list = ([raw_requirement_refs] if isinstance(raw_requirement_refs, str)
+                        else raw_requirement_refs)
+        derived_refs: list[str] = []
+        if raw_ref_list is not None:
+            if not isinstance(raw_ref_list, list):
+                raise ContractError("INVALID_FIELD", "引用列表必须是字符串数组",
+                                    f"{path}.requirement_refs",
+                                    expected="array of strings",
+                                    actual_type=type(raw_requirement_refs).__name__,
+                                    value=raw_requirement_refs)
+            for ref_index, item in enumerate(raw_ref_list):
+                ref_path = f"{path}.requirement_refs[{ref_index}]"
+                if not isinstance(item, str) or not item.strip():
+                    raise ContractError("INVALID_FIELD", "引用必须是非空字符串", ref_path,
+                                        expected="non-empty string",
+                                        actual_type=type(item).__name__, value=item)
+                derived, norm = _derive_reference(
+                    item, requirement_ids | {"product"}, context, ref_path)
+                if derived not in derived_refs:
+                    derived_refs.append(derived)
+                if norm:
+                    ref_norms.append({"field": f"requirement_refs[{ref_index}]", **norm})
+        requirement_refs = derived_refs
         for ref in requirement_refs:
             if ref not in requirement_ids and ref != "product":
-                raise ContractError("UNKNOWN_REQUIREMENT",
-                                    f"修订保护的用户要求不存在：{ref}",
-                                    f"{path}.requirement_refs")
+                code = "INVALID_REFERENCE_KIND" if ref.startswith(("ASM-", "ISS-", "REV-")) else "UNKNOWN_REQUIREMENT"
+                raise ContractError(code,
+                                    f"requirement_refs 只能引用用户需求编号，不能引用 {ref}",
+                                    f"{path}.requirement_refs",
+                                    expected=sorted(requirement_ids | {"product"}), value=ref)
         unchanged_refs: list[dict[str, str]] = []
         raw_unchanged = row.get("unchanged_refs") or []
         if not isinstance(raw_unchanged, list):
@@ -1906,6 +2691,9 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
             "decision_updates": _normalize_decision_updates(
                 row.get("decision_updates"), f"{path}.decision_updates"),
             "decision_table": decision_table,
+            "acceptance_changes": acceptance_changes,
+            "acceptance_mapping": acceptance_mapping,
+            "acceptance_review": acceptance_review,
             "conditions": conditions,
             "target_refs": target_refs,
             "requirement_refs": requirement_refs,
@@ -1917,6 +2705,7 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
                                   required=False),
             "reason": reason_text,
             "policy": policy,
+            **({"ref_normalizations": ref_norms} if ref_norms else {}),
         })
     missing = sorted(issue_ids - {row["issue_id"] for row in revisions})
     if issue_ids and missing:
@@ -2044,35 +2833,491 @@ def normalize_verify_output(raw: Any, *, role_id: str, context: dict[str, Any]) 
         rows = [raw]
     if not isinstance(rows, list):
         raise ContractError("INVALID_FIELD", "checks 必须是数组", "checks")
-    known = set(context.get("issue_ids") or [])
+    known = {str(item) for item in (context.get("issue_ids") or []) if str(item)}
+    if not known:
+        raise ContractError("UNKNOWN_ISSUE", "复核上下文没有分配 issue_ids，禁止返回任意问题",
+                            "issue_ids", expected="assigned issue_ids")
+    for key in ("baseline_version", "baseline_hash"):
+        expected = context.get(key)
+        if expected is not None and raw.get(key) is not None and str(raw.get(key)) != str(expected):
+            raise ContractError("STALE_BASELINE", f"复核输出绑定的 {key} 与当前版本不一致", key,
+                                expected=expected, value=raw.get(key))
     checks: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    pre_errors: list[dict[str, Any]] = []
+    pre_seen: set[str] = set()
+    for index, row in enumerate(rows):
+        path = f"checks[{index}]"
+        if not isinstance(row, dict):
+            pre_errors.append({"code": "INVALID_FIELD", "message": "复核项必须是对象",
+                               "field_path": path})
+            continue
+        issue_id = str(row.get("issue_id") or row.get("issue") or "").strip()
+        if not issue_id:
+            pre_errors.append({"code": "INVALID_FIELD", "message": "复核项缺少 issue_id",
+                               "field_path": f"{path}.issue_id"})
+        elif issue_id not in known:
+            pre_errors.append({"code": "UNKNOWN_ISSUE",
+                               "message": f"复核只能返回本批分配的 issue_id，收到 {issue_id}",
+                               "field_path": f"{path}.issue_id", "expected": sorted(known),
+                               "value": issue_id})
+        elif issue_id in pre_seen:
+            pre_errors.append({"code": "DUPLICATE_ISSUE",
+                               "message": f"同一 issue_id 重复返回：{issue_id}",
+                               "field_path": f"{path}.issue_id"})
+        if issue_id:
+            pre_seen.add(issue_id)
+        verified = row.get("verified")
+        if not isinstance(verified, bool):
+            pre_errors.append({"code": "INVALID_FIELD", "message": "verified 必须是布尔值",
+                               "field_path": f"{path}.verified", "expected": "boolean",
+                               "actual_type": type(verified).__name__, "value": verified})
+        elif verified is False and not str(row.get("note") or "").strip():
+            pre_errors.append({"code": "INVALID_FIELD",
+                               "message": "verified=false 必须给出具体未解决理由",
+                               "field_path": f"{path}.note", "expected": "concrete reason"})
+    missing_pre = sorted(known - pre_seen)
+    if missing_pre:
+        pre_errors.append({"code": "INCOMPLETE_VERIFY_OUTPUT",
+                           "message": "复核未返回本批全部 issue_id：" + "、".join(missing_pre),
+                           "field_path": "checks", "expected": sorted(known),
+                           "value": missing_pre})
+    if pre_errors:
+        first_error = pre_errors[0]
+        summary = "；".join(f"{item['field_path']}：{item['message']}" for item in pre_errors)
+        aggregated = ContractError(
+            first_error["code"], "复核输出存在协议错误（一次汇总）：" + summary,
+            first_error["field_path"], expected=first_error.get("expected"),
+            actual_type=first_error.get("actual_type"), value=first_error.get("value"),
+            detail={"errors": pre_errors})
+        aggregated.errors = pre_errors
+        raise aggregated
     for index, row in enumerate(rows):
         path = f"checks[{index}]"
         if not isinstance(row, dict):
             raise ContractError("INVALID_FIELD", "复核项必须是对象", path)
         issue_id = _text(row.get("issue_id") or row.get("issue"), f"{path}.issue_id")
-        if known and issue_id not in known:
-            raise ContractError("UNKNOWN_ISSUE", f"引用了不存在的问题 {issue_id}", f"{path}.issue_id")
+        if issue_id not in known:
+            raise ContractError("UNKNOWN_ISSUE", f"复核只能返回本批分配的 issue_id，收到 {issue_id}",
+                                f"{path}.issue_id", expected=sorted(known), value=issue_id)
+        if issue_id in seen:
+            raise ContractError("DUPLICATE_ISSUE", f"同一 issue_id 重复返回：{issue_id}",
+                                f"{path}.issue_id")
+        seen.add(issue_id)
         verified = row.get("verified")
         if not isinstance(verified, bool):
-            raise ContractError("INVALID_FIELD", "verified 必须是布尔值", f"{path}.verified")
-        checks.append({
-            "issue_id": issue_id,
-            "verified": verified,
-            "note": _text(row.get("note"), f"{path}.note", required=False),
-        })
+            raise ContractError("INVALID_FIELD", "verified 必须是布尔值", f"{path}.verified",
+                                expected="boolean", actual_type=type(verified).__name__, value=verified)
+        note = _text(row.get("note"), f"{path}.note", required=False)
+        if verified is False and not note.strip():
+            raise ContractError("INVALID_FIELD", "verified=false 必须给出具体未解决理由",
+                                f"{path}.note", expected="concrete reason", value=note)
+        checks.append({"issue_id": issue_id, "verified": verified, "note": note})
+    missing = sorted(known - seen)
+    if missing:
+        raise ContractError("INCOMPLETE_VERIFY_OUTPUT",
+                            "复核未返回本批全部 issue_id：" + "、".join(missing),
+                            "checks", expected=sorted(known), value=missing)
     return {"role": role_id, "checks": checks}
+
+
+_ACCEPTANCE_ACTION_HINT = re.compile(
+    r"按|点击|单击|双击|输入|键入|选择|切换|打开|启动|执行|运行|提交|保存|删除|移除|"
+    r"新增|添加|创建|修改|编辑|刷新|关闭|开启|移动|进入|返回|退出|拖拽|上传|下载|取消|"
+    r"确认|重新开始|开始|停止|吃到|撞到|连续|依次|构造|方向键")
+_ACCEPTANCE_OUTCOME_HINT = re.compile(
+    r"不滚动|不会滚动|不移动|不变化|不发生|不出现|不丢失|不显示|保持|保留|仍在|仍存在|"
+    r"显示|展示|出现|消失|结束|停止|移动|滚动|更新|新增|减少|移除|删除|清空|恢复|"
+    r"进入|返回|输出|提示|报错|错误|拒绝|阻止|拦截|成功|失败|等于|包含|一致|变化|生效|"
+    r"可用|可点击|可访问|可见|为空|非空|分数|状态|位置|名字|标题|页面|名单|列表|记录|"
+    r"单个文件|内联|仅|全部|无需|不含|无任何|无CDN|无外链|离线")
+_ACCEPTANCE_VAGUE_ONLY = re.compile(r"尽快|体验|友好|流畅|美观|合理|尽量|适当|优化|完善|达到预期|良好|正常即可")
+_ACCEPTANCE_DELIMITER = re.compile(r"\s*(?:→|->)\s*")
+_ACCEPTANCE_EXPLICIT = re.compile(
+    r"(?:输入|操作|步骤)\s*[:：]\s*(?P<action>.*?)\s*(?:→|->|，|,)\s*(?:预期|结果|预期结果)\s*[:：]?\s*(?P<expected>.*)$",
+    re.S)
+
+
+def _compact_acceptance(text: str) -> str:
+    value = str(text or "").replace("×", "*").replace("÷", "/")
+    return re.sub(r"\s+", "", value).strip("。；;，,")
+
+
+def _strip_acceptance_explanation(text: str) -> str:
+    value = str(text or "").strip()
+    while True:
+        match = re.search(r"[（(]([^（）()]*)[）)]\s*$", value)
+        if not match:
+            break
+        value = value[:match.start()].strip()
+    return value
+
+
+def acceptance_semantics(value: Any) -> dict[str, Any]:
+    """按结构化动作/预期解析验收；关键词只用于发现疑点，不单独裁决。"""
+    text = str(value or "").strip()
+    result = {"text": text, "action": "", "expected": "", "condition": "",
+              "status": "ambiguous", "reason": ""}
+    if not text:
+        result.update(status="vague", reason="验收文本为空")
+        return result
+    if GENERIC_ACCEPTANCE.search(text) or re.fullmatch(
+            r"[\s。；;，,]*" + _ACCEPTANCE_VAGUE_ONLY.pattern + r"[\s。；;，,]*", text):
+        result.update(status="vague", reason="验收只写空泛感受或通用兜底表述")
+        return result
+    structured = False
+    explicit_strong = False
+    explicit = _ACCEPTANCE_EXPLICIT.search(text)
+    if explicit:
+        action = explicit.group("action").strip()
+        expected = explicit.group("expected").strip()
+        result.update(action=action, expected=expected)
+        structured = True
+        explicit_strong = True
+    else:
+        split = _ACCEPTANCE_DELIMITER.search(text)
+        if split:
+            action = text[:split.start()].strip()
+            expected = text[split.end():].strip()
+            result.update(action=action, expected=expected)
+            structured = True
+            explicit_strong = True
+        else:
+            for pattern in (r"^(?P<action>.+?)(?:时|后|之后|以后)(?P<expected>.+)$",
+                            r"^(?P<action>[^，,；;]+)[，,；;](?P<expected>.+)$"):
+                match = re.match(pattern, text, re.S)
+                if match:
+                    result.update(action=match.group("action").strip(),
+                                  expected=match.group("expected").strip())
+                    structured = True
+                    break
+    action = str(result.get("action") or "").strip()
+    expected = str(result.get("expected") or "").strip()
+    if action and expected:
+        stripped = _strip_acceptance_explanation(expected)
+        vague_only = bool(stripped and _ACCEPTANCE_VAGUE_ONLY.search(stripped)
+                          and not re.search(r"\d", stripped)
+                          and not _ACCEPTANCE_OUTCOME_HINT.search(stripped))
+        action_ok = bool(_ACCEPTANCE_ACTION_HINT.search(action))
+        outcome_ok = bool(_ACCEPTANCE_OUTCOME_HINT.search(stripped)
+                          or re.search(r"\d", stripped)
+                          or _ACCEPTANCE_ACTION_HINT.search(stripped))
+        if vague_only:
+            result.update(status="vague", reason="预期只写空泛感受，没有可观察结果")
+        elif explicit_strong and action and expected:
+            # 显式「输入/操作 → 预期」契约已给出动作与预期；关键词缺失只作疑点，不否决完整契约。
+            result.update(status="valid", reason="动作与预期由显式结构给出")
+        elif outcome_ok and (structured or action_ok):
+            result.update(status="valid", reason="动作与可观察预期明确")
+        else:
+            result.update(status="needs_review",
+                          reason="存在动作与预期表述，但行为依据不足，需要定向复核")
+        return result
+    if _ACCEPTANCE_VAGUE_ONLY.search(text) and not _ACCEPTANCE_OUTCOME_HINT.search(text):
+        result.update(status="vague", reason="验收只写空泛表述，没有可观察结果")
+        return result
+    if _ACCEPTANCE_OUTCOME_HINT.search(text) and _ACCEPTANCE_ACTION_HINT.search(text):
+        result.update(status="needs_review", reason="验收含动作与结果线索，但结构不明确，需定向复核")
+        return result
+    result.update(status="vague", reason="验收没有给出可观察、可比较的预期结果")
+    return result
 
 
 def is_valid_acceptance(value: Any) -> bool:
     text = str(value or "").strip()
-    if len(text) < 8:
+    if len(text) < 6:
         return False
-    if GENERIC_ACCEPTANCE.search(text):
-        return False
+    semantics = acceptance_semantics(text)
+    if semantics["status"] == "valid":
+        return True
+    if semantics["status"] == "needs_review":
+        # 关键词和固定结构只产生疑点；有明确动作与结果线索时不能仅凭词表缺失判失败。
+        return bool(re.search(r"\d", text) or _ACCEPTANCE_ACTION_HINT.search(text)
+                    and _ACCEPTANCE_OUTCOME_HINT.search(text))
     if re.search(r"\bR-\d{2}\b", text) and re.search(r"验收|合集|子需求|等价于", text):
         return True
-    return bool(OBSERVABLE_HINT.search(text))
+    return bool(OBSERVABLE_HINT.search(text) and not _ACCEPTANCE_VAGUE_ONLY.search(text))
+
+
+_ACCEPTANCE_COVERAGE_TERMS = (
+    "点击", "按钮", "键盘", "键入", "回车", "鼠标", "触摸", "拖拽", "上传", "下载",
+    "文件", "断网", "离线", "刷新", "弹窗", "对话框", "命令行", "终端", "浏览器",
+    "页面", "输入框", "接口", "HTTP", "请求", "服务", "重启", "取消", "保存", "删除",
+    "提交", "登录", "注册", "权限", "通知", "导出", "导入", "打印",
+)
+
+
+def _acceptance_anchors(text: str) -> set[str]:
+    raw = str(text or "")
+    return {term for term in _ACCEPTANCE_COVERAGE_TERMS
+            if term.lower() in raw.lower()}
+
+
+def _acceptance_coverage_problem(before: list[str], after: list[str],
+                                 row: dict[str, Any] | None = None, *,
+                                 before_ids: list[str] | None = None,
+                                 after_ids: list[str] | None = None) -> dict[str, Any] | None:
+    """验收修改不得悄悄降低行为覆盖或改动预期；关键词/相似度只产生候选，不单独放行。"""
+    if not before or before == after:
+        return None
+    after_list = [str(item) for item in after]
+    mapping: dict[str, str] = {}
+    extra = row or {}
+    before_ids = list(before_ids or [])
+    after_ids = list(after_ids or [])
+    for item in extra.get("acceptance_mapping") or []:
+        if isinstance(item, dict):
+            src = str(item.get("from") or item.get("old") or item.get("source") or "").strip()
+            dst = str(item.get("to") or item.get("new") or item.get("replacement") or "").strip()
+            if src and dst:
+                if src in before_ids:
+                    idx = before_ids.index(src)
+                    if idx < len(before):
+                        mapping[str(before[idx])] = dst
+                mapping[src] = dst
+    for item in extra.get("acceptance_changes") or []:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("old_text") or item.get("from") or item.get("id") or "").strip()
+        dst = str(item.get("text") or item.get("new_text") or
+                  item.get("to") or "").strip()
+        if src and dst:
+            if src in before_ids:
+                idx = before_ids.index(src)
+                if idx < len(before):
+                    mapping[str(before[idx])] = dst
+            mapping[src] = dst
+    reviewed = extra.get("acceptance_review")
+    approved = (isinstance(reviewed, dict) and reviewed.get("verified") is True
+                and str(reviewed.get("reviewer") or "") in REQUIRED_REVIEW_ROLES)
+    if approved:
+        return None
+    missing: list[dict[str, Any]] = []
+    for old_index, old in enumerate(before):
+        old_text = str(old)
+        if old_text in after_list:
+            continue
+        if approved and old_text in mapping and mapping[old_text] in after_list:
+            continue
+        from difflib import SequenceMatcher
+        candidate = ""
+        old_id = before_ids[old_index] if old_index < len(before_ids) else ""
+        if old_id and old_id in after_ids:
+            candidate = after_list[after_ids.index(old_id)]
+        elif old_text in mapping and mapping[old_text] in after_list:
+            candidate = mapping[old_text]
+        else:
+            candidate = max(after_list, key=lambda new: SequenceMatcher(None, old_text, str(new)).ratio()) \
+                if after_list else ""
+        candidate_text = str(candidate)
+        old_sem = acceptance_semantics(old_text)
+        new_sem = acceptance_semantics(candidate_text)
+        old_expected = _compact_acceptance(_strip_acceptance_explanation(old_sem.get("expected") or ""))
+        new_expected = _compact_acceptance(_strip_acceptance_explanation(new_sem.get("expected") or ""))
+        old_action = _compact_acceptance(old_sem.get("action") or "")
+        new_action = _compact_acceptance(new_sem.get("action") or "")
+        if old_text and old_text in candidate_text:
+            # 原样保留并追加判定说明：行为未变，不因相似度下降拒绝。
+            continue
+        if old_sem.get("status") in {"valid", "needs_review"} and new_sem.get("status") in {"valid", "needs_review"}:
+            actions_preserved = bool(old_action) and (
+                old_action == new_action or old_action in _compact_acceptance(candidate_text)
+                or new_action.startswith(old_action))
+            expected_preserved = bool(old_expected) and (
+                old_expected == new_expected or old_expected in _compact_acceptance(candidate_text))
+            if actions_preserved and expected_preserved:
+                continue
+        anchors = _acceptance_anchors(old_text)
+        new_anchors = _acceptance_anchors(candidate_text)
+        missing_anchors = sorted(anchors - new_anchors)
+        old_number_list = re.findall(r"-?\d+(?:\.\d+)?", old_text)
+        new_number_list = re.findall(r"-?\d+(?:\.\d+)?", candidate_text)
+        old_numbers = set(old_number_list)
+        new_numbers = set(new_number_list)
+        numeric_diff_count = (
+            sum(1 for left, right in zip(old_number_list, new_number_list) if left != right)
+            if len(old_number_list) == len(new_number_list) else 0)
+        error_terms = ("错误", "失败", "非法", "异常", "拒绝", "提示", "报错")
+        old_errors = {term for term in error_terms if term in old_text}
+        new_errors = {term for term in error_terms if term in candidate_text}
+        reasons: list[str] = []
+        if missing_anchors:
+            reasons.append("缺少原有交互/行为覆盖：" + "、".join(missing_anchors))
+        if old_numbers != new_numbers and 0 < numeric_diff_count <= 1:
+            reasons.append(f"预期或输入数值发生变化：{sorted(old_numbers)} -> {sorted(new_numbers)}")
+        if old_errors and not (old_errors & new_errors):
+            reasons.append("删除了原有失败/错误路径覆盖")
+        if reasons:
+            missing.append({
+                "old": old_text, "candidate": candidate_text,
+                "anchors": sorted(anchors), "covered": len(anchors & new_anchors),
+                "needed": len(anchors), "reason": "；".join(reasons),
+            })
+        elif old_sem.get("status") in {"valid", "needs_review"} and new_sem.get("status") in {"valid", "needs_review"} \
+                and (old_expected or old_action) and (
+                    old_numbers == new_numbers
+                    or (len(old_number_list) == len(new_number_list) and numeric_diff_count <= 1)):
+            # 动作/预期语义发生变化且未获得复核确认；不能只靠模型自写 mapping 放行。
+            missing.append({
+                "old": old_text, "candidate": candidate_text,
+                "anchors": sorted(anchors), "covered": len(anchors & new_anchors),
+                "needed": len(anchors),
+                "reason": "验收的动作、预期或适用条件发生变化，需明确复核确认",
+            })
+    if not missing:
+        return None
+    return {"missing_before": missing, "after": after_list,
+            "message": "验收修改降低了原有行为覆盖或改变了既有预期：" + "；".join(
+                f"{row['old'][:40]}（{row['reason']}）" for row in missing[:3])}
+
+def _acceptance_seq(req: dict[str, Any]) -> int:
+    seq = int(req.get("acceptance_id_seq") or 0)
+    for value in [*(req.get("acceptance_ids") or []),
+                  *(row.get("id") for row in (req.get("acceptance_history") or [])
+                    if isinstance(row, dict))]:
+        match = re.search(r"-([0-9]+)$", str(value or ""))
+        if match:
+            seq = max(seq, int(match.group(1)))
+    return max(0, seq)
+
+
+def acceptance_item_ids(req: dict[str, Any]) -> list[str]:
+    """稳定验收条目 ID；ID 只增不复用，不依赖当前列表长度。"""
+    req_id = str(req.get("id") or "R")
+    items = list(req.get("acceptance") or [])
+    stored = [str(item) for item in (req.get("acceptance_ids") or []) if str(item).strip()]
+    seq = _acceptance_seq(req)
+    ids: list[str] = []
+    used: set[str] = set()
+    for index in range(len(items)):
+        candidate = stored[index] if index < len(stored) else ""
+        if candidate and candidate not in used:
+            ids.append(candidate)
+            used.add(candidate)
+            continue
+        seq += 1
+        new_id = f"ACC-{req_id}-{seq:02d}"
+        while new_id in used:
+            seq += 1
+            new_id = f"ACC-{req_id}-{seq:02d}"
+        ids.append(new_id)
+        used.add(new_id)
+    return ids
+
+
+def _reconcile_acceptance_ids(req: dict[str, Any], old_items: list[str],
+                              old_ids: list[str], new_items: list[str], *,
+                              reason: str, issue_id: str) -> tuple[list[str], list[str], int]:
+    """按文本身份保留旧 ID，只为真正新增的条目分配新 ID，删除项保留历史。"""
+    from collections import defaultdict
+    req_id = str(req.get("id") or "R")
+    seq = _acceptance_seq(req)
+    available: dict[str, list[str]] = defaultdict(list)
+    for text, item_id in zip(old_items, old_ids):
+        available[str(text)].append(str(item_id))
+    ids: list[str] = []
+    used: set[str] = set()
+    for text in new_items:
+        bucket = available.get(str(text))
+        if bucket:
+            item_id = bucket.pop(0)
+            if item_id not in used:
+                ids.append(item_id)
+                used.add(item_id)
+                continue
+        seq += 1
+        item_id = f"ACC-{req_id}-{seq:02d}"
+        while any(item_id == old_id for old_id in old_ids) or item_id in used:
+            seq += 1
+            item_id = f"ACC-{req_id}-{seq:02d}"
+        ids.append(item_id)
+        used.add(item_id)
+    kept = {str(text) for text in new_items}
+    history = list(req.get("acceptance_history") or [])
+    for text, item_id in zip(old_items, old_ids):
+        if str(text) not in kept:
+            history.append({
+                "id": str(item_id), "text": str(text), "action": "removed",
+                "reason": reason, "issue_id": issue_id,
+                "removed_version": None,
+            })
+    req["acceptance_history"] = history
+    return ids, history, seq
+
+
+def _normalize_acceptance_ops(raw: Any, path: str,
+                              req: dict[str, Any]) -> list[dict[str, Any]]:
+    if raw in (None, []):
+        return []
+    if not isinstance(raw, list):
+        raise ContractError("INVALID_FIELD", "acceptance_changes 必须是数组", path)
+    items = list(req.get("acceptance") or [])
+    ids = acceptance_item_ids(req)
+    for index, item in enumerate(items):
+        if index < len(ids):
+            continue
+    result: list[dict[str, Any]] = []
+    for index, op in enumerate(raw):
+        op_path = f"{path}[{index}]"
+        if not isinstance(op, dict):
+            raise ContractError("INVALID_FIELD", "验收变更项必须是对象", op_path)
+        action = str(op.get("action") or "update").strip()
+        if action not in {"add", "update", "remove", "keep"}:
+            raise ContractError("INVALID_ENUM", "验收变更 action 必须是 add/update/remove/keep",
+                                f"{op_path}.action", expected=["add", "update", "remove", "keep"],
+                                actual_type=type(action).__name__, value=action)
+        item_id = str(op.get("id") or "").strip()
+        text = _text(op.get("text") or op.get("new_text"), f"{op_path}.text",
+                     required=action in {"add", "update"})
+        if action in {"update", "remove"} and not item_id:
+            raise ContractError("INVALID_FIELD", "验收修改/删除必须给出稳定验收 ID",
+                                f"{op_path}.id", expected="existing acceptance id")
+        if item_id and action in {"update", "remove"}:
+            if item_id not in ids:
+                raise ContractError("UNKNOWN_ACCEPTANCE_ITEM",
+                                    f"验收条目不存在：{item_id}", f"{op_path}.id",
+                                    expected=ids, value=item_id)
+        result.append({"id": item_id, "action": action, "text": text,
+                       "purpose": _text(op.get("purpose"), f"{op_path}.purpose", required=False),
+                       "reason": _text(op.get("reason"), f"{op_path}.reason",
+                                       required=False)})
+    return result
+
+
+def _apply_acceptance_changes(req: dict[str, Any], ops: list[dict[str, Any]]) -> None:
+    items = list(req.get("acceptance") or [])
+    ids = acceptance_item_ids(req)
+    seq = _acceptance_seq(req)
+    history = list(req.get("acceptance_history") or [])
+    req_id = str(req.get("id") or "R")
+    for op in ops:
+        action = op["action"]
+        item_id = op.get("id") or ""
+        if action == "add":
+            seq += 1
+            new_id = f"ACC-{req_id}-{seq:02d}"
+            while new_id in ids or any(row.get("id") == new_id for row in history):
+                seq += 1
+                new_id = f"ACC-{req_id}-{seq:02d}"
+            items.append(op["text"])
+            ids.append(new_id)
+        elif action == "update":
+            idx = ids.index(item_id)
+            items[idx] = op["text"]
+        elif action == "remove":
+            idx = ids.index(item_id)
+            removed_text = items.pop(idx)
+            ids.pop(idx)
+            history.append({
+                "id": item_id, "text": removed_text, "action": "removed",
+                "reason": op.get("reason") or "",
+                "issue_id": "",
+                "removed_version": None,
+            })
+    req["acceptance"] = items
+    req["acceptance_ids"] = ids
+    req["acceptance_id_seq"] = seq
+    req["acceptance_history"] = history
 
 
 def _normalize_change_value(field: str, value: Any) -> Any:
@@ -2154,6 +3399,7 @@ class Baseline:
     constraint_review_candidates: list[dict[str, Any]] = field(default_factory=list)
     fact_checks: list[dict[str, Any]] = field(default_factory=list)
     issue_backlog: list[dict[str, Any]] = field(default_factory=list)
+    issue_groups: list[dict[str, Any]] = field(default_factory=list)
     budget: dict[str, Any] = field(default_factory=lambda: {
         "review_rounds": 0, "revision_calls": 0, "verification_calls": 0,
         "limit": 3, "exhausted": False,
@@ -2175,7 +3421,7 @@ class Baseline:
             "constraints": list(self.constraints),
             "assumptions": [
                 {"text": row.get("text"), "verify_by": row.get("verify_by")}
-                for row in self.assumptions
+                for row in self.effective_assumptions()
             ],
             "conditions": [
                 {"requirement_id": row.get("requirement_id"), "text": row.get("text"),
@@ -2229,11 +3475,151 @@ class Baseline:
 
     # ---------- 审查与问题登记 ----------
 
+    @staticmethod
+    def _issue_bigrams(text: str) -> set[str]:
+        raw = re.sub(r"\s+", "", str(text or ""))
+        return {raw[i:i + 2] for i in range(max(0, len(raw) - 1))}
+
+    @classmethod
+    def _issue_group_score(cls, left: dict[str, Any], right: dict[str, Any]) -> float:
+        lkey = str(left.get("root_cause_key") or "").strip()
+        rkey = str(right.get("root_cause_key") or "").strip()
+        lt = {str(x) for x in (left.get("target_refs") or [])}
+        rt = {str(x) for x in (right.get("target_refs") or [])}
+        union = lt | rt
+        structural = len(lt & rt) / len(union) if union else 0.0
+        same_field = 1.0 if left.get("field") == right.get("field") else 0.0
+        same_req = 1.0 if left.get("requirement_id") == right.get("requirement_id") else 0.0
+        ltext = " ".join(str(left.get(k) or "") for k in ("text", "counterexample"))
+        rtext = " ".join(str(right.get(k) or "") for k in ("text", "counterexample"))
+        lb, rb = cls._issue_bigrams(ltext), cls._issue_bigrams(rtext)
+        text_sim = len(lb & rb) / len(lb | rb) if lb | rb else 0.0
+        shared_specific = any(
+            ref.startswith("decision_table.") and ref in rt
+            for ref in lt if ref.startswith("decision_table.")
+        ) or any(
+            ref.endswith(".rules") and ref in rt
+            for ref in lt if ref.endswith(".rules")
+        )
+        base = (0.50 * structural + 0.15 * same_field + 0.10 * same_req
+                + 0.15 * text_sim + (0.15 if shared_specific else 0.0))
+        structural_fields = {"actors", "trigger", "normal_flow", "exceptions"}
+        if (same_req and left.get("system") and right.get("system")
+                and str(left.get("field") or "") in structural_fields
+                and str(right.get("field") or "") in structural_fields):
+            # 同一需求的结构字段缺口属于同一根因，一次修订统一补齐即可。
+            base = max(base, 0.80)
+        # 同一需求同一字段上的不同缺陷不能只因结构相同就合并；
+        # root_cause_key 只是协调者建议，必须与结构/文本证据共同支持。
+        same_exact_slot = (same_field and same_req)
+        if same_exact_slot and text_sim < 0.5:
+            base = min(base, 0.30)
+        if lkey and lkey == rkey and base >= 0.20:
+            base += 0.15
+        return base
+
+    def sync_issue_groups(self, issues: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        """把当前开放报告按根因归组；保留全部报告/反例，不丢弃独立问题。"""
+        pool = [row for row in (issues if issues is not None else self.open_issues())
+                if isinstance(row, dict) and row.get("status") == "open"
+                and str(row.get("category") or "requirement_defect") == "requirement_defect"]
+        if not pool:
+            return self.issue_groups
+        index = {str(row.get("id")): pos for pos, row in enumerate(pool)}
+        parent = list(range(len(pool)))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        for i in range(len(pool)):
+            for j in range(i + 1, len(pool)):
+                if self._issue_group_score(pool[i], pool[j]) >= 0.38:
+                    union(i, j)
+        components: dict[int, list[dict[str, Any]]] = {}
+        for pos, row in enumerate(pool):
+            components.setdefault(find(pos), []).append(row)
+        old_groups = {frozenset(str(i) for i in (g.get("issue_ids") or [])): g
+                      for g in self.issue_groups}
+        used_ids = {str(g.get("id")) for g in self.issue_groups}
+        next_no = len(used_ids) + 1
+        groups: list[dict[str, Any]] = []
+        for member_rows in components.values():
+            issue_ids = [str(row.get("id")) for row in member_rows]
+            key = frozenset(issue_ids)
+            existing = old_groups.get(key)
+            if existing:
+                gid = str(existing.get("id"))
+            else:
+                while f"GRP-{next_no:03d}" in used_ids:
+                    next_no += 1
+                gid = f"GRP-{next_no:03d}"
+                used_ids.add(gid)
+                next_no += 1
+            shared_refs = sorted(set.intersection(*[
+                {str(ref) for ref in (row.get("target_refs") or [])}
+                for row in member_rows])) if member_rows else []
+            root_keys = {str(row.get("root_cause_key") or "").strip()
+                         for row in member_rows if row.get("root_cause_key")}
+            root_key = next(iter(root_keys)) if len(root_keys) == 1 else ""
+            root_rule = root_key or (
+                "共享规则/字段 " + "、".join(shared_refs[:4]) if shared_refs
+                else f"{member_rows[0].get('requirement_id') or 'product'} "
+                     f"{member_rows[0].get('field') or 'general'} 同类根因")
+            reports = [{
+                "issue_id": row.get("id"), "role": row.get("role"),
+                "requirement_id": row.get("requirement_id"),
+                "field": row.get("field"),
+                "target_refs": list(row.get("target_refs") or []),
+                "text": row.get("text") or "",
+                "consequence": row.get("consequence") or "",
+                "counterexample": row.get("counterexample") or "",
+            } for row in member_rows]
+            group = {
+                "id": gid,
+                "primary_issue_id": issue_ids[0],
+                "issue_ids": issue_ids,
+                "root_rule": root_rule,
+                "root_cause_key": root_key,
+                "reports": reports,
+                "counterexamples": [row["counterexample"] for row in reports
+                                    if row["counterexample"]],
+                "roles": sorted({str(row.get("role") or "") for row in member_rows if row.get("role")}),
+                "proposed_resolution": (existing or {}).get("proposed_resolution", ""),
+                "verification": (existing or {}).get("verification", ""),
+                "status": (existing or {}).get("status", "open"),
+                "version": self.version,
+            }
+            groups.append(group)
+            for row in member_rows:
+                row["group_id"] = gid
+                row["group_root_rule"] = root_rule
+                row["group_issue_ids"] = issue_ids
+        # preserve historical resolved groups not in current pool
+        historical = [g for g in self.issue_groups
+                      if str(g.get("status")) == "resolved"
+                      and not set(g.get("issue_ids") or []) & set(index)]
+        self.issue_groups = historical + groups
+        return groups
+
+    def group_for_issue(self, issue_id: str) -> dict[str, Any] | None:
+        for group in self.issue_groups:
+            if str(issue_id) in [str(item) for item in (group.get("issue_ids") or [])]:
+                return group
+        return None
+
     def add_reviews_for_all(self, *, round_no: int = 1,
                             roles: tuple[str, ...] = REQUIRED_REVIEW_ROLES) -> None:
         for role in roles:
-            if any(row["role"] == role and row.get("baseline_version") == self.version
-                   and row.get("baseline_hash") == self.hash for row in self.reviews):
+            if any(row.get("role") == role and self.review_row_valid(row)
+                   for row in self.reviews):
                 continue
             self.add_reviews(role, [], round_no=round_no)
 
@@ -2274,6 +3660,7 @@ class Baseline:
             "counterexample": str(item.get("counterexample") or ""),
             "evidence_refs": list(item.get("evidence_refs") or []),
             "verification": str(item.get("verification") or ""),
+            "root_cause_key": str(item.get("root_cause_key") or "").strip(),
             "related_reports": [],
             "revision_id": None,
             "resolution": None,
@@ -2315,6 +3702,11 @@ class Baseline:
                 "在对应实现、设计与测试任务中关闭并附可复核证据",
                 "status": "open",
                 "closing_evidence_required": True,
+                "task_type": ("test" if item.get("rule_status") == "determined" else "implementation"),
+                "rule_status": str(item.get("rule_status") or ""),
+                "rule_refs": list(item.get("rule_refs") or []),
+                "unique_expectation": str(item.get("unique_expectation") or ""),
+                "preconditions": list(item.get("preconditions") or []),
                 "source_version": version,
                 "source_hash": digest,
                 "at": now_iso(),
@@ -2346,6 +3738,28 @@ class Baseline:
             }
             self.fact_checks.append(check)
             issue["fact_check_id"] = check["id"]
+        if item.get("rule_status"):
+            issue["rule_status"] = str(item.get("rule_status"))
+        if item.get("rule_refs"):
+            issue["rule_refs"] = list(item.get("rule_refs"))
+            issue["unique_expectation"] = str(item.get("unique_expectation") or "")
+            issue["preconditions"] = list(item.get("preconditions") or [])
+        if item.get("origin"):
+            issue["origin"] = str(item.get("origin"))
+        if item.get("related_issue_id"):
+            issue["related_issue_id"] = str(item.get("related_issue_id"))
+        # 同一结构化目标的残留问题沿用原根因编号与修复预算，不能靠换编号重置失败次数。
+        prior = next((row for row in reversed(self.issues)
+                      if row.get("requirement_id") == requirement_id
+                      and row.get("field") == field_name
+                      and (int(row.get("fix_attempts") or 0) > 0
+                           or row.get("failed_fixes"))), None)
+        if prior is not None:
+            issue.setdefault("origin", "residual")
+            issue["root_issue_id"] = prior.get("root_issue_id") or prior.get("id")
+            issue["fix_attempts"] = int(prior.get("fix_attempts") or 0)
+            issue["failed_fixes"] = deepcopy(prior.get("failed_fixes") or [])
+            issue["inherited_from"] = prior.get("id")
         return issue
 
     def add_reviews(self, role_id: str, raw_issues: list[dict[str, Any]], *,
@@ -2402,10 +3816,26 @@ class Baseline:
             self.issues.append(issue)
             new_count += 1
             added.append(issue)
+        task_id = self.review_task_key(role_id)
         self.reviews.append({
             "role": role_id, "round": round_no, "baseline_version": version,
-            "baseline_hash": digest, "issue_ids": [row["id"] for row in added],
+            "baseline_hash": digest,
+            "review_protocol_version": REVIEW_PROTOCOL_VERSION,
+            "task_id": task_id,
+            "issue_ids": [row["id"] for row in added],
             "reviewed_at": now_iso(), "verdict": "issues" if added else "clean",
+        })
+        tasks = self.budget.setdefault("review_tasks", {})
+        entry = tasks.setdefault(task_id, {
+            "task_id": task_id, "role": role_id,
+            "baseline_version": version, "baseline_hash": digest,
+            "review_protocol_version": REVIEW_PROTOCOL_VERSION,
+            "attempts": 0,
+        })
+        entry.update({
+            "status": "done", "completed_at": now_iso(),
+            "issue_ids": [row["id"] for row in added],
+            "verdict": "issues" if added else "clean",
         })
         return added
 
@@ -2703,6 +4133,49 @@ class Baseline:
     def issue_target_value(self, issue: dict[str, Any]) -> Any:
         return self._read_target_path(self.issue_target_path(issue))
 
+    def _behavior_ref_value(self, ref: str, *, decisions=None,
+                            decision_table=None) -> Any:
+        ref = str(ref or "")
+        decisions = self.decisions if decisions is None else decisions
+        decision_table = self.decision_table if decision_table is None else decision_table
+        if ref.startswith("BDEC:"):
+            decision_id = ref.split(":", 1)[1]
+            row = next((item for item in decisions
+                        if item.get("id") == decision_id), None)
+            return str(row.get("choice") or "") if row is not None else None
+        if ref.startswith("BDEC-"):
+            row = next((item for item in decisions
+                        if item.get("id") == ref), None)
+            return str(row.get("choice") or "") if row is not None else None
+        if ref.startswith("decision_table."):
+            key = ref.split(".", 1)[1]
+            return str(decision_table.get(key) or "") if key in decision_table else None
+        return None
+
+    def effective_assumptions(self) -> list[dict[str, Any]]:
+        """当前生效假设视图：被决定取代的旧假设保留历史但不进入下游与模型上下文。"""
+        return [row for row in self.assumptions
+                if not isinstance(row, dict) or str(row.get("status") or "") != "superseded"]
+
+    def supersede_assumption(self, assumption_id: str, *, replaced_by: str, reason: str,
+                             issue_id: str = "") -> dict[str, Any]:
+        row = next((item for item in self.assumptions
+                    if item.get("id") == assumption_id), None)
+        if row is None:
+            raise ContractError("UNKNOWN_ASSUMPTION", f"不存在假设 {assumption_id}",
+                                "assumption_updates")
+        row["status"] = "superseded"
+        row["superseded_by"] = str(replaced_by or "")
+        row["superseded_reason"] = str(reason or "")
+        row["superseded_version"] = self.version + 1
+        self.history_suggestions.append({
+            "kind": "assumption", "id": assumption_id, "text": row.get("text", ""),
+            "outcome": "superseded", "reason": str(reason or ""),
+            "replaced_by": str(replaced_by or ""), "issue_id": issue_id,
+            "superseded_in_version": self.version + 1,
+        })
+        return row
+
     def open_issues(self) -> list[dict[str, Any]]:
         return [row for row in self.issues
                 if row.get("status") in {"open", "pending_verification"}]
@@ -2837,11 +4310,16 @@ class Baseline:
                 if action == "remove":
                     continue
                 raise ContractError("UNKNOWN_ASSUMPTION", f"不存在假设 {item_id}", "assumption_updates")
-            if action == "remove":
-                result.remove(target)
+            if action in {"remove", "supersede"}:
+                target["status"] = "superseded"
+                target["superseded_by"] = str(row.get("replaced_by") or issue_id or "")
+                target["superseded_reason"] = str(row.get("reason") or reason or "")
+                target["superseded_version"] = self.version + 1
                 history.append({
                     "kind": "assumption", "id": item_id, "text": target.get("text", ""),
-                    "outcome": "removed", "reason": reason, "issue_id": issue_id,
+                    "outcome": "superseded", "reason": target.get("superseded_reason") or reason,
+                    "replaced_by": target.get("superseded_by", ""),
+                    "issue_id": issue_id,
                     "superseded_in_version": self.version + 1,
                 })
                 notes.append(f"assumption:{item_id}-")
@@ -3004,9 +4482,16 @@ class Baseline:
             if req_id == "product" and changes:
                 product_changes.update(changes)
                 changes = {}
+            if (row.get("acceptance_changes") and not changes and req_id
+                    and req_id != "product" and not new_requirement):
+                try:
+                    changes = {"acceptance": list(self.requirement(req_id).get("acceptance") or [])}
+                except ContractError:
+                    pass
             if not (changes or new_requirement or product_changes
                     or row.get("assumption_updates") or row.get("decision_updates")
-                    or row.get("decision_table") or row.get("conditions")):
+                    or row.get("decision_table") or row.get("conditions")
+                    or row.get("acceptance_changes")):
                 rejected.append({
                     "issue_id": issue["id"], "reason": "接受异议但没有修改当前需求稿",
                     "code": "NO_CHANGE", "path": "changes", "field": "changes",
@@ -3037,10 +4522,26 @@ class Baseline:
                     req_before = normalize_requirement(target, req_id=req_id, index=req_index)
                     req_batch_before = batch_requirements.get(req_id, req_before)
                     req_changes = {key: _normalize_change_value(key, value)
-                                   for key, value in changes.items()}
+                                   for key, value in changes.items()
+                                   if key != "acceptance"}
                     updated = deepcopy(req_before)
                     for key, value in req_changes.items():
                         updated[key] = value
+                    if "acceptance" in changes:
+                        new_acceptance = list(_normalize_change_value(
+                            "acceptance", changes.get("acceptance")))
+                        old_ids = acceptance_item_ids(req_before)
+                        new_ids, history, seq = _reconcile_acceptance_ids(
+                            req_before, list(req_before.get("acceptance") or []),
+                            old_ids, new_acceptance, reason=reason, issue_id=issue["id"])
+                        updated["acceptance"] = new_acceptance
+                        updated["acceptance_ids"] = new_ids
+                        updated["acceptance_id_seq"] = seq
+                        updated["acceptance_history"] = history
+                    acceptance_ops = row.get("acceptance_changes") or []
+                    if acceptance_ops:
+                        _apply_acceptance_changes(updated, acceptance_ops)
+                        req_changes["acceptance"] = list(updated.get("acceptance") or [])
                     updated = normalize_requirement(updated, req_id=req_id, index=req_index)
                     req_after = updated
 
@@ -3329,6 +4830,17 @@ class Baseline:
                     if req_before.get("acceptance") and not req_after.get("acceptance"):
                         raise ContractError("ACCEPTANCE_REMOVED",
                                             "修订不能删除需求的原有验收条件", "changes.acceptance")
+                    coverage = _acceptance_coverage_problem(
+                        list(req_before.get("acceptance") or []),
+                        list(req_after.get("acceptance") or []), row,
+                        before_ids=list(req_before.get("acceptance_ids") or []),
+                        after_ids=list(req_after.get("acceptance_ids") or []))
+                    if coverage is not None:
+                        raise ContractError("ACCEPTANCE_COVERAGE_LOST",
+                                            coverage["message"], "changes.acceptance",
+                                            expected="保留原验收覆盖或显式提供 acceptance_mapping",
+                                            actual_type="list", value=coverage,
+                                            detail=coverage)
                     for key in ("actors", "trigger", "normal_flow", "exceptions"):
                         if req_before.get(key) and not req_after.get(key):
                             raise ContractError("CORE_FIELD_REMOVED",
@@ -3373,7 +4885,12 @@ class Baseline:
                                         f"同一字段被本轮其他修订改成不同值：{overlap[0]}", "revisions")
                 # 冲突检查前先把本轮字段占用登记；失败会在外层 rejected，不影响已提交内容。
 
-                if "delivery_contract" in str(issue.get("text") or ""):
+                delivery_target = (
+                    str(issue.get("field") or "") == "delivery_contract"
+                    or any(str(ref) == "product.delivery_contract"
+                           or str(ref).startswith("product.delivery_contract.")
+                           for ref in target_refs))
+                if delivery_target:
                     before_contract = (product_before or {}).get("delivery_contract") or {}
                     after_contract = (product_after or {}).get("delivery_contract") or {}
                     if not after_contract or after_contract == before_contract:
@@ -3450,6 +4967,26 @@ class Baseline:
                     "baseline_version": self.version + 1,
                 }
                 issue["status"] = "pending_verification"
+                group = self.group_for_issue(issue["id"])
+                if group:
+                    group["status"] = "pending_verification"
+                    group["revision_id"] = record["id"]
+                    group["primary_issue_id"] = issue["id"]
+                    for member_id in group.get("issue_ids") or []:
+                        if str(member_id) == str(issue["id"]):
+                            continue
+                        try:
+                            member = self.issue(str(member_id))
+                        except ContractError:
+                            continue
+                        if member.get("status") in {"open", "pending_verification"}:
+                            member["status"] = "grouped"
+                            member["group_id"] = group["id"]
+                            member["group_primary_issue_id"] = issue["id"]
+                            member["revision_id"] = record["id"]
+                            member["resolution"] = None
+                    record["group_id"] = group["id"]
+                    record["covered_issue_ids"] = list(group.get("issue_ids") or [])
                 self.add_decision(scope=f"问题 {issue['id']}", choice="接受并修订当前需求稿",
                                   reason=reason, policy=policy, issue_id=issue["id"],
                                   requirement_id=req_id)
@@ -3501,6 +5038,15 @@ class Baseline:
         return content_hash(product.get(target_ref)) if target_ref in product else ""
 
     def _behavior_statement(self, ref: str) -> dict[str, Any] | None:
+        if ref.startswith("ASM-") or ref.startswith("ASM:"):
+            asm_id = ref.split(":", 1)[-1] if ":" in ref else ref
+            row = next((item for item in self.effective_assumptions()
+                        if item.get("id") == asm_id), None)
+            if row is None:
+                return None
+            return {"ref": f"ASM:{asm_id}", "text": str(row.get("text") or ""),
+                    "condition": "assumption", "kind": "assumption", "id": asm_id,
+                    "hash": content_hash(row)}
         if ref.startswith("BDEC:") or ref.startswith("BDEC-"):
             decision_id = ref.split(":", 1)[-1] if ":" in ref else ref
             row = next((item for item in self.decisions
@@ -3531,6 +5077,9 @@ class Baseline:
     @staticmethod
     def _behavior_condition_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
         """结构化条件下才直接判同条件；表格条目没有显式条件字段时只作候选。"""
+        if "assumption" in {left.get("kind"), right.get("kind")}:
+            other = right if left.get("kind") == "assumption" else left
+            return other.get("kind") in {"decision", "table"}
         if left["kind"] == "decision" and right["kind"] == "decision":
             if left.get("decision_key") and right.get("decision_key") \
                     and left["decision_key"] == right["decision_key"]:
@@ -3617,6 +5166,13 @@ class Baseline:
             item = self._behavior_statement(f"decision_table.{key}")
             if item:
                 statements.append(item)
+        for row in self.effective_assumptions():
+            asm_id = str(row.get("id") or "").strip()
+            if not asm_id:
+                continue
+            item = self._behavior_statement(f"ASM:{asm_id}")
+            if item and item["text"].strip():
+                statements.append(item)
         active: set[str] = set()
         for index, left in enumerate(statements):
             for right in statements[index + 1:]:
@@ -3656,8 +5212,13 @@ class Baseline:
                 continue
             left = self._behavior_statement(str(row.get("left_ref") or ""))
             right = self._behavior_statement(str(row.get("right_ref") or ""))
-            unchanged = (left is not None and right is not None
-                         and left.get("hash") == row.get("left_hash")
+            if left is None or right is None:
+                row["status"] = "resolved"
+                row["verdict"] = "compatible"
+                row["conclusion"] = "引用的假设或决定已失效/被替代，不再处于当前生效上下文"
+                row["conclusion_evidence"] = row.get("evidence", "")
+                continue
+            unchanged = (left.get("hash") == row.get("left_hash")
                          and right.get("hash") == row.get("right_hash"))
             if unchanged:
                 row["status"] = "resolved"
@@ -4173,6 +5734,28 @@ class Baseline:
                     "revision_id": issue.get("revision_id"),
                     "at": now_iso(),
                 }
+                group = self.group_for_issue(issue["id"])
+                if group:
+                    group["status"] = "resolved"
+                    group["resolved_version"] = self.version
+                    group["resolved_hash"] = self.hash
+                    for member_id in group.get("issue_ids") or []:
+                        if str(member_id) == str(issue["id"]):
+                            continue
+                        try:
+                            member = self.issue(str(member_id))
+                        except ContractError:
+                            continue
+                        if member.get("status") in {"grouped", "pending_verification", "open"}:
+                            member["status"] = "resolved"
+                            member["closed_version"] = self.version
+                            member["closed_hash"] = self.hash
+                            member["resolution"] = {
+                                **deepcopy(issue["resolution"]),
+                                "group_id": group["id"],
+                                "resolved_through_issue_id": issue["id"],
+                                "note": check.get("note", ""),
+                            }
                 if revision is not None:
                     revision["verified"] = {
                         "role": role_id, "note": check.get("note", ""),
@@ -4182,6 +5765,19 @@ class Baseline:
                 resolved += 1
             else:
                 issue["status"] = "open"
+                group = self.group_for_issue(issue["id"])
+                if group:
+                    group["status"] = "open"
+                    for member_id in group.get("issue_ids") or []:
+                        if str(member_id) == str(issue["id"]):
+                            continue
+                        try:
+                            member = self.issue(str(member_id))
+                        except ContractError:
+                            continue
+                        if member.get("status") == "grouped":
+                            member["status"] = "open"
+                            member["revision_id"] = None
                 attempt = int(issue.get("fix_attempts") or 0) + 1
                 issue["fix_attempts"] = attempt
                 oscillation = self._detect_oscillation(issue, revision)
@@ -4210,12 +5806,67 @@ class Baseline:
                 failed_ids.append(issue["id"])
         return {"resolved": resolved, "failed": failed, "failed_ids": failed_ids}
 
-    def missing_review_roles(self, roles: tuple[str, ...] = REQUIRED_REVIEW_ROLES) -> list[str]:
-        current = {
+    def review_task_key(self, role_id: str) -> str:
+        return (f"review:v{self.version}:{self.hash}:{role_id}:"
+                f"{REVIEW_PROTOCOL_VERSION}")
+
+    def review_row_valid(self, row: dict[str, Any]) -> bool:
+        return (row.get("baseline_version") == self.version
+                and row.get("baseline_hash") == self.hash
+                and str(row.get("review_protocol_version") or "")
+                == REVIEW_PROTOCOL_VERSION)
+
+    def current_review_roles(
+            self, roles: tuple[str, ...] = REQUIRED_REVIEW_ROLES) -> set[str]:
+        return {
             str(row.get("role")) for row in self.reviews
-            if row.get("baseline_version") == self.version
-            and row.get("baseline_hash") == self.hash}
+            if self.review_row_valid(row) and str(row.get("role")) in roles}
+
+    def missing_review_roles(self, roles: tuple[str, ...] = REQUIRED_REVIEW_ROLES) -> list[str]:
+        current = self.current_review_roles(roles)
         return [role for role in roles if role not in current]
+
+    def review_task_entry(self, role_id: str) -> dict[str, Any]:
+        task_id = self.review_task_key(role_id)
+        return self.budget.setdefault("review_tasks", {}).setdefault(task_id, {
+            "task_id": task_id, "role": role_id,
+            "baseline_version": self.version, "baseline_hash": self.hash,
+            "review_protocol_version": REVIEW_PROTOCOL_VERSION,
+            "attempts": 0, "status": "pending",
+        })
+
+    def note_review_task_attempt(self, role_id: str) -> dict[str, Any]:
+        entry = self.review_task_entry(role_id)
+        entry["attempts"] = int(entry.get("attempts") or 0) + 1
+        entry["last_attempt_at"] = now_iso()
+        entry["status"] = "in_progress"
+        return entry
+
+    def review_task_exhausted(self, role_id: str) -> bool:
+        entry = self.review_task_entry(role_id)
+        return int(entry.get("attempts") or 0) >= MAX_REVIEW_TASK_PASSES
+
+    def fail_review_task(self, role_id: str, *, code: str = "",
+                         message: str = "") -> dict[str, Any]:
+        entry = self.review_task_entry(role_id)
+        entry.update({
+            "status": "failed", "failed_at": now_iso(),
+            "error_code": str(code or ""), "error": str(message or ""),
+        })
+        record = {
+            "task_id": self.review_task_key(role_id), "role": role_id,
+            "baseline_version": self.version, "baseline_hash": self.hash,
+            "review_protocol_version": REVIEW_PROTOCOL_VERSION,
+            "code": str(code or ""), "message": str(message or ""),
+            "attempts": int(entry.get("attempts") or 0), "at": now_iso(),
+        }
+        failures = self.budget.setdefault("review_task_failures", [])
+        if not any(row.get("task_id") == record["task_id"]
+                   and row.get("code") == record["code"]
+                   and row.get("message") == record["message"]
+                   for row in failures):
+            failures.append(record)
+        return record
 
     def issues_needing_diagnosis(self) -> list[dict[str, Any]]:
         return [row for row in self.open_issues()
@@ -4317,7 +5968,11 @@ class Baseline:
                 return "diagnose"
             if any(row.get("status") == "pending_verification"
                    for row in self.open_issues()):
+                if self.stop_reason == "verification_output_blocked":
+                    return "stop_verification"
                 return "verify"
+            if cycle >= max_cycles:
+                return "stop_round"
             if max_repairs is not None and repair_steps >= max_repairs:
                 return "stop_round"
             return "repair"
@@ -4329,6 +5984,13 @@ class Baseline:
                        and int(row.get("review_attempts") or 0) < 2]
             return "candidate_review" if pending else "stop_candidate"
         if "review_pending" in classes:
+            missing_reviews = self.missing_review_roles()
+            if missing_reviews:
+                if any(not self.review_task_exhausted(role) for role in missing_reviews):
+                    # 业务修订轮次与当前版本审查完成度分开判断：末轮合法修订产生的新版本
+                    # 仍可在硬预算内完成缺失审查；已执行过的失败任务不在此重复。
+                    return "review"
+                return "stop_verification"
             return "stop_round" if cycle >= max_cycles else "review"
         if "internal_error" in classes:
             return "stop_internal"
@@ -4511,6 +6173,46 @@ class Baseline:
               not blocked_issues,
               "；".join(f"{row['id']} {row['text']}" for row in blocked_issues[:2])
               if blocked_issues else "没有阻塞项")
+        handoff_problems: list[str] = []
+        tasks = self.product.get("engineering_tasks") if isinstance(self.product, dict) else []
+        task_by_issue = {str(task.get("issue_id")): task for task in (tasks or [])
+                         if isinstance(task, dict) and task.get("issue_id")}
+        conflict_refs = set()
+        for row in unresolved_behavior:
+            for key in ("left_ref", "right_ref"):
+                ref = str(row.get(key) or "")
+                if ref.startswith(("ASM:", "ASM-", "BDEC:", "BDEC-")):
+                    conflict_refs.add(ref)
+                elif ref.startswith("decision_table."):
+                    conflict_refs.add(ref)
+        for issue in self.issues:
+            if issue.get("status") != "handed_off":
+                continue
+            task = task_by_issue.get(str(issue.get("id")))
+            if task is None:
+                handoff_problems.append(f"{issue.get('id')} 转交缺少工程任务")
+                continue
+            if not (task.get("target_refs") and task.get("requirement_refs")
+                    and task.get("closing_evidence_required")
+                    and str(task.get("verification") or "").strip()):
+                handoff_problems.append(f"{issue.get('id')} 转交任务缺少来源或关闭要求")
+            if (str(issue.get("rule_status") or "") in {"determined", "implementation"}
+                    or task.get("task_type") == "test"):
+                if not (task.get("rule_refs") and str(task.get("unique_expectation") or "").strip()
+                        and task.get("preconditions")):
+                    handoff_problems.append(
+                        f"{issue.get('id')} 转交缺少规则引用、唯一预期或适用前提依据")
+            refs = {str(x) for x in (issue.get("target_refs") or [])}\
+                | {str(x) for x in (issue.get("requirement_refs") or [])}
+            if refs & conflict_refs or any(ref in str(issue.get("text") or "") or
+                                           ref in str(issue.get("counterexample") or "")
+                                           for ref in conflict_refs):
+                handoff_problems.append(
+                    f"{issue.get('id')} 涉及当前生效口径冲突，必须在需求阶段解决")
+        check("handoff_ready", "转交工程任务的产品行为已唯一且可追溯",
+              not handoff_problems,
+              "；".join(handoff_problems[:3]) if handoff_problems
+              else "转交项均有来源、关闭要求且不涉及未解决产品口径冲突")
         pending_facts = [row for row in self.fact_checks
                          if not row.get("verified")]
         check("facts_verified", "技术事实争议已有可核对证据",
@@ -4560,10 +6262,7 @@ class Baseline:
                             reviewed_delivery_problems.append(
                                 "默认决定缺少依据：" + "、".join(missing_reason))
                         current_hash = self.hash
-                        current_roles = sorted({
-                            row["role"] for row in self.reviews
-                            if row.get("baseline_version") == self.version
-                            and row.get("baseline_hash") == current_hash})
+                        current_roles = sorted(self.current_review_roles())
                         missing_roles = [role for role in REQUIRED_REVIEW_ROLES
                                          if role not in current_roles]
                         if missing_roles:
@@ -4597,15 +6296,17 @@ class Baseline:
               if open_conditions else "外部依赖均已落实或无需额外依赖")
 
         current_hash = self.hash
-        reviewed_roles = {
-            row["role"] for row in self.reviews
-            if row.get("baseline_version") == self.version
-            and row.get("baseline_hash") == current_hash
-        }
+        reviewed_roles = self.current_review_roles()
         missing_roles = [role for role in REQUIRED_REVIEW_ROLES if role not in reviewed_roles]
         check("role_reviews", "必需角色完成当前版本审查",
               not missing_roles,
               "未审查当前版本：" + "、".join(missing_roles) if missing_roles else "全部必需角色已审查")
+        missing_outputs = list((self.budget or {}).get("missing_required_roles") or [])
+        check("required_role_outputs", "必需角色输出完整且已恢复",
+              not missing_outputs,
+              "恢复耗尽仍缺失：" + "、".join(
+                  f"{row.get('stage')}/{row.get('role')}({row.get('code')})"
+                  for row in missing_outputs[:4]) if missing_outputs else "必需角色输出完整")
         check("review_version_bound", "审查绑定的内容哈希匹配",
               all(row.get("baseline_hash") == current_hash
                   for row in self.reviews if row.get("baseline_version") == self.version)
@@ -4637,6 +6338,8 @@ class Baseline:
             detail = row.get("detail", "")
             if key == "role_reviews":
                 return "review_pending"
+            if key == "required_role_outputs":
+                return "external_blocked"
             if key == "delivery_contract_reviewed":
                 if "缺少当前版本审查" in detail or "缺少逐项默认决定" in detail:
                     return "review_pending"
@@ -4661,6 +6364,8 @@ class Baseline:
                 return "internal_error"
             if key == "stale_reviews_ignored":
                 return "internal_error"
+            if key == "handoff_ready":
+                return "repair_required"
             if key in {"issues_closed", "baseline_present", "unique_scope",
                        "explicit_coverage", "flows_complete", "acceptance_decidable",
                        "unique_decisions", "no_human_pending_decisions",
@@ -4712,6 +6417,9 @@ class Baseline:
             "delivery_contract_valid": ("product", "delivery_contract", "交付契约字段或组合不合法",
                                         "无法据此冻结交付形态或验收入口",
                                         "返回协调者按显式字段补全/修正交付契约"),
+            "handoff_ready": ("product", "decision", "存在已转交但仍与当前生效口径冲突的问题",
+                              "产品行为未唯一，不能靠转交工程任务绕开需求阶段",
+                              "替代或修正冲突假设，统一当前生效产品口径并重新审查"),
         }
         for failure in gate.get("failures") or []:
             if failure.get("class") != "repair_required":
@@ -4801,7 +6509,7 @@ class Baseline:
                            "excerpt": goal.get("reason", "")[:120]},
             })
         product = deepcopy(self.product or {})
-        product["assumptions"] = deepcopy(self.assumptions)
+        product["assumptions"] = deepcopy(self.effective_assumptions())
         product["decisions"] = deepcopy(self.decisions)
         product["decision_table"] = deepcopy(self.decision_table)
         product["history_suggestions"] = deepcopy(self.history_suggestions)
@@ -4850,6 +6558,207 @@ class Baseline:
                              "at": snapshot_now()}]
         return snapshot
 
+    def _compact_requirement(self, row: dict[str, Any]) -> dict[str, Any]:
+        keys = ("id", "name", "text", "user_goal", "priority", "actors",
+                "preconditions", "external_dependencies", "trigger", "normal_flow",
+                "exceptions", "rules", "acceptance", "sources", "decisions", "assumptions")
+        return {key: deepcopy(row[key]) for key in keys if key in row}
+
+    def task_view_issue(self, issue: dict[str, Any], *,
+                        include_closure: bool = True) -> dict[str, Any]:
+        """单个问题的紧凑视图：不含旧诊断、失败历史和长篇历史记录。"""
+        keys = ("id", "role", "round", "system", "requirement_id", "field", "kind",
+                "category", "text", "consequence", "suggestion", "counterexample",
+                "severity", "blocking", "target_refs", "requirement_refs", "rule_status",
+                "rule_refs", "unique_expectation", "preconditions", "verification",
+                "status", "fix_attempts", "revision_id", "target_path", "target_field",
+                "target_ref", "origin", "related_issue_id", "root_cause_key",
+                "closed_version", "constraint", "forbidden_subject", "candidate_id",
+                "candidate_text", "evidence", "suggested_target", "objection_id",
+                "left_ref", "left_text", "right_ref", "right_text",
+                "group_id", "group_root_rule", "group_issue_ids")
+        row = {key: deepcopy(issue[key]) for key in keys
+               if key in issue and issue.get(key) not in (None, "", [], {})}
+        if include_closure:
+            target_fields = list(issue.get("target_refs") or [])
+            if not target_fields and issue.get("target_path"):
+                target_fields = [str(issue.get("target_path"))]
+            row["closure_conditions"] = {
+                "issue_id": issue.get("id"),
+                "original_problem": issue.get("text", ""),
+                "counterexample": issue.get("counterexample", ""),
+                "target_fields": target_fields,
+                "how_to_verify": issue.get("verification") or issue.get("method") or "",
+            }
+        return row
+
+    def task_view_draft(self, *, reference_only: bool = False) -> dict[str, Any]:
+        """当前生效内容的紧凑视图：保留业务字段，去掉历史、审查和预算。"""
+        if reference_only:
+            requirements = [{"id": row.get("id")} for row in self.requirements if row.get("id")]
+            product = {}
+            assumptions = []
+            decisions = []
+            issues = [{"id": row.get("id")} for row in self.issues if row.get("id")]
+            revisions = [{"id": row.get("id")} for row in self.revisions if row.get("id")]
+            table = {}
+        else:
+            requirements = [self._compact_requirement(row) for row in self.requirements]
+            product = {key: deepcopy(self.product[key]) for key in PRODUCT_FIELDS
+                       if key in (self.product or {})}
+            assumptions = [{
+                key: deepcopy(row.get(key))
+                for key in ("id", "text", "verify_by", "status", "superseded_by",
+                            "superseded_version", "source")
+                if key in row
+            } for row in self.effective_assumptions()]
+            decisions = [deepcopy(row) for row in self.decisions]
+            issues = [{"id": row.get("id"), "status": row.get("status"),
+                       "requirement_id": row.get("requirement_id")}
+                      for row in self.issues if row.get("id")]
+            revisions = [{"id": row.get("id")} for row in self.revisions if row.get("id")]
+            table = deepcopy(self.decision_table or {})
+        draft = {
+            "baseline_id": self.baseline_id,
+            "version": self.version,
+            "hash": self.hash,
+            "product": product,
+            "requirements": requirements,
+            "assumptions": assumptions,
+            "decisions": decisions,
+            "decision_table": table,
+            "issues": issues,
+            "revisions": revisions,
+        }
+        if not reference_only and self.conditions:
+            draft["conditions"] = [deepcopy(row) for row in self.conditions
+                                   if isinstance(row, dict)
+                                   and row.get("status") not in {"satisfied", "dropped"}]
+        volatile = {"at", "created_at", "reviewed_at", "published_at"}
+
+        def clean(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {key: clean(item) for key, item in value.items()
+                        if key not in volatile}
+            if isinstance(value, list):
+                return [clean(item) for item in value]
+            return value
+
+        return clean(draft)
+
+    def revision_must_preserve(self, issue: dict[str, Any]) -> dict[str, Any]:
+        requirement_id = str(issue.get("requirement_id") or "")
+        row = next((item for item in self.requirements
+                    if str(item.get("id")) == requirement_id), None)
+        if row:
+            return {"requirement_id": requirement_id,
+                    "rules": deepcopy(row.get("rules") or []),
+                    "acceptance": deepcopy(row.get("acceptance") or []),
+                    "exceptions": deepcopy(row.get("exceptions") or [])}
+        contract = (self.product or {}).get("delivery_contract")
+        return {"requirement_id": requirement_id or "product",
+                "delivery_contract": deepcopy(contract)}
+
+    def affected_current_rules(self, issue: dict[str, Any]) -> dict[str, Any]:
+        requirement_id = str(issue.get("requirement_id") or "")
+        refs = [str(item) for item in (issue.get("target_refs") or [])
+                if str(item).strip()]
+        if issue.get("target_path"):
+            refs.append(str(issue["target_path"]))
+        result: dict[str, Any] = {}
+        row = next((item for item in self.requirements
+                    if str(item.get("id")) == requirement_id), None)
+        if row:
+            keep_keys = ("id", "name", "text", "user_goal", "rules", "acceptance",
+                         "exceptions", "preconditions", "trigger", "normal_flow")
+            result["requirement"] = {key: deepcopy(row[key]) for key in keep_keys
+                                     if key in row}
+        if requirement_id == "product" or any(ref.startswith("product") for ref in refs):
+            result["product"] = {key: deepcopy(self.product[key])
+                                 for key in PRODUCT_FIELDS if key in (self.product or {})}
+        if any(ref.startswith("decision_table.") for ref in refs) or requirement_id == "product":
+            result["decision_table"] = deepcopy(self.decision_table or {})
+        if any(ref.startswith("ASM-") for ref in refs):
+            result["assumptions"] = [
+                {key: deepcopy(value) for key, value in item.items()
+                 if key in {"id", "text", "verify_by", "status", "source"}}
+                for item in self.effective_assumptions()
+                if any(ref.startswith(str(item.get("id") or "")) for ref in refs)]
+        return result
+
+    def task_view_verification(self, issues: list[dict[str, Any]], *,
+                               idea: str = "") -> dict[str, Any]:
+        """定向复核视图：仅分配问题、关闭条件、前后差异、影响规则和只读参考编号。"""
+        assigned = [str(row.get("id")) for row in issues if row.get("id")]
+        assigned_set = set(assigned)
+        other_ids = sorted({str(row.get("id")) for row in self.issues
+                            if row.get("id") and str(row.get("id")) not in assigned_set})
+        cases: list[dict[str, Any]] = []
+        revision_by_id = {str(row.get("id")): row for row in self.revisions
+                          if isinstance(row, dict) and row.get("id")}
+        for issue in issues:
+            revision = revision_by_id.get(str(issue.get("revision_id") or ""))
+            group = self.group_for_issue(str(issue.get("id") or "")) or {}
+            compact_revision = None
+            revision_before = None
+            revision_after = None
+            if isinstance(revision, dict):
+                revision_before = deepcopy(revision.get("before"))
+                revision_after = deepcopy(revision.get("after"))
+                compact_revision = {
+                    key: deepcopy(revision.get(key))
+                    for key in ("id", "issue_id", "requirement_id", "action",
+                                "changed_fields", "reason",
+                                "product_before", "product_after", "assumption_updates",
+                                "decision_updates", "decision_table", "acceptance_changes",
+                                "acceptance_mapping", "acceptance_review", "unchanged_refs",
+                                "conditions", "new_requirement", "target_refs",
+                                "requirement_refs", "version_before", "hash_before",
+                                "baseline_version", "baseline_hash")
+                    if key in revision and revision.get(key) not in (None, "", [], {})
+                }
+            must_preserve = self.revision_must_preserve(issue)
+            issue_view = self.task_view_issue(issue, include_closure=False)
+            for drop_key in ("suggestion", "consequence", "severity", "role", "round",
+                             "closed_version", "group_id", "group_root_rule", "group_issue_ids"):
+                issue_view.pop(drop_key, None)
+            closure = self.task_view_issue(issue, include_closure=True)["closure_conditions"]
+            cases.append({
+                "issue": issue_view,
+                "closure_conditions": {
+                    **closure,
+                    "must_preserve": must_preserve,
+                },
+                "revision": compact_revision,
+                "requirement_before": revision_before,
+                "requirement_after": revision_after,
+                "affected_current_rules": self.affected_current_rules(issue),
+                "group_id": group.get("id"),
+                "group_issue_ids": list(group.get("issue_ids") or []),
+                "group_counterexamples": list(deepcopy(group.get("counterexamples") or [])),
+                "group_reports": [
+                    {key: deepcopy(row.get(key)) for key in
+                     ("id", "role", "requirement_id", "field", "text",
+                      "counterexample", "consequence", "suggestion")
+                     if key in row}
+                    for row in (group.get("reports") or []) if isinstance(row, dict)
+                ],
+            })
+        draft = self.task_view_draft(reference_only=True)
+        return {
+            "task_view": "verification",
+            "idea": idea,
+            "cases": cases,
+            "issue_ids": assigned,
+            "baseline_version": self.version,
+            "baseline_hash": self.hash,
+            "requirement_draft": draft,
+            "other_issue_ids_readonly": other_ids,
+            "readonly_reference_note": (
+                "other_issue_ids_readonly 中的编号仅作为只读参考，不在本批复核范围，"
+                "不得顺手复核、修改或返回其结论。"),
+        }
+
     def to_agent_json(self) -> dict[str, Any]:
         """给模型与缓存使用的确定性视图：递归去掉时间戳等易变字段。"""
         volatile = {"at", "created_at", "reviewed_at", "published_at"}
@@ -4870,7 +6779,7 @@ class Baseline:
             "constraints": list(self.constraints),
             "product": self.product,
             "requirements": self.requirements,
-            "assumptions": self.assumptions,
+            "assumptions": self.effective_assumptions(),
             "conditions": self.conditions,
             "decisions": self.decisions,
             "decision_table": self.decision_table,
@@ -4912,6 +6821,7 @@ class Baseline:
             "constraint_review_candidates": deepcopy(self.constraint_review_candidates),
             "fact_checks": deepcopy(self.fact_checks),
             "issue_backlog": deepcopy(self.issue_backlog),
+            "issue_groups": deepcopy(self.issue_groups),
         }
 
     @classmethod
@@ -4944,6 +6854,7 @@ class Baseline:
                 payload.get("constraint_review_candidates") or []),
             fact_checks=deepcopy(payload.get("fact_checks") or []),
             issue_backlog=deepcopy(payload.get("issue_backlog") or []),
+            issue_groups=deepcopy(payload.get("issue_groups") or []),
             budget=deepcopy(payload.get("budget") or {
                 "review_rounds": 0, "revision_calls": 0, "verification_calls": 0,
                 "limit": 3, "exhausted": False,

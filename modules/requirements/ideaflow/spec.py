@@ -223,9 +223,17 @@ def acceptance_for(decision: dict[str, Any], index: int) -> dict[str, Any]:
 _AC_PREFIX = re.compile(r"^\s*((?:AC|ACC)-[A-Za-z0-9_-]+)\s*[:：]?\s*(.*)$", re.S)
 _AC_INPUT_EXPECTED = re.compile(
     r"输入\s*[:：]\s*(?P<input>.*?)\s*(?:→|->)\s*预期\s*[:：]\s*(?P<expected>.*)$", re.S)
+_AC_ARROW = re.compile(r"\s*(?:→|->)\s*")
 
 
-def _parse_acceptance_text(text: Any) -> tuple[str, str, str, str]:
+def _parse_acceptance_text(text: Any) -> dict[str, str]:
+    """确定性拆分验收文本；不能可靠分离动作与预期时标记为 ambiguous。
+
+    支持两种已审查格式：
+    - 显式标签：输入：X → 预期：Y
+    - 冻结局势：动作/输入 → 预期结果
+    不靠业务关键词猜测，无箭头的文本只保留原文并进入验收补全/复核。
+    """
     raw = str(text or "").strip()
     match = _AC_PREFIX.match(raw)
     if match and match.group(2).strip():
@@ -234,10 +242,36 @@ def _parse_acceptance_text(text: Any) -> tuple[str, str, str, str]:
         source_id, body = "", raw
     pair = _AC_INPUT_EXPECTED.search(body)
     if pair:
-        input_text, expected = pair.group("input").strip(), pair.group("expected").strip()
+        input_text = pair.group("input").strip()
+        expected = pair.group("expected").strip()
+        action = input_text
+        status = "structured" if input_text and expected else "ambiguous"
+        reason = "" if status == "structured" else "显式输入/预期标签为空"
     else:
-        input_text, expected = body, ""
-    return source_id, body or raw, input_text, expected
+        split = _AC_ARROW.search(body)
+        left = body[:split.start()].strip() if split else ""
+        right = body[split.end():].strip() if split else ""
+        if left.startswith(("输入：", "输入:")):
+            left = left.split("：", 1)[-1].split(":", 1)[-1].strip()
+        if right.startswith(("预期：", "预期:")):
+            right = right.split("：", 1)[-1].split(":", 1)[-1].strip()
+        if split and left and right:
+            input_text, expected, action = left, right, left
+            status, reason = "structured", ""
+        else:
+            input_text, expected, action = body, "", ""
+            status = "ambiguous"
+            reason = ("验收文本未给出可分离的动作与预期" if not split
+                      else "验收文本箭头一侧为空，无法确定预期")
+    return {
+        "source_id": source_id,
+        "body": body or raw,
+        "input": input_text,
+        "expected": expected,
+        "action": action,
+        "parse_status": status,
+        "ambiguity_reason": reason,
+    }
 
 
 _ACCEPTANCE_ERROR_HINTS = re.compile(
@@ -285,13 +319,23 @@ def acceptance_contract_rows(item: dict[str, Any], module_ids: list[str],
         values = [default_acceptance(item.get("text") or item.get("name") or requirement_id)]
     source = item.get("source") or {}
     rows: list[dict[str, Any]] = []
+    stored_ids = [str(item_id) for item_id in (item.get("acceptance_ids") or [])
+                  if str(item_id).strip()]
     for index, value in enumerate(values, 1):
-        source_id, body, input_text, expected = _parse_acceptance_text(value)
+        parsed = _parse_acceptance_text(value)
+        source_id = parsed["source_id"]
+        body, input_text, expected = parsed["body"], parsed["input"], parsed["expected"]
         if source_id:
             acceptance_id = (source_id if source_id.startswith("ACC-")
                              else "ACC-" + source_id[3:])
+        elif index - 1 < len(stored_ids):
+            source_id = stored_ids[index - 1]
+            acceptance_id = (source_id if source_id.startswith("ACC-")
+                             else "ACC-" + source_id[3:] if source_id.startswith("AC-")
+                             else source_id)
         else:
             acceptance_id = f"ACC-{requirement_id}-{index:02d}"
+            source_id = acceptance_id
         row = {
             "id": acceptance_id,
             "acceptance_id": acceptance_id,
@@ -301,6 +345,8 @@ def acceptance_contract_rows(item: dict[str, Any], module_ids: list[str],
             "source_acceptance_id": source_id,
             "input": input_text,
             "expected": expected,
+            "action": parsed["action"],
+            "parse_status": parsed["parse_status"],
             "preconditions": [str(x) for x in item.get("preconditions") or []
                               if str(x).strip()],
             "errors": [str(x) for x in (item.get("exceptions") or item.get("errors") or [])
@@ -321,6 +367,8 @@ def acceptance_contract_rows(item: dict[str, Any], module_ids: list[str],
                 "acceptance_index": index,
             },
         }
+        if parsed["ambiguity_reason"]:
+            row["ambiguity_reason"] = parsed["ambiguity_reason"]
         for key in ("required_categories", "categories", "category_applicability",
                     "category_reasons", "waived_categories", "not_applicable_categories",
                     "category_waivers"):

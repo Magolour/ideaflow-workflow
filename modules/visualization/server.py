@@ -659,9 +659,50 @@ class Handler(BaseHTTPRequestHandler):
         if not status or not isinstance(spec, dict) or not spec.get("spec_id"):
             self._error(404, "SPEC_NOT_FOUND", "找不到该运行的规格", run_id=run_id)
             return
+        # 计划请求绑定当前工程/运行/规格/尝试；旧请求不得把结果写进切换后的工程。
+        binding = {}
+        for header, key in (
+                ("X-IdeaFlow-Run-Id", "run_id"),
+                ("X-IdeaFlow-Spec-Id", "spec_id"),
+                ("X-IdeaFlow-Spec-Version", "spec_version"),
+                ("X-IdeaFlow-Spec-Hash", "spec_hash"),
+                ("X-IdeaFlow-Plan-Attempt", "attempt")):
+            value = (self.headers.get(header) or "").strip()
+            if value:
+                binding[key] = urllib.parse.unquote(value) if key == "run_id" else value
+        if binding.get("run_id") and binding["run_id"] != run_id:
+            self._error(409, "SPEC_VERSION_STALE", "运行已切换，请刷新后重试",
+                        expected_run_id=binding["run_id"], run_id=run_id)
+            return
+        if binding.get("spec_id") and str(spec.get("spec_id") or "") != binding["spec_id"]:
+            self._error(409, "SPEC_VERSION_STALE", "规格已变化，请重新核对后重试",
+                        spec_id=spec.get("spec_id"), requested=binding["spec_id"])
+            return
+        if binding.get("spec_version"):
+            try:
+                requested_version = int(binding["spec_version"])
+            except ValueError:
+                requested_version = None
+            if requested_version is not None and spec.get("version") != requested_version:
+                self._error(409, "SPEC_VERSION_STALE", "规格版本已变化，请重新核对后重试",
+                            version=spec.get("version"), requested=requested_version)
+                return
+        if binding.get("spec_hash") and str(spec.get("hash") or "") != binding["spec_hash"]:
+            self._error(409, "SPEC_VERSION_STALE", "规格内容已变化，请重新核对后重试",
+                        hash=spec.get("hash"), requested=binding["spec_hash"])
+            return
         body = json.dumps(spec, ensure_ascii=False).encode("utf-8")
         codegen = ((query.get("codegen") or ["on"])[0] or "on").strip().lower()
         headers = {"Content-Type": "application/json; charset=utf-8", **_project_headers(self.headers)}
+        for header, key in (
+                ("X-IdeaFlow-Run-Id", "run_id"),
+                ("X-IdeaFlow-Spec-Id", "spec_id"),
+                ("X-IdeaFlow-Spec-Version", "spec_version"),
+                ("X-IdeaFlow-Spec-Hash", "spec_hash"),
+                ("X-IdeaFlow-Plan-Attempt", "attempt")):
+            if binding.get(key):
+                headers[header] = (urllib.parse.quote(binding[key], safe="")
+                                   if key == "run_id" else binding[key])
         if codegen in ("0", "off", "false", "no"):
             headers["X-IdeFlow-Codegen"] = "off"
             headers["X-IdeFlow-Deps"] = "off"  # 离线模式整轮不调模型

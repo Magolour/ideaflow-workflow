@@ -296,7 +296,8 @@ const S = {
 
 /* 第 15 条「规格确认后的状态滞后」：确认到计划就绪之间要有分步可见的进度，
    不能等 /api/start-from-run 一次性返回才跳页。 */
-let handoffTrack = null;   // {startedAt, stage:'confirm'|'start'|'ready', baseInstance, error, done}
+let handoffTrack = null;   // {startedAt, stage:'confirm'|'start'|'ready'|'error', projectId, runId, specId, specVersion, specHash, attempt, baseInstance, error, errorCode}
+let planAttemptSeq = 0;
 
 /* ---------------------------------------------------------------- 返修（v1.3）公共工具 */
 
@@ -941,6 +942,78 @@ async function loadJob(force = true) {
   paint();
 }
 
+function currentHandoffBinding(runId, spec, confirmed) {
+  return {
+    projectId: S.activeProjectId || "",
+    projectEpoch: S.activeEpoch == null ? null : S.activeEpoch,
+    generation: workspaceGeneration,
+    runId: runId || runIdOf() || "",
+    specId: (confirmed && confirmed.spec_id) || spec?.spec_id || "",
+    specVersion: confirmed && confirmed.version != null ? confirmed.version : (spec?.version == null ? null : spec?.version),
+    specHash: (confirmed && confirmed.hash) || spec?.hash || "",
+    attempt: `PA-${Date.now()}-${++planAttemptSeq}`,
+  };
+}
+
+function handoffTrackCurrent(track) {
+  if (!track) return false;
+  if (track.generation != null && track.generation !== workspaceGeneration) return false;
+  if (track.projectId && (S.activeProjectId || "") && track.projectId !== S.activeProjectId) return false;
+  if (track.projectEpoch != null && S.activeEpoch != null && track.projectEpoch !== S.activeEpoch) return false;
+  if (track.runId && runIdOf() && track.runId !== runIdOf()) return false;
+  return true;
+}
+
+function planGenerationOf() {
+  const p = viewState() || {};
+  const pg = p.plan_generation || null;
+  return pg && typeof pg === "object" ? pg : null;
+}
+
+function planFailureInfo() {
+  const pg = planGenerationOf();
+  if (pg && pg.status === "failed") {
+    const meta = pg.request_meta || {};
+    const runId = runIdOf();
+    const runMatches = !meta.run_id || !runId || meta.run_id === runId;
+    const projectMatches = !meta.project_id || !S.activeProjectId || meta.project_id === S.activeProjectId;
+    const spec = currentSpecOf();
+    const specMatches = !spec || !meta.spec_id || !spec.spec_id || meta.spec_id === spec.spec_id;
+    if (runMatches && projectMatches && specMatches) {
+      const attempts = Array.isArray(pg.attempts) ? pg.attempts : [];
+      const lastErrors = attempts.flatMap((row) => (Array.isArray(row.errors) ? row.errors : [])).filter(Boolean);
+      return {
+        failed: true, source: "backend",
+        error: pg.error || lastErrors.join("；") || "计划生成失败",
+        errorCode: "", attempts, attemptId: meta.attempt || "", raw: pg,
+      };
+    }
+  }
+  if (handoffTrack && handoffTrack.stage === "error" && handoffTrackCurrent(handoffTrack)) {
+    return {
+      failed: true, source: "client",
+      error: handoffTrack.error || "计划提交失败",
+      errorCode: handoffTrack.errorCode || "", attempts: [],
+      attemptId: handoffTrack.attempt || "", raw: handoffTrack,
+    };
+  }
+  return { failed: false };
+}
+
+async function requestPlanStart(binding, runId, useLiveModel) {
+  const headers = {
+    "X-IdeaFlow-Run-Id": encodeURIComponent(binding.runId || runId || ""),
+    "X-IdeaFlow-Spec-Id": binding.specId || "",
+    "X-IdeaFlow-Spec-Version": binding.specVersion == null ? "" : String(binding.specVersion),
+    "X-IdeaFlow-Spec-Hash": binding.specHash || "",
+    "X-IdeaFlow-Plan-Attempt": binding.attempt || "",
+  };
+  if (binding.projectId) headers["X-IdeaFlow-Project"] = String(binding.projectId);
+  if (binding.projectEpoch != null) headers["X-IdeaFlow-Epoch"] = String(binding.projectEpoch);
+  return api(`/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`,
+    { method: "GET", headers });
+}
+
 function confirmSpecAndSubmit() {
   if (S.mode !== "live" || specHandoffBusy || !specHumanGate().ready) return;
   const runId = runIdOf();
@@ -963,7 +1036,8 @@ function confirmSpecAndSubmit() {
       specHandoffBusy = true;
       S.handoffError = "";
       handoffTrack = {
-        startedAt: Date.now(), stage: "confirm", done: false, error: "",
+        startedAt: Date.now(), stage: "confirm", done: false, error: "", errorCode: "",
+        ...currentHandoffBinding(runId, spec, null),
         baseInstance: (S.progress && S.progress.instance_id) || "",
         basePlanId: (S.progress && S.progress.plan_id) || "",
       };
@@ -992,14 +1066,21 @@ function confirmSpecAndSubmit() {
         if (S.runDetail?.spec) Object.assign(S.runDetail.spec, edition);
         if (S.jobResult?.spec) Object.assign(S.jobResult.spec, edition);
         /* 规格确认已成事实：先关弹窗、就地渲染「已确认」，再等计划生成 */
-        handoffTrack.stage = "start";
+        const binding = currentHandoffBinding(runId, currentSpecOf() || spec, {
+          spec_id: confirmed.spec_id || spec.spec_id,
+          version: confirmed.version,
+          hash: confirmed.hash || spec.hash,
+        });
+        Object.assign(handoffTrack, binding, {stage: "start"});
         closeModal();
         render(true);
         toast("规格已确认，正在生成任务计划…", "ok");
         const useLiveModel = orchBackend === "cli" ||
           (S.job ? Boolean(S.job.live) : Number(S.runDetail?.flow?.ai_calls || 0) > 0);
-        await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`);
+        await requestPlanStart(binding, runId, useLiveModel);
+        if (!handoffTrackCurrent(handoffTrack)) return;
         await pollProgress();
+        if (!handoffTrackCurrent(handoffTrack)) return;
         handoffTrack.stage = "ready";
         render(true);
         selectStage("plan");
@@ -1008,10 +1089,21 @@ function confirmSpecAndSubmit() {
         setTimeout(() => { if (handoffTrack === track) { handoffTrack = null; render(true); } }, 6000);
       } catch (error) {
         specHandoffBusy = false;
-        S.handoffError = typeof error.code === "string" ? error.code : error.code?.code;
-        if (handoffTrack) {
-          handoffTrack.error = handoffErrorText(error);
-          handoffTrack.stage = "error";
+        const track = handoffTrack;
+        const current = track && handoffTrackCurrent(track);
+        const code = errorCode(error) || (typeof error?.code === "string" ? error.code : "");
+        if (current) {
+          S.handoffError = code;
+          track.error = handoffErrorText(error);
+          track.errorCode = code;
+          track.stage = "error";
+        }
+        if (current) {
+          try { await pollProgress(); } catch { /* 保留本地错误，等待恢复 */ }
+          if (handoffTrack === track && handoffTrackCurrent(track)) {
+            const failure = planFailureInfo();
+            if (failure.failed && failure.source === "backend" && failure.error) track.error = failure.error;
+          }
         }
         render(true);
         throw error;
@@ -1023,16 +1115,20 @@ function confirmSpecAndSubmit() {
   });
 }
 
-async function submitConfirmedSpecToOrchestrator() {
+async function submitConfirmedSpecToOrchestrator(forceRecover = false) {
   const gate = specHumanGate();
-  if (S.mode !== "live" || specHandoffBusy || !gate.canSubmit) return;
+  const failure = planFailureInfo();
+  if (S.mode !== "live" || specHandoffBusy || (!gate.canSubmit && !(forceRecover && failure.failed))) return;
   const runId = runIdOf();
   if (!runId) return;
+  const spec = currentSpecOf() || {};
   const generation = workspaceGeneration;
+  const binding = currentHandoffBinding(runId, spec, spec.status === "confirmed" ? spec : null);
   specHandoffBusy = true;
   S.handoffError = "";
   handoffTrack = {
-    startedAt: Date.now(), stage: "start", done: false, error: "",
+    startedAt: Date.now(), stage: "start", done: false, error: "", errorCode: "",
+    ...binding,
     baseInstance: (S.progress && S.progress.instance_id) || "",
     basePlanId: (S.progress && S.progress.plan_id) || "",
   };
@@ -1049,9 +1145,10 @@ async function submitConfirmedSpecToOrchestrator() {
   try {
     const useLiveModel = orchBackend === "cli" ||
       (S.job ? Boolean(S.job.live) : Number(S.runDetail?.flow?.ai_calls || 0) > 0);
-    await getJson(`/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`);
-    if (generation !== workspaceGeneration || runId !== runIdOf()) return;
+    await requestPlanStart(binding, runId, useLiveModel);
+    if (generation !== workspaceGeneration || runId !== runIdOf() || !handoffTrackCurrent(handoffTrack)) return;
     await pollProgress();
+    if (generation !== workspaceGeneration || runId !== runIdOf() || !handoffTrackCurrent(handoffTrack)) return;
     handoffTrack.stage = "ready";
     render(true);
     selectStage("plan");
@@ -1059,12 +1156,24 @@ async function submitConfirmedSpecToOrchestrator() {
     const track = handoffTrack;
     setTimeout(() => { if (handoffTrack === track) { handoffTrack = null; render(true); } }, 6000);
   } catch (error) {
-    S.handoffError = typeof error.code === "string" ? error.code : error.code?.code;
-    if (handoffTrack) {
-      handoffTrack.error = handoffErrorText(error);
-      handoffTrack.stage = "error";
+    specHandoffBusy = false;
+    const track = handoffTrack;
+    const current = track && handoffTrackCurrent(track);
+    const code = errorCode(error) || (typeof error?.code === "string" ? error.code : "");
+    if (current) {
+      S.handoffError = code;
+      track.error = handoffErrorText(error);
+      track.errorCode = code;
+      track.stage = "error";
     }
-    toast(handoffErrorText(error), "error");
+    if (current) {
+      try { await pollProgress(); } catch { /* 保留本地错误，等待恢复 */ }
+      if (handoffTrack === track && handoffTrackCurrent(track)) {
+        const backend = planFailureInfo();
+        if (backend.failed && backend.source === "backend" && backend.error) track.error = backend.error;
+      }
+      toast(handoffErrorText(error), "error");
+    }
     render(true);
   } finally {
     clearInterval(ticker);
@@ -1072,58 +1181,94 @@ async function submitConfirmedSpecToOrchestrator() {
   }
 }
 
-/* 分步进度：规格已确认 → 计划生成 → 依赖分析 → 等待审批（文档「规格确认后的状态滞后」验收口径） */
+function recoverPlanGeneration() {
+  if (S.mode !== "live" || specHandoffBusy) return;
+  if (!currentSpecOf()) { toast("当前没有可恢复的已确认规格", "error"); return; }
+  S.handoffError = "";
+  return submitConfirmedSpecToOrchestrator(true);
+}
+
+/* 分步进度：需求已发布 → 规格已确认 → 计划生成 → 依赖分析 → 等待审批 */
 function handoffSteps() {
   const p = viewState() || {};
+  const failure = planFailureInfo();
+  const pg = planGenerationOf();
+  const track = handoffTrack && handoffTrackCurrent(handoffTrack) ? handoffTrack : null;
   /* 新实例或新计划才算「本轮进度」：编排器重启后实例号可能不变，需靠 plan_id 兜底 */
   const fresh = Boolean(
-    (p.instance_id && p.instance_id !== handoffTrack?.baseInstance)
-    || (p.plan_id && p.plan_id !== handoffTrack?.basePlanId));
-  const specConfirmed = handoffTrack?.stage !== "confirm" ||
-    (currentSpecOf() || {}).status === "confirmed";
-  const planGenerated = fresh && Boolean(p.plan_id) && Number(p.total || 0) > 0;
-  const depsAnalyzed = fresh && (Array.isArray(p.layers) ? p.layers.length > 0 : false);
-  const awaiting = fresh && p.waiting_on?.gate_type === "plan_approval";
+    (p.instance_id && p.instance_id !== track?.baseInstance)
+    || (p.plan_id && p.plan_id !== track?.basePlanId));
+  const spec = currentSpecOf() || {};
+  const requirementPublished = Boolean(spec.spec_id || viewRunDetail()?.id
+    || (S.job && S.job.state === "done") || p.spec?.spec_id);
+  const specConfirmed = Boolean(spec.status === "confirmed" || p.spec?.status === "confirmed"
+    || (track && ["start", "ready"].includes(track.stage)));
+  const planGenerated = !failure.failed && fresh && Boolean(p.plan_id) && Number(p.total || 0) > 0;
+  const planActive = !failure.failed && !planGenerated && Boolean(
+    (track && track.stage === "start") || (pg && pg.status === "running"));
+  const depsAnalyzed = !failure.failed && fresh && (Array.isArray(p.layers) ? p.layers.length > 0 : false);
+  const awaiting = !failure.failed && fresh && p.waiting_on?.gate_type === "plan_approval";
   return [
-    { key: "spec", label: "规格已确认", done: specConfirmed, detail: specConfirmed ? "规格终态已写回" : "正在确认规格" },
-    { key: "plan", label: "计划生成", done: planGenerated, detail: planGenerated ? `${esc(p.plan_id)} · ${esc(p.total)} 个任务` : "等待编排器生成任务计划" },
-    { key: "deps", label: "依赖分析", done: depsAnalyzed, detail: depsAnalyzed ? `${(p.layers || []).length} 个并行组 · ${(p.edges || []).length} 条依赖` : "分析依赖与并行分组" },
-    { key: "gate", label: "等待审批", done: awaiting, detail: awaiting ? "计划待人工批准，批准前不会派发任务" : "计划就绪后进入审批门禁" },
+    { key: "req", label: "需求已发布", done: requirementPublished,
+      detail: requirementPublished ? "需求基线已发布" : "等待需求发布" },
+    { key: "spec", label: "规格已确认", done: specConfirmed,
+      detail: specConfirmed ? "规格终态已写回" : "正在确认规格" },
+    { key: "plan", label: "计划生成", done: planGenerated, failed: failure.failed, active: planActive,
+      detail: failure.failed ? `计划生成失败：${failure.error || "未知原因"}`
+        : (planGenerated ? `${esc(p.plan_id)} · ${esc(p.total)} 个任务`
+          : (planActive ? "正在生成任务计划" : "等待编排器生成任务计划")) },
+    { key: "deps", label: "依赖分析", done: depsAnalyzed,
+      detail: depsAnalyzed ? `${(p.layers || []).length} 个并行组 · ${(p.edges || []).length} 条依赖`
+        : (failure.failed ? "等待计划恢复后分析" : "分析依赖与并行分组") },
+    { key: "gate", label: "等待审批", done: awaiting,
+      detail: awaiting ? "计划待人工批准，批准前不会派发任务"
+        : (failure.failed ? "计划恢复后再进入审批" : "计划就绪后进入审批门禁") },
   ];
 }
 
 function handoffErrorText(error) {
-  const code = typeof error?.code === "string" ? error.code : error?.code?.code;
+  const code = errorCode(error) || (typeof error?.code === "string" ? error.code : error?.code?.code);
   const map = {
     SPEC_HUMAN_REQUIRED: "规格还有待人工确认的问题，请先在规格页处理",
     SPEC_AUDIT_MISMATCH: "规格审查与正文不一致，请重新核对后重试",
     SPEC_BLOCKED_NO_QUESTION: "规格自审查有阻断且没有人工问题可答，需要修订需求",
+    SPEC_VERSION_STALE: "规格或运行已变化，请重新核对后恢复计划生成",
     PLAN_INVALID: "任务计划校验未通过，请检查计划评审问题",
+    CLI_INVALID_PLAN: "任务计划校验未通过，请按字段错误恢复",
     UPSTREAM_UNAVAILABLE: "编排器不可用，请确认后端已启动",
     NOT_READY: "编排器尚未就绪，请稍后重试",
   };
-  return map[code] || (error?.message || "提交失败，请重试");
+  const message = error?.message || "";
+  if (map[code]) return message && message !== code ? `${map[code]}：${message}` : map[code];
+  return message || "提交失败，请重试";
 }
 
-/* 阶段头里的一行分步条：任何视图都能看到「规格已确认 → 计划生成 → 依赖分析 → 等待审批」 */
+/* 阶段头里的一行分步条：任何视图都能看到「需求已发布 → 规格已确认 → 计划生成 → 依赖分析 → 等待审批」 */
 function handoffStrip() {
-  if (!handoffTrack || S.mode === "replay") return "";
+  if (S.mode === "replay") return "";
+  const failure = planFailureInfo();
+  const track = handoffTrack && handoffTrackCurrent(handoffTrack) ? handoffTrack : null;
+  if (!track && !failure.failed) return "";
   const steps = handoffSteps();
-  const elapsed = Math.max(0, Math.round((Date.now() - handoffTrack.startedAt) / 1000));
-  const failed = handoffTrack.stage === "error";
+  const elapsed = track ? Math.max(0, Math.round((Date.now() - track.startedAt) / 1000)) : null;
+  const failed = failure.failed;
   const firstOpen = steps.findIndex((s) => !s.done);
   const chips = steps.map((step, i) => {
-    const state = step.done ? "done" : (failed && i >= 1 ? "failed" : (i === firstOpen ? "active" : "pending"));
+    const state = step.done ? "done"
+      : (step.failed ? "failed"
+        : (failed && i >= 2 ? "failed"
+          : ((step.active || (i === firstOpen && (track?.stage === "start" || !failed))) ? "active" : "pending")));
     const mark = { done: "✓", active: "…", failed: "×", pending: "○" }[state];
     const color = { done: "#1F9D63", active: "#2F6FED", failed: "#D64545", pending: "#9AA4B2" }[state];
     return `<span style="color:${color};font-weight:600" title="${esc(step.detail)}">${mark} ${esc(step.label)}</span>`;
   }).join('<span style="color:#C9CED6"> → </span>');
   const elapsedLabel = failed
-    ? `已失败（${elapsed}s）`
+    ? (elapsed == null ? "已失败" : `已失败（${elapsed}s）`)
     : `${elapsed}s${elapsed > 90 ? " · 较慢，请稍候" : ""}`;
   return `<div class="gate-banner handoff-strip">
     <span>${chips}<span id="handoffElapsed" class="muted" style="margin-left:10px">${elapsedLabel}</span></span>
-    ${failed ? `<span style="color:#D64545;font-weight:600">失败原因：${esc(handoffTrack.error || "提交失败")}</span>` : ""}</div>`;
+    ${failed ? `<span style="color:#D64545;font-weight:600">失败原因：${esc(failure.error || "提交失败")}</span>`
+      + (S.mode === "live" ? `<button class="btn primary small" type="button" data-recover-plan="1">从计划生成恢复</button>` : "") : ""}</div>`;
 }
 
 async function loadHealth() {
@@ -1801,31 +1946,35 @@ function computeStages() {
   const graphBuilt = seeAction("graph_built") || (!!progress.graph_id && tasks().length > 0 && seeAction("dependency_confirmed"));
   const planDone = isPlanReviewHandled(progress) || !!planReview || seeAction("plan_validated") || seeAction("plan_confirmed")
     || !!progress.plan_id;
-  const planMeta = planDone
-    ? ([progress.plan_version != null ? `v${progress.plan_version}` : null,
-        waiting && waiting.gate_type === "plan_approval" ? "已生成 · 可审阅" : null].filter(Boolean).join(" · ") || "已生成")
-    : "未开始";
+  const planFailure = planFailureInfo();
+  const planFailed = planFailure.failed;
+  const planMeta = planFailed ? "计划生成失败"
+    : (planDone
+      ? ([progress.plan_version != null ? `v${progress.plan_version}` : null,
+          waiting && waiting.gate_type === "plan_approval" ? "已生成 · 可审阅" : null].filter(Boolean).join(" · ") || "已生成")
+      : "未开始");
   const discussionActive = !!(viewJob() && ["running", "queued", "awaiting_human"].includes(viewJob().state));
   const specStage = by("spec");
   const specConfirmed = specStage.state === "done"
     && specStage.meta !== "未开始" && !discussionActive;
   Object.assign(by("plan"), {
-    state: waiting?.gate_type === "plan_approval" ? "running" : planDone ? "done"
-      : (specConfirmed ? "running" : "pending"),
-    meta: planMeta,
+    state: planFailed ? "failed" : (waiting?.gate_type === "plan_approval" ? "running" : planDone ? "done"
+      : (specConfirmed ? "running" : "pending")),
+    meta: planFailed ? "计划生成失败" : (planDone ? planMeta : (specConfirmed ? "生成中" : "未开始")),
     at: lastAt("plan_validated"),
-    blocked: !isPlanReviewHandled(progress) && planReview?.issues?.length
-      ? `计划评审 ${planReview.issues.length} 项待处理` : null,
+    blocked: planFailed ? `计划生成失败：${planFailure.error || "需从计划生成恢复"}`
+      : (!isPlanReviewHandled(progress) && planReview?.issues?.length
+        ? `计划评审 ${planReview.issues.length} 项待处理` : null),
   });
-  if (!planDone && by("spec").state !== "done") by("plan").state = "pending";
+  if (!planDone && !planFailed && by("spec").state !== "done") by("plan").state = "pending";
   Object.assign(by("graph"), {
-    state: graphBuilt ? "done" : "pending",
+    state: graphBuilt ? "done" : (planFailed ? "blocked" : "pending"),
     meta: graphBuilt
       ? `${graphEdges().length} 边 · ${graphLayers().length} 层`
         + ` · 测试 ${tasks().filter(isTestTask).length}`
         + (tasks().filter(isReviewTask).length
           ? ` · 评审 ${tasks().filter(isReviewTask).length} 折叠` : "")
-      : "未开始",
+      : (planFailed ? "计划生成失败，等待恢复" : "未开始"),
     at: lastAt("graph_built"),
   });
   const started = waiting?.gate_type !== "plan_approval" &&
@@ -1833,10 +1982,11 @@ function computeStages() {
       || waiting?.gate_type === "scaffold_failed" || String(waiting?.gate_type || "").startsWith("t_acc_")
       || (progress && progress.phase === "execution"));
   Object.assign(by("execution"), {
-    state: started ? (term ? "done" : (waiting ? "waiting" : "running")) : "pending",
-    meta: waiting && ["task_execution", "task_failed"].includes(waiting.gate_type)
-      ? `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成`
-      : (started ? `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成` : "未开始"),
+    state: planFailed && !started ? "blocked" : (started ? (term ? "done" : (waiting ? "waiting" : "running")) : "pending"),
+    meta: planFailed && !started ? "计划未生成，尚未进入执行"
+      : (waiting && ["task_execution", "task_failed"].includes(waiting.gate_type)
+        ? `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成`
+        : (started ? `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成` : "未开始")),
     at: firstAt("task_dispatched"),
     blocked: waiting && (["task_execution", "task_failed"].includes(waiting.gate_type) || isRecheckGateType(waiting.gate_type))
       ? `${GATE_LABEL[waiting.gate_type] || waiting.gate_type}：${waiting.object_id}` : null,
@@ -2096,6 +2246,8 @@ function overviewAttentionItems() {
   const pending = (job && Array.isArray(job.pending_questions) ? job.pending_questions : []).filter((row) => row && row.id);
   if (pending.length) items.push({ tone: "waiting", title: `需求澄清待回答 ${pending.length} 项`, detail: pending[0].text || "请回答需求澄清问题", action: { label: "去回答", stage: "discussion" } });
   if (S.mode === "live" && specHumanGate().ready) items.push({ tone: "waiting", title: "设计规格待确认", detail: "生成的设计规格需要人工核对签核后才能进入任务计划", action: { label: "查看规格", stage: "spec" } });
+  const planFailure = planFailureInfo();
+  if (planFailure.failed) items.push({ tone: "failed", title: "计划生成失败", detail: planFailure.error || "任务计划校验未通过", action: { label: "查看计划", stage: "plan" } });
   const waiting = p.waiting_on || null;
   if (waiting) {
     const gt = String(waiting.gate_type || "");
@@ -2621,6 +2773,9 @@ function renderSignature() {
         (lp.failed_roles || []).join(","),
         lp.round || 0, lp.spec_step || "",
         (lp.completed_spec_steps || []).join(","),
+        lp.current_action || "", lp.output_repair || "",
+        ((lp.batches || {}).total || 0), ((lp.batches || {}).done || []).join(","),
+        (lp.batches || {}).current || "", (lp.batches || {}).failed || "",
       ].join(";")
     : "";
   const jobSig = viewJob()
@@ -3188,8 +3343,12 @@ function stageActions(key) {
   const buttons = [];
   if (key === "spec" && S.mode === "live") {
     const gate = specHumanGate();
-    if (gate.ready) buttons.push(specHandoffButton());
+    if (gate.planFailed) buttons.push('<button class="btn primary small" type="button" data-recover-plan="1">从计划生成恢复</button>');
+    else if (gate.ready) buttons.push(specHandoffButton());
     else if (gate.canSubmit) buttons.push(specSubmitOnlyButton());
+  }
+  if (key === "plan" && S.mode === "live" && planFailureInfo().failed) {
+    buttons.push('<button class="btn primary small" type="button" data-recover-plan="1">从计划生成恢复</button>');
   }
   if (["plan", "graph"].includes(key) && S.mode === "live" && waiting?.gate_type === "plan_approval") {
     buttons.push(`<button class="btn primary" data-plan-op="approve">批准并开始执行</button>`,
@@ -3362,6 +3521,14 @@ function jobFailureInfo(job) {
   const conflicts = Array.isArray(err.conflicts) ? err.conflicts : [];
   const stopReason = String(err.stop_reason || cls || code);
   const action = String(err.current_action || err.message || "需求模块执行失败");
+  const recoveryTask = String(err.recovery_task || "");
+  const recoveryReason = String(err.recovery_reason || "");
+  const recoveryBlockedReason = String(err.recovery_blocked_reason || "");
+  const failedStage = String(err.failed_stage || "");
+  const budgetExhausted = err.budget_exhausted === true || stopReason === "budget_exhausted";
+  const retryAllowed = err.retry_allowed !== undefined
+    ? err.retry_allowed === true
+    : Boolean(recoverable && !budgetExhausted);
   let title = "需求分析失败";
   if (cls === "internal_error") title = `内部错误（${code}）`;
   else if (cls === "provider_error") title = `模型/认证故障（${code}）`;
@@ -3372,9 +3539,14 @@ function jobFailureInfo(job) {
   else if (cls === "budget_exhausted") title = "预算已耗尽";
   else if (cls === "review_pending") title = "当前版本审查未补齐";
   else if (cls === "round_limit") title = "达到轮次上限";
+  else if (stopReason === "review_defects_pending") title = "审查发现新缺陷，待修订";
+  else if (stopReason === "protocol_recovery_failed") title = "协议恢复失败";
+  else if (stopReason === "patch_rejected") title = "补丁被拒绝";
+  else if (stopReason === "no_progress") title = "无有效进展";
   if (legacy) title = "需求分析失败";
   return {
-    title, cls, code, recoverable, remaining, conflicts, stopReason, action,
+    title, cls, code, recoverable, retryAllowed, remaining, conflicts, stopReason, action,
+    recoveryTask, recoveryReason, recoveryBlockedReason, failedStage, budgetExhausted,
     legacy,
     message: String(err.message || "需求模块执行失败"),
     repairCount: Number(err.repair_count || 0),
@@ -3389,8 +3561,16 @@ function jobFailureInfo(job) {
 
 function jobFailureDetailsHtml(info) {
   const rows = [];
+  const recoveryLabels = {
+    protocol_repair: "协议修复", patch_repair: "补丁修复",
+    missing_review: "缺失审查恢复", missing_verification: "缺失复核任务",
+    rule_reevaluation: "按当前规则重新评估", budget_exhausted: "预算耗尽",
+  };
   rows.push(`<div class="kv"><span>停止原因</span><b>${esc(info.stopReason || "—")}</b></div>`);
   rows.push(`<div class="kv"><span>当前动作</span><b>${esc(info.action || "—")}</b></div>`);
+  if (info.failedStage) rows.push(`<div class="kv"><span>失败阶段</span><b>${esc(({revise_draft:"协调者修订", verify_fix:"独立复核", baseline:"需求初稿", critique:"角色审查"})[info.failedStage] || info.failedStage)}</b></div>`);
+  if (info.recoveryTask) rows.push(`<div class="kv"><span>恢复任务</span><b>${esc(recoveryLabels[info.recoveryTask] || info.recoveryTask)}${info.recoveryReason ? " · " + esc(info.recoveryReason) : ""}</b></div>`);
+  if (info.recoveryBlockedReason) rows.push(`<div class="kv"><span>恢复限制</span><b>${esc(info.recoveryBlockedReason)}</b></div>`);
   rows.push(`<div class="kv"><span>已修复次数</span><b>${esc(String(info.repairCount || 0))}</b></div>`);
   if (info.totalCalls) rows.push(`<div class="kv"><span>累计模型调用</span><b>${esc(String(info.totalCalls))}</b></div>`);
   if (info.attempt) rows.push(`<div class="kv"><span>执行 attempt</span><b>${esc(String(info.attempt))}</b></div>`);
@@ -3411,16 +3591,19 @@ function jobFailureFooter(info) {
   if (info.offlineTemplate) {
     return "当前是离线模板演示，结果不能算真实模型运行成功；可在配置真实模型后重新运行。";
   }
-  if (info.recoverable) {
-    return "可从最近检查点继续：只补齐失败或失效的部分，不重新执行已完成的澄清与发散。";
+  if (info.budgetExhausted || info.stopReason === "budget_exhausted") {
+    return "当前累计预算不允许继续，不能作为普通重试启动；需先显式追加预算，再执行列出的恢复任务。";
   }
-  return "该错误没有可恢复检查点；请根据上面的停止原因修复后重新发起需求运行。";
+  if (info.retryAllowed) {
+    return "可从最近检查点继续：只执行列出的恢复任务，保留已完成和有效结果，不重新发散。";
+  }
+  return "该错误没有可恢复检查点或当前不允许重试；请根据上面的停止原因修复后重新发起需求运行。";
 }
 
 function stageJobError(title, job, extraHtml = "") {
   const info = jobFailureInfo(job);
-  const retryBtn = S.mode === "live" && info.recoverable
-    ? `<button class="btn primary" data-retry-job>从检查点继续</button>`
+  const retryBtn = S.mode === "live" && info.retryAllowed
+    ? `<button class="btn primary" data-retry-job>从检查点继续${info.recoveryTask ? " · " + esc(({protocol_repair:"协议修复",patch_repair:"补丁修复",missing_review:"缺失审查恢复",missing_verification:"缺失复核任务",rule_reevaluation:"规则重新评估"})[info.recoveryTask] || info.recoveryTask) : ""}</button>`
     : "";
   const newRunBtn = S.mode === "live"
     ? `<button class="btn ghost" data-nr="idea">重新发起需求分析</button>`
@@ -3450,7 +3633,9 @@ async function retryFailedJob() {
       if (!response.ok) {
         throw new Error(payload?.error?.message || `服务返回 ${response.status}`);
       }
-      toast("已开始重试：复用已完成步骤", "ok");
+      const recoveryTask = String((S.job && S.job.error && S.job.error.recovery_task) || "");
+      const labels = {protocol_repair:"协议修复", patch_repair:"补丁修复", missing_review:"缺失审查恢复", missing_verification:"缺失复核任务", rule_reevaluation:"规则重新评估"};
+      toast(recoveryTask ? `正在执行恢复任务：${labels[recoveryTask] || recoveryTask}` : "已开始恢复：复用已完成步骤", "ok");
     } catch (error) {
       toast(`重试失败：${error.message}`, "error");
       return;
@@ -4078,11 +4263,16 @@ function stageLiveDiscussion(extraHtml = "") {
     : (!running ? "已结束"
       : (current ? `${current.label}中`
         : (allDone ? "正在检查发布门禁" : "正在实时生成")));
+  const liveAction = lp && (lp.current_action || lp.output_repair) ? String(lp.current_action || lp.output_repair) : "";
+  const batchInfo = lp && lp.batches && lp.batches.total
+    ? `需求批次 ${(lp.batches.done || []).length}/${lp.batches.total}${lp.batches.current ? " · 当前 " + lp.batches.current : ""}${lp.batches.failed ? " · 失败 " + lp.batches.failed : ""}`
+    : "";
   const metaText = postActive
     ? `讨论 <b>${doneCount}/${stages.length}</b> 个子阶段已完成 · 正在${postLabel}${running ? " · 页面每 2 秒刷新" : ""}`
     : (allDone && running
       ? `已完成 <b>${doneCount}/${stages.length}</b> 个子阶段 · 正在检查质量门禁 · 页面每 2 秒刷新`
-      : `已完成 <b>${doneCount}/${stages.length}</b> 个子阶段${running ? " · 页面每 2 秒刷新" : ""}`);
+      : `已完成 <b>${doneCount}/${stages.length}</b> 个子阶段${running ? " · 页面每 2 秒刷新" : ""}`)
+      + (liveAction ? ` · ${esc(liveAction)}` : "") + (batchInfo ? ` · ${esc(batchInfo)}` : "");
   return `<div class="page">
     ${pageHero("六角色讨论", `需求分析${running ? "进行中" : "已结束"} · 第 ${lp && lp.round != null ? esc(lp.round) : "—"} 轮 · ${esc(leadPhase)}`, "")}
     ${extraHtml || ""}
@@ -4398,7 +4588,9 @@ function specHumanGate() {
   if (fullReplay() && viewRunDetail()?.human_confirmed) {
     return {state: "done", ready: false, submitted: false, canSubmit: false, audit, text: "规格已人工确认"};
   }
-  const handoffSubmitted = Boolean(handoffTrack && ["start", "ready"].includes(handoffTrack.stage));
+  const liveTrack = handoffTrack && handoffTrackCurrent(handoffTrack) ? handoffTrack : null;
+  const handoffSubmitted = Boolean(liveTrack && ["start", "ready"].includes(liveTrack.stage));
+  const planFailed = planFailureInfo().failed;
   const specConfirmed = Boolean(
     spec?.status === "confirmed"
     || p.spec?.status === "confirmed"
@@ -4407,16 +4599,17 @@ function specHumanGate() {
     || (p.spec && (p.total || p.plan_id))
   );
   if (specConfirmed) {
-    const submitted = Boolean(handoffSubmitted || (p.spec && (p.total || p.plan_id)));
+    const submitted = Boolean(handoffSubmitted || (p.spec && (p.total || p.plan_id))) && !planFailed;
     const auditBlocked = Boolean(audit && (audit.passed === false || audit.counts?.blocking > 0));
-    const canSubmit = Boolean(!submitted && runIdOf() && !auditBlocked && (!viewJob() || viewJob().state === "done"));
+    const canSubmit = Boolean(!submitted && !planFailed && runIdOf() && !auditBlocked && (!viewJob() || viewJob().state === "done"));
     return {
       state: "done",
       ready: false,
       submitted,
       canSubmit,
+      planFailed,
       audit,
-      text: submitted ? "已确认并提交" : (canSubmit ? "规格已确认，尚未提交编排器" : "规格已确认"),
+      text: planFailed ? "规格已确认 · 计划生成失败" : (submitted ? "已确认并提交" : (canSubmit ? "规格已确认，尚未提交编排器" : "规格已确认")),
     };
   }
   if (!spec || !runIdOf() || (viewJob() && viewJob().state !== "done")) return {state: "pending", ready: false, submitted: false, canSubmit: false, audit, text: "待审查"};
@@ -4439,8 +4632,11 @@ function specSubmitOnlyButton() {
 function specGateBanner(withButton = false, opts = {}) {
   const gate = specHumanGate();
   if (gate.state === "done") {
-    const showSubmit = S.mode === "live" && gate.canSubmit && withButton;
-    if (!opts.showConfirmed && !showSubmit) return "";
+    const failure = planFailureInfo();
+    const planFailed = failure.failed;
+    const showSubmit = !planFailed && S.mode === "live" && gate.canSubmit && withButton;
+    const showRecover = planFailed && S.mode === "live";
+    if (!opts.showConfirmed && !showSubmit && !showRecover) return "";
     const spec = currentSpecOf() || (viewState() || {}).spec || {};
     const runId = (viewJobResult() && viewJobResult().run_id) || (viewRunDetail() && viewRunDetail().id) || "";
     const sig = typeof signatureOf === "function" ? signatureOf(runId) : null;
@@ -4452,9 +4648,10 @@ function specGateBanner(withButton = false, opts = {}) {
       ver != null ? `v${ver}` : "",
       at ? String(at).slice(0, 19).replace("T", " ") : "",
     ].filter(Boolean).join(" · ");
-    const statusTail = gate.submitted ? "已确认并提交" : (gate.canSubmit ? "尚未提交编排器" : gate.text);
+    const statusTail = planFailed ? "规格已确认 · 计划生成失败"
+      : (gate.submitted ? "已确认并提交" : (gate.canSubmit ? "尚未提交编排器" : gate.text));
     const metaText = meta ? `${meta} · ${statusTail}` : statusTail;
-    return `<div class="gate-banner confirmed" data-spec-confirmed="1">${icon("check")}<span><b>✓ ${SPEC_HUMAN_GATE} · 已确认</b> · ${esc(metaText)}</span>${showSubmit ? specSubmitOnlyButton() : ""}</div>`;
+    return `<div class="gate-banner confirmed" data-spec-confirmed="1">${icon(planFailed ? "alert" : "check")}<span><b>✓ ${SPEC_HUMAN_GATE} · 已确认</b> · ${esc(metaText)}${planFailed ? ` · 失败原因：${esc(failure.error || "计划生成失败")}` : ""}</span>${showSubmit ? specSubmitOnlyButton() : ""}${showRecover ? '<button class="btn primary small" type="button" data-recover-plan="1">从计划生成恢复</button>' : ""}</div>`;
   }
   if (S.mode !== "live" || !["waiting", "failed"].includes(gate.state)) return "";
   return `<div class="gate-banner">${icon("alert")}<span><b>${SPEC_HUMAN_GATE}</b> · ${gate.text}</span>
@@ -5333,6 +5530,35 @@ function planFocusCard() {
   const p = viewState() || {};
   const all = tasks();
   const total = all.length;
+  const failure = planFailureInfo();
+  if (failure.failed) {
+    const attempts = failure.attempts || [];
+    const last = attempts.length ? attempts[attempts.length - 1] : null;
+    const spec = currentSpecOf() || {};
+    return `<section class="focus-card is-waiting plan-failed-card">
+      <div class="focus-head">
+        <div><p class="focus-eyebrow">关键观察</p>
+          <h3>计划生成失败 <span class="badge failed">失败</span></h3>
+          <p class="fail-reason">失败原因：${esc(failure.error || "任务计划校验未通过")}</p></div>
+        ${S.mode === "live" ? '<button class="btn primary" type="button" data-recover-plan="1">从计划生成恢复</button>' : ""}
+      </div>
+      <div class="focus-facts">
+        <div><span>已确认规格</span><b>${esc(spec.spec_id || "—")}${spec.version != null ? ` v${esc(spec.version)}` : ""}</b></div>
+        <div><span>尝试次数</span><b>${attempts.length || 0}</b></div>
+        <div><span>最近结果</span><b>${esc(last ? (last.status || "校验失败") : (failure.source === "client" ? "请求失败" : "校验失败"))}</b></div>
+        <div><span>恢复范围</span><b>保留已确认规格，仅重跑计划生成</b></div>
+      </div>
+    </section>`;
+  }
+  if (!total) {
+    const spec = currentSpecOf() || {};
+    return `<section class="focus-card">
+      <div class="focus-head"><div><p class="focus-eyebrow">关键观察</p>
+        <h3>尚无有效任务计划</h3>
+        <p class="muted">${spec.status === "confirmed" || (viewState() || {}).spec?.status === "confirmed"
+          ? "规格已确认，等待生成任务计划" : "规格确认后才会生成任务计划"}</p></div></div>
+    </section>`;
+  }
   const done = all.filter((t) => t.status === "done").length;
   const running = all.filter((t) => ["running", "review"].includes(t.status)).length;
   const failed = all.filter((t) => ["failed", "blocked"].includes(t.status)).length;
@@ -5356,7 +5582,7 @@ function planFocusCard() {
     <div class="focus-facts">
       <div><span>当前焦点</span><b>${focusTask ? `${esc(focusTask.task_id)} ${esc(focusTask.name)} · ${esc((STATUS[focusTask.status] || {}).text || focusTask.status)}` : "暂无进行中任务"}</b></div>
       <div><span>人工门</span><b>${waiting ? `${esc(humanGateTitle(waiting.gate_type))} · ${esc(waiting.object_id || "")}` : "无"}</b></div>
-      <div><span>下一步可执行</span><b>${nextTasks.length ? nextTasks.map((t) => esc(t.task_id)).join(" / ") : "等待上游完成"}</b></div>
+      <div><span>下一步可执行</span><b>${nextTasks.length ? nextTasks.map((t) => esc(t.task_id)).join(" / ") : (percent === 100 ? "全部完成" : "等待上游完成")}</b></div>
       <div><span>计划评审</span><b>${esc(reviewState)}</b></div>
     </div>
   </section>`;
@@ -5366,6 +5592,16 @@ function executionFocusCard(files, counts, evidenceDone) {
   const p = viewState() || {};
   const all = tasks();
   const total = all.length;
+  if (!total) {
+    const failure = planFailureInfo();
+    return `<section class="focus-card">
+      <div class="focus-head"><div><p class="focus-eyebrow">执行观察</p>
+        <h3>尚无有效任务计划</h3>
+        <p class="fail-reason">${failure.failed ? `计划生成失败：${esc(failure.error || "需从计划生成恢复")}` : "计划审批通过后才会开始执行任务"}</p></div>
+        ${failure.failed && S.mode === "live" ? '<button class="btn primary" type="button" data-recover-plan="1">从计划生成恢复</button>' : ""}
+      </div>
+    </section>`;
+  }
   const done = counts.done || 0;
   const percent = total ? Math.round((done / total) * 100) : 0;
   const waiting = p.waiting_on || null;
@@ -5407,11 +5643,15 @@ function pagePlan() {
   const review = p.plan_review;
   const issues = review && Array.isArray(review.issues) ? review.issues : [];
   const issueRows = issues.map((i) => `<li><span class="mono">${esc(i.code)}</span>${i.severity ? severityBadge(i.severity) : ""}${i.task_id ? `<span class="mono">${esc(i.task_id)}</span>` : ""}<span>${esc(i.message || "")}</span></li>`).join("");
+  const failure = planFailureInfo();
   return `<div class="page">
-    ${pageHero("任务计划", p.plan_id
-      ? `${p.plan_id} v${p.plan_version || ""} · ${tasks().length} 个任务`
-      : "还没有计划：先导入规格或提交需求", arrangementButtons())}
+    ${pageHero("任务计划", failure.failed
+      ? "计划生成失败，可从计划生成恢复"
+      : (p.plan_id
+        ? `${p.plan_id} v${p.plan_version || ""} · ${tasks().length} 个任务`
+        : "还没有计划：先导入规格或提交需求"), arrangementButtons())}
     ${arrangeTabs("plan")}
+    ${failure.failed ? `<div class="gate-banner">${icon("alert")}<span><b>计划生成失败</b> · ${esc(failure.error || "任务计划校验未通过")}</span>${S.mode === "live" ? '<button class="btn primary small" type="button" data-recover-plan="1">从计划生成恢复</button>' : ""}</div>` : ""}
     ${planFocusCard()}
     <div class="stage-layout">
       <div class="stage-main">
@@ -8799,6 +9039,8 @@ function bindStaticEvents() {
     if (submitBtn) { confirmSpecAndSubmit(); return; }
     const submitConfirmedBtn = ev.target.closest("[data-submit-confirmed-spec]");
     if (submitConfirmedBtn) { submitConfirmedSpecToOrchestrator(); return; }
+    const recoverPlanBtn = ev.target.closest("[data-recover-plan]");
+    if (recoverPlanBtn) { recoverPlanGeneration(); return; }
     const retryJobBtn = ev.target.closest("[data-retry-job]");
     if (retryJobBtn) { retryFailedJob(); return; }
     const nrBtn = ev.target.closest("[data-nr]");
@@ -11459,6 +11701,7 @@ async function applyProjectSnapshot(payload, { toastMsg = "", keepUrl = false } 
     panAutoFocus: false,
     panScroll: null,
   });
+  handoffTrack = null;
   const fileModal = $("#fileModal");
   if (fileModal) fileModal.hidden = true;
   const p = S.progress || {};

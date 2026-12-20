@@ -342,6 +342,19 @@
           "expected": {
             "type": "string"
           },
+          "action": {
+            "type": "string"
+          },
+          "parse_status": {
+            "type": "string",
+            "enum": [
+              "structured",
+              "ambiguous"
+            ]
+          },
+          "ambiguity_reason": {
+            "type": "string"
+          },
           "origin": {
             "type": "string"
           },

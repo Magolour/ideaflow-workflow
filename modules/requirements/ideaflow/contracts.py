@@ -150,6 +150,8 @@ class ContractError(ValueError):
         }
         if self.cause:
             payload["cause"] = self.cause
+        if getattr(self, "truncated", False):
+            payload["truncated"] = True
         return payload
 
     def as_dict(self) -> dict[str, Any]:

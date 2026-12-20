@@ -17,6 +17,7 @@ import os
 import posixpath
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -646,8 +647,96 @@ PLAN_SYSTEM_PROMPT = (
     "你是软件项目计划专家。把设计规格拆成可执行任务清单，只输出一个 JSON 对象。"
     "必须覆盖规格里的每一个模块：每个模块至少被一个任务的 design_refs 引用。"
     "任务要可独立执行、颗粒度适中，单个任务 0.5~3 天。"
-    "依赖只能引用已存在的 task_id，不能自依赖、不能成环。"
+    "根任务的 depends_on 为空数组；依赖只能引用同一份输出里已经存在的 task_id，"
+    "不能自依赖、不能成环。"
 )
+
+
+class PlanValidationError(ValueError):
+    """一次收集全部可独立校验的计划字段错误，供定向修复使用。"""
+
+    def __init__(self, errors):
+        self.errors = [str(item) for item in errors if str(item).strip()] or ["计划校验失败"]
+        super().__init__("；".join(self.errors))
+
+
+def _module_task_map(spec: dict) -> dict[str, str]:
+    """CLI 路径由程序固定 模块 ID -> 任务编号，模型不能自由改号或增删任务。"""
+    mapping: dict[str, str] = {}
+    errors: list[str] = []
+    for index, module in enumerate(spec.get("modules") or [], 1):
+        module_id = str(module.get("id") or "").strip()
+        if not module_id:
+            errors.append(f"规格 modules[{index}] 缺少模块 id，无法建立任务身份")
+            continue
+        if module_id in mapping:
+            errors.append(f"规格模块 id 重复：{module_id}")
+            continue
+        mapping[module_id] = f"T{len(mapping) + 1}"
+    if errors:
+        raise PlanValidationError(errors)
+    return mapping
+
+
+def _module_dependencies(spec: dict, mapping: dict[str, str]) -> dict[str, list[str]]:
+    """把已冻结的模块依赖转换为映射后的任务依赖。"""
+    result: dict[str, list[str]] = {}
+    errors: list[str] = []
+    for module in spec.get("modules") or []:
+        module_id = str(module.get("id") or "")
+        mapped: list[str] = []
+        for ref in module.get("depends_on") or []:
+            ref = str(ref)
+            if ref not in mapping:
+                errors.append(f"模块 {module_id} 依赖了不存在的模块：{ref}")
+                continue
+            if mapping[ref] not in mapped:
+                mapped.append(mapping[ref])
+        result[module_id] = mapped
+    if errors:
+        raise PlanValidationError(errors)
+    return result
+
+
+def _example_task(task_id: str, module: dict, deps: list[str]) -> dict:
+    estimate = module.get("estimate_days")
+    estimate = float(estimate) if isinstance(estimate, (int, float)) and estimate > 0 else 1.0
+    return {
+        "task_id": task_id,
+        "name": str(module.get("name") or task_id),
+        "deliverable": str(module.get("deliverable") or f"{module.get('name') or task_id}交付物"),
+        "acceptance_items": list(module.get("acceptance_items") or ["验收通过"])[:2],
+        "requirement_refs": [str(r) for r in module.get("requirement_ids") or []][:2],
+        "design_refs": [str(module.get("id") or "")],
+        "depends_on": list(deps),
+        "write_paths": [str(p) for p in module.get("write_paths") or []][:1],
+        "suggested_role": str(module.get("suggested_role") or "ai"),
+        "priority": "high",
+        "estimate_days": min(3.0, max(0.5, estimate)),
+    }
+
+
+def _plan_example(spec: dict, *, cli: bool, mapping: dict[str, str] | None = None,
+                  module_deps: dict[str, list[str]] | None = None) -> str:
+    modules = list(spec.get("modules") or [])
+    if not modules:
+        return '{"tasks":[]}'
+    if cli:
+        first = modules[0]
+        first_id = mapping.get(str(first.get("id") or ""), "T1") if mapping else "T1"
+        tasks = [_example_task(first_id, first,
+                               (module_deps or {}).get(str(first.get("id") or ""), []))]
+        if len(modules) > 1:
+            second = modules[1]
+            second_id = mapping.get(str(second.get("id") or ""), "T2") if mapping else "T2"
+            deps = list((module_deps or {}).get(str(second.get("id") or ""), []))
+            tasks.append(_example_task(second_id, second, deps))
+        return json.dumps({"tasks": tasks}, ensure_ascii=False)
+    first = modules[0]
+    tasks = [_example_task("T1", first, [])]
+    second_module = modules[1] if len(modules) > 1 else first
+    tasks.append(_example_task("T2", second_module, ["T1"]))
+    return json.dumps({"tasks": tasks}, ensure_ascii=False)
 
 
 def _task_payload(spec: dict) -> dict:
@@ -728,47 +817,119 @@ def _module_info(spec: dict) -> tuple[dict[str, list[str]], dict[str, str]]:
     return requirements, roles
 
 
-def _validate_plan_tasks(data: dict, spec: dict) -> list[dict]:
+def _validate_plan_tasks(data: dict, spec: dict, *, cli: bool = False,
+                         mapping: dict[str, str] | None = None,
+                         module_deps: dict[str, list[str]] | None = None) -> list[dict]:
+    """校验模型计划并一次汇总所有字段错误；合法时返回规范化任务。"""
     raw_tasks = data.get("tasks") if isinstance(data, dict) else None
     if not isinstance(raw_tasks, list) or not raw_tasks:
-        raise ValueError("模型没有返回 tasks 数组")
-    known = set()
-    for index, item in enumerate(raw_tasks, 1):
-        task_id = str(item.get("task_id") or f"T{index}").strip()
-        if task_id in known:
-            raise ValueError(f"任务号重复：{task_id}")
-        known.add(task_id)
+        raise PlanValidationError(["模型没有返回 tasks 数组"])
+    errors: list[str] = []
+    modules = [module for module in spec.get("modules") or []
+               if module.get("id")]
     module_requirements, module_roles = _module_info(spec)
     module_ids = set(module_roles)
     requirement_ids = _spec_requirement_ids(spec)
-    tasks = []
-    for index, item in enumerate(raw_tasks, 1):
-        task_id = str(item.get("task_id") or f"T{index}").strip()
+    expected_ids = [mapping[str(module["id"])] for module in modules] if cli and mapping else []
+    expected_modules = [str(module["id"]) for module in modules] if cli else []
+
+    known: set[str] = set()
+    parsed: list[tuple[int, dict, str]] = []
+    duplicate_ids = False
+    for index, item in enumerate(raw_tasks):
+        if not isinstance(item, dict):
+            errors.append(f"tasks[{index}] 必须是对象")
+            continue
+        task_id = str(item.get("task_id") or f"T{index + 1}").strip()
+        if not task_id:
+            errors.append(f"tasks[{index}] 缺少 task_id")
+        if task_id in known:
+            errors.append(f"任务号重复：{task_id}")
+            duplicate_ids = True
+        known.add(task_id)
+        parsed.append((index, item, task_id))
+
+    if cli:
+        if len(raw_tasks) != len(modules):
+            errors.append(
+                f"CLI 计划要求每个模块恰好一个编码任务，应为 {len(modules)} 个"
+                f"（{'、'.join(expected_ids)}），实际 {len(raw_tasks)} 个")
+        seen_modules: set[str] = set()
+        for index, item, task_id in parsed:
+            position_expected = expected_ids[index] if index < len(expected_ids) else ""
+            if position_expected and task_id != position_expected:
+                errors.append(
+                    f"tasks[{index}] 的 task_id 应为 {position_expected}，"
+                    f"不能自由改为 {task_id}")
+            design_refs = [str(ref) for ref in item.get("design_refs") or []]
+            expected_module = expected_modules[index] if index < len(expected_modules) else ""
+            if expected_module:
+                if design_refs != [expected_module]:
+                    errors.append(
+                        f"{task_id} 的 design_refs 必须且只能为 [\"{expected_module}\"]，"
+                        f"实际为 {design_refs}")
+                if expected_module in seen_modules:
+                    errors.append(f"模块 {expected_module} 被多个任务重复绑定")
+                seen_modules.add(expected_module)
+            elif design_refs:
+                errors.append(f"{task_id} 超出规格模块数量，不能凭空增加任务")
+            if item.get("kind") and str(item.get("kind")) != "code":
+                errors.append(f"{task_id} 必须是编码任务，不得生成测试或评审任务")
+        missing = [mid for mid in expected_modules if mid not in seen_modules]
+        for mid in missing:
+            errors.append(f"模块 {mid} 没有被唯一任务覆盖")
+
+    tasks: list[dict] = []
+    depends_by_id: dict[str, list[str]] = {}
+    task_module_refs: dict[str, list[str]] = {}
+    for index, item, task_id in parsed:
+        design_refs = [str(ref) for ref in item.get("design_refs") or []]
+        if not design_refs:
+            errors.append(f"{task_id} 缺少 design_refs")
+        unknown = [ref for ref in design_refs if ref not in module_ids]
+        if unknown:
+            errors.append(f"{task_id} 的 design_refs 必须引用规格模块，非法：{unknown}")
         name = str(item.get("name") or "").strip()
         if not name:
-            raise ValueError(f"{task_id} 缺少 name")
+            errors.append(f"{task_id} 缺少 name")
         depends_on = [str(dep) for dep in item.get("depends_on") or []]
         for dep in depends_on:
             if dep == task_id:
-                raise ValueError(f"{task_id} 自依赖")
-            if dep not in known:
-                raise ValueError(f"{task_id} 依赖了不存在的任务 {dep}")
+                errors.append(f"{task_id} 自依赖")
+            elif dep not in known:
+                errors.append(f"{task_id} 依赖了不存在的任务 {dep}")
+        if len(depends_on) != len(set(depends_on)):
+            errors.append(f"{task_id} 的 depends_on 有重复项")
         days = item.get("estimate_days")
         if not isinstance(days, (int, float)) or days <= 0 or days > 3:
-            raise ValueError(f"{task_id} 的 estimate_days 必须在 (0, 3] 之间")
-        design_refs = [str(ref) for ref in item.get("design_refs") or []]
-        unknown = [ref for ref in design_refs if ref not in module_ids]
-        if not design_refs or unknown:
-            raise ValueError(f"{task_id} 的 design_refs 必须引用规格模块，非法：{unknown}")
+            errors.append(f"{task_id} 的 estimate_days 必须在 (0, 3] 之间")
+            days = 0.5
         requirement_refs = [str(ref) for ref in item.get("requirement_refs") or []]
         if not requirement_refs:
             for ref in design_refs:
                 requirement_refs.extend(module_requirements.get(ref, []))
         illegal = [ref for ref in requirement_refs if ref not in requirement_ids]
         if illegal:
-            raise ValueError(f"{task_id} 引用了规格里不存在的需求：{illegal}")
-        roles = {module_roles[ref] for ref in design_refs}
+            errors.append(f"{task_id} 引用了规格里不存在的需求：{illegal}")
+        roles = {module_roles[ref] for ref in design_refs if ref in module_roles}
         role = "human" if "human" in roles else "ai"
+        frozen: set[str] = set()
+        if cli and mapping and module_deps is not None:
+            for ref in design_refs:
+                frozen.update(module_deps.get(ref, []))
+            for required in sorted(frozen):
+                if required != task_id and required not in depends_on:
+                    errors.append(
+                        f"{task_id} 必须保留冻结模块依赖 {required}"
+                        f"（模块 {','.join(design_refs)} 依赖其前置模块）")
+            for dep in depends_on:
+                if dep in frozen or dep == task_id:
+                    continue
+                if dep in known and not str(item.get("dependency_reason") or "").strip():
+                    errors.append(
+                        f"{task_id} 增加额外依赖 {dep} 必须在 dependency_reason 说明依据")
+        depends_by_id[task_id] = [dep for dep in depends_on if dep in known and dep != task_id]
+        task_module_refs[task_id] = design_refs
         tasks.append({
             "task_id": task_id,
             "name": name,
@@ -783,23 +944,128 @@ def _validate_plan_tasks(data: dict, spec: dict) -> list[dict]:
             "review_required": role == "human",
             "estimate_days": float(days),
         })
-    if _has_cycle(tasks):
-        raise ValueError("任务依赖存在环")
-    covered = {ref for task in tasks for ref in task["design_refs"]}
-    missing = sorted(module_ids - covered)
-    if missing:
-        raise ValueError(f"以下模块没有被任何任务覆盖：{', '.join(missing)}")
+
+    graph_tasks = [{"task_id": task_id, "depends_on": deps}
+                   for task_id, deps in depends_by_id.items()]
+    if not duplicate_ids and _has_cycle(graph_tasks):
+        errors.append("任务依赖存在环")
+
+    if not cli:
+        covered = {ref for task in tasks for ref in task["design_refs"]}
+        missing = sorted(module_ids - covered)
+        if missing:
+            errors.append(f"以下模块没有被任何任务覆盖：{', '.join(missing)}")
+
+        def closure(task_id: str, seen: set[str] | None = None) -> set[str]:
+            seen = set() if seen is None else seen
+            for dep in depends_by_id.get(task_id, []):
+                if dep in seen:
+                    continue
+                seen.add(dep)
+                closure(dep, seen)
+            return seen
+
+        module_map = {str(module["id"]): [str(ref) for ref in module.get("depends_on") or []]
+                      for module in modules}
+        for task in tasks:
+            reachable = closure(task["task_id"])
+            reachable_modules = {ref for dep in reachable
+                                 for ref in task_module_refs.get(dep, [])}
+            for ref in task["design_refs"]:
+                for prereq in module_map.get(ref, []):
+                    if prereq in module_ids and prereq not in reachable_modules:
+                        errors.append(
+                            f"{task['task_id']} 引用模块 {ref}（依赖 {prereq}），"
+                            f"但任务依赖里没有覆盖前置模块 {prereq}")
+
     total_days = sum(task["estimate_days"] for task in tasks)
     budget = _budget_days(spec)
     if budget and total_days > budget * 1.05:
-        raise ValueError(f"任务总工期 {total_days} 天超过规格预算 {budget} 天")
+        errors.append(f"任务总工期 {total_days} 天超过规格预算 {budget} 天")
+
+    if errors:
+        raise PlanValidationError(errors)
     return tasks
+
+
+def _plan_rules(spec: dict, *, cli: bool, mapping: dict[str, str] | None = None,
+                module_deps: dict[str, list[str]] | None = None) -> tuple[str, str]:
+    """返回 (系统规则, 用户请求)；示例中的所有依赖都能在同一份示例中找到。"""
+    budget = _budget_days(spec)
+    budget_text = f"；所有任务 estimate_days 之和不得超过规格预算 {budget} 天" if budget else ""
+    example = _plan_example(spec, cli=cli, mapping=mapping, module_deps=module_deps)
+    if cli:
+        mapping_text = "、".join(f"{mid}→{tid}" for mid, tid in (mapping or {}).items())
+        deps_rows = []
+        for mid, deps in (module_deps or {}).items():
+            if deps:
+                deps_rows.append(f"{mapping.get(mid, mid)}({mid})→{'、'.join(deps)}")
+        frozen_text = "；".join(deps_rows) or "无"
+        rules = (
+            "只输出一个 JSON 对象。"
+            f"任务身份由程序固定（模块→任务）：{mapping_text or '无'}。"
+            "每个模块恰好一个编码任务，必须按上述模块顺序编号 T1、T2…；"
+            "design_refs 必须且只能引用对应模块 id；不得增删任务、改编号、漏模块、"
+            "重复绑定模块或生成测试/评审任务。"
+            f"已冻结的模块依赖必须保留：{frozen_text}。"
+            "允许补充额外依赖，但只能引用已存在任务，并在该任务里写 dependency_reason 说明依据；"
+            "不得删除已冻结依赖、不得自依赖或成环、不得为满足未知依赖凭空增加占位任务。"
+            "根任务 depends_on 为空数组。"
+            f"格式示例（与本次规格模块一致）：{example}。"
+            "每个任务 0.5~3 天；requirement_refs 只能使用规格里出现过的编号；"
+            "不得增加规格没有的需求或功能；"
+            f"不要输出解释{budget_text}。"
+        )
+        return PLAN_SYSTEM_PROMPT, rules + "\n规格：" + json.dumps(
+            _task_payload(spec), ensure_ascii=False)
+    rules = (
+        "只输出一个 JSON 对象。"
+        "任务数 8~20；每个任务 0.5~3 天；design_refs 必须使用规格里的模块 id；"
+        "requirement_refs 只能使用规格里出现过的编号；不得增加规格没有的需求或功能；"
+        "suggested_role 必须取所引用模块的角色，模块是 ai 就用 ai；"
+        "根任务 depends_on 为空数组；有依赖时只能引用已存在 task_id，"
+        "补充额外依赖需在该任务里写 dependency_reason 说明依据，不得自依赖或成环；"
+        f"格式示例：{example}。"
+        f"不要输出解释{budget_text}。"
+    )
+    return PLAN_SYSTEM_PROMPT, rules + "\n规格：" + json.dumps(
+        _task_payload(spec), ensure_ascii=False)
+
+
+def _plan_repair_prompt(*, original_output, errors: list[str], spec: dict,
+                        mapping: dict[str, str] | None = None,
+                        cli: bool = False) -> str:
+    valid_ids = ("、".join(f"{mid}→{tid}" for mid, tid in (mapping or {}).items())
+                 if cli and mapping else "仅可引用原计划里已存在的 task_id")
+    payload = {
+        "spec_ref": {
+            "spec_id": spec.get("spec_id"),
+            "version": spec.get("version"),
+            "hash": _require_spec_hash(spec),
+        },
+        "valid_task_ids": valid_ids,
+        "field_errors": errors,
+    }
+    return (
+        "上一次计划未通过校验。只修正 field_errors 指出的字段，"
+        "其他有效字段与原计划保持完全一致；不得删除未知依赖制造通过，"
+        "不得为消除未知引用凭空增加占位任务。\n"
+        "来源规格与错误："
+        + json.dumps(payload, ensure_ascii=False)
+        + "\n原计划："
+        + json.dumps(original_output, ensure_ascii=False)
+        + "\n只输出修正后的完整 JSON 对象 {\"tasks\":[...]}，不要解释。"
+    )
 
 
 def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
                        max_parallel: int = 2,
-                       with_test_tasks: bool = True, backend=None, provider=None) -> dict:
-    """API 失败保留确定性回退，显式 CLI 路由失败时返回结构化错误。"""
+                       with_test_tasks: bool = True, backend=None, provider=None,
+                       attempt_log: list[dict] | None = None) -> dict:
+    """API 失败保留确定性回退，显式 CLI 路由失败时返回结构化错误。
+
+    每次实际模型请求都会写入 attempt_log（候选计划、校验错误、输入输出长度、耗时）。
+    """
     import stage_context
     stage_context.validate_spec_delivery(spec)
     modules = spec.get("modules") or []
@@ -809,58 +1075,87 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
         raise ValueError("设计规格没有 modules，无法生成计划")
     if not spec_id or not isinstance(version, int):
         raise ValueError("设计规格缺少 spec_id 或 version")
-    _require_spec_hash(spec)
-
-    budget = _budget_days(spec)
-    budget_text = f"；所有任务 estimate_days 之和不得超过规格预算 {budget} 天" if budget else ""
+    spec_hash = _require_spec_hash(spec)
     if provider is None and backend_name(backend) == "cli":
         provider = json_provider()
-    task_count = ("每个模块恰好一个编码任务，按规格顺序编号 T1、T2 等，不生成测试或评审任务"
-                  if provider else "任务数 8~20")
-    user = json.dumps(_task_payload(spec), ensure_ascii=False)
-    rules = (
-        "输出格式：{\"tasks\":[{\"task_id\":\"T1\",\"name\":\"\",\"deliverable\":\"\","
-        "\"acceptance_items\":[\"\"],\"requirement_refs\":[\"R-01\"],"
-        "\"design_refs\":[\"M-01\"],\"depends_on\":[\"T0\"],\"write_paths\":[\"\"],"
-        "\"suggested_role\":\"ai\",\"priority\":\"high\",\"estimate_days\":1.5}]}。"
-        f"要求：{task_count}；每个任务 0.5~3 天；design_refs 必须使用规格里的模块 id；"
-        "requirement_refs 只能使用规格里出现过的编号；不得增加规格没有的需求或功能；"
-        "suggested_role 必须取所引用模块的角色，模块是 ai 就用 ai；"
-        f"不要输出解释{budget_text}。"
-    )
-    last_error: Exception | None = None
-    for _ in range(2):
+    cli_mode = provider is not None
+    mapping = _module_task_map(spec) if cli_mode else None
+    module_deps = _module_dependencies(spec, mapping) if cli_mode and mapping else None
+
+    system, user = _plan_rules(spec, cli=cli_mode, mapping=mapping, module_deps=module_deps)
+    attempts = attempt_log if attempt_log is not None else []
+    last_errors: list[str] = []
+    last_output = None
+    for attempt in range(1, 3):
+        started_at = _now()
+        started = time.perf_counter()
+        prompt = user
+        if attempt == 2 and last_errors:
+            prompt = (PLAN_SYSTEM_PROMPT + "\n" + _plan_repair_prompt(
+                original_output=last_output, errors=last_errors, spec=spec,
+                mapping=mapping, cli=cli_mode))
+        record = {
+            "attempt": attempt,
+            "kind": "initial" if attempt == 1 else "repair",
+            "started_at": started_at,
+            "prompt_chars": len(prompt),
+            "input_chars": len(PLAN_SYSTEM_PROMPT) + len(prompt),
+        }
+        data = None
         try:
-            prompt = rules + "\n规格：" + user
             data = (provider(PLAN_SYSTEM_PROMPT, prompt, request_id="spec_parse")
                     if provider else chat_json(PLAN_SYSTEM_PROMPT, prompt))
-            tasks = _validate_plan_tasks(data, spec)
-            if provider and [t["design_refs"] for t in tasks] != [[m["id"]] for m in modules]:
-                raise ValueError("CLI 计划必须按规格顺序覆盖每个模块一次")
+            record["output_chars"] = len(json.dumps(data, ensure_ascii=False, default=str))
+            record["candidate"] = data
+            tasks = _validate_plan_tasks(data, spec, cli=cli_mode, mapping=mapping,
+                                         module_deps=module_deps)
+            if cli_mode and [t["design_refs"] for t in tasks] != [
+                    [str(module["id"])] for module in modules]:
+                raise PlanValidationError(["CLI 计划必须按规格顺序覆盖每个模块一次"])
             fallback_tasks = _prepare_write_paths(tasks)
+            record.update({"status": "ok", "errors": [],
+                           "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                           "finished_at": _now()})
+            attempts.append(record)
             return {
                 "plan_id": plan_id or f"PLAN-{spec_id}",
                 "version": 1,
                 "spec_ref": {
                     "spec_id": spec_id,
                     "version": version,
-                    "hash": _require_spec_hash(spec),
+                    "hash": spec_hash,
                 },
                 "max_parallel": max_parallel,
-                "tasks": (_attach_test_review(tasks, _module_commands(spec), fallback_tasks=fallback_tasks)
+                "tasks": (_attach_test_review(tasks, _module_commands(spec),
+                                              fallback_tasks=fallback_tasks)
                           if with_test_tasks else tasks),
                 "status": "draft",
                 "created_at": _now(),
             }
-        except CLIError:
+        except CLIError as exc:
+            record.update({"status": "provider_error", "errors": [str(exc)],
+                           "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                           "finished_at": _now()})
+            attempts.append(record)
             raise
+        except PlanValidationError as exc:
+            last_errors = list(exc.errors)
+            last_output = data
+            record.update({"status": "invalid", "errors": last_errors,
+                           "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                           "finished_at": _now()})
+            attempts.append(record)
         except (ValueError, KeyError, TypeError, RuntimeError, AttributeError) as exc:
-            last_error = exc
-    if provider:
-        raise CLIError("CLI_INVALID_PLAN", "spec_parse", str(last_error))
-    print(f"[plan] 模型规划失败，回退确定性映射：{last_error}", file=sys.stderr)
+            last_errors = [f"{type(exc).__name__}: {exc}"]
+            last_output = data if data is not None else last_output
+            record.update({"status": "invalid", "errors": last_errors,
+                           "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                           "finished_at": _now()})
+            attempts.append(record)
+    if cli_mode:
+        raise CLIError("CLI_INVALID_PLAN", "spec_parse", "；".join(last_errors))
+    print(f"[plan] 模型规划失败，回退确定性映射：{'；'.join(last_errors)}", file=sys.stderr)
     return plan_from_spec(spec, plan_id=plan_id, max_parallel=max_parallel)
-
 
 def write_plan(spec_path: str | Path, out_dir: str | Path,
                plan_id: str | None = None, max_parallel: int = 2,

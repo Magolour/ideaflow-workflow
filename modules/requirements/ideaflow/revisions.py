@@ -295,22 +295,9 @@ def auto_repair_spec(spec: Spec, snapshot: Snapshot,
             target_ids.append(issue["id"])
             reasons.append(f"移除 {decision['id']} 中与硬约束冲突的内容（{subject}）")
         elif issue["type"] == "ACCEPTANCE_NOT_MEASURABLE":
-            requirement_id = next(iter(issue.get("requirement_ids") or []), "")
-            decision = next((row for row in spec.decisions
-                             if requirement_id in row.get("requirement_ids", [])), None)
-            if decision is None:
-                continue
-            criterion = next((row["criterion"] for row in spec.acceptance
-                              if row["requirement_id"] == requirement_id), "")
-            if not criterion:
-                continue
-            measurable = criterion + "；输入样例与预期输出逐项一致"
-            operations.append({
-                "op": "update_acceptance", "decision_id": decision["id"],
-                "requirement_id": requirement_id, "criterion": measurable,
-            })
-            target_ids.append(issue["id"])
-            reasons.append(f"为 {requirement_id} 补充可度量验收口径")
+            # 不再追加“逐项一致”类套话绕过检查：缺动作/预期或存在歧义时
+            # 必须由冻结原文补全或进入定向复核，不能由自动修订发明预期。
+            continue
         elif issue["type"] == "DECISION_NO_REASON":
             requirement_id = next(iter(issue.get("requirement_ids") or []), "")
             decision = next((row for row in spec.decisions
@@ -358,11 +345,18 @@ def upstream_compliance_problems(spec: Spec, snapshot: Snapshot,
             problems.append(f"修订后丢失需求 {rid} 的验收条件")
     for row in spec.acceptance:
         old = before_acceptance_rows.get(row.get("requirement_id"))
-        if old and old.get("criterion") != row.get("criterion"):
-            # 只有原本不可度量的验收可以被补充口径，不能在修订中删除已有可度量断言。
-            if re.search(r"\d|输入样例|预期输出|逐项一致|通过率|阈值|≤|≥",
-                         str(old.get("criterion") or "")):
-                problems.append(f"修订修改了 {row.get('requirement_id')} 原有可度量验收")
+        if not old:
+            continue
+        changed_criterion = old.get("criterion") != row.get("criterion")
+        changed_contract = any(
+            str(old.get(key) or "").strip() != str(row.get(key) or "").strip()
+            for key in ("expected", "input", "raw"))
+        if not (changed_criterion or changed_contract):
+            continue
+        from .audit import _acceptance_decidability
+        decidable = _acceptance_decidability(old)[0] if isinstance(old, dict) else False
+        if decidable:
+            problems.append(f"修订修改了 {row.get('requirement_id')} 原有可判定验收")
     if before is not None and before.delivery_contract != spec.delivery_contract:
         problems.append("修订改动了冻结交付契约")
     if not spec.modules:

@@ -181,6 +181,32 @@ class ReqCheckpointStore:
         with self.lock:
             for marker in self.root.glob("*/rollback.json"):
                 self._recover(marker.parent.name)
+            # 服务重启后，旧进程中仍在 running 的任务已不再执行，必须标为中断并把
+            # 恢复入口留给现有 resume 流程，不能继续向前端显示为运行中。
+            for meta_path in self.root.glob("*/job_meta.json"):
+                try:
+                    meta = read_json(meta_path)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(meta, dict):
+                    continue
+                if meta.get("state") not in {"queued", "running", "awaiting_human"}:
+                    continue
+                meta["state"] = "interrupted"
+                meta["interrupted_at"] = _now()
+                meta["error"] = {
+                    "code": "JOB_INTERRUPTED",
+                    "message": "服务重启，上次活动请求已中断，可从现有检查点恢复",
+                    "recoverable": True,
+                }
+                progress = meta.get("live_progress")
+                if isinstance(progress, dict):
+                    progress["active_roles"] = []
+                    progress["current_action"] = "执行中断，等待从检查点恢复"
+                try:
+                    write_json(meta_path, meta)
+                except OSError:
+                    pass
 
     def _recover(self, run_id):
         root = self.directory(run_id)
