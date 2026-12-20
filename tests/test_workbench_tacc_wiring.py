@@ -470,3 +470,95 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(build["profile"]["health_check"]["command"][:2], ["python", "main.py"])
         self.assertTrue((out / "scaffold_contract.json").is_file())
 
+    def test_profile_retry_emits_validation_error_and_merges_targeted_patch(self):
+        import workbench_tacc
+
+        spec = json.loads((SPECS / "wordcount.spec.json").read_text(encoding="utf-8"))
+        good = json.loads((SPECS / "wordcount.app.json").read_text(encoding="utf-8"))
+        mod_keys = sorted(good["modules"].keys())
+        target_key, other_key = mod_keys[1], mod_keys[0]
+        bad = json.loads(json.dumps(good))
+        bad["modules"][target_key]["unit_tests"][0]["call"] = "def broken("
+        retries = []
+        retry_payloads = []
+
+        def provider(system, user, request_id=None):
+            if request_id == "profile":
+                return bad
+            retry_payloads.append(json.loads(user))
+            return {"patch": {"modules": {target_key: good["modules"][target_key]}}}
+
+        out = self.out / "prepare-patch-retry"
+        out.mkdir()
+        build = workbench_tacc.prepare(
+            out, spec, provider, use_paired=False,
+            on_retry=lambda attempt, err, scope: retries.append((attempt, err, scope)),
+        )
+        self.assertEqual(len(retries), 1)
+        self.assertEqual(retries[0][0], 1)
+        self.assertIn(target_key, retries[0][1])
+        self.assertIn(target_key, retries[0][2])
+        self.assertEqual(len(retry_payloads), 1)
+        excerpt = retry_payloads[0]["previous_excerpt"]
+        self.assertIn(target_key, excerpt.get("modules", {}))
+        self.assertNotIn(other_key, excerpt.get("modules", {}))
+        self.assertEqual(
+            build["profile"]["modules"][other_key],
+            good["modules"][other_key],
+        )
+        self.assertEqual(
+            build["profile"]["modules"][target_key],
+            good["modules"][target_key],
+        )
+
+    def test_merge_profile_patch_preserves_untouched_web_sections(self):
+        import workbench_tacc
+
+        previous = {
+            "app_name": "教务系统",
+            "app_type": "web",
+            "modules": {
+                "MOD-M-01": {"unit_tests": [{"name": "ok1"}]},
+                "MOD-M-02": {"unit_tests": [{"name": "ok2"}]},
+            },
+            "web": {
+                "backend": "MOD-M-06",
+                "assets": [{"path": "web/index.html"}],
+                "checks": [{"id": "bad"}],
+            },
+        }
+        merged = workbench_tacc._merge_profile_patch(
+            previous, {"patch": {"web": {"checks": [{"id": "good"}]}}}
+        )
+        self.assertEqual(merged["web"]["backend"], "MOD-M-06")
+        self.assertEqual(merged["web"]["assets"], [{"path": "web/index.html"}])
+        self.assertEqual(merged["web"]["checks"], [{"id": "good"}])
+        self.assertEqual(merged["modules"], previous["modules"])
+
+    def test_prepare_project_emits_profile_validation_failed_event(self):
+        spec = json.loads((SPECS / "wordcount.spec.json").read_text(encoding="utf-8"))
+        good = json.loads((SPECS / "wordcount.app.json").read_text(encoding="utf-8"))
+        target_key = sorted(good["modules"].keys())[1]
+        bad = json.loads(json.dumps(good))
+        bad["modules"][target_key]["unit_tests"] = []
+
+        def provider(system, user, request_id=None):
+            if request_id == "profile":
+                return bad
+            if request_id == "profile:retry":
+                return {"patch": {"modules": {target_key: good["modules"][target_key]}}}
+            return good
+
+        self.out.mkdir(parents=True, exist_ok=True)
+        (self.out / "spec.json").write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+        self.a.spec = spec
+        self.a.plan_id = "PLAN-TEST-001"
+        self.a.provider = provider
+        with patch("workbench_tacc._paired_profile", return_value=None):
+            self.a._prepare_project()
+        events = [e for e in self.a.log if e.get("action") == "profile_validation_failed"]
+        self.assertEqual(len(events), 1, self.a.log)
+        self.assertIn("ACC-02", events[0]["detail"])
+        self.assertIn(target_key, events[0]["detail"])
+        self.assertIsNotNone(self.a._build)
+

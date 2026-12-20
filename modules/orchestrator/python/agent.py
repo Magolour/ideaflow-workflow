@@ -1935,8 +1935,15 @@ class RealtimeAgent:
         try:
             if workbench_tacc.read(out_dir / "spec.json") != spec:
                 raise ValueError("落盘规格与批准版本不符")
+            def _emit_profile_retry(attempt_no: int, error_text: str, scope: str) -> None:
+                detail = f"产品画像第 {attempt_no} 次校验未通过（定点补丁 {scope}）：{error_text}"[:500]
+                with self.lock:
+                    self.emit("system", "scaffold", self.plan_id,
+                              "profile_validation_failed", detail)
+
             build = workbench_tacc.prepare(out_dir, spec, provider,
-                                           use_paired=use_paired)
+                                           use_paired=use_paired,
+                                           on_retry=_emit_profile_retry)
             build["baseline_scope"] = (self._build or {}).get("baseline_scope") or uuid4().hex
             if self._prepare_revision:
                 for task in self.tasks.values():

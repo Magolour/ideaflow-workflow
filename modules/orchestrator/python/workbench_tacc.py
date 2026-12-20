@@ -840,7 +840,104 @@ def canonical_cli_external_cases(spec: dict, entry_file: str) -> list[dict]:
     return rows
 
 
-def prepare(root, spec, provider, *, use_paired=True):
+_PROFILE_RETRY_PATCH_HINT = (
+    "【增量补丁模式】严禁重写未报错的模块与字段。"
+    "只需输出包含待修正字段的局部 JSON 对象（或 {\"patch\": {...}}），"
+    "例如仅输出 {\"modules\": {\"MOD-M-02\": {...}}} 或 {\"web\": {\"checks\": [...]}}；"
+    "宿主会自动把补丁合并回原画像，未提及的模块与字段保持不变。"
+)
+
+
+def _merge_profile_patch(previous: dict, reply) -> dict:
+    """把模型返回的局部画像补丁（或完整画像）合并回 previous_profile，保留未出错区段。"""
+    if not isinstance(reply, dict):
+        return reply
+    patch = reply.get("patch") if isinstance(reply.get("patch"), dict) else reply
+    if not isinstance(previous, dict):
+        return dict(patch)
+    merged = dict(previous)
+    for key, value in patch.items():
+        if key == "modules" and isinstance(value, dict) and isinstance(previous.get("modules"), dict):
+            modules = dict(previous["modules"])
+            for mod_id, mod_val in value.items():
+                if isinstance(mod_val, dict) and isinstance(modules.get(mod_id), dict):
+                    modules[mod_id] = {**modules[mod_id], **mod_val}
+                else:
+                    modules[mod_id] = mod_val
+            merged["modules"] = modules
+        elif key == "web" and isinstance(value, dict) and isinstance(previous.get("web"), dict):
+            merged["web"] = {**previous["web"], **value}
+        else:
+            merged[key] = value
+    return merged
+
+
+def _extract_retry_scope(error_text: str, profile: dict, scaffold_modules: list[dict]) -> tuple[str, dict, list[dict]]:
+    """按 validation_error 提取最小出错片段与对应骨架模块，避免 44KB 整份重写超时。"""
+    text = str(error_text or "")
+    lower = text.lower()
+    prev = profile if isinstance(profile, dict) else {}
+    prev_modules = prev.get("modules") if isinstance(prev.get("modules"), dict) else {}
+
+    matched_accs = set(re.findall(r"\bACC-\d+\b", text))
+    matched_mods: list[str] = []
+    for mod in scaffold_modules:
+        mid = str(mod.get("module_id") or "")
+        short_id = mid[4:] if mid.startswith("MOD-") else mid
+        fpath = str(mod.get("file_path") or "")
+        mod_accs = {str(a) for a in mod.get("acceptance_ids") or []}
+        if ((mid and mid in text)
+                or (short_id and re.search(rf"\b{re.escape(short_id)}\b", text))
+                or (fpath and fpath in text)
+                or (matched_accs and (matched_accs & mod_accs))):
+            if mid and mid not in matched_mods:
+                matched_mods.append(mid)
+
+    sections: list[str] = []
+    if any(tok in lower for tok in ("web", "browser", "route", "asset", "page", "handle_request", "backend", "api", "check")):
+        sections.append("web")
+    if any(tok in lower for tok in ("health_check", "health", "探活")):
+        sections.append("health_check")
+    if any(tok in lower for tok in ("external", "cli", "usage_examples", "stdin", "command", "entrypoint")):
+        for key in ("cli", "external_cases", "usage_examples", "entrypoint"):
+            if key in prev and key not in sections:
+                sections.append(key)
+    if any(tok in lower for tok in ("acc-", "coverage", "覆盖", "scenario", "场景", "test_ref")):
+        if "web" in prev and "web" not in sections:
+            sections.append("web")
+        if "external_cases" in prev and "external_cases" not in sections:
+            sections.append("external_cases")
+
+    excerpt: dict = {}
+    if matched_mods:
+        excerpt["modules"] = {}
+        for mid in matched_mods:
+            short = mid[4:] if mid.startswith("MOD-") else mid
+            if mid in prev_modules:
+                excerpt["modules"][mid] = prev_modules[mid]
+            elif short in prev_modules:
+                excerpt["modules"][short] = prev_modules[short]
+    for sec in sections:
+        if sec in prev:
+            excerpt[sec] = prev[sec]
+
+    if matched_mods and not sections:
+        target_scaffold = [m for m in scaffold_modules if str(m.get("module_id") or "") in matched_mods]
+        scope_label = "modules:" + ",".join(matched_mods)
+    elif excerpt:
+        target_scaffold = ([m for m in scaffold_modules if str(m.get("module_id") or "") in matched_mods]
+                           if matched_mods else scaffold_modules)
+        parts = ([f"modules:{','.join(matched_mods)}"] if matched_mods else []) + sections
+        scope_label = "+".join(parts)
+    else:
+        excerpt = prev
+        target_scaffold = scaffold_modules
+        scope_label = "full_profile"
+
+    return scope_label, excerpt, target_scaffold
+
+
+def prepare(root, spec, provider, *, use_paired=True, on_retry=None):
     require_execution_capability(spec)
     app_type = _app_type(spec)
     capability = _capability(spec)
@@ -890,6 +987,7 @@ def prepare(root, spec, provider, *, use_paired=True):
         + _COMMON_PROFILE_PROTOCOL + _CLI_PROFILE_RULES
     )
     last_error: Exception | None = None
+    scaffold_modules = scaffold_contract.build_scaffold_contract(spec)["modules"]
     for attempt in range(3):
         try:
             scaffold, plan, cases = _validate_profile_and_plan(spec, profile, policy)
@@ -897,23 +995,37 @@ def prepare(root, spec, provider, *, use_paired=True):
             break
         except Exception as exc:
             last_error = exc
+            error_text = f"{type(exc).__name__}: {exc}"
             if permanent(exc) or paired is not None or attempt >= 2:
                 raise
+            scope_label, previous_excerpt, target_scaffold = _extract_retry_scope(
+                error_text, profile, scaffold_modules)
+            if callable(on_retry):
+                try:
+                    on_retry(attempt + 1, error_text, scope_label)
+                except Exception:
+                    pass
             repair_payload = {
-                "spec": _compact_profile_spec(spec),
+                "validation_error": error_text,
+                "patch_scope": scope_label,
+                "existing_top_keys": sorted(profile.keys()) if isinstance(profile, dict) else [],
+                "existing_module_ids": (sorted(profile["modules"].keys())
+                                        if isinstance(profile, dict) and isinstance(profile.get("modules"), dict)
+                                        else []),
+                "previous_excerpt": previous_excerpt,
+                "scaffold_modules": target_scaffold,
                 "acceptance_contract": _acceptance_contract(spec),
-                "scaffold_modules": scaffold_contract.build_scaffold_contract(spec)["modules"],
-                "previous_profile": profile,
-                "validation_error": f"{type(exc).__name__}: {exc}",
-                "requirement": requirement,
+                "requirement": _PROFILE_RETRY_PATCH_HINT + "\n" + requirement,
             }
+            if scope_label == "full_profile":
+                repair_payload["spec"] = _compact_profile_spec(spec)
             if app_type == "web":
                 import web_project as _web_project
                 repair_payload["acceptance_text"] = _web_project._acceptance_text_by_id(spec)
             repair_user = json.dumps(repair_payload, ensure_ascii=False)
             request_id = "profile:retry" if attempt == 0 else f"profile:retry:{attempt + 1}"
-            profile = canonicalize(provider(profile_prompt, repair_user,
-                                            request_id=request_id))
+            reply = provider(profile_prompt, repair_user, request_id=request_id)
+            profile = canonicalize(_merge_profile_patch(profile, reply))
     if last_error is not None:
         raise last_error
     scaffold_contract.write_stage1(root, spec, profile=profile, package=profile.get("package"),
