@@ -606,6 +606,57 @@ class Handler(BaseHTTPRequestHandler):
                 return upstream
         return None
 
+    def _tacc_evidence(self, query: dict[str, list[str]]) -> None:
+        """按路径读取 T-ACC 证据文件（浏览器截图 / web_evidence.json 等）。
+
+        只允许读取编排器工作区及其同级 ``<name>-tacc-control`` 控制区，避免把任意本机路径暴露给浏览器。
+        编排器未提供图片接口，截图由本服务按白名单后缀读取并直接返回二进制。
+        """
+        raw = (query.get("path") or [""])[0].strip()
+        if not raw:
+            self._error(400, "MISSING_PATH", "需要 path 参数")
+            return
+        status, workspace = _http_json(
+            "GET", Config.upstream("orchestrator") + "/api/workspace", timeout=Config.timeout)
+        if status != 200 or not isinstance(workspace, dict):
+            self._error(502, "UPSTREAM_UNAVAILABLE", "编排器不可用")
+            return
+        root_text = str(workspace.get("root_dir") or workspace.get("root") or "").strip()
+        if not root_text:
+            self._error(404, "WORKSPACE_NOT_FOUND", "当前工作区不可用")
+            return
+        root = Path(root_text).resolve()
+        control = root.parent / f"{root.name}-tacc-control"
+        target = Path(raw)
+        if not target.is_absolute():
+            target = root / target
+        target = target.resolve()
+        allowed = any(target == base or base in target.parents for base in (root, control))
+        if not allowed or not target.is_file():
+            self._error(404, "EVIDENCE_NOT_FOUND", "找不到验收证据文件")
+            return
+        content_type = {
+            ".json": "application/json; charset=utf-8",
+            ".txt": "text/plain; charset=utf-8",
+            ".md": "text/markdown; charset=utf-8",
+            ".log": "text/plain; charset=utf-8",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".svg": "image/svg+xml",
+        }.get(target.suffix.lower())
+        if not content_type:
+            self._error(400, "EVIDENCE_TYPE_UNSUPPORTED", "不支持的验收证据文件类型")
+            return
+        try:
+            body = target.read_bytes()
+        except OSError:
+            self._error(404, "EVIDENCE_NOT_FOUND", "读取验收证据失败")
+            return
+        self._send(200, body, content_type)
+
     def _proxy(self, method: str) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         upstream = self._route(parsed.path)
@@ -802,6 +853,8 @@ class Handler(BaseHTTPRequestHandler):
             self._full_replay(path, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
         elif path == "/api/start-from-run":
             self._start_from_run(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
+        elif path == "/api/tacc/evidence":
+            self._tacc_evidence(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
         elif path.startswith("/api/"):
             self._proxy("GET")
         else:

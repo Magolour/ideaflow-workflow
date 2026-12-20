@@ -507,9 +507,19 @@ async function loadBetaArtifacts(force = false) {
       const body = await getJson("/api/file?path=" + encodeURIComponent(reportPath));
       try { report = JSON.parse(body.content); } catch { report = null; }
     }
-    S.beta = { manifest, report, pipeline: control?.pipeline, reportPath, files, rootDir, error: "" };
+    /* T-ACC 的 Web 运行证据（HTTP 地址 + 浏览器截图）由 /api/tacc/evidence 读取 */
+    let webEvidence = null;
+    const evidenceRows = Array.isArray(report?.evidence) ? report.evidence : [];
+    const webEntry = evidenceRows.find((row) => row && (row.kind === "web_evidence"
+      || /(?:^|[\\/])web_evidence\.json$/i.test(String(row.path || ""))));
+    if (webEntry && webEntry.path) {
+      try {
+        webEvidence = await getJson(`/api/tacc/evidence?path=${encodeURIComponent(webEntry.path)}`);
+      } catch { webEvidence = null; }
+    }
+    S.beta = { manifest, report, pipeline: control?.pipeline, reportPath, files, rootDir, webEvidence, error: "" };
   } catch (error) {
-    S.beta = { manifest: null, report: control?.report, pipeline: control?.pipeline, reportPath: "", files: [], error: errorMessage(error) };
+    S.beta = { manifest: null, report: control?.report, pipeline: control?.pipeline, reportPath: "", files: [], webEvidence: null, error: errorMessage(error) };
   } finally {
     S.betaLoaded = generation === workspaceGeneration && progress?.status === S.progress?.status
       && progress?.done === S.progress?.done;
@@ -2212,10 +2222,10 @@ function nextActionInfo() {
   if (waiting) {
     const gt = String(waiting.gate_type || "");
     if (gt === "plan_approval") return { label: "批准计划", hint: `计划 ${waiting.object_id || ""} 等待审批`, run: () => planOp("approve") };
-    if (gt === "delivery_confirm" || (gt === "task_execution" && false)) return { label: "确认交付", hint: "交付清单等待人工确认", run: () => confirmDelivery(true) };
+    if (gt === "delivery_confirm" || (gt === "task_execution" && false)) return deliveryNextAction(p);
     return { label: "处理人工门", hint: `${humanGateTitle(gt)}：${waiting.object_id || ""}`, run: () => selectStage(gateStage(gt)) };
   }
-  if (p.status === "delivery_pending") return { label: "确认交付", hint: "交付清单等待人工确认", run: () => confirmDelivery(true) };
+  if (p.status === "delivery_pending") return deliveryNextAction(p);
   if (p.status === "blocked" && p.delivery && p.delivery.status === "rejected") {
     return { label: "修改现有工程", hint: "交付已驳回：重新打开受影响任务进行返修（不会自动返修）", run: () => requestChange() };
   }
@@ -5917,7 +5927,7 @@ function deliveryFilesCard(files, rootDir) {
   return `<section class="card delivery-center-card" data-delivery-files>
     <h4>${icon("package")}成品文件预览与下载<span class="count">${(files || []).length} 个文件</span>
       ${wsRun ? `<span class="badge kind" title="工作区产物所属运行">本次运行 ${esc(wsRun)}</span>` : ""}
-      ${!replay && files && files.length ? `<span style="margin-left:auto"><a class="btn primary small" href="/api/workspace/download" download>${icon("download")}下载全部 (.zip)</a></span>` : ""}</h4>
+      ${!replay && files && files.length ? `<span style="margin-left:auto"><a class="btn primary small" href="/api/workspace/download" download data-download-zip="1">${icon("download")}下载全部 (.zip)</a></span>` : ""}</h4>
     ${runMismatch ? `<div class="gate-banner risk-banner">${icon("alert")}<span>工作区产物属于运行 ${esc(wsRun)}，与当前运行 ${esc(currentRun)} 不一致，请先回到对应运行再下载或运行。</span></div>` : ""}
     ${files && files.length
       ? `<div class="stage-table-scroll"><table class="grid delivery-file-table"><thead><tr><th>文件</th><th>大小</th><th style="text-align:right">预览 / 下载</th></tr></thead><tbody>${rows}</tbody></table></div>
@@ -6006,7 +6016,7 @@ function deliveryGuideCard() {
     ? "回放模式下只读，无法下载当前成品压缩包"
     : "当前工作区暂无可下载的成品文件";
   const downloadAction = canDownload
-    ? `<a class="btn primary delivery-download-btn" href="/api/workspace/download" download>${icon("download")}下载成品压缩包 (.zip)</a>`
+    ? `<a class="btn primary delivery-download-btn" href="/api/workspace/download" download data-download-zip="1">${icon("download")}下载成品压缩包 (.zip)</a>`
     : `<button type="button" class="btn primary delivery-download-btn" disabled title="${esc(disabledReason)}">${icon("download")}下载成品压缩包 (.zip)</button>`;
   const previewButtons = [
     readmePath ? `<button type="button" class="btn subtle" data-file="${esc(readmePath)}">${icon("file")}查看 README.md</button>` : "",
@@ -6031,6 +6041,7 @@ function deliveryGuideCard() {
       ${downloadAction}
       ${previewButtons}
     </div>
+    <p class="delivery-guide-hint muted" data-download-hint>整包与单文件下载会先在页面内完整接收再保存；若 Edge/Chrome 在 100% 后仍显示 .crdownload 或提示「保留」，请在下载栏点「保留」等待系统安全扫描完成，这属于浏览器侧收尾而不是下载内容未完成。</p>
     ${!canDownload ? `<p class="delivery-guide-hint muted">${esc(disabledReason)}。${replay ? "" : "请先完成执行阶段任务并生成产物；当前交付页会持续读取工作区文件。"}</p>` : ""}
     ${(rootDir || quickRunCmd || checkCmd) ? `<div class="delivery-guide-details">
       ${rootDir ? `<div class="delivery-guide-block">
@@ -6165,6 +6176,119 @@ function verificationLogsCard() {
   </section>`;
 }
 
+function deliveryNextAction(p) {
+  const gate = p && p.delivery_gate;
+  if (gate && gate.can_confirm === true) {
+    return { label: "确认交付", hint: "交付清单等待人工确认", run: () => confirmDelivery(true) };
+  }
+  const reasons = gate && Array.isArray(gate.reasons) ? gate.reasons.filter(Boolean) : [];
+  return {
+    label: reasons.length ? `交付被阻断（${reasons.length} 项）` : "交付被阻断",
+    hint: reasons.length ? reasons.slice(0, 2).join("；") : "尚未取得当前版本的有效 T-ACC 与最终语义评审结果",
+    run: () => { S.deliveryTab = "result"; S.view = "process"; selectStage("delivery"); },
+  };
+}
+
+function acceptanceLayersCard() {
+  if (!fullReplay() && !S.betaLoaded && !S.betaLoading) loadBetaArtifacts();
+  const p = viewState() || {};
+  const all = tasks();
+  const layerOf = (kind) => {
+    const rows = all.filter((t) => (t.kind || "code") === kind);
+    const done = rows.filter((t) => t.status === "done").length;
+    const failed = rows.filter((t) => t.status === "failed").length;
+    const blocked = rows.filter((t) => t.status === "blocked").length;
+    const running = rows.filter((t) => t.status === "running").length;
+    const skipped = rows.filter((t) => t.status === "skipped").length;
+    const state = !rows.length ? "none"
+      : (failed || blocked) ? "failed"
+        : ((done + skipped) === rows.length ? "passed" : (running ? "running" : "waiting"));
+    return { rows, done, failed, blocked, running, skipped, state };
+  };
+  const badge = (state, text) => {
+    const cls = { passed: "passed", failed: "failed", running: "running", waiting: "waiting", none: "unverified" }[state] || "unverified";
+    return `<span class="badge ${cls}">${esc(text)}</span>`;
+  };
+  const ids = (rows, states) => rows.filter((t) => states.includes(t.status)).map((t) => t.task_id).slice(0, 8).join("、");
+  const code = layerOf("code");
+  const tests = layerOf("test");
+  const report = S.beta?.report || null;
+  const webEvidence = S.beta?.webEvidence || null;
+  const evidenceRows = Array.isArray(report?.evidence) ? report.evidence : [];
+  const shots = [];
+  const seenShots = new Set();
+  const addShot = (value) => {
+    const path = String(value || "").trim();
+    if (!path || !/\.(png|jpe?g|webp|gif|svg)$/i.test(path) || seenShots.has(path)) return;
+    seenShots.add(path);
+    shots.push(path);
+  };
+  (Array.isArray(webEvidence?.screenshots) ? webEvidence.screenshots : []).forEach(addShot);
+  evidenceRows.filter((row) => row && /\.(png|jpe?g|webp|gif|svg)$/i.test(String(row.path || "")))
+    .forEach((row) => addShot(row.path));
+  const checks = Array.isArray(report?.checks) ? report.checks : [];
+  const passChecks = checks.filter((row) => row && row.status === "passed").length;
+  const reportState = !report ? "none"
+    : (report.status === "passed" ? "passed" : (["failed", "error"].includes(report.status) ? "failed" : "waiting"));
+  const review = finalReviewOf();
+  const reviewVerdict = String((review && (review.verdict || review.status)) || "");
+  const reviewState = !review ? "none"
+    : (reviewVerdict === "passed" ? "passed" : (reviewVerdict === "manual_required" ? "waiting" : "failed"));
+  const reviewLabels = { passed: "通过", issues_found: "发现问题", manual_required: "需人工评审" };
+  const reviewFindings = Array.isArray(review?.findings) ? review.findings.length : 0;
+  const gate = p.delivery_gate || null;
+  const canConfirm = gate?.can_confirm === true;
+  const reasons = Array.isArray(gate?.reasons) ? gate.reasons.filter(Boolean) : [];
+  const waiting = p.waiting_on || null;
+  const allTasksDone = all.length > 0 && all.every((t) => ["done", "skipped"].includes(t.status));
+  const anyTaskFailed = all.some((t) => ["failed", "blocked"].includes(t.status));
+  const reportFailed = Boolean(report && ["failed", "error"].includes(report.status));
+  const reviewFailed = Boolean(review && reviewVerdict && reviewVerdict !== "passed");
+  const gateLayerState = canConfirm ? "passed"
+    : ((anyTaskFailed || reportFailed || reviewFailed) ? "failed"
+      : ((waiting || !allTasksDone) ? "waiting" : "failed"));
+  const gateLayerLabel = canConfirm ? "允许确认" : (gateLayerState === "waiting" ? "暂不可确认" : "禁止确认");
+  const row = (key, no, title, state, stateText, detailBody) => `<div class="acceptance-layer" data-acceptance-layer="${key}">
+      <div class="acceptance-layer-head"><span class="step-no">${no}</span><b>${esc(title)}</b>${badge(state, stateText)}
+        <span class="grow"></span></div>
+      <div class="acceptance-layer-body">${detailBody}</div>
+    </div>`;
+  const codeBody = `<span class="muted">${code.rows.length ? `${code.done}/${code.rows.length} 个代码任务完成${code.failed ? `，失败：${esc(ids(code.rows, ["failed", "blocked"]))}` : ""}` : "还未生成代码任务"}</span>`;
+  const testBody = `<span class="muted">${tests.rows.length ? `${tests.done}/${tests.rows.length} 个测试任务完成${tests.failed ? `，失败：${esc(ids(tests.rows, ["failed", "blocked"]))}` : ""}` : "还未生成模块测试任务"}</span>`;
+  const shotsHtml = shots.length
+    ? `<div class="tacc-shot-grid">${shots.slice(0, 12).map((path) => {
+      const src = `/api/tacc/evidence?path=${encodeURIComponent(path)}`;
+      return `<a class="tacc-shot" href="${esc(src)}" target="_blank" rel="noopener" title="${esc(path)}"><img src="${esc(src)}" alt="T-ACC 浏览器验收截图" loading="lazy" /></a>`;
+    }).join("")}</div>`
+    : `<span class="muted">暂无浏览器截图证据（CLI/尚未运行浏览器验收）</span>`;
+  const taccBody = `<div class="tacc-layer-detail">
+      <div><b>检查项：</b>${report ? `${passChecks}/${checks.length} 通过` : "尚未生成验收报告"}${report?.exit_code != null ? ` · exit ${esc(report.exit_code)}` : ""}</div>
+      <div><b>HTTP 服务：</b>${webEvidence?.runtime?.url ? `<span class="mono">${esc(webEvidence.runtime.url)}</span>` : `<span class="muted">${webEvidence ? "未记录地址" : "未提供 Web 运行证据"}</span>`}${webEvidence ? ` · 控制台错误 ${Number((webEvidence.console_errors || []).length)} 条` : ""}</div>
+      <div><b>浏览器截图：</b>${shots.length ? `${shots.length} 张` : "0 张"}</div>
+      <div class="tacc-shots">${shotsHtml}</div>
+    </div>`;
+  const reviewBody = `<span class="muted">${review ? `${esc(reviewLabels[reviewVerdict] || reviewVerdict || "已生成")}${reviewFindings ? ` · 发现 ${reviewFindings} 项` : ""}${review.summary ? `：${esc(String(review.summary).slice(0, 120))}` : ""}` : "尚未生成最终语义评审结果"}</span>`;
+  const gateBody = `<div class="acceptance-gate-body">
+      <p>${canConfirm ? "当前版本的 T-ACC、最终语义评审与产物一致性检查均已通过，可以确认交付。"
+        : (gateLayerState === "waiting" ? "当前版本暂不可确认交付：尚未完成前置阶段并取得当前版本的验收结果。确认按钮会被禁用，剩余阻断如下："
+          : "当前版本不允许确认交付。确认按钮已禁用，请先消除以下阻断：")}</p>
+      ${(!canConfirm && reasons.length) ? `<ul class="acceptance-gate-reasons">${reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul>` : ""}
+      ${(!canConfirm && !reasons.length) ? `<p class="muted">尚未取得当前版本的有效验收结果。</p>` : ""}
+      ${waiting ? `<p class="muted">当前等待人工门：${esc(waiting.gate_type || "")} · ${esc(waiting.object_id || "")}（正常等待，不是卡死）。</p>` : ""}
+    </div>`;
+  return `<section class="card acceptance-layers-card" data-acceptance-layers>
+    <header><h4>${icon("layers")}验收状态分层</h4>
+      <span class="muted">代码生成 → 模块测试 → T-ACC 独立验收 → 最终语义评审 → 交付确认</span></header>
+    <div class="acceptance-layer-list">
+      ${row("code", 1, "代码生成", code.state, `${code.done}/${code.rows.length || 0} 完成`, codeBody)}
+      ${row("test", 2, "模块测试", tests.state, `${tests.done}/${tests.rows.length || 0} 完成`, testBody)}
+      ${row("tacc", 3, "T-ACC 独立验收（HTTP + 浏览器）", reportState, report ? String(report.status || "已生成") : "未生成", taccBody)}
+      ${row("review", 4, "最终语义评审", reviewState, review ? (reviewLabels[reviewVerdict] || reviewVerdict || "已生成") : "未生成", reviewBody)}
+      ${row("delivery", 5, "是否允许确认交付", gateLayerState, gateLayerLabel, gateBody)}
+    </div>
+  </section>`;
+}
+
 function deliveryStatStrip(dlv, files, beta) {
   const report = beta?.report || null;
   const status = dlv?.status || "";
@@ -6221,6 +6345,7 @@ function pageDelivery() {
     return `<div class="page delivery-page">
       ${pageHero("成品交付与验收", replay ? "回放模式下只读查看交付状态" : "验收结果、交付产物与验收证据")}
       ${deliveryStatStrip(null, files, S.beta)}
+      ${acceptanceLayersCard()}
       ${tabs}
       ${pane("files", filesPane)}${pane("result", resultPane)}${pane("evidence", evidencePane)}
     </div>`;
@@ -6269,6 +6394,7 @@ function pageDelivery() {
       ["passed", "unverified", "failed"].map(value => detailButton("delivery_bucket", value,
         {passed: "通过", unverified: "未验证", failed: "失败"}[value])).join(""))}
     ${deliveryStatStrip(dlv, files, S.beta)}
+    ${acceptanceLayersCard()}
     ${rejectedBanner}
     ${tabs}
     ${pane("files", filesPane)}${pane("result", resultPane)}${pane("evidence", evidencePane)}
@@ -6373,17 +6499,101 @@ async function loadWorkspace() {
   }
   render();
 }
+/* U01：下载请求绑定当前工程 / 运行 / 修订（代次），过期时提示刷新并同步上下文。 */
+function downloadBinding() {
+  const p = viewState() || {};
+  const runId = String(p.run_id || p.instance_id || S.progressRun || "").trim();
+  const rawRevision = p.revision != null ? p.revision
+    : (p.active_epoch != null ? p.active_epoch : (S.activeEpoch != null ? S.activeEpoch : ""));
+  return {
+    project_id: String(p.project_id || S.activeProjectId || "").trim(),
+    run_id: runId,
+    revision: rawRevision === "" || rawRevision == null ? "" : String(rawRevision),
+  };
+}
+function downloadUrl(base, extra = {}) {
+  const params = new URLSearchParams();
+  const binding = downloadBinding();
+  if (binding.project_id) params.set("project_id", binding.project_id);
+  if (binding.run_id) params.set("run_id", binding.run_id);
+  if (binding.revision) params.set("revision", binding.revision);
+  Object.keys(extra || {}).forEach((key) => {
+    const value = extra[key];
+    if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+  });
+  const query = params.toString();
+  if (!query) return base;
+  return base + (base.includes("?") ? "&" : "?") + query;
+}
+function downloadErrorInfo(status, body) {
+  const rawErr = body && body.error;
+  const errObj = rawErr && typeof rawErr === "object" ? rawErr : null;
+  const code = errObj ? String(errObj.code || "") : (typeof rawErr === "string" ? rawErr : "");
+  const message = (body && typeof body.message === "string" && body.message)
+    || (errObj && typeof errObj.message === "string" && errObj.message)
+    || (typeof rawErr === "string" ? rawErr : "")
+    || code || `HTTP ${status}`;
+  return { code, message };
+}
+function handleDownloadFailure(status, body) {
+  const info = downloadErrorInfo(status, body);
+  const stale = status === 409 || status === 412
+    || /STALE|CONTEXT_CHANGED|VERSION|EXPIRED|RUN_MISMATCH|REVISION/i.test(info.code);
+  if (stale) {
+    toast(`页面已过期：${info.message}。已同步最新工程/运行信息，请核对后重试下载。`, "warn");
+    void syncProjectContext({ forceReload: true, silent: true });
+    return;
+  }
+  toast(`下载失败：${info.message}`, "error");
+}
+function saveBlob(blob, filename) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = filename || "download.bin";
+  document.body.appendChild(link);
+  link.click();
+  setTimeout(() => { URL.revokeObjectURL(link.href); link.remove(); }, 0);
+}
+async function fetchDownloadUrl(url, fallbackName) {
+  try {
+    const response = await fetch(url, { headers: { Accept: "*/*" } });
+    if (!response.ok) {
+      let body = null;
+      try { body = await response.json(); } catch { body = null; }
+      handleDownloadFailure(response.status, body);
+      return false;
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get("Content-Disposition") || "";
+    let name = "";
+    const utf8 = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    if (utf8) { try { name = decodeURIComponent(utf8[1]); } catch { name = ""; } }
+    if (!name) {
+      const plain = disposition.match(/filename="?([^";]+)"?/i);
+      name = plain ? plain[1] : "";
+    }
+    saveBlob(blob, name || fallbackName || "download.bin");
+    return true;
+  } catch (error) {
+    toast(`下载失败：${errorMessage(error)}`, "error");
+    return false;
+  }
+}
+function downloadWorkspaceZip() {
+  return fetchDownloadUrl(downloadUrl("/api/workspace/download"), "ideaflow-delivery.zip");
+}
 async function downloadWorkspaceFile(path) {
   if (!path) return;
   try {
-    const data = await getJson(`/api/file?path=${encodeURIComponent(path)}`);
-    const blob = new Blob([data.content || ""], { type: "text/plain;charset=utf-8" });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = String(path).split("/").pop() || "file.txt";
-    document.body.appendChild(link);
-    link.click();
-    setTimeout(() => { URL.revokeObjectURL(link.href); link.remove(); }, 0);
+    const response = await fetch(downloadUrl("/api/file", { path }), { headers: { Accept: "application/json" } });
+    if (!response.ok) {
+      let body = null;
+      try { body = await response.json(); } catch { body = null; }
+      handleDownloadFailure(response.status, body);
+      return;
+    }
+    const data = await response.json();
+    saveBlob(new Blob([data.content || ""], { type: "text/plain;charset=utf-8" }), String(path).split("/").pop() || "file.txt");
     toast(`已下载 ${path}`, "ok");
   } catch (error) {
     toast(`下载失败：${errorMessage(error)}`, "error");
@@ -8981,6 +9191,8 @@ function bindStaticEvents() {
       if (task) onTaskOp(taskBtn.dataset.taskOp, task);
       return;
     }
+    const downloadZipBtn = ev.target.closest("[data-download-zip]");
+    if (downloadZipBtn) { ev.preventDefault(); downloadWorkspaceZip(); return; }
     const downloadFileBtn = ev.target.closest("[data-download-file]");
     if (downloadFileBtn) { downloadWorkspaceFile(downloadFileBtn.dataset.downloadFile); return; }
     const fileBtn = ev.target.closest("[data-file]");
