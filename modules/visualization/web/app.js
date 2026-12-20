@@ -6238,16 +6238,19 @@ function acceptanceLayersCard() {
   const reviewFindings = Array.isArray(review?.findings) ? review.findings.length : 0;
   const gate = p.delivery_gate || null;
   const canConfirm = gate?.can_confirm === true;
+  const technicalVerified = gate?.technical_verified === true;
   const reasons = Array.isArray(gate?.reasons) ? gate.reasons.filter(Boolean) : [];
   const waiting = p.waiting_on || null;
   const allTasksDone = all.length > 0 && all.every((t) => ["done", "skipped"].includes(t.status));
   const anyTaskFailed = all.some((t) => ["failed", "blocked"].includes(t.status));
   const reportFailed = Boolean(report && ["failed", "error"].includes(report.status));
   const reviewFailed = Boolean(review && reviewVerdict && reviewVerdict !== "passed");
-  const gateLayerState = canConfirm ? "passed"
+  const gateLayerState = (canConfirm || technicalVerified) ? (technicalVerified ? "passed" : "waiting")
     : ((anyTaskFailed || reportFailed || reviewFailed) ? "failed"
       : ((waiting || !allTasksDone) ? "waiting" : "failed"));
-  const gateLayerLabel = canConfirm ? "允许确认" : (gateLayerState === "waiting" ? "暂不可确认" : "禁止确认");
+  const gateLayerLabel = canConfirm ? (technicalVerified ? "允许确认" : "可确认（未技术验收）")
+    : (gateLayerState === "waiting" ? "暂不可确认" : "禁止确认");
+  const showGateReasons = (!canConfirm || !technicalVerified) && reasons.length > 0;
   const row = (key, no, title, state, stateText, detailBody) => `<div class="acceptance-layer" data-acceptance-layer="${key}">
       <div class="acceptance-layer-head"><span class="step-no">${no}</span><b>${esc(title)}</b>${badge(state, stateText)}
         <span class="grow"></span></div>
@@ -6269,10 +6272,12 @@ function acceptanceLayersCard() {
     </div>`;
   const reviewBody = `<span class="muted">${review ? `${esc(reviewLabels[reviewVerdict] || reviewVerdict || "已生成")}${reviewFindings ? ` · 发现 ${reviewFindings} 项` : ""}${review.summary ? `：${esc(String(review.summary).slice(0, 120))}` : ""}` : "尚未生成最终语义评审结果"}</span>`;
   const gateBody = `<div class="acceptance-gate-body">
-      <p>${canConfirm ? "当前版本的 T-ACC、最终语义评审与产物一致性检查均已通过，可以确认交付。"
+      <p>${canConfirm
+        ? (technicalVerified ? "当前版本的 T-ACC、最终语义评审与产物一致性检查均已通过，可以确认交付。"
+          : "后端允许确认交付，但当前没有「技术验收通过」记录。请核对下列说明后再决定是否确认：")
         : (gateLayerState === "waiting" ? "当前版本暂不可确认交付：尚未完成前置阶段并取得当前版本的验收结果。确认按钮会被禁用，剩余阻断如下："
           : "当前版本不允许确认交付。确认按钮已禁用，请先消除以下阻断：")}</p>
-      ${(!canConfirm && reasons.length) ? `<ul class="acceptance-gate-reasons">${reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul>` : ""}
+      ${showGateReasons ? `<ul class="acceptance-gate-reasons">${reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul>` : ""}
       ${(!canConfirm && !reasons.length) ? `<p class="muted">尚未取得当前版本的有效验收结果。</p>` : ""}
       ${waiting ? `<p class="muted">当前等待人工门：${esc(waiting.gate_type || "")} · ${esc(waiting.object_id || "")}（正常等待，不是卡死）。</p>` : ""}
     </div>`;

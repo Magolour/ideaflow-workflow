@@ -534,7 +534,7 @@ async function getJson(url) {
         for token in ("acceptanceLayersCard", "验收状态分层", "代码生成", "模块测试",
                       "T-ACC 独立验收（HTTP + 浏览器）", "最终语义评审", "是否允许确认交付",
                       "data-acceptance-layer", "交付被阻断", "禁止确认", "允许确认",
-                      "页面已通过" if False else "确认按钮已禁用"):
+                      "可确认（未技术验收）", "确认按钮已禁用"):
             self.assertIn(token, self.js, f"验收分层缺少 {token}")
         self.assertIn("if (gate && gate.can_confirm === true)", self.js)
         self.assertIn("viewState()?.delivery_gate?.can_confirm !== true", self.js)
@@ -675,10 +675,18 @@ assert.match(blocked, /\/api\/tacc\/evidence\?path=/);
 assert.match(blocked, /home\.png/);
 assert.match(blocked, /发现问题 · 发现 1 项/);
 
-state = { waiting_on: null, delivery_gate: { can_confirm: true, reasons: [] } };
+state = { waiting_on: null, delivery_gate: { can_confirm: true, technical_verified: true, reasons: [] } };
 const passed = acceptanceLayersCard();
 assert.match(passed, /允许确认/);
+assert.match(passed, /均已通过，可以确认交付/);
 assert.doesNotMatch(passed, /当前版本不允许确认交付/);
+
+state = { waiting_on: null, delivery_gate: { can_confirm: true, technical_verified: false,
+  reasons: ["历史任务或离线演示仅确认记录，不代表技术验收通过。"] } };
+const mockOk = acceptanceLayersCard();
+assert.match(mockOk, /可确认（未技术验收）/);
+assert.match(mockOk, /历史任务或离线演示仅确认记录/);
+assert.match(mockOk, /没有「技术验收通过」记录/);
 
 state = { waiting_on: { gate_type: "plan_approval", object_id: "PLAN-X" },
   delivery_gate: { can_confirm: false, reasons: ["仍有未完成任务或人工门"] } };
