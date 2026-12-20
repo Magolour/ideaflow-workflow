@@ -562,3 +562,55 @@ class WiringTest(unittest.TestCase):
         self.assertIn(target_key, events[0]["detail"])
         self.assertIsNotNone(self.a._build)
 
+    def test_missing_category_reason_blocks_before_profile_model(self):
+        import workbench_tacc
+
+        spec = json.loads((SPECS / "jiaowu.spec.json").read_text(encoding="utf-8"))
+        spec["acceptance"][0].pop("category_reasons", None)
+        calls = []
+
+        def provider(system, user, request_id=None):
+            calls.append(request_id)
+            return {}
+
+        out = self.out / "preflight-category"
+        out.mkdir()
+        with self.assertRaisesRegex(workbench_tacc.testgen.TestgenError, "CATEGORY_REASON_MISSING"):
+            workbench_tacc.prepare(out, spec, provider, use_paired=False)
+        self.assertEqual(calls, [])
+
+    def test_product_profile_payload_deduplicates_modules_and_acceptance(self):
+        import workbench_tacc
+
+        spec = json.loads((SPECS / "jiaowu.spec.json").read_text(encoding="utf-8"))
+        captured = {}
+
+        def provider(system, user, request_id=None):
+            captured["user"] = json.loads(user)
+            captured["bytes"] = len(user.encode("utf-8"))
+            return {}
+
+        workbench_tacc.product_profile(spec, provider, use_paired=False)
+        payload = captured["user"]
+        self.assertNotIn("modules", payload)
+        self.assertNotIn("acceptance", payload)
+        self.assertIn("scaffold_modules", payload)
+        self.assertIn("acceptance_contract", payload)
+        self.assertEqual(len(payload["scaffold_modules"]), 9)
+        self.assertEqual(len(payload["acceptance_contract"]), 10)
+        self.assertLess(captured["bytes"], 35000)
+
+    def test_jiaowu_web_spec_passes_all_entry2_preflights(self):
+        import entry
+        import scaffold_contract
+        import spec_gate
+        import workbench_tacc
+
+        spec = json.loads((SPECS / "jiaowu.spec.json").read_text(encoding="utf-8"))
+        spec_gate.validate_spec_review(spec)
+        workbench_tacc.require_execution_capability(spec)
+        sc = scaffold_contract.build_scaffold_contract(spec)
+        parsed = entry.parse_start(spec, self.out / "jw-req", 1, use_llm=False)
+        self.assertEqual(len(sc["modules"]), 9)
+        self.assertEqual(len(parsed.tasks), 27)
+
