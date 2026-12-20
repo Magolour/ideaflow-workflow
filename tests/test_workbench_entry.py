@@ -23,6 +23,31 @@ def load_spec(name: str) -> dict:
 
 
 class WorkbenchEntryTest(unittest.TestCase):
+    def test_import_rejects_invalid_categories_before_planning(self):
+        spec = load_spec('wordcount')
+        row = spec['acceptance'][-1]
+        row['categories'] = ['normal']
+        spec['hash'] = spec_gate.spec_body_hash(spec)
+        audit = spec['review']['audit']
+        spec['review']['spec_ref']['hash'] = audit['spec_ref']['hash'] = spec['hash']
+        audit['hash'] = spec_gate._digest({key: audit[key] for key in ('spec_ref', 'issues', 'checks')})
+        spec_gate.validate_spec_review(spec)
+        with tempfile.TemporaryDirectory() as tmp:
+            for validate in (entry.validate_imported_spec,
+                             lambda data: entry.parse_start(data, Path(tmp), 'v1')):
+                with self.assertRaises(spec_gate.SpecGateError) as caught:
+                    validate(spec)
+                self.assertEqual(caught.exception.code, 'CATEGORY_REASON_MISSING')
+                self.assertEqual(caught.exception.status, 422)
+                self.assertIn(row['id'], str(caught.exception))
+                self.assertIn('category_reasons', str(caught.exception))
+
+    def test_import_accepts_standard_and_declared_categories(self):
+        for name in ('calculator.standard', 'wordcount', 'jiaowu'):
+            with self.subTest(spec=name):
+                spec = load_spec(name)
+                self.assertIs(entry.validate_imported_spec(spec), spec)
+
     def test_specs_are_importable_by_the_orchestrator(self):
         for name in ("calculator", "calculator.standard", "wordcount"):
             with self.subTest(spec=name):

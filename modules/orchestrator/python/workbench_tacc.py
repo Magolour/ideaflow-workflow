@@ -16,7 +16,7 @@ import stage_context
 import tacc_repair
 import testgen
 import web_project
-from model_failure import permanent
+from model_failure import permanent as provider_permanent
 from build_project import ROOT, POLICY_PATH
 from t_acc_pipeline import control_root
 
@@ -937,8 +937,15 @@ def _extract_retry_scope(error_text: str, profile: dict, scaffold_modules: list[
     return scope_label, excerpt, target_scaffold
 
 
+def permanent(exc):
+    if isinstance(exc, testgen.TestgenError):
+        return exc.reason in {'CATEGORY_REASON_MISSING', 'BAD_CATEGORY_APPLICABILITY'}
+    return provider_permanent(exc)
+
+
 def prepare(root, spec, provider, *, use_paired=True, on_retry=None):
     require_execution_capability(spec)
+    testgen.validate_acceptance_categories(spec)
     app_type = _app_type(spec)
     capability = _capability(spec)
     project_adapters.adapter_for(spec, None, require_explicit=True)

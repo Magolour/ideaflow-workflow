@@ -119,6 +119,7 @@ const ACTION_STAGE = {
   plan_validated: "plan", plan_confirmed: "plan", plan_edited: "plan", plan_returned: "plan",
   graph_built: "graph", graph_validated: "graph",
   scaffold_failed: "execution", scaffold_ready: "execution",
+  profile_validation_failed: "execution",
   task_started: "execution", task_dispatched: "execution", task_finished: "execution",
   task_done: "execution", task_failed: "execution", task_retried: "execution",
   task_paused: "execution", task_resumed: "execution",
@@ -137,6 +138,24 @@ const GATE_LABEL = {
   t_acc_input_error: "T-ACC 输入错误",
   t_acc_internal_error: "T-ACC 内部错误",
 };
+const ACTION_LABEL = {
+  profile_validation_failed: "画像校验未通过",
+  scaffold_failed: "装配检查失败",
+  scaffold_ready: "装配工作区就绪",
+  t_acc_failed: "T-ACC 验收失败",
+  t_acc_input_error: "T-ACC 输入错误",
+  t_acc_internal_error: "T-ACC 内部错误",
+  t_acc_passed: "T-ACC 验收通过",
+  task_failed: "任务执行失败",
+  human_gate_entered: "进入人工门",
+  human_gate_exited: "人工门放行",
+};
+function formatEventAction(action) {
+  const key = String(action || "").trim();
+  if (!key) return "事件";
+  const label = ACTION_LABEL[key];
+  return label ? `${label} (${key})` : key;
+}
 const EDGE_STYLE = {
   force: { label: "force 前置", dash: "", color: "#9AA4B2" },
   data: { label: "data 数据", dash: "5 4", color: "#7A5AF8" },
@@ -2375,7 +2394,7 @@ function pageOverview() {
             : `<p class="muted">当前没有需要处理的问题。</p>`}
         </section>
         <section class="card"><h4>${icon("clock")}最近动态<span class="count">${viewEvents().length} 条事件</span></h4>
-          ${events.length ? `<ul class="claim-list">${events.map((e) => `<li><span class="mono">#${esc(e.seq ?? "—")}</span><span>${esc(e.action || e.type || "")} · ${esc(e.detail || e.summary || "")}</span></li>`).join("")}</ul>`
+          ${events.length ? `<ul class="claim-list">${events.map((e) => `<li><span class="mono">#${esc(e.seq ?? "—")}</span><span>${esc(formatEventAction(e.action || e.type || ""))} · ${esc(e.detail || e.summary || "")}</span></li>`).join("")}</ul>`
             : `<p class="muted">暂无事件记录。</p>`}
         </section>
       </div>
@@ -3147,6 +3166,11 @@ function gateBanner(wait) {
   const reasons = new Set([wait.detail, wait.reason].map(value => String(value || "").trim()).filter(Boolean));
   if (wait.gate_type === "task_failed" && (!reasons.size || [...reasons].every(text => GENERIC_FAILURE.test(text)))) {
     reasons.add(failureReasonOf(wait, taskById(wait.object_id)));
+  } else if (wait.gate_type === "scaffold_failed" && !reasons.size) {
+    const scEv = [...viewEvents()].reverse().find(
+      (e) => (e.action === "scaffold_failed" || e.action === "profile_validation_failed") && e.detail
+    );
+    if (scEv && scEv.detail) reasons.add(String(scEv.detail).trim());
   }
   return `<div class="gate-banner">${icon("alert")}
     <span>流程停在人工门：<b>${esc(humanGateTitle(wait.gate_type))}</b>（${esc(wait.object_id || "")}），系统不会自己继续。
@@ -5608,6 +5632,18 @@ function executionFocusCard(files, counts, evidenceDone) {
   const focusTask = waiting?.object_id ? taskById(waiting.object_id) : (all.find((t) => t.status === "running") || all.find((t) => t.status === "review"));
   const failedTasks = all.filter((t) => ["failed", "blocked"].includes(t.status));
   const nextPending = all.filter((t) => t.status === "pending").slice(0, 3);
+  const evs = viewEvents();
+  const lastReadyIdx = evs.map((e) => e.action).lastIndexOf("scaffold_ready");
+  const recentScaffoldDiag = evs
+    .slice(lastReadyIdx + 1)
+    .filter((e) => ["profile_validation_failed", "scaffold_failed"].includes(e.action) && e.detail)
+    .slice(-1)[0] || null;
+  const diagLabel = waiting?.gate_type === "scaffold_failed"
+    ? formatEventAction("scaffold_failed")
+    : (recentScaffoldDiag ? formatEventAction(recentScaffoldDiag.action) : "");
+  const diagDetail = waiting?.gate_type === "scaffold_failed"
+    ? String(waiting.detail || waiting.reason || recentScaffoldDiag?.detail || "").trim()
+    : String(recentScaffoldDiag?.detail || "").trim();
   return `<section class="focus-card${waiting ? " is-waiting" : ""}">
     <div class="focus-head">
       <div><p class="focus-eyebrow">执行观察</p>
@@ -5621,6 +5657,7 @@ function executionFocusCard(files, counts, evidenceDone) {
       <div><span>失败任务</span><b>${failedTasks.length ? failedTasks.map((t) => esc(t.task_id)).join(" / ") : "无"}</b></div>
       <div><span>下一步</span><b>${nextPending.length ? nextPending.map((t) => esc(t.task_id)).join(" / ") : (percent === 100 ? "可前往交付验收" : "等待调度")}</b></div>
     </div>
+    ${diagDetail ? `<div class="focus-diag" data-scaffold-diagnostic="1"><b>${esc(diagLabel)}</b>：${esc(diagDetail)}</div>` : ""}
   </section>`;
 }
 
@@ -5743,12 +5780,12 @@ function pageExecutionEvents() {
     <div class="card event-log-card">
       <div class="event-filters">
         <label>任务 / 对象<select data-event-filter="task"><option value="">全部</option>${taskIds.map((id) => `<option value="${esc(id)}" ${taskFilter === id ? "selected" : ""}>${esc(id)}</option>`).join("")}</select></label>
-        <label>事件类型<select data-event-filter="type"><option value="">全部</option>${types.map((type) => `<option value="${esc(type)}" ${typeFilter === type ? "selected" : ""}>${esc(type)}</option>`).join("")}</select></label>
+        <label>事件类型<select data-event-filter="type"><option value="">全部</option>${types.map((type) => `<option value="${esc(type)}" ${typeFilter === type ? "selected" : ""}>${esc(formatEventAction(type))}</option>`).join("")}</select></label>
         <label class="inline-check"><input type="checkbox" data-event-follow ${S.eventFollow ? "checked" : ""} /> 跟随最新</label>
       </div>
       ${visible.length ? `<div class="event-log-scroll"><ul class="event-log-list">${visible.map((e) => `<li>
         <span class="mono">#${esc(e.seq ?? "—")}</span><span class="mono">${esc(e.ts ? fmtClock(e.ts) : "—")}</span>
-        <span class="badge kind">${esc(e.action || e.type || "事件")}</span>
+        <span class="badge kind">${esc(formatEventAction(e.action || e.type || "事件"))}</span>
         ${e.object_id ? `<span class="disc-id">${esc(e.object_id)}</span>` : ""}
         <span class="event-detail">${esc(e.detail || e.summary || "")}</span></li>`).join("")}</ul></div>`
         : `<p class="muted">没有符合筛选条件的事件。</p>`}
@@ -5832,7 +5869,7 @@ function pageExecution() {
       <aside class="stage-side">
         ${deliveryFilesCard(files, rootDir)}
         <div class="card"><h4>${icon("clock")}最近事件</h4>
-          <ul class="claim-list">${viewEvents().slice(-10).reverse().map((e) => `<li><span class="mono">#${e.seq}</span><span>${esc(e.action)} · ${esc(e.detail || "")}</span></li>`).join("") || '<li class="muted">还没有事件</li>'}</ul>
+          <ul class="claim-list">${viewEvents().slice(-10).reverse().map((e) => `<li><span class="mono">#${e.seq}</span><span>${esc(formatEventAction(e.action))} · ${esc(e.detail || "")}</span></li>`).join("") || '<li class="muted">还没有事件</li>'}</ul>
         </div>
       </aside>
     </div>
@@ -7581,8 +7618,8 @@ function renderRunOverview() {
     </div>
     <div class="insp-section"><h4>最近事件</h4>
       ${recent.length ? `<ul class="insp-list">${recent.map((e) => `<li>
-        <span class="mono">#${e.seq} ${fmtClock(e.ts)}</span> ${esc(e.action)}
-        <div class="muted">${esc(e.detail || "").slice(0, 100)}</div></li>`).join("")}</ul>`
+        <span class="mono">#${e.seq} ${fmtClock(e.ts)}</span> ${esc(formatEventAction(e.action))}
+        ${e.detail ? `<div class="muted">${esc(detailText(e.detail))}</div>` : ""}</li>`).join("")}</ul>`
         : `<p class="insp-empty">未提供：事件流为空。</p>`}
     </div>
     <div class="insp-section"><h4>本页约定</h4>
@@ -7609,6 +7646,7 @@ function eventsForStage(events, stageKey) {
   return events.filter(e => {
     const action = e.action || "";
     const direct = (action.startsWith("t_acc_") || action.startsWith("scaffold_")
+      || action.startsWith("profile_")
       || action.startsWith("manifest_") || action.startsWith("assembly_")) ? "execution" : ACTION_STAGE[action];
     const explicit = e.stage || e.phase;
     const gate = ["human_gate_entered", "human_gate_exited", "decision_recorded"].includes(action);
@@ -7655,7 +7693,7 @@ function renderStageInspector(stageKey) {
     <div class="insp-section"><h4>本阶段事件</h4>
       ${related.length
         ? `<ul class="insp-list">${related.map((e) => `<li>
-            <span class="mono">#${e.seq} ${fmtClock(e.ts)}</span> ${esc(e.action)}
+            <span class="mono">#${e.seq} ${fmtClock(e.ts)}</span> ${esc(formatEventAction(e.action))}
             <div class="muted">${esc(detailText(e.detail))}</div></li>`).join("")}</ul>`
         : `<p class="insp-empty">未提供：事件流中还没有该阶段的事件。</p>`}
     </div>`;
@@ -8595,6 +8633,51 @@ async function resetPreviousRun(status) {
   render(true);
 }
 
+function formatApiError(error, fallback = "请求失败") {
+  const body = (error && error.body && typeof error.body === "object") ? error.body : null;
+  const rawErr = body && body.error;
+  const errObj = rawErr && typeof rawErr === "object" ? rawErr : null;
+  const rawCode = (error && error.code)
+    || (errObj && errObj.code)
+    || (typeof rawErr === "string" ? rawErr : "");
+  const code = typeof rawCode === "string"
+    ? rawCode.trim()
+    : (rawCode && typeof rawCode === "object" && typeof rawCode.code === "string" ? rawCode.code.trim() : "");
+  const msg = String(
+    (body && typeof body.message === "string" && body.message.trim())
+    || (errObj && typeof errObj.message === "string" && errObj.message.trim())
+    || (error && typeof error.message === "string" && !error.message.startsWith("[object") && error.message.trim())
+    || ""
+  ).trim();
+  const details = (body && body.details && typeof body.details === "object" ? body.details : null)
+    || (errObj && errObj.details && typeof errObj.details === "object" ? errObj.details : null)
+    || {};
+  const http = error && error.status ? `HTTP ${error.status}` : "";
+  let headline = "";
+  if (code && msg) {
+    headline = (code === msg || msg.includes(code)) ? msg : `${code}: ${msg}`;
+  } else {
+    headline = msg || code || fallback;
+  }
+  let text = [headline, http].filter(Boolean).join(" · ");
+  const extraParts = [];
+  if (Array.isArray(details.errors) && details.errors.length) {
+    for (const item of details.errors.slice(0, 5)) {
+      const s = typeof item === "string"
+        ? item.trim()
+        : (item && (item.message || item.code)
+          ? [item.code, item.message].filter(Boolean).join(": ")
+          : (typeof detailText === "function" ? detailText(item) : String(item ?? "")));
+      if (s && !text.includes(s)) extraParts.push(s);
+    }
+  }
+  if (typeof details.hint === "string" && details.hint.trim() && !text.includes(details.hint.trim())) {
+    extraParts.push(details.hint.trim());
+  }
+  if (extraParts.length) text += `\n${extraParts.join("\n")}`;
+  return { code, details, text };
+}
+
 async function startNewRun() {
   if (NR.busy) return;
   NR.busy = true;
@@ -8698,13 +8781,9 @@ async function startNewRun() {
   } catch (error) {
     S.importing = null;
     render(true);
-    const rawCode = error.code || (error.body && error.body.error);
-    const code = typeof rawCode === "string"
-      ? rawCode
-      : (rawCode && typeof rawCode === "object" && typeof rawCode.code === "string" ? rawCode.code : "");
-    const http = error.status ? `HTTP ${error.status}` : "";
-    const details = (error.body && error.body.details) || {};
-    let text = [error.message || "启动失败", http, code].filter(Boolean).join(" · ");
+    const formatted = formatApiError(error, "启动失败");
+    const { code, details } = formatted;
+    let text = formatted.text;
     if (code === "SPEC_AUDIT_MISMATCH") {
       S.handoffError = code; render();
       if (details.reason === "body_hash" && details.computed_hash) {
@@ -10688,12 +10767,14 @@ function buildSubgraph(stageKey, ctx, {showGraphGate = true} = {}) {
       || evs.some((e) => ["task_dispatched", "task_started"].includes(e.action));
     const hasScaffoldFailed = ctx.waiting?.gate_type === "scaffold_failed"
       || evs.some((e) => e.action === "scaffold_failed");
+    const hasProfileRetry = !hasScaffoldReady && !hasScaffoldFailed
+      && evs.some((e) => e.action === "profile_validation_failed");
     const scaffoldState = ctx.waiting?.gate_type === "scaffold_failed"
       ? "failed"
-      : (hasScaffoldReady ? "done" : (hasScaffoldFailed ? "failed" : (baseState === "running" ? "running" : "pending")));
+      : (hasScaffoldReady ? "done" : (hasScaffoldFailed ? "failed" : ((baseState === "running" || hasProfileRetry) ? "running" : "pending")));
     const scaffoldSub = ctx.waiting?.gate_type === "scaffold_failed"
       ? "装配失败 · 待接管"
-      : (scaffoldState === "done" ? "工作区已就绪" : (scaffoldState === "failed" ? "装配检查失败" : (scaffoldState === "running" ? "初始化工作区…" : "待开始")));
+      : (scaffoldState === "done" ? "工作区已就绪" : (scaffoldState === "failed" ? "装配检查失败" : (hasProfileRetry ? "画像校验重试中…" : (scaffoldState === "running" ? "初始化工作区…" : "待开始"))));
 
     const taccWaiting = Boolean(ctx.waiting && String(ctx.waiting.gate_type || "").startsWith("t_acc_"));
     const taccPassed = evs.some((e) => e.action === "t_acc_passed")

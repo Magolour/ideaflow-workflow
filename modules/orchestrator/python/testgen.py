@@ -153,6 +153,12 @@ def acceptance_categories(row: dict | None) -> tuple[str, ...]:
     return tuple(category for category in REQUIRED_CATEGORIES if category in categories)
 
 
+def validate_acceptance_categories(spec: dict) -> None:
+    for row in spec.get('acceptance') or []:
+        if isinstance(row, dict):
+            acceptance_categories(row)
+
+
 def acceptance_categories_map(spec: dict, acceptance_ids: list[str] | None = None
                               ) -> dict[str, tuple[str, ...]]:
     rows = [row for row in spec.get("acceptance") or [] if isinstance(row, dict)]
