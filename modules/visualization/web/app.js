@@ -924,9 +924,8 @@ async function loadJob(force = true) {
       selectStage("discussion");
       return;
     }
-    /* /api/job 的 result 不含 consensus_matrix；按契约补一次 /api/run 拿矩阵与完整规格。
-       运行中的 live_result 只提供已落盘快照/草案，避免每 2 秒读取完整运行详情。 */
-    const livePartial = Boolean(S.jobResult && S.jobResult.live && S.job && S.job.state === "running");
+    /* 运行中使用任务提供的讨论和产物，完成后读取完整运行详情。 */
+    const livePartial = Boolean(S.jobResult && S.jobResult === S.job?.live_result);
     const doneRunId = !livePartial && S.jobResult && S.jobResult.run_id;
     if (doneRunId) {
       try {
@@ -2822,6 +2821,7 @@ function renderSignature() {
     obj.run_id || obj.id || "",
     obj.snapshot ? `${obj.snapshot.version || ""}:${(obj.snapshot.items || []).length}` : "",
     obj.spec ? `${obj.spec.version || ""}:${obj.spec.status || ""}:${obj.spec.escalation ? obj.spec.escalation.id : ""}` : "",
+    obj.discussion?.feed_seq || "",
     Array.isArray(obj.events) ? obj.events.length : "",
   ].join(":") : "";
   const resSig = `${sigOf(viewJobResult())}/${sigOf(viewRunDetail())}`;
@@ -4165,13 +4165,14 @@ function discussionFeedCard(data, disc, res) {
         <div class="disc-bubble"><div class="disc-head"><span class="disc-role-name">${esc(roleDisplayName(id, data))}</span><span class="disc-role-id">${esc(id)}</span></div>
           <div class="disc-typing"><span class="typing-dots"><i></i><i></i><i></i></span>正在思考并组织观点…</div>
         </div></div>`).join("") : "";
-  const shown = msgs.slice(0, 80);
+  const live = Boolean(disc?.feed_seq);
+  const shown = live ? msgs : msgs.slice(0, 80);
   return `<section class="card disc-room-card">
     <h4>${icon("message-circle")}讨论现场<span class="count">${msgs.length} 条发言 / 记录</span></h4>
     ${shown.length || typing
       ? `<div class="disc-feed">${shown.map((msg) => discussionMessageHtml(msg, data)).join("")}${typing}</div>`
       : `<p class="muted">还没有可展示的发言记录；讨论开始后会在这里按角色实时出现。</p>`}
-    ${msgs.length > shown.length ? `<p class="muted" style="margin:12px 0 0">仅展示前 ${shown.length} 条，完整记录见下方结构化明细与事件时间线。</p>` : ""}
+    ${msgs.length > shown.length ? `<p class="muted" style="margin:12px 0 0">展示前 ${shown.length} 条，完整记录见下方结构化明细与事件时间线。</p>` : ""}
   </section>`;
 }
 
@@ -4221,7 +4222,7 @@ function liveDiscussionPhase(logs) {
   return phase;
 }
 
-function stageLivePostDiscussion(lp, logs, extraHtml) {
+function stageLivePostDiscussion(lp, logs, extraHtml, transcript) {
   const running = jobRunning();
   const step = (lp && lp.spec_step) || "snapshot";
   const labels = {
@@ -4252,15 +4253,19 @@ function stageLivePostDiscussion(lp, logs, extraHtml) {
       <h4>${icon("activity")}实时动态<span class="count">${logs.length} 条</span></h4>
       ${rows ? `<div class="disc-feed" style="gap:9px">${rows}</div>` : '<p class="muted">正在处理后续阶段，完成后自动显示完整讨论记录。</p>'}
     </section>
+    ${transcript}
   </div>`;
 }
 
-function stageLiveDiscussion(extraHtml = "") {
+function stageLiveDiscussion(extraHtml = "", result = null) {
   const lp = liveProgressOf();
   const logs = jobLogs();
-  if (discussionLiveFinished(lp)) return stageLivePostDiscussion(lp, logs, extraHtml);
+  const disc = result?.discussion;
+  const data = disc ? discussionData() : null;
+  const transcript = disc ? discussionFeedCard(data, disc, result) + discussionActivityCard(data.events) : "";
+  if (discussionLiveFinished(lp)) return stageLivePostDiscussion(lp, logs, extraHtml, transcript);
   const running = jobRunning();
-  const stages = discussionStagesFor(null, lp);
+  const stages = discussionStagesFor(disc, lp);
   const activeIds = (lp && lp.active_roles) || [];
   const doneIds = (lp && lp.done_roles) || [];
   const failedIds = (lp && lp.failed_roles) || [];
@@ -4325,6 +4330,7 @@ function stageLiveDiscussion(extraHtml = "") {
       ${activeIds.length ? `<div class="live-roles">${activeIds.map((id) => `<span class="live-role-chip is-active">${roleAvatar(id, roleDisplayName(id, {}))}${esc(roleDisplayName(id, {}))}</span>`).join("")}${doneIds.filter((id) => !activeIds.includes(id)).map((id) => `<span class="live-role-chip is-done">${roleAvatar(id, roleDisplayName(id, {}))}${esc(roleDisplayName(id, {}))}</span>`).join("")}</div>` : ""}
     </section>
     ${rolesHtml ? `<div class="role-grid">${rolesHtml}</div>` : ""}
+    ${transcript}
     <section class="card">
       <h4>${icon("activity")}实时动态<span class="count">${logs.length} 条</span></h4>
       ${rows ? `<div class="disc-feed" style="gap:9px">${rows}</div>` : '<p class="muted">正在提交任务，等待第一条进度…每个阶段结束会写入运行目录，完成后自动切换为完整讨论记录。</p>'}
@@ -4425,6 +4431,9 @@ function pageDiscussion() {
   if (!fullReplay() && jobNow && jobNow.state === "error") {
     return stageJobError("六角色讨论", jobNow, answeredCard);
   }
+  if (!fullReplay() && jobRunning() && disc?.feed_seq) {
+    return stageLiveDiscussion(resumeBanner + pendingCard + answeredCard, res);
+  }
   if (!disc) {
     if (pendingCard) {
       return `<div class="page">
@@ -4469,7 +4478,7 @@ function pageDiscussion() {
       <div class="role-main"><b>综合者</b><p title="整合主张并产出候选方案">整合主张并产出候选方案</p></div>
       <div class="role-meta"><span class="role-done">方案与决策</span><span>${(data.options || []).length} 方案 · ${(data.decisions || []).length} 决策</span></div>
     </div>`;
-  const steps = (disc.stages || []).map((row) => `<span class="step ${row.done ? "done" : ""}" ${inspectItem("substep", row.key === "review" ? "guard" : row.key)}>${row.done ? icon("check") : ""}${esc(row.label)}</span>`).join("");
+  const steps = discussionStagesFor(disc, lp).map((row) => `<span class="step ${row.done ? "done" : ""}" ${inspectItem("substep", row.key === "review" ? "guard" : row.key)}>${row.done ? icon("check") : ""}${esc(row.label)}</span>`).join("");
   const claims = collapsibleCard(
     "discussion-claims",
     "主要主张（结构化明细）",
@@ -5159,6 +5168,169 @@ function demandPackItems(runId) {
   ];
 }
 
+const feedbackLists = new Map();
+const FEEDBACK_ENDPOINT = "/api/req/suggestions";
+const FEEDBACK_STAGES = {
+  clarification: "澄清", divergence: "角色主张", discussion: "讨论结果", baseline: "需求基线",
+  snapshot: "需求快照", features: "功能清单", drafts: "方案草案", review: "草案评审",
+  spec: "设计规格", audit: "规格门禁",
+};
+
+function feedbackRunLink(runId, stage = "spec") {
+  return `?run=${encodeURIComponent(runId)}#stage=${stage}`;
+}
+
+function feedbackListHtml(state) {
+  if (state.error) return `<p class="muted" role="alert">${esc(state.error)}</p>`;
+  if (!state.rows) return '<p class="muted">正在读取建议记录…</p>';
+  if (!state.rows.length) return '<p class="muted">还没有人工建议。</p>';
+  const status = { analyzed: "等待确认", running: "修复中", passed: "门禁通过",
+    blocked: "门禁未通过", failed: "修复失败", interrupted: "修复中断" };
+  const labels = (items) => items.map((key) => FEEDBACK_STAGES[key] || key).join(" → ");
+  return state.rows.map((row) => {
+    const { impact } = row;
+    const refs = [...impact.requirements, ...impact.modules, ...impact.acceptance].join("、");
+    const details = [row.snapshot ? `快照 v${row.snapshot.version}` : "",
+      row.spec ? `规格 v${row.spec.version}` : ""].filter(Boolean).join(" · ");
+    const canApply = ["analyzed", "failed", "interrupted"].includes(row.status);
+    const result = row.result && ["passed", "blocked"].includes(row.status)
+      ? `<a class="btn ghost small" href="${feedbackRunLink(row.result_run_id)}">查看规格 v${esc(row.result.version)}</a>` : "";
+    const legacyError = /^['"](ACC-[^'"]+)['"] is not in list$/.exec(row.error || "");
+    const message = legacyError ? `上次修订时未能匹配验收编号 ${legacyError[1]}。` : (row.error || row.progress);
+    const summary = impact.stage === "baseline" ? "复核需求并更新规格" : "复核设计规格";
+    return `<article class="feedback-record">
+      <p><b>${esc(row.target.id)} · ${esc(status[row.status] || row.status)}</b><br>${esc(panClip(row.text, 85))}</p>
+      <p class="muted">${summary}</p>
+      ${message ? `<p class="muted" role="status">${esc(panClip(message, 150))}</p>` : ""}
+      <div class="row-actions">
+        ${canApply ? `<button class="btn primary small" data-feedback-apply="${esc(row.id)}">${row.status === "analyzed" ? "确认并修复" : "重试此建议"}</button>` : ""}
+        ${result}
+      </div>
+      <details data-feedback-id="${esc(row.id)}">
+        <summary>影响明细</summary>
+        <p>${esc(row.actor)} · ${esc(details)}</p>
+        <p>原内容 · ${esc(row.before)}</p><p>建议 · ${esc(row.text)}</p><p>理由 · ${esc(row.reason)}</p>
+        <p>重新执行 · ${esc(labels(impact.recheck))}</p><p>复用 · ${esc(labels(impact.reuse))}</p>
+        ${refs ? `<p>关联条目 · ${esc(refs)}</p>` : ""}
+        ${message?.length > 150 ? `<p>修复信息 · ${esc(message)}</p>` : ""}
+      </details>
+    </article>`;
+  }).join("");
+}
+
+async function loadFeedback(runId, force = false) {
+  let state = feedbackLists.get(runId);
+  if (state?.loading) {
+    if (force) state.refreshAgain = true;
+    return;
+  }
+  if (!force && state) return;
+  if (!state) {
+    state = {rows: null};
+    feedbackLists.set(runId, state);
+  }
+  clearTimeout(state.timer);
+  state.loading = true;
+  try {
+    const payload = await getJson(`${FEEDBACK_ENDPOINT}?run_id=${encodeURIComponent(runId)}`);
+    state.rows = payload.suggestions || [];
+    state.error = "";
+    if (state.rows.some((row) => row.status === "running")) {
+      state.timer = setTimeout(() => { void loadFeedback(runId, true); }, 2000);
+    }
+  } catch (error) {
+    state.error = errorMessage(error);
+  } finally {
+    state.loading = false;
+    document.querySelectorAll("[data-feedback-list]").forEach((list) => {
+      if (list.closest("[data-feedback-run]").dataset.feedbackRun === runId) {
+        const expanded = new Map(Array.from(list.querySelectorAll("details"),
+          (item) => [item.dataset.feedbackId, item.open]));
+        list.innerHTML = feedbackListHtml(state);
+        list.querySelectorAll("details").forEach((item) => {
+          if (expanded.has(item.dataset.feedbackId)) item.open = expanded.get(item.dataset.feedbackId);
+        });
+      }
+    });
+    if (state.refreshAgain) {
+      state.refreshAgain = false;
+      void loadFeedback(runId, true);
+    }
+  }
+}
+
+function feedbackCard(runId, page, artifact) {
+  if (!runId || !artifact?.hash || fullReplay() || jobRunning()) return "";
+  if (page === "snapshot" && !artifact.publication?.baseline_hash) return "";
+  const source = viewRunDetail()?.flow?.feedback;
+  const records = feedbackLists.get(runId);
+  return `<section class="card" data-feedback-run="${esc(runId)}">
+    <div class="row-actions"><h4>人工建议</h4>
+      <button class="btn ghost small" data-feedback-compose="${page}">提交建议</button>
+      <button class="btn ghost small" data-feedback-refresh>${records ? "刷新记录" : "查看记录"}</button>
+    </div>
+    ${source?.source_run_id ? `<p><a href="${feedbackRunLink(source.source_run_id, page)}">查看本次修订的原版本</a></p>` : ""}
+    <div data-feedback-list>${records ? feedbackListHtml(records) : ""}</div>
+  </section>`;
+}
+
+function composeFeedback(runId, page) {
+  const snapshot = viewRunDetail()?.snapshot || viewJobResult()?.snapshot;
+  const spec = currentSpecOf();
+  const baseline = (viewRunDetail()?.discussion || viewJobResult()?.discussion)?.baseline;
+  const targets = [];
+  if (page === "spec") {
+    for (const module of spec?.modules || []) {
+      targets.push({artifact: "spec", id: module.id, field: "name", current: module.name,
+        label: `${module.id} · ${module.name} · 名称`});
+      targets.push({artifact: "spec", id: module.id, field: "responsibility", current: module.responsibility,
+        label: `${module.id} · ${module.name}`});
+    }
+  }
+  if (snapshot?.publication?.baseline_hash) {
+    for (const req of snapshot.items.filter((item) => item.type === "requirement")) {
+      targets.push({artifact: "snapshot", id: req.id, field: "text", current: req.text,
+        label: `${req.id} · ${panClip(req.text, 50)}`});
+      const row = baseline?.requirements?.find((item) => item.id === req.id);
+      (row?.acceptance_ids || []).forEach((id, i) => targets.push({artifact: "snapshot", id: req.id,
+        field: "acceptance", acceptance_id: id, current: row.acceptance[i],
+        label: `${req.id} · 验收 · ${panClip(row.acceptance[i], 50)}`}));
+    }
+  }
+  if (!targets.length) { toast("没有可提交建议的需求或模块", "error"); return; }
+  const isDetailed = (row) => row.field === "acceptance" || row.field === "name";
+  const first = targets.findIndex((row) => !isDetailed(row));
+  const options = (includeDetails) => targets.map((row, i) =>
+    includeDetails || !isDetailed(row) ? `<option value="${i}">${esc(row.label)}</option>` : "").join("");
+  const content = `<label class="field"><span>涉及的需求或模块</span><select id="feedbackTarget">${options(false)}</select></label>
+    ${targets.some(isDetailed) ? '<label class="muted"><input type="checkbox" id="feedbackDetailTargets"> 显示验收条目和模块名称</label>' : ""}
+    <label class="field"><span>提交人</span><input id="feedbackActor" maxlength="80" required></label>`;
+  openModal({ title: "提交人工建议", hint: "选择要调整的需求或模块，用一句话说明希望怎么改。", content,
+    textLabel: "建议内容", textValue: targets[first].current || "",
+    reasonLabel: "建议理由", requireText: true, confirmLabel: "分析影响",
+    onOk: async (reason, text) => {
+      const { label, current, ...target } = targets[Number($("#feedbackTarget").value)];
+      const actor = $("#feedbackActor").value.trim();
+      if (!actor) throw new Error("请填写提交人");
+      const { version, hash } = target.artifact === "spec" ? spec : snapshot;
+      await postJson(FEEDBACK_ENDPOINT, {run_id: runId, action: "analyze", target,
+        expected: {version, hash}, actor, text, reason});
+      await loadFeedback(runId, true);
+      toast("影响分析已生成", "ok");
+    },
+  });
+  const picker = $("#feedbackTarget");
+  const selectTarget = () => { $("#modalText").value = targets[Number(picker.value)].current || ""; };
+  picker.addEventListener("change", selectTarget);
+  $("#feedbackDetailTargets")?.addEventListener("change", (event) => {
+    const index = Number(picker.value);
+    const keep = event.target.checked || !isDetailed(targets[index]);
+    picker.innerHTML = options(event.target.checked);
+    if (keep) picker.value = String(index);
+    else selectTarget();
+  });
+}
+
 function pageSnapshot() {
   if (reqMissing()) return stageEmpty("本次没有需求快照", "规格入口直接带着已审定的规格进入，跳过了快照确认。", runNewIdeaBtn());
   const snap = viewRunDetail()?.snapshot ?? viewJobResult()?.snapshot;
@@ -5249,6 +5421,7 @@ function pageSnapshot() {
       </div>
       <aside class="stage-side">
         ${snapshotPackBar}
+        ${feedbackCard(runId, "snapshot", snap)}
       </aside>
     </div>
   </div>`;
@@ -5464,6 +5637,7 @@ function pageSpec() {
           typeof row === "string" ? esc(row) : detailFields([["事项", row.item || row.text || row.scope], ["原因", row.reason]]), "无非目标记录"))}
       </div>
       <aside class="stage-side">
+        ${feedbackCard(runId, "spec", spec)}
         ${demandPack}
         ${signatureLine}
         ${traceCard}
@@ -7177,7 +7351,8 @@ function discussionData() {
   const detail = viewRunDetail();
   const result = viewJobResult() || detail;
   const disc = result?.discussion || detail?.discussion;
-  const board = detail?.board || result?.board;
+  const live = Boolean(result && result === viewJob()?.live_result);
+  const board = live ? result.board : (detail?.board || result?.board);
   return {
     disc, board,
     claims: board?.claims || disc?.claims,
@@ -7185,7 +7360,7 @@ function discussionData() {
     responses: board?.responses || disc?.responses,
     options: board?.options || disc?.options,
     decisions: board?.decisions || disc?.decisions,
-    events: detail?.events?.length ? detail.events : disc?.events,
+    events: live ? disc?.events : (detail?.events?.length ? detail.events : disc?.events),
     matrix: detail?.consensus_matrix || result?.consensus_matrix
   };
 }
@@ -8999,6 +9174,18 @@ function bindStaticEvents() {
       return;
     }
     if (event.target.closest("[data-spec-revision]")) { requestSpecRevision(); return; }
+    const feedbackAction = event.target.closest("[data-feedback-compose],[data-feedback-refresh],[data-feedback-apply]");
+    if (feedbackAction) {
+      const runId = feedbackAction.closest("[data-feedback-run]").dataset.feedbackRun;
+      if (feedbackAction.dataset.feedbackCompose) composeFeedback(runId, feedbackAction.dataset.feedbackCompose);
+      else if (feedbackAction.dataset.feedbackApply) {
+        feedbackAction.disabled = true;
+        postJson(FEEDBACK_ENDPOINT, {run_id: runId, action: "apply", feedback_id: feedbackAction.dataset.feedbackApply})
+          .then(() => loadFeedback(runId, true)).catch((error) => toast(errorMessage(error), "error"))
+          .finally(() => { feedbackAction.disabled = false; });
+      } else void loadFeedback(runId, true);
+      return;
+    }
     if (event.target.closest("[data-delivery-recheck]")) {
       const button = event.target.closest("button");
       button.disabled = true;

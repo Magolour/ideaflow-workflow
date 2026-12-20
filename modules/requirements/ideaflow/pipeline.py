@@ -1810,32 +1810,19 @@ def run(idea: str, *, constraints: list[str] | None = None,
     replay_answers: dict[str, dict] = {}
 
     def record_discussion(action, summary, substage=None, *, pending=None):
-        state = board.snapshot()
-        discussion = {key: state[key] for key in (
-            "stage", "round", "claims", "assumptions", "objections", "responses", "options",
-            "stances", "decisions", "open_questions", "termination", "consensus",
-            "baseline") if key in state}
-        discussion["events"] = events.events[-50:]
-        stage_order = ["clarify", "diverge", "baseline", "critique", "respond", "gate"]
-        ordered_keys = [key for key in stage_order if key in completed_substages]
-        ordered_keys.extend(sorted(key for key in completed_substages if key not in stage_order))
-        discussion["stages"] = [{"key": key, "done": True} for key in ordered_keys]
-        discussion["roles"] = [
-            {"id": role.id, "name": role.name,
-             "claims": sum(row.get("role") == role.id for row in board.claims),
-             "objections": sum(row.get("role") == role.id for row in board.objections),
-             "stances": len(board.stances.get(role.id, {})),
-             "participated": any(row.get("role") == role.id for row in board.claims)}
-            for role in DISCUSSION_ROLES
-        ]
+        feed = board.discussion_feed(events, completed_substages)
         blocking = sum(is_blocking(row) and not (row.get("resolution") or row.get("duplicate_of")
                                                 or row.get("gate_children"))
                        for row in board.open_questions + board.unresolved_blocking())
+        discussion = {**feed, "baseline": board.baseline,
+                      "stages": [row for row in feed["stages"] if row["done"]]}
         append_replay(replay_target, "discussion", action, summary, discussion=discussion,
                       counts={"claims": len(board.claims), "questions": len(board.open_questions),
                               "blocking": blocking},
                       substage=substage or board.stage, round=board.round,
                       pending_questions=pending or [], answered_questions=list(replay_answers.values()))
+        if on_progress_event:
+            on_progress_event({"type": "discussion_updated", "discussion": feed})
 
     ledger_path = Path(gate_ledger_path) if gate_ledger_path else target / "gate_ledger.json"
     gate = GateLedger.load(ledger_path)
@@ -3201,6 +3188,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     record_role_failure("critique", role.id, error,
                                         task_id=baseline.review_task_key(role.id))
                     record_review_failure(role, error.code, error.message)
+                    if error.code == "CLI_TIMEOUT":
+                        continue
                     baseline.stop_reason = baseline.stop_reason or "external_blocked"
                     break
                 initial_failure = error or ContractError("NO_REVIEW_OUTPUT", "审查未返回有效结果")
@@ -3222,7 +3211,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     record_role_failure("critique", role.id, retry_error,
                                         task_id=baseline.review_task_key(role.id))
                     record_review_failure(role, retry_error.code, retry_error.message)
-                    if retry_error.code in non_retryable_cli:
+                    if retry_error.code in non_retryable_cli and retry_error.code != "CLI_TIMEOUT":
                         baseline.stop_reason = baseline.stop_reason or "external_blocked"
                         break
                     continue
@@ -3259,7 +3248,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     record_role_failure("critique", role.id, retry_error,
                                         task_id=baseline.review_task_key(role.id))
                     record_review_failure(role, retry_error.code, retry_error.message)
-                    if retry_error.code in non_retryable_cli:
+                    if retry_error.code in non_retryable_cli and retry_error.code != "CLI_TIMEOUT":
                         baseline.stop_reason = baseline.stop_reason or "external_blocked"
                         break
                     continue
@@ -3827,7 +3816,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
             elif "external_blocked" in classes:
                 baseline.stop_reason = "external_blocked"
             if missing_required_roles:
-                if any(row.get("code") in non_retryable_cli for row in missing_required_roles):
+                if any(row.get("code") in non_retryable_cli and row.get("code") != "CLI_TIMEOUT"
+                       for row in missing_required_roles):
                     baseline.stop_reason = "external_blocked"
                 else:
                     baseline.stop_reason = "missing_required_role"

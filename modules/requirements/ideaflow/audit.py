@@ -276,6 +276,10 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
     active_rows = [*spec.decisions, *spec.modules]
     active_text = " ".join(str(row.get("choice") or row.get("responsibility", ""))
                            for row in active_rows)
+    feedback_fields = {(
+        row["target"]["id"], row["target"]["field"])
+        for row in spec.revisions if row.get("action") == "human_feedback"
+        and (row.get("target") or {}).get("artifact") == "spec"}
     for constraint in snapshot.constraints:
         text = constraint["text"]
         cid = constraint["id"]
@@ -300,6 +304,22 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
             continue
         if subjects:
             verified += 1
+            for module in spec.modules:
+                for field in ("name", "responsibility"):
+                    if (module["id"], field) not in feedback_fields:
+                        continue
+                    candidate = str(module.get(field) or "")
+                    outcome = assess_constraint(text, candidate)
+                    if outcome["status"] == "consistent":
+                        continue
+                    _issue(issues, "CONSTRAINT_UNCERTAIN",
+                           f"修订的模块字段 {module['id']}.{field} 与约束「{text}」需要定向复核",
+                           requirement_ids=module["requirement_ids"], constraint_ids=[cid],
+                           fix_hint="核对建议内容与现有硬约束，明确模块实现边界")
+                    issues[-1].update(review_required=True, evidence={
+                        "constraint": text, "subject": outcome["subject"], "target_ref": module["id"],
+                        "candidate": candidate, "snippet": outcome["evidence"],
+                    })
             conflict = None
             uncertain = None
             for row in spec.decisions:

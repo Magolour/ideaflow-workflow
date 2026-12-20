@@ -370,6 +370,33 @@ class Blackboard:
                              "version": self.version, "state": self.snapshot()})
         self.version += 1
 
+    def discussion_feed(self, events: EventLog, completed: set[str]) -> dict[str, Any]:
+        """只投影已入黑板的讨论记录，供运行时展示和回放。"""
+        from .roles import DISCUSSION_ROLES
+
+        order = ["clarify", "diverge", "baseline", "critique", "respond", "gate"]
+        stage_keys = [*order, *sorted(completed.difference(order))]
+        return deepcopy({
+            "stage": self.stage, "round": self.round,
+            "stages": [{"key": key, "done": key in completed} for key in stage_keys],
+            "roles": [
+                {"id": role.id, "name": role.name, "focus": role.focus,
+                 "claims": sum(row.get("role") == role.id for row in self.claims),
+                 "objections": sum(row.get("role") == role.id for row in self.objections),
+                 "stances": len(self.stances.get(role.id, {})),
+                 "participated": any(row.get("role") == role.id for row in self.claims)}
+                for role in DISCUSSION_ROLES
+            ],
+            "claims": self.claims, "assumptions": self.assumptions,
+            "objections": self.objections, "responses": self.responses,
+            "options": self.options, "stances": self.stances, "decisions": self.decisions,
+            "open_questions": self.open_questions, "events": events.events[-50:],
+            "termination": self.termination,
+            "consensus": {"state": self.consensus_state(),
+                          "label": CONSENSUS_LABEL[self.consensus_state()],
+                          "reason": self.consensus_reason()},
+        })
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "idea": self.idea,

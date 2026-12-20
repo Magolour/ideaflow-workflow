@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from .baseline import (DELIVERY_ALLOWED_DECISION_FIELDS, DELIVERY_OPTIONAL_FIELDS,
-                       DELIVERY_REQUIRED_FIELDS, PRODUCT_FIELDS)
+                       DELIVERY_REQUIRED_FIELDS, PRODUCT_FIELDS,
+                       acceptance_item_ids, is_valid_acceptance)
 from .contracts import ContractError, normalize_question, validate_stances, validate_synthesis
 from .features import normalize_features
 from .roles import DISCUSSION_ROLES, ROLE_COMMON_RULES, Role
@@ -1445,6 +1446,7 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
     issue_ids: list[str] = []
     need_decision_updates = False
     need_assumption_updates = False
+    invalid_acceptance_ids: list[str] = []
 
     for row in issues:
         issue_id = str(row.get("id") or "ISS-001")
@@ -1528,11 +1530,23 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
         if need_acceptance:
             target_rid = next(iter(fields_by_req), "") or (rid if rid != "product" else "")
             req_row = draft_reqs.get(target_rid) if target_rid else None
-            acc_ids = list((req_row or {}).get("acceptance_ids") or [])
-            if acc_ids:
+            acc_items = list((req_row or {}).get("acceptance") or [])
+            acc_ids = [str(item) for item in ((req_row or {}).get("acceptance_ids") or [])
+                       if str(item).strip()]
+            if not acc_ids and acc_items:
+                acc_ids = acceptance_item_ids(req_row or {})
+            invalid_acc_ids = [
+                acc_ids[index] for index, item_text in enumerate(acc_items)
+                if index < len(acc_ids) and not is_valid_acceptance(item_text)
+            ]
+            for item_id in invalid_acc_ids:
+                if item_id not in invalid_acceptance_ids:
+                    invalid_acceptance_ids.append(item_id)
+            focus_ids = invalid_acc_ids or acc_ids
+            if focus_ids:
                 example["acceptance_changes"] = [{
-                    "id": str(acc_ids[0]), "action": "update",
-                    "text": "完整验收文本，包含动作和可观察预期", "reason": "说明修改目的"}]
+                    "id": focus_ids[0], "action": "update",
+                    "text": "按动作→可观察结果重写的完整验收文本", "reason": "替换不可判定条目"}]
             else:
                 example["acceptance_changes"] = [{
                     "action": "add",
@@ -1574,7 +1588,14 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
             if line not in field_lines:
                 field_lines.append(line)
         if need_acceptance:
-            line = "acceptance：使用 acceptance_changes 按稳定验收 ID 更新，text 为完整新验收正文"
+            if invalid_acceptance_ids:
+                line = ("acceptance：存在不可判定条目，必须用 acceptance_changes 按已有 ID 替换"
+                        "（本次必须替换：" + "、".join(dict.fromkeys(invalid_acceptance_ids))
+                        + "；text 为按「动作→可观察结果」重写的完整验收正文），"
+                          "不得只追加 add 而保留原条目")
+            else:
+                line = ("acceptance：使用 acceptance_changes 按已有稳定验收 ID 更新，"
+                        "text 为完整新验收正文；新增验收用 action=add 且不写 id")
             if line not in field_lines:
                 field_lines.append(line)
         for key in list(example.keys()):
@@ -1615,6 +1636,8 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
         "需求字段按目标 R-ID 归属：单个需求写 requirement_id+changes；"
         "同一问题涉及多个需求时写 requirement_changes（对象，键为需求 ID，值为该需求的字段集合），"
         "禁止把 R-XX 字段挂到 requirement_id=product 或 product_changes。"
+        "如有顶层 acceptance_changes，requirement_id 必须是该验收编号所属需求；"
+        "同组的其他需求字段写在 requirement_changes。"
         "product 字段只能放 product_changes；决定、假设、决策表使用对应顶层更新入口。"
         "只允许出现本次协议列出的容器："
         + "、".join(containers)
@@ -1670,6 +1693,13 @@ def resolve_output_protocol(stage: str, context: dict[str, Any] | None = None
         if review_task == "constraint_candidates":
             return "critique_candidates", STAGE_HINTS["critique"], STAGE_RULES["critique"]
         if context.get("requirement_draft"):
+            if context.get("human_feedback_scope"):
+                phase = "final_review" if context.get("review_phase") == "final_review" else "first_review"
+                return phase, DRAFT_REVIEW_HINT, (DRAFT_REVIEW_RULE +
+                    "\n当前任务是人工建议的定向复核。核对 human_feedback_scope 中的原值和新值，"
+                    "检查本次改动引入的问题，以及它与现有规则、硬约束和验收的直接冲突。"
+                    "仅报告与改动直接相关且有证据的问题；保留已发布的其他业务口径。"
+                    "如果只是把原验收说明写得更清楚，且覆盖与预期一致，请返回空 issues。")
             if context.get("review_phase") == "final_review":
                 return "final_review", DRAFT_REVIEW_HINT, FINAL_REVIEW_RULE
             return "first_review", DRAFT_REVIEW_HINT, FIRST_REVIEW_RULE

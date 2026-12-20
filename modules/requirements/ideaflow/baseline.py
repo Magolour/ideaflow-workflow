@@ -3286,6 +3286,13 @@ def acceptance_item_ids(req: dict[str, Any]) -> list[str]:
     return ids
 
 
+def _invalid_acceptance_items(req: dict[str, Any]) -> list[dict[str, str]]:
+    return [{"id": item_id, "text": str(text),
+             "reason": acceptance_semantics(text)["reason"] or "无法按可观察结果判定"}
+            for item_id, text in zip(acceptance_item_ids(req), req.get("acceptance") or [])
+            if not is_valid_acceptance(text)]
+
+
 def _reconcile_acceptance_ids(req: dict[str, Any], old_items: list[str],
                               old_ids: list[str], new_items: list[str], *,
                               reason: str, issue_id: str) -> tuple[list[str], list[str], int]:
@@ -3374,6 +3381,10 @@ def _apply_acceptance_changes(req: dict[str, Any], ops: list[dict[str, Any]]) ->
     for op in ops:
         action = op["action"]
         item_id = op.get("id") or ""
+        if action in {"update", "remove"} and item_id not in ids:
+            raise ContractError("UNKNOWN_ACCEPTANCE_ITEM",
+                                f"需求 {req_id} 没有验收条目 {item_id}", "acceptance_changes.id",
+                                expected=ids, value=item_id)
         if action == "add":
             seq += 1
             new_id = f"ACC-{req_id}-{seq:02d}"
@@ -4030,12 +4041,29 @@ class Baseline:
                     field_name="exceptions", kind="boundary", text="缺少异常与边界规则",
                     consequence="异常输入或边界状态没有明确处理，验收无法判定",
                     suggestion="补充异常输入、边界条件与对应处理规则", severity="blocking"))
-            if not req.get("acceptance") or not all(is_valid_acceptance(x) for x in req["acceptance"]):
+            acceptance_items = list(req.get("acceptance") or [])
+            invalid_acceptance = _invalid_acceptance_items(req)
+            if not acceptance_items or invalid_acceptance:
+                if invalid_acceptance:
+                    bad_parts = [f"{item['id']}「{item['text'][:60]}」：{item['reason']}"
+                                 for item in invalid_acceptance[:2]]
+                    issue_text = "存在不可判定的验收条件：" + "；".join(bad_parts)
+                    issue_suggestion = (
+                        "按「动作→可观察结果」改写上述条目（已有条目用 acceptance_changes "
+                        "按对应 ID 替换，不要只追加新验收而保留原条目）；" + "；".join(bad_parts))
+                    extra = {
+                        "counterexample": "；".join(bad_parts) + "；无法按可观察结果判定该需求是否完成",
+                    }
+                else:
+                    issue_text = "缺少可判定的验收条件"
+                    issue_suggestion = "补充带输入/操作与可观察预期结果的验收条件"
+                    extra = {}
+                extra["gate_check"] = "acceptance_decidable"
                 added.extend(self._ensure_issue(
                     role_id=role_id, round_no=round_no, requirement_id=req_id,
-                    field_name="acceptance", kind="acceptance", text="缺少可判定的验收条件",
+                    field_name="acceptance", kind="acceptance", text=issue_text,
                     consequence="无法按可观察结果判断该需求是否完成",
-                    suggestion="补充带输入/操作与可观察预期结果的验收条件", severity="blocking"))
+                    suggestion=issue_suggestion, severity="blocking", extra=extra))
         # 候选约束问题写入持久化控制记录，由现有 BA/技术角色逐条复核。
         self.sync_constraint_candidates()
         for req in self.requirements:
@@ -4512,21 +4540,31 @@ class Baseline:
             if not isinstance(req_changes, dict) or not req_changes:
                 expanded_revisions.append(row)
                 continue
+            req_changes = deepcopy(req_changes)
             atomic_key = f"reqchanges:{row.get('issue_id')}:{id(row)}"
             issue_ref = next((item for item in self.issues
                               if str(item.get("id")) == str(row.get("issue_id"))), {})
             issue_targets = [str(ref) for ref in (issue_ref.get("target_refs") or []) if str(ref)]
-            covered_rids = {str(rid) for rid in req_changes}
-            nonreq_changed = any(row.get(key) for key in (
-                "product_changes", "assumption_updates", "decision_updates",
-                "decision_table", "acceptance_changes"))
+            primary_req = str(row.get("requirement_id") or issue_ref.get("requirement_id") or "")
+            if row.get("changes") and primary_req in batch_requirements:
+                req_changes[primary_req] = {**(row.get("changes") or {}),
+                                            **req_changes.get(primary_req, {})}
             acceptance_target = ""
             if row.get("acceptance_changes"):
-                candidate_rids = list(dict.fromkeys(
-                    ref.split(".", 1)[0] for ref in issue_targets
-                    if ref.endswith(".acceptance") and ref.split(".", 1)[0] in covered_rids))
-                if len(candidate_rids) == 1:
-                    acceptance_target = candidate_rids[0]
+                # 顶层操作已按主条目校验。分组字段的展开顺序不能改变验收的归属。
+                if primary_req in batch_requirements:
+                    acceptance_target = primary_req
+                else:
+                    candidate_rids = {ref.split(".", 1)[0] for ref in issue_targets
+                                      if ref.endswith(".acceptance") and ref.split(".", 1)[0] in req_changes}
+                    if len(candidate_rids) == 1:
+                        acceptance_target = candidate_rids.pop()
+                if acceptance_target:
+                    req_changes.setdefault(acceptance_target, {})
+            covered_rids = set(req_changes)
+            nonreq_changed = any(row.get(key) for key in (
+                "product_changes", "assumption_updates", "decision_updates",
+                "decision_table"))
             first = True
             for target_rid, fields_map in req_changes.items():
                 target_rid = str(target_rid)
@@ -4536,12 +4574,13 @@ class Baseline:
                 sub["changes"] = deepcopy(fields_map)
                 if acceptance_target and target_rid != acceptance_target:
                     sub.pop("acceptance_changes", None)
+                    sub.pop("acceptance_mapping", None)
                 if not first:
                     for key in ("product_changes", "assumption_updates",
                                 "decision_updates", "decision_table",
                                 "acceptance_changes", "acceptance_mapping",
                                 "conditions", "new_requirement"):
-                        if (key == "acceptance_changes" and acceptance_target
+                        if (key in {"acceptance_changes", "acceptance_mapping"} and acceptance_target
                                 and target_rid == acceptance_target):
                             continue
                         sub.pop(key, None)
@@ -4604,8 +4643,6 @@ class Baseline:
             if row.get("acceptance_changes"):
                 if req_id and req_id != "product":
                     refs.add(f"{req_id}.acceptance")
-                refs.update(str(ref) for ref in (issue_ref.get("target_refs") or [])
-                            if str(ref).endswith(".acceptance"))
             return refs
 
         def _planned_covers(ref: str, planned: set[str]) -> bool:
@@ -4822,6 +4859,20 @@ class Baseline:
                         req_changes["acceptance"] = list(updated.get("acceptance") or [])
                     updated = normalize_requirement(updated, req_id=req_id, index=req_index)
                     req_after = updated
+
+                if issue.get("gate_check") == "acceptance_decidable":
+                    affected_id = issue["requirement_id"]
+                    affected = (req_after if req_after is not None and req_after.get("id") == affected_id
+                                else self.requirement(affected_id))
+                    invalid = _invalid_acceptance_items(affected)
+                    if not affected.get("acceptance") or invalid:
+                        ids = "、".join(item["id"] for item in invalid)
+                        raise ContractError(
+                            "ACCEPTANCE_STILL_UNDECIDABLE",
+                            f"验收仍不可判定：{ids or affected_id + ' 缺少验收'}。"
+                            "请按原编号改写无效条目的动作和可观察预期。",
+                            "acceptance_changes", expected="update existing invalid acceptance IDs",
+                            detail={"invalid_acceptance": invalid})
 
                 product_before = deepcopy(self.product or {})
                 product_after = product_before
@@ -6427,8 +6478,10 @@ class Baseline:
                 flow_problems.append(f"{req_id} 缺少正常流程")
             if not row.get("exceptions"):
                 flow_problems.append(f"{req_id} 缺少异常与边界规则")
-            if not row.get("acceptance") or not all(is_valid_acceptance(x) for x in row["acceptance"]):
-                acceptance_problems.append(f"{req_id} 验收条件不可判定")
+            invalid_acceptance = _invalid_acceptance_items(row)
+            if not row.get("acceptance") or invalid_acceptance:
+                ids = "、".join(item["id"] for item in invalid_acceptance[:3])
+                acceptance_problems.append(f"{req_id} 验收条件不可判定" + (f"（{ids}）" if ids else ""))
             # preconditions 是本条需求的业务前置状态，写入流程和验收即可，不作为开发阻塞。
         if not self.product.get("target_users"):
             flow_problems.append("缺少目标用户")
@@ -6909,7 +6962,8 @@ class Baseline:
                     if key in row and row.get(key) not in (None, "", [], {})}
         keys = ("id", "name", "text", "user_goal", "priority", "actors",
                 "preconditions", "external_dependencies", "trigger", "normal_flow",
-                "exceptions", "rules", "acceptance", "sources", "decisions", "assumptions")
+                "exceptions", "rules", "acceptance", "acceptance_ids",
+                "sources", "decisions", "assumptions")
         return {key: deepcopy(row[key]) for key in keys if key in row}
 
     def focused_requirement_ids(self, issues: list[dict[str, Any]],
@@ -7065,10 +7119,18 @@ class Baseline:
         row = next((item for item in self.requirements
                     if str(item.get("id")) == requirement_id), None)
         if row:
-            return {"requirement_id": requirement_id,
-                    "rules": deepcopy(row.get("rules") or []),
-                    "acceptance": deepcopy(row.get("acceptance") or []),
-                    "exceptions": deepcopy(row.get("exceptions") or [])}
+            constraints = {"requirement_id": requirement_id,
+                           "rules": deepcopy(row.get("rules") or []),
+                           "acceptance": deepcopy(row.get("acceptance") or []),
+                           "exceptions": deepcopy(row.get("exceptions") or [])}
+            if issue.get("gate_check") == "acceptance_decidable":
+                items = _invalid_acceptance_items(row)
+                invalid_ids = {item["id"] for item in items}
+                constraints["acceptance"] = [text for item_id, text in
+                                             zip(acceptance_item_ids(row), constraints["acceptance"])
+                                             if item_id not in invalid_ids]
+                constraints["acceptance_to_replace"] = items
+            return constraints
         contract = (self.product or {}).get("delivery_contract")
         return {"requirement_id": requirement_id or "product",
                 "delivery_contract": deepcopy(contract)}

@@ -90,8 +90,8 @@ def _clean_subject(subject: str) -> str:
     text = re.sub(r"（.*$", "", str(subject or "")).strip()
     text = _GENERIC_TOPIC.sub("", text).strip()
     text = _LEADING_SUPPORT.sub("", text).strip()
-    text = _TRAILING_GENERIC.sub("", text).strip()
-    return text
+    shortened = _TRAILING_GENERIC.sub("", text).strip()
+    return text if len(shortened) == 1 else shortened
 
 
 def forbidden_subjects(text: str) -> list[str]:

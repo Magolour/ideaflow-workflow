@@ -48,10 +48,19 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
     from .roles import ALL_ROLES, DISCUSSION_ROLES, SYNTHESIZER, role_card, role_doc_versions
 
     say = progress or (lambda message: None)
+    completed_substages = {row["stage"] for row in events.events if row.get("stage") and row["stage"] != "gate"}
+
+    def publish_discussion() -> None:
+        if on_progress_event is not None:
+            on_progress_event({"type": "discussion_updated",
+                               "discussion": board.discussion_feed(events, completed_substages)})
 
     def emit(event: dict[str, Any]) -> None:
         if on_progress_event is not None:
             on_progress_event(event)
+            if event.get("type") == "substage_end":
+                completed_substages.add(event["substage"])
+                publish_discussion()
 
     baseline = Baseline.from_json(board.baseline)
     baseline.role_docs = role_doc_versions(
@@ -281,7 +290,8 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
             recovery_task, recovery_reason = (
                 "missing_verification", "存在待独立复核的问题，先处理核心问题再补发布审查")
             recovery_executable = True
-        elif baseline.open_issues() or old_stop_reason == "patch_rejected":
+        elif (baseline.open_issues() or old_stop_reason == "patch_rejected"
+              or (gate_for_recovery.get("failure_classes") or {}).get("acceptance_decidable") == "repair_required"):
             recovery_task, recovery_reason = (
                 "patch_repair", "存在未关闭问题或上次补丁被拒绝，先处理核心问题")
             recovery_executable = True
@@ -1039,6 +1049,8 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                 "claims": [{"id": row["id"], "role": row["role"], "text": row["text"],
                             "evidence": row["evidence"]} for row in board.claims],
             })
+            if feedback_scope := baseline.budget.get("human_feedback_scope"):
+                review_context["human_feedback_scope"] = deepcopy(feedback_scope)
             review_context["allowed_references"] = allowed_references(review_context)
             missing_roles = [role for role in DISCUSSION_ROLES
                              if role.id in baseline.missing_review_roles()
@@ -1215,6 +1227,7 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
 
         max_cycles = int(baseline.budget.get("limit") or 6)
         say(f"恢复需求基线：当前 v{baseline.version}，继续未完成的审查/修订/复核")
+        publish_discussion()
         verify_pending()
         baseline.refresh_decision_issues()
         baseline.sync_constraint_candidates()
@@ -1225,6 +1238,8 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
         repair_steps = 0
         max_repairs = max(2, max_cycles * 2)
         recovery_work_done = bool(reevaluated_issues)
+        acceptance_repair_at_limit = False
+        feedback_scope = baseline.budget.get("human_feedback_scope") or {}
         while not gate["passed"]:
             if budget_out():
                 break
@@ -1235,6 +1250,24 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
             action = baseline.next_discussion_action(
                 cycle=cycle, max_cycles=max_cycles,
                 repair_steps=repair_steps, max_repairs=max_repairs, gate=gate)
+            if feedback_scope.get("acceptance_id") and action in {"repair", "diagnose"}:
+                target_ref = feedback_scope["target_ref"]
+                outside_scope = [issue for issue in baseline.open_issues()
+                                 if set(issue.get("target_refs") or [baseline.issue_target_path(issue)])
+                                 - {target_ref}]
+                if outside_scope:
+                    baseline.stop_reason = "feedback_scope_changed"
+                    baseline.budget["feedback_scope_issues"] = [issue["id"] for issue in outside_scope]
+                    say("验收建议的复核发现其他需求或规则需要修订，已保留审查问题")
+                    break
+            if action == "stop_round" and cycle >= max_cycles and not acceptance_repair_at_limit:
+                open_issues = baseline.open_issues()
+                if (open_issues and repair_steps < max_repairs
+                        and all(row.get("status") == "open" and row.get("gate_check") == "acceptance_decidable"
+                                for row in open_issues)):
+                    acceptance_repair_at_limit = True
+                    action = "repair"
+                    say("按稳定编号修复仍无法判定的验收条目")
             if action == "publish":
                 break
             if action == "stop_budget":
@@ -1396,6 +1429,12 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
             json.dumps(board.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
         (target / "events.jsonl").write_text(events.to_jsonl() + "\n", encoding="utf-8")
         save_cp()
+        if baseline.stop_reason == "feedback_scope_changed":
+            details = [f"{issue['id']} {issue['text']}" for issue in baseline.open_issues()
+                       if issue["id"] in baseline.budget["feedback_scope_issues"]]
+            raise ContractError("FEEDBACK_SCOPE_CHANGED",
+                                "复核发现需要修订所选验收项之外的业务规则：" + "；".join(details[:3]),
+                                "discussion")
         raise ContractError("REQUIREMENT_GATE_FAILED",
                             "需求基线未通过发布门禁：" + "；".join(gate.get("reasons", [])[:3]),
                             "discussion")

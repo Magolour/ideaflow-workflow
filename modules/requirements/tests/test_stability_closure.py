@@ -509,6 +509,37 @@ if __name__ == "__main__":
 
 
 class FieldProtocolAndRepairTest(unittest.TestCase):
+    def test_structural_acceptance_repair_must_replace_the_invalid_item(self):
+        b = make_baseline(reviews=False)
+        req = b.requirement("R-01")
+        req["acceptance"] = ["输入：1+2 → 预期：输出 3", "无需复杂配置即可完成演示流程"]
+        req["acceptance_ids"] = ["ACC-R-01-01", "ACC-R-01-02"]
+        issue, = b.ensure_structural_issues(round_no=1)
+        plan = b.revision_must_preserve(issue)
+        self.assertEqual(plan["acceptance"], [req["acceptance"][0]])
+        self.assertEqual([item["id"] for item in plan["acceptance_to_replace"]], ["ACC-R-01-02"])
+        context = {"requirement_draft": b.to_agent_json(), "issues": [issue],
+                   "issue_ids": [issue["id"]], "requirement_ids": ["R-01"]}
+        corrected = "操作：在未设置项目配置的环境运行 4+5 → 预期：输出 9，退出码为 0"
+        patch_data = {"revisions": [{
+            "issue_id": issue["id"], "requirement_id": "R-01", "reason": "明确演示条件",
+            "acceptance_changes": [{"action": "add", "text": corrected, "reason": "补上可观察结果"}],
+        }]}
+        rows = normalize_revision_output(patch_data, context=context)["revisions"]
+        rejected = b.apply_revisions(rows, round_no=1)
+        self.assertEqual(rejected["rejected"][0]["code"], "ACCEPTANCE_STILL_UNDECIDABLE")
+        self.assertEqual(rejected["rejected"][0]["diff"]["invalid_acceptance"][0]["id"], "ACC-R-01-02")
+        self.assertEqual(b.version, 1)
+        self.assertEqual(b.issue(issue["id"])["status"], "open")
+
+        patch_data["revisions"][0]["acceptance_changes"][0].update(action="update", id="ACC-R-01-02")
+        rows = normalize_revision_output(patch_data, context=context)["revisions"]
+        accepted = b.apply_revisions(rows, round_no=1)
+        self.assertEqual(accepted["pending"], [issue["id"]], accepted["rejected"])
+        self.assertEqual(b.requirement("R-01")["acceptance_ids"], req["acceptance_ids"])
+        self.assertEqual(b.requirement("R-01")["acceptance"], [req["acceptance"][0], corrected])
+        self.assertFalse(b.evaluate_gate()["passed"])
+
     def test_start_protocol_prompt_schema_and_validation_share_definition(self):
         from ideaflow import agents
         from ideaflow.baseline import (

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from ideaflow.agents import MockAgent
 from ideaflow.contracts import ContractError
@@ -28,6 +30,41 @@ class _FailingRoleAgent(MockAgent):
 
 
 class LiveProgressTests(unittest.TestCase):
+    def test_running_spec_job_exposes_discussion_before_spec_artifacts_exist(self) -> None:
+        baseline_started = threading.Event()
+        release_baseline = threading.Event()
+
+        class PausedBaselineAgent(MockAgent):
+            def respond(self, stage, role, context):
+                if stage == "baseline":
+                    baseline_started.set()
+                    if not release_baseline.wait(8):
+                        raise AssertionError("live payload was not checked before the draft")
+                return super().respond(stage, role, context)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp))
+            job = store.create(idea="制作校园失物招领工作台", constraints=[], answers={},
+                               max_rounds=1, threshold=0.7, flow="spec", live=True)
+            with patch.object(store, "_agent", return_value=PausedBaselineAgent()):
+                store.submit(job)
+                try:
+                    self.assertTrue(baseline_started.wait(8))
+                    view = job.view(store=store)
+                    self.assertEqual(view["state"], "running")
+                    self.assertFalse((job.run_dir / "snapshot.json").exists())
+                    live = view["live_result"]["discussion"]
+                    self.assertGreater(live["feed_seq"], 0)
+                    self.assertTrue(any(row["role"] == "ba" for row in live["claims"]))
+                    self.assertTrue(any(row["action"] == "claims_written" for row in live["events"]))
+                    live["claims"].clear()
+                    self.assertTrue(job.view(store=store)["live_result"]["discussion"]["claims"])
+                finally:
+                    release_baseline.set()
+                    job._worker.join(10)
+            self.assertEqual(job.state, "done", job.error)
+            self.assertIn("discussion", job.view(store=store)["result"])
+
     def test_pipeline_emits_substages_and_roles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = JobStore(Path(tmp))

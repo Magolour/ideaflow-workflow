@@ -154,13 +154,15 @@ python -m unittest discover -s tests -v
 | --- | --- | --- | --- |
 | GET | `/api/runs` | 历史运行列表 | `{runs:[{id, flow, status, version, features, modules, updated, idea}]}` |
 | GET | `/api/run?id=` | 单次运行详情（历史） | `{id, flow, board, consensus_matrix, spec, audit, snapshot, features, events}`；`board` 与矩阵仅在 `discuss=True` 时非空 |
-| GET | `/api/job?id=` | 本次会话的内存任务 | `{job:{id, state, state_version, can_continue, pending_questions, answered_questions, flow, case, live, idea, constraints, logs, elapsed_ms, result}}`；`state=awaiting_human` 时等待答复 |
+| GET | `/api/job?id=` | 本次会话的内存任务 | `{job:{id, state, state_version, can_continue, pending_questions, answered_questions, flow, case, live, idea, constraints, logs, elapsed_ms, result, live_result?}}`；`state=awaiting_human` 时等待答复 |
 | POST | `/api/job/answer` | 提交讨论阻断答复 / 继续 | `{job_id, question_id, option?, answer, actor, expected_state_version}` 或 `{job_id, action:"continue"}`；重复/过期返回 409 |
 | GET | `/api/job/events?id=` | 任务日志 SSE | `data: {type:"log", ...}`，结束时 `{type:"state", state, error}` |
 | POST | `/api/clarify` | 生成澄清问题（可带真实模型） | `{questions:[{id, text, blocking}]}` |
 | POST | `/api/spec/confirm` | 确认规格 | 确认后的规格与审计；阻断 `AUDIT_BLOCKED` 或未决问题 `UNRESOLVED_QUESTION` 返回 409 |
 | POST | `/api/llm/test` | 模型连通性测试 | `{ok, model, questions, message}`；失败 502 `LLM_UNREACHABLE` |
 | PATCH | `/api/spec/item` | 编辑单条需求 | `SpecItemResult`，见 `examples/spec_item.result.json` |
+| GET | `/api/req/suggestions?run_id=` | 查看本地运行的人工建议和修复状态 | `{suggestions:[...]}` |
+| POST | `/api/req/suggestions` | 分析人工建议，或确认后定向修复 | `action:"analyze"` 使用当前产物引用，`action:"apply"` 使用已分析的 `feedback_id` |
 | DELETE | `/api/run?id=` | 删除一次运行目录 | `{deleted: run_id}`；接口层无确认参数，调用即删除 |
 
 讨论答复由 `POST /api/job/answer` 提交；页面请求带 `"await_answers": true` 时启用等待，未带时保持“未答按假设继续”的旧语义。待处理清单同时给出阻断澄清问题、讨论中追加的待澄清问题和需要人裁决的阻断异议：阻断项必须答复，可选项答完或 `action=continue` 后放行。答复写入 `answers.v1.json`、`run.json` 与 `flow.json`，清单同步补齐。
@@ -169,6 +171,9 @@ python -m unittest discover -s tests -v
 
 1. 讨论数据：`/api/job` 的 `result.consensus_matrix` 与 `/api/run` 的 `consensus_matrix` 形状一致（cells 带 `role`、`role_name`、`stance`、`reason`、`condition`，另有 `support` 支持度）。`board` 仍保留原始数据，前端不要自己算第二套矩阵。
 2. `spec` 字段在 `/api/job` 里是摘要，在 `/api/run` 里是完整规格，消费方按来源判断。
+3. 讨论进行中或等待人工答复时，可选的 `job.live_result.discussion` 提供已写入黑板的主张、异议、回应、决定和待确认项，以及最近 50 条事件。每次更新递增当前任务的 `discussion.feed_seq`，前端可直接替换该视图。人工操作仍使用独立的 `state_version`。完整历史从运行详情读取。
+4. 人工建议分析提交 `{run_id, action:"analyze", target:{artifact, id, field, acceptance_id?}, expected:{version, hash}, actor, text, reason}`。`snapshot` 支持需求 `text` 和单条 `acceptance`，后者填写原验收编号。`spec` 支持模块 `name` 和 `responsibility`。分析持久化 `before`、快照与规格引用和 `impact`（`stage`、`recheck`、`reuse`、`requirements`、`modules`、`acceptance`）。确认提交 `{run_id, action:"apply", feedback_id}`。源版本变化返回 `409 STALE_VERSION`。执行状态包括 `analyzed`、`running`、`passed`、`blocked`、`failed`、`interrupted`。`passed` 和可查看阻断证据的 `blocked` 返回 `result_run_id` 及 `result:{id,version,hash}`，通过 `/api/run` 获取新版本。原运行和已绑定的下游计划继续引用原版本。修订版设计规格需要通过正常门禁再用于新计划。
+   定向修改单条验收时，`impact.acceptance` 列出所选编号。该版本仍需完成当前基线的角色审查；复核发现要改动所选验收项以外的规则时，保留审查问题并停止发布建议结果。
 
 ## 变更规则
 

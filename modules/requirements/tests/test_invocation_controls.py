@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 
 from ideaflow.agents import (
@@ -203,6 +204,34 @@ class CrossRequirementRevisionTest(unittest.TestCase):
         self.assertEqual(len(baseline.requirement("R-10")["acceptance"]), before_r10 + 1)
         self.assertTrue(any("双击 index.html 打开" in text
                             for text in baseline.requirement("R-10")["acceptance"]))
+
+    def test_acceptance_only_owner_is_preserved_next_to_grouped_requirement_fields(self):
+        baseline = _two_requirement_baseline()
+        issue = self._issue(baseline, ["R-01.trigger", "R-03.acceptance"])
+        req = baseline.requirement("R-03")
+        accept_id = req["acceptance_ids"][0]
+        updated = req["acceptance"][0] + "，标题显示所选学期"
+        original_acceptance = list(baseline.requirement("R-01")["acceptance"])
+        raw = {"revisions": [{
+            "issue_id": issue["id"], "action": "accept", "reason": "核对切换后的课表",
+            "requirement_id": "R-03", "requirement_changes": {"R-01": {"trigger": "进入学期切换页"}},
+            "acceptance_changes": [{"id": accept_id, "action": "update", "text": updated}],
+        }]}
+        context = {"issue_ids": [issue["id"]], "requirement_ids": ["R-01", "R-03"],
+                   "issues": [issue], "requirement_draft": baseline.to_agent_json()}
+        rows = normalize_revision_output(raw, context=context)["revisions"]
+        broken = deepcopy(rows)
+        broken[0]["acceptance_changes"][0]["id"] = "ACC-R-03-99"
+        before = baseline.to_agent_json()
+        rejection = baseline.apply_revisions(broken, round_no=1)
+        self.assertFalse(rejection["applied"])
+        self.assertIn("UNKNOWN_ACCEPTANCE_ITEM", {row["code"] for row in rejection["rejected"]})
+        self.assertEqual(baseline.to_agent_json(), before)
+        result = baseline.apply_revisions(rows, round_no=1)
+        self.assertEqual(result["applied"], [issue["id"]], result["rejected"])
+        self.assertEqual(baseline.requirement("R-01")["acceptance"], original_acceptance)
+        self.assertEqual(baseline.requirement("R-03")["acceptance"], [updated])
+        self.assertEqual(baseline.requirement("R-03")["acceptance_ids"], [accept_id])
 
     def test_missing_related_requirement_change_is_rejected(self):
         baseline = _two_requirement_baseline()

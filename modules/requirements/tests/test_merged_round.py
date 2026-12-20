@@ -179,6 +179,49 @@ class CoordinatorProtocolTest(unittest.TestCase):
                          ["ISS-011", "ISS-012"])
         self.assertEqual(normalized["revisions"][1]["changes"]["rules"], ["完整条目"])
 
+    def test_acceptance_protocol_targets_invalid_item_and_uses_add_when_empty(self):
+        draft = {
+            "product": {"goal": "教务演示"},
+            "requirements": [{
+                "id": "R-13", "text": "界面清晰，本地一键启动",
+                "acceptance": [
+                    "操作：执行启动命令 → 预期：命令行打印访问地址",
+                    "无需配置外部数据库、云服务或生产级权限系统即可完成三类身份演示流程",
+                ],
+                "acceptance_ids": ["ACC-R-13-01", "ACC-R-13-02"],
+            }],
+            "assumptions": [], "decisions": [],
+        }
+        issue = {
+            "id": "ISS-007", "requirement_id": "R-13", "field": "acceptance",
+            "target_refs": ["R-13.acceptance"], "requirement_refs": ["R-13"],
+            "text": "存在不可判定的验收条件", "counterexample": "第 2 条验收无法判定",
+        }
+        context = {
+            "task_view": "revision_group", "coordinator_protocol": True,
+            "issues": [issue], "issue_ids": ["ISS-007"],
+            "issue_targets": {"ISS-007": {"target_path": "R-13.acceptance"}},
+            "requirement_draft": draft, "requirement_ids": ["R-13"],
+            "baseline_version": 1, "baseline_hash": "a" * 64,
+            "constraints": [], "policy": "default", "round": 2,
+        }
+        hint, rule = revision_protocol(context)
+        example = json.loads(hint)["revisions"][0]["acceptance_changes"][0]
+        self.assertEqual(example["id"], "ACC-R-13-02")
+        self.assertEqual(example["action"], "update")
+        self.assertIn("ACC-R-13-02", rule)
+        self.assertIn("不得只追加", rule)
+        normalized = normalize_revision_output(json.loads(hint), context=context)
+        self.assertEqual(normalized["revisions"][0]["acceptance_changes"][0]["id"],
+                         "ACC-R-13-02")
+
+        draft["requirements"][0].update({"acceptance": [], "acceptance_ids": []})
+        context["issues"][0].pop("counterexample", None)
+        hint2, _rule2 = revision_protocol(context)
+        example2 = json.loads(hint2)["revisions"][0]["acceptance_changes"][0]
+        self.assertEqual(example2["action"], "add")
+        self.assertNotIn("id", example2)
+
     def test_product_goal_issue_protocol_does_not_require_table_or_decision_shortcut(self):
         draft = {
             "product": {"goal": "教务演示", "platform": ["浏览器"]},

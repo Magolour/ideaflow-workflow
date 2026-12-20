@@ -115,7 +115,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         on_checkpoint: Callable[[str, str], None] | None = None,
         resume_artifacts: bool = False,
         checkpoint: Path | None = None,
-        gate_ledger_path: str | Path | None = None) -> SpecFlowResult:
+        gate_ledger_path: str | Path | None = None,
+        feedback: dict[str, Any] | None = None) -> SpecFlowResult:
     say = progress or (lambda message: None)
     def emit_progress(event):
         if wait_if_paused and event["type"] == "spec_step_start":
@@ -241,7 +242,19 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             raise ContractError("SOURCE_BINDING_MISMATCH", "快照与已发布需求基线不一致，不能复用", "snapshot")
         counts = snapshot.counts()
     else:
+        if feedback:
+            from .feedback import next_version, validate_baseline_feedback
+
+            validate_baseline_feedback(target, baseline_data, feedback)
         snapshot = build(raw_text, constraints=constraints, board=board)
+        if feedback:
+            previous = load(target / f"snapshot.v{feedback['snapshot']['version']}.json")
+            snapshot.version = next_version(target, "snapshot", previous.version)
+            snapshot.parent_version = previous.version
+            snapshot.history = [*previous.history, {
+                "version": snapshot.version, "hash": snapshot.hash, "feedback_id": feedback["id"],
+                "reason": feedback["reason"], "actor": feedback["actor"], "at": now_iso(),
+            }]
         human_confirmed = bool(confirm and confirm.strip())
         if human_confirmed:
             snapshot = snapshot.confirm(confirm.strip())
@@ -336,8 +349,13 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             on_checkpoint("req_drafts_ready", "草案评审完成")
 
     emit_progress({"type": "spec_step_start", "phase": "spec", "spec_step": "spec"})
-    spec = build_spec(snapshot, race.drafts, reviews, features=feature_payload,
-                      claim_refs=claim_refs)
+    if feedback:
+        from .feedback import apply_spec_feedback
+        spec = apply_spec_feedback(target, snapshot, race.drafts, reviews, feature_payload,
+                                   claim_refs, feedback)
+    else:
+        spec = build_spec(snapshot, race.drafts, reviews, features=feature_payload,
+                          claim_refs=claim_refs)
     if discussion is not None and discussion.report.get("direct_spec_handoff"):
         covered = covered_discussion_ids(board)
         for row in board.open_questions + board.unresolved_blocking():
@@ -353,6 +371,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         if spec.blocking_open_items:
             spec.status = "blocked"
     save_spec(spec, target)
+    if feedback:
+        save_revisions(spec, target)
     say(f"评审整合：以 {spec.base_draft} 为基线，{len(spec.decisions)} 条决策、"
         f"{len(spec.modules)} 个模块")
     emit_progress({"type": "spec_step_end", "phase": "spec", "spec_step": "spec"})
@@ -382,14 +402,15 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             evidence = issue.get("evidence") or {}
             decision_id = str(evidence.get("decision_id") or "")
             decision = decision_by_id.get(decision_id) or {}
+            target_ref = evidence.get("target_ref") or decision_id or ",".join(issue.get("requirement_ids") or [])
             candidates.append({
                 "id": issue["id"],
                 "constraint": str(evidence.get("constraint") or issue.get("message") or ""),
-                "target_ref": decision_id or ",".join(issue.get("requirement_ids") or []),
+                "target_ref": target_ref,
                 "candidate_text": str(evidence.get("candidate") or decision.get("choice") or ""),
                 "evidence": str(evidence.get("snippet") or ""),
                 "assessment": str(issue.get("type") or ""),
-                "suggested_target": decision_id or ",".join(issue.get("requirement_ids") or []),
+                "suggested_target": target_ref,
             })
         semantic_agent = agent_obj or MockAgent()
         verdicts: dict[str, list[dict[str, Any]]] = {}
@@ -501,7 +522,10 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                            "verdicts": semantic.get("verdicts") or {},
                            "reused": ["snapshot", "drafts", "reviews"]})
         save_audit(audit, target, spec.version)
-    if not audit["passed"]:
+    if not audit["passed"] and feedback and feedback["impact"]["stage"] == "spec":
+        repair_log.append({"round": 0, "status": "stopped",
+                           "reason": "定向建议需要保留其他规格内容，请按审查问题另提修订"})
+    elif not audit["passed"]:
         seen_fingerprints: set[tuple] = set()
         for repair_round in range(1, 4):
             if audit["passed"]:
@@ -604,6 +628,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         "files": [name for name in files.values() if name],
         "prd": prd_ref(snapshot) if prd_markdown else None,
         "created_at": now_iso(),
+        **({"feedback": {"id": feedback["id"], "source_run_id": feedback["run_id"],
+                         "stage": feedback["impact"]["stage"]}} if feedback else {}),
     })
 
     extras: dict[str, Any] = {"race.json": race.to_json(), "review.json": reviews,

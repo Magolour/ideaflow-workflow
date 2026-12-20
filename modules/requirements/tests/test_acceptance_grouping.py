@@ -122,6 +122,22 @@ class AcceptanceIdentityAndSemanticTest(unittest.TestCase):
         rows = normalize_revision_output({"revisions": [row]}, context=context)["revisions"]
         return baseline.apply_revisions(rows, round_no=1)
 
+    def test_structural_issue_names_invalid_acceptance_id_and_text(self):
+        baseline, issue = self._baseline([
+            "操作：点击按钮 → 预期：页面显示结果为 1",
+            "无需配置外部数据库、云服务或生产级权限系统即可完成三类身份演示流程",
+        ])
+        ids = baseline.requirement("R-03")["acceptance_ids"]
+        self.assertEqual(len(ids), 2)
+        baseline.issues = []
+        added = baseline.ensure_structural_issues(round_no=1)
+        target = next(row for row in added
+                      if row["requirement_id"] == "R-03" and row["field"] == "acceptance")
+        self.assertIn(ids[1], target["text"])
+        self.assertIn("无需配置外部数据库", target["text"])
+        self.assertIn(ids[1], target["suggestion"])
+        self.assertIn(ids[1], target["counterexample"])
+
     def test_delete_then_add_never_reuses_or_duplicates_acceptance_ids(self):
         baseline, issue = self._baseline([
             "操作：点击按钮，预期结果为 7",

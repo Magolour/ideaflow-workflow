@@ -17,6 +17,7 @@ import time
 import uuid
 import webbrowser
 from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -34,6 +35,7 @@ from .cli_process import CliControl
 from .confirm import confirm_spec
 from .contracts import (CONSENSUS_LABEL, DIVERGENCE_LABEL, SEVERITY_LABEL,
                         STANCE_LABEL, ContractError)
+from .feedback import FeedbackStore
 from .pipeline import clarify_questions, run
 from .render_html import PAPER_CSS, document_html, render_markdown
 from .resolutions import _answer_lock, answer_question
@@ -161,6 +163,7 @@ class Job:
     _continue_requested: bool = False
     logs: list[dict[str, Any]] = field(default_factory=list)
     live_progress: dict[str, Any] = field(default_factory=_default_live_progress)
+    live_discussion: dict[str, Any] | None = None
     error: dict[str, str] | None = None
     result: dict[str, Any] | None = None
     run_dir: Path | None = None
@@ -383,6 +386,10 @@ class Job:
         def _apply() -> None:
             lp = self.live_progress
             etype = event.get("type", "")
+            if etype == "discussion_updated":
+                feed_seq = (self.live_discussion or {}).get("feed_seq", 0)
+                self.live_discussion = {**event["discussion"], "feed_seq": feed_seq + 1}
+                return
             if etype == "replay_available":
                 self.replay_run_id = event["run_id"]
                 if store is not None:
@@ -501,9 +508,11 @@ class Job:
             with lock:
                 logs_copy = list(self.logs)
                 lp_copy = _copy_live_progress(self.live_progress)
+                discussion = self.live_discussion
         else:
             logs_copy = list(self.logs)
             lp_copy = _copy_live_progress(self.live_progress)
+            discussion = self.live_discussion
         payload = {
             "id": self.id,
             "state": self.state,
@@ -531,9 +540,12 @@ class Job:
             payload["error"] = self.error
         if include_result and self.result:
             payload["result"] = self.result
-        elif (include_result and self.state in {"running", "awaiting_human"}
-              and self.flow == "spec" and self.run_dir is not None):
-            live = _live_run_payload(self.run_dir)
+        elif include_result and self.state in {"running", "awaiting_human"}:
+            live = (_live_run_payload(self.run_dir)
+                    if self.flow == "spec" and self.run_dir is not None else None)
+            if discussion is not None:
+                live = {**(live or {"run_id": payload["run_id"], "live": True}),
+                        "discussion": deepcopy(discussion)}
             if live:
                 payload["live_result"] = live
         return payload
@@ -1748,6 +1760,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
     base = Path(runs_dir).resolve()
     base.mkdir(parents=True, exist_ok=True)
     store = JobStore(base)
+    feedback = FeedbackStore(store.checkpoints)
     runtime = None
 
     class Handler(BaseHTTPRequestHandler):
@@ -1797,6 +1810,9 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                         "runs": scan_local_runs(base, repo_root=history_repo_root)})
                 elif route.path == "/api/req/checkpoints":
                     self._requirements(route.path, {"run_id": parse_qs(route.query).get("run_id", [None])[0]})
+                elif route.path == "/api/req/suggestions":
+                    run_id = parse_qs(route.query).get("run_id", [None])[0]
+                    self._suggestions({"run_id": run_id})
                 elif route.path == "/api/req/replay":
                     self._handle_replay(parse_qs(route.query, keep_blank_values=True))
                 elif route.path == "/api/run" or route.path.startswith("/api/run/"):
@@ -1841,6 +1857,69 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 raise ApiError(500, "CHECKPOINT_IO", "检查点读写失败") from exc
             self._send_json(status, result)
 
+        def _suggestions(self, payload):
+            if not isinstance(payload, dict):
+                raise ApiError(400, "INVALID_BODY", "请求体必须是对象")
+            try:
+                with store.operations:
+                    target = store.checkpoints.target(payload.get("run_id"))
+                    if not target.is_dir():
+                        raise ApiError(404, "UNKNOWN_RUN", "找不到可修订的本地运行")
+                    if self.command == "GET":
+                        status, data = 200, {"suggestions": feedback.list(target.name)}
+                    else:
+                        if any(job.state in {"queued", "running", "awaiting_human"}
+                               for job in store.jobs_for(target)):
+                            raise ApiError(409, "JOB_BUSY", "请在当前运行结束后提交修订建议")
+                        action = payload.get("action")
+                        if action == "analyze":
+                            status, data = 201, feedback.analyze(target, payload)
+                        elif action == "apply":
+                            status, data = 202, feedback.start(
+                                target, payload.get("feedback_id"),
+                                lambda: self._feedback_agent(target))
+                        else:
+                            raise ApiError(400, "INVALID_FIELD", "请选择分析或执行建议")
+            except FileNotFoundError as error:
+                raise ApiError(404, "FEEDBACK_SOURCE_NOT_FOUND", "找不到建议或对应的运行产物") from error
+            except ContractError as error:
+                status = 409 if error.code in {"STALE_VERSION", "ANSWER_IN_PROGRESS", "BASELINE_BUSY"} else 422
+                raise ApiError(status, error.code, error.message) from error
+            except ValueError as error:
+                raise ApiError(400, "INVALID_FIELD", str(error)) from error
+            except OSError as error:
+                raise ApiError(500, "FEEDBACK_IO", "建议记录或检查点读写失败") from error
+            self._send_json(status, data)
+
+        def _feedback_agent(self, target):
+            visited = set()
+            while target.name not in visited:
+                visited.add(target.name)
+                jobs = store.jobs_for(target)
+                if jobs:
+                    from .cli_agent import CLIAgent
+                    job = jobs[-1]
+                    if job.backend == "cli":
+                        return CLIAgent(job.cli_profiles)
+                    return LLMAgent(**(job.llm or {})) if job.live else None
+                meta = store.checkpoints.read_job_meta(target.name)
+                if meta:
+                    break
+                source_id = ((_read_json(target / "flow.json") or {}).get("feedback") or {}).get("source_run_id")
+                if not source_id:
+                    break
+                target = store.checkpoints.target(source_id)
+            if not meta:
+                checkpoint = next(target.glob("discussion/*/checkpoint.json"), None)
+                agent_name = (_read_json(checkpoint) or {}).get("agent_name") if checkpoint else "mock"
+                meta = {"live": agent_name not in (None, "mock"), "backend": "cli" if agent_name == "cli" else "api"}
+            options = _parse_generate({"idea": "人工建议定向修订", "live": meta.get("live", False),
+                                       "backend": meta.get("backend", "api")}, runtime)
+            if options["backend"] == "cli":
+                from .cli_agent import CLIAgent
+                return CLIAgent(options["cli_profiles"])
+            return LLMAgent(**options["llm"]) if options["live"] else None
+
         def do_POST(self) -> None:  # noqa: N802
             nonlocal runtime
             route = urlparse(self.path)
@@ -1850,9 +1929,12 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                                       "/api/spec/confirm", "/api/llm/config", "/api/llm/test",
                                       "/api/job/pause", "/api/job/resume", "/api/job/answer",
                                       "/api/job/retry", "/api/job/resume_run",
-                                      "/api/req/checkpoints", "/api/req/rollback"):
+                                      "/api/req/checkpoints", "/api/req/rollback", "/api/req/suggestions"):
                     raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
                 payload = self._read_json()
+                if route.path == "/api/req/suggestions":
+                    self._suggestions(payload)
+                    return
                 if route.path in ("/api/req/checkpoints", "/api/req/rollback", "/api/job/resume_run"):
                     self._requirements(route.path, payload)
                     return
