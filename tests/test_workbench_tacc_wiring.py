@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPECS = ROOT / "cases/specs"
@@ -26,6 +26,22 @@ class WiringTest(unittest.TestCase):
         self.a.auto_deps = False
         self.a.provider = TranscriptProvider(SPECS / "wordcount.transcript.json")
         self.raw = (SPECS / "wordcount.spec.json").read_bytes()
+
+    def test_invalid_categories_stop_before_profile(self):
+        import testgen
+        import workbench_tacc
+
+        for categories, reason in [(['normal'], 'CATEGORY_REASON_MISSING'),
+                                   (['unknown'], 'BAD_CATEGORY_APPLICABILITY')]:
+            with self.subTest(reason=reason):
+                spec = json.loads(self.raw)
+                spec['acceptance'][-1]['categories'] = categories
+                provider = Mock(side_effect=AssertionError('unexpected profile call'))
+                with self.assertRaises(testgen.TestgenError) as caught:
+                    workbench_tacc.prepare(self.out, spec, provider, use_paired=False)
+                provider.assert_not_called()
+                self.assertEqual(caught.exception.reason, reason)
+                self.assertTrue(workbench_tacc.permanent(caught.exception))
 
     def test_utf8_command_output(self):
         self.out.mkdir(parents=True, exist_ok=True)

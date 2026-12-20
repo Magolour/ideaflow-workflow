@@ -3848,6 +3848,163 @@ global.setTimeout = realSetTimeout;
                                 capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证入口 2 预检报错与 profile/scaffold 诊断展示")
+    def test_spec_import_error_and_profile_scaffold_diagnostics(self):
+        """入口 2 导入规格 400/422 报错需完整展示 code 与 message；profile_validation_failed 与 scaffold_failed 需在时间线/诊断区/检查器完整呈现。"""
+        js = (ROOT / "modules/visualization/web/app.js").read_text(encoding="utf-8")
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+function makeNode(key) {
+  return {
+    key,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    options: [],
+    classList: { toggle() {}, add() {}, remove() {} },
+    addEventListener() {},
+    focus() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+}
+const document = {
+  querySelector: (key) => (nodes[key] ||= makeNode(key)),
+  querySelectorAll: () => [],
+  createElement: (tag) => makeNode(tag),
+  addEventListener() {},
+};
+const location = { search: "", href: "http://localhost/", hash: "" };
+const window = { location };
+const history = { replaceState() {} };
+const responses = [
+  {
+    status: 422,
+    body: {
+      error: {
+        code: "CATEGORY_REASON_MISSING",
+        message: "验收 ACC-01 排除了 boundary 类别但缺少明确依据",
+        details: { hint: "请为 boundary 补充排除依据" },
+      },
+    },
+  },
+  {
+    status: 400,
+    body: {
+      error: "BAD_CATEGORY_APPLICABILITY",
+      message: "验收 ACC-02 类别适用性字段必须是对象",
+    },
+  },
+  {
+    status: 400,
+    body: {
+      error: "规格 JSON 缺少顶层 acceptance 字段",
+    },
+  },
+];
+const fetch = async () => {
+  const next = responses.shift();
+  return {
+    ok: false,
+    status: next.status,
+    headers: { get: () => "application/json" },
+    text: async () => JSON.stringify(next.body),
+  };
+};
+""" + js.rsplit("init();", 1)[0] + r"""
+render = () => {};
+
+(async () => {
+  NR.tab = "spec";
+  $("#nrSpec").value = '{"spec_id":"SPEC-1"}';
+
+  await startNewRun();
+  assert.equal($("#nrError").hidden, false);
+  assert.match($("#nrError").textContent, /CATEGORY_REASON_MISSING: 验收 ACC-01 排除了 boundary 类别但缺少明确依据/);
+  assert.match($("#nrError").textContent, /HTTP 422/);
+  assert.match($("#nrError").textContent, /请为 boundary 补充排除依据/);
+
+  await startNewRun();
+  assert.match($("#nrError").textContent, /BAD_CATEGORY_APPLICABILITY: 验收 ACC-02 类别适用性字段必须是对象/);
+  assert.match($("#nrError").textContent, /HTTP 400/);
+
+  await startNewRun();
+  const plainText = $("#nrError").textContent;
+  assert.match(plainText, /规格 JSON 缺少顶层 acceptance 字段/);
+  assert.equal(plainText.split("规格 JSON 缺少顶层 acceptance 字段").length - 1, 1, "纯字符串 error 不应重复拼接");
+
+  // 验证 profile_validation_failed 与 scaffold_failed 在事件时间线、执行诊断区、检查器与人工门中的完整展示
+  const longProfileDetail = "产品画像第 1 次校验未通过（定点补丁 modules:MOD-01）：ValueError: " + "验收 ACC-01 缺少 boundary 场景覆盖，需要补齐对应测试引用 ".repeat(3) + "TAIL_MARKER_PROFILE";
+  const longScaffoldDetail = "自动装配准备失败：ValueError: " + "产品画像连续 3 次校验未通过导致无法生成工作区骨架 ".repeat(3) + "TAIL_MARKER_SCAFFOLD";
+  S.mode = "live";
+  S.stage = "execution";
+  S.progress = {
+    instance_id: "INST-DIAG",
+    plan_id: "PLAN-DIAG",
+    plan_version: 1,
+    phase: "execution",
+    status: "waiting_human",
+    total: 1,
+    done: 0,
+    tasks: [{ task_id: "T1", name: "核心实现", status: "pending", evidence: [] }],
+    waiting_on: { gate_type: "scaffold_failed", object_id: "PLAN-DIAG", detail: longScaffoldDetail, reason: longScaffoldDetail },
+  };
+  S.events = [
+    { seq: 1, ts: "2026-12-20T05:00:00Z", action: "plan_validated", object_id: "PLAN-DIAG", detail: "计划校验通过" },
+    { seq: 2, ts: "2026-12-20T05:00:05Z", action: "profile_validation_failed", object_id: "PLAN-DIAG", detail: longProfileDetail },
+    { seq: 3, ts: "2026-12-20T05:00:12Z", action: "scaffold_failed", object_id: "PLAN-DIAG", detail: longScaffoldDetail },
+  ];
+
+  // 1. eventsForStage 将 profile_validation_failed 与 scaffold_failed 正确归入 execution
+  assert.deepEqual(eventsForStage(S.events, "execution").map((e) => e.seq), [2, 3]);
+
+  // 2. 事件日志页展示中文友好标签与完整 detail
+  const eventsHtml = pageExecutionEvents();
+  assert.match(eventsHtml, /画像校验未通过 \(profile_validation_failed\)/);
+  assert.match(eventsHtml, /装配检查失败 \(scaffold_failed\)/);
+  assert.match(eventsHtml, /TAIL_MARKER_PROFILE/);
+  assert.match(eventsHtml, /TAIL_MARKER_SCAFFOLD/);
+
+  // 3. 运行概览与阶段检查器不截断长 detail
+  renderRunOverview();
+  assert.match($("#inspector").innerHTML, /画像校验未通过 \(profile_validation_failed\)/);
+  assert.match($("#inspector").innerHTML, /TAIL_MARKER_PROFILE/);
+  assert.match($("#inspector").innerHTML, /TAIL_MARKER_SCAFFOLD/);
+
+  renderStageInspector("execution");
+  assert.match($("#inspector").innerHTML, /画像校验未通过 \(profile_validation_failed\)/);
+  assert.match($("#inspector").innerHTML, /TAIL_MARKER_PROFILE/);
+
+  // 4. 执行诊断区（executionFocusCard）与人工门横幅（gateBanner）均完整呈现错误详情
+  const focusHtml = executionFocusCard([], { running: 0, failed: 0, done: 0 }, 0);
+  assert.match(focusHtml, /data-scaffold-diagnostic="1"/);
+  assert.match(focusHtml, /装配检查失败 \(scaffold_failed\)/);
+  assert.match(focusHtml, /TAIL_MARKER_SCAFFOLD/);
+
+  const bannerHtml = gateBanner(S.progress.waiting_on);
+  assert.match(bannerHtml, /装配失败接管/);
+  assert.match(bannerHtml, /TAIL_MARKER_SCAFFOLD/);
+
+  // 5. 尚未进入 scaffold_failed 人工门、仅发生 profile_validation_failed 重试时，执行诊断区同样展示画像校验错误
+  S.progress.waiting_on = null;
+  S.events = S.events.slice(0, 2);
+  const retryFocusHtml = executionFocusCard([], { running: 0, failed: 0, done: 0 }, 0);
+  assert.match(retryFocusHtml, /画像校验未通过 \(profile_validation_failed\)/);
+  assert.match(retryFocusHtml, /TAIL_MARKER_PROFILE/);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

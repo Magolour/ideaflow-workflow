@@ -10,6 +10,7 @@ from plan_adapter import plan_from_spec, plan_from_spec_llm
 from spec_gate import SpecGateError, attach_local_review, validate_spec_review
 from spec_markdown import spec_from_markdown
 import stage_context
+import testgen
 
 
 @dataclass
@@ -130,6 +131,15 @@ def _build_plan(spec: dict, use_llm: bool, provider=None, attempt_log=None) -> d
     return plan_from_spec(spec, with_test_tasks=with_tests)
 
 
+def _validate_import_contract(spec: dict) -> None:
+    validate_spec_review(spec)
+    stage_context.validate_spec_delivery(spec)
+    try:
+        testgen.validate_acceptance_categories(spec)
+    except testgen.TestgenError as exc:
+        raise SpecGateError(exc.reason, exc.detail, status=422) from exc
+
+
 def validate_imported_spec(data) -> dict:
     """导入预检不改变运行状态，也不触发模型生成。"""
     if isinstance(data, str):
@@ -138,8 +148,7 @@ def validate_imported_spec(data) -> dict:
         data = spec_from_markdown(data['spec_markdown'])
     if not isinstance(data, dict) or 'spec_id' not in data or 'modules' not in data:
         raise ValueError('请导入完整的设计规格 JSON 或需求模块导出的 Markdown')
-    validate_spec_review(data)
-    stage_context.validate_spec_delivery(data)
+    _validate_import_contract(data)
     return data
 
 
@@ -157,8 +166,7 @@ def parse_start(data, requirements_output: Path, list_version: str,
 
     if isinstance(data, dict) and ("spec_id" in data or "modules" in data):
         spec = data
-        validate_spec_review(spec)
-        stage_context.validate_spec_delivery(spec)
+        _validate_import_contract(spec)
         try:
             plan = _build_plan(spec, use_llm, provider, attempt_log=attempt_log)
         except ValueError as exc:

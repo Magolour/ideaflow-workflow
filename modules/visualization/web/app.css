@@ -606,7 +606,8 @@ body[data-mode="replay"] .main { background: repeating-linear-gradient(45deg, tr
   border-radius: var(--r-tag); resize: vertical;
 }
 .field textarea:focus, .field select:focus { outline: 2px solid var(--blue-bg); border-color: var(--blue); }
-.modal-error { margin: 0; color: var(--red); font-size: 12.5px; }
+.modal-error { margin: 0; color: var(--red); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; max-height: 12em; overflow-y: auto; }
+.focus-diag { margin-top: 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid #F5C2C7; background: #FEF2F2; color: #991B1B; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 10em; overflow-y: auto; }
 
 .toast {
   position: fixed; left: 50%; bottom: 48px; transform: translateX(-50%);

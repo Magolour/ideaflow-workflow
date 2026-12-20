@@ -821,7 +821,11 @@
       ],
       "preconditions": [],
       "errors": [],
-      "state_changes": []
+      "state_changes": [],
+      "category_reasons": {
+        "boundary": "健康检查、首页加载与重置为无数值上下界的状态恢复操作",
+        "error": "非管理员越权重置已由 ACC-02 权限验收覆盖"
+      }
     },
     {
       "id": "ACC-02",
@@ -844,7 +848,10 @@
       "errors": [
         "403 forbidden"
       ],
-      "state_changes": []
+      "state_changes": [],
+      "category_reasons": {
+        "boundary": "角色为固定三值枚举（admin/teacher/student），无数值边界"
+      }
     },
     {
       "id": "ACC-03",
@@ -866,7 +873,10 @@
       "errors": [
         "409 conflict"
       ],
-      "state_changes": []
+      "state_changes": [],
+      "category_reasons": {
+        "boundary": "排课冲突按离散时间槽精确匹配，容量边界由 ACC-06 选课满员验证"
+      }
     },
     {
       "id": "ACC-04",
@@ -889,7 +899,10 @@
       "errors": [
         "409 window closed"
       ],
-      "state_changes": []
+      "state_changes": [],
+      "category_reasons": {
+        "boundary": "选课窗口为布尔开关状态（open/closed），无数值边界"
+      }
     },
     {
       "id": "ACC-05",
@@ -909,7 +922,11 @@
       ],
       "preconditions": [],
       "errors": [],
-      "state_changes": []
+      "state_changes": [],
+      "category_reasons": {
+        "boundary": "满员等容量边界拦截已单独在 ACC-06 验证",
+        "error": "重复选课、冲突与重选拦截已单独在 ACC-06 验证"
+      }
     },
     {
       "id": "ACC-06",
@@ -931,7 +948,10 @@
       "errors": [
         "409 enrollment blocked"
       ],
-      "state_changes": []
+      "state_changes": [],
+      "category_reasons": {
+        "normal": "正常选退课主路径已由 ACC-05 覆盖"
+      }
     },
     {
       "id": "ACC-07",
@@ -950,7 +970,11 @@
       ],
       "preconditions": [],
       "errors": [],
-      "state_changes": []
+      "state_changes": [],
+      "category_reasons": {
+        "boundary": "学期切换为固定学期列表查询，无数值上下界",
+        "error": "角色越权查询已由 ACC-02 权限验收覆盖"
+      }
     },
     {
       "id": "ACC-08",
@@ -971,7 +995,10 @@
       "errors": [
         "403 not owner"
       ],
-      "state_changes": []
+      "state_changes": [],
+      "category_reasons": {
+        "boundary": "教师归属校验为集合成员关系，无数值上下界"
+      }
     },
     {
       "id": "ACC-09",
@@ -1014,7 +1041,10 @@
       ],
       "preconditions": [],
       "errors": [],
-      "state_changes": []
+      "state_changes": [],
+      "category_reasons": {
+        "error": "成绩单为当前已登录学生只读汇总查询，越权访问已由 ACC-02 覆盖"
+      }
     }
   ],
   "non_goals": [
@@ -1107,13 +1137,13 @@
     }
   ],
   "escalation": null,
-  "hash": "4b3fbae0f22ffb50a082edfc935cd019b07f147e4e67c1b12fdb0809bf6797bf",
+  "hash": "67b30bc3f592e8f73731949abb331b1687781149e9fc31bf2c059e47343dcf22",
   "review": {
     "status": "approved",
     "spec_ref": {
       "spec_id": "SPEC-JIAOWU-WEB-001",
       "version": 1,
-      "hash": "4b3fbae0f22ffb50a082edfc935cd019b07f147e4e67c1b12fdb0809bf6797bf"
+      "hash": "67b30bc3f592e8f73731949abb331b1687781149e9fc31bf2c059e47343dcf22"
     },
     "snapshot_ref": {
       "snapshot_id": "REQSET-JIAOWU-WEB-001",
@@ -1124,7 +1154,7 @@
       "spec_ref": {
         "spec_id": "SPEC-JIAOWU-WEB-001",
         "version": 1,
-        "hash": "4b3fbae0f22ffb50a082edfc935cd019b07f147e4e67c1b12fdb0809bf6797bf"
+        "hash": "67b30bc3f592e8f73731949abb331b1687781149e9fc31bf2c059e47343dcf22"
       },
       "snapshot_ref": {
         "snapshot_id": "REQSET-JIAOWU-WEB-001",
@@ -1155,7 +1185,7 @@
           "measurable": 10
         }
       },
-      "hash": "260dbecedcac2629a6c36766e8bf83daabba90e4c8f838daef624d927e89ba0b"
+      "hash": "f5b5584b66d9eed70fe4b96c531271e8f9848963c1d6dff07b981dcf7cc7af19"
     },
     "question": null
   }
