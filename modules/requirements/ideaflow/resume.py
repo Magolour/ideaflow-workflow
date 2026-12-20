@@ -611,7 +611,8 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                     "issue": baseline.task_view_issue(issue, include_closure=True),
                     "issue_ids": [issue["id"]],
                     "diagnosis_issues": [baseline.task_view_issue(issue, include_closure=True)],
-                    "requirement_draft": baseline.task_view_draft(),
+                    "requirement_draft": baseline.task_view_draft(
+                        focus_requirement_ids=baseline.focused_requirement_ids([issue])),
                     "failure_history": list(issue.get("failed_fixes") or [])[-4:],
                 }
                 last_error = ""
@@ -667,7 +668,9 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                              if set(str(i) for i in (g.get("issue_ids") or [])) & active_ids
                              and g.get("status") != "resolved"]
             covered = {str(i) for g in active_groups for i in (g.get("issue_ids") or [])}
-            draft = baseline.task_view_draft()
+            full_draft = baseline.task_view_draft()
+            focus_req_ids = baseline.focused_requirement_ids(open_issues, active_groups)
+            draft = baseline.task_view_draft(focus_requirement_ids=focus_req_ids)
             agent_open = [{
                 **baseline.task_view_issue(row, include_closure=False),
             } for row in baseline.issues
@@ -726,7 +729,8 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                                      for row in agent_open),
                 "baseline_version": baseline.version,
                 "baseline_hash": baseline.hash,
-                "requirement_draft": draft, "issues": agent_open,
+                "requirement_draft": draft, "_full_requirement_draft": full_draft,
+                "issues": agent_open,
                 "issue_groups": compact_groups,
                 "issue_targets": issue_targets,
                 "constraints": baseline.constraints, "policy": POLICY_TEXT,
@@ -750,10 +754,15 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                 ctx["issue_targets"] = {
                     key: deepcopy(value) for key, value in issue_targets.items()
                     if key in keep_ids}
-                ctx["allowed_references"] = allowed_references(ctx)
+                row_focus = baseline.focused_requirement_ids(rows, ctx["issue_groups"])
+                ctx["requirement_draft"] = baseline.task_view_draft(
+                    focus_requirement_ids=row_focus)
+                ctx["allowed_references"] = allowed_references(
+                    {**ctx, "requirement_draft": full_draft})
                 return ctx
 
-            base_context["allowed_references"] = allowed_references(base_context)
+            base_context["allowed_references"] = allowed_references(
+                {**base_context, "requirement_draft": full_draft})
             revisions: list[dict[str, Any]] = []
             last_error = ""
             last_raw = None

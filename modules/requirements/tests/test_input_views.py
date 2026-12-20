@@ -8,8 +8,9 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from ideaflow.agents import LLMAgent, MockAgent, output_budget_prompt
-from ideaflow.baseline import (Baseline, mock_baseline_output,
+from ideaflow.agents import (LLMAgent, MockAgent, _compact_model_context,
+                             allowed_reference_prompt, output_budget_prompt)
+from ideaflow.baseline import (Baseline, allowed_references, mock_baseline_output,
                                normalize_baseline_output, normalize_review_output,
                                normalize_verify_output)
 from ideaflow.contracts import ContractError
@@ -103,6 +104,100 @@ class InputTaskViewTest(unittest.TestCase):
                 {"issue_id": "ISS-002", "verified": True, "note": "顺手复核"}]},
                 role_id="ba", context=context)
         self.assertEqual(caught.exception.code, "UNKNOWN_ISSUE")
+
+    def test_llm_model_context_strips_target_catalog_and_scopes_revision_draft(self):
+        baseline = _baseline()
+        # 构造多条需求，验证局部修订视图只展开焦点需求，其余需求以紧凑索引呈现
+        for idx in range(2, 6):
+            req = deepcopy(baseline.requirements[0])
+            req["id"] = f"R-0{idx}"
+            req["name"] = f"扩展需求{idx}"
+            req["text"] = f"扩展需求正文{idx}：" + "业务规则细节" * 40
+            baseline.requirements.append(req)
+        issue = {
+            "id": "ISS-010", "role": "ba", "requirement_id": "R-01",
+            "field": "rules", "text": "R-01 缺少规则", "status": "open",
+            "target_refs": ["R-01.rules"], "requirement_refs": ["R-01"],
+            "target_path": "R-01.rules", "target_value": baseline.requirements[0]["rules"],
+            "counterexample": "输入边界值时无定义",
+        }
+        full_draft = baseline.task_view_draft()
+        focus_ids = baseline.focused_requirement_ids([issue])
+        self.assertEqual(focus_ids, {"R-01"})
+        scoped_draft = baseline.task_view_draft(focus_requirement_ids=focus_ids)
+        self.assertIn("acceptance", scoped_draft["requirements"][0])
+        self.assertEqual(scoped_draft["requirements"][1]["id"], "R-02")
+        self.assertNotIn("text", scoped_draft["requirements"][1])
+        self.assertLess(len(json.dumps(scoped_draft, ensure_ascii=False)),
+                        len(json.dumps(full_draft, ensure_ascii=False)))
+
+        raw_ctx = {
+            "baseline_version": baseline.version,
+            "baseline_hash": baseline.hash,
+            "requirement_draft": scoped_draft,
+            "_full_requirement_draft": full_draft,
+            "issues": [issue],
+            "issue_targets": {"ISS-010": {"target_path": "R-01.rules", "target_value": []}},
+            "issue_ids": ["ISS-010"],
+        }
+        raw_ctx["allowed_references"] = allowed_references({**raw_ctx, "requirement_draft": full_draft})
+        self.assertIn("target_catalog", raw_ctx["allowed_references"])
+
+        compact = _compact_model_context("revise_draft", raw_ctx)
+        self.assertNotIn("_full_requirement_draft", compact)
+        self.assertIn("allowed_references", compact)
+        self.assertNotIn("target_catalog", compact["allowed_references"])
+        self.assertNotIn("target_refs", compact["allowed_references"])
+        self.assertIn("requirement_fields", compact["allowed_references"])
+        self.assertNotIn("issue_targets", compact)
+        prompt_refs = allowed_reference_prompt(raw_ctx)
+        self.assertIn("<R-ID>.{", prompt_refs)
+        self.assertNotIn("R-05.acceptance", prompt_refs)
+
+    def test_verification_view_compacts_product_diffs_and_old_revisions(self):
+        baseline = _baseline()
+        unchanged_goal = baseline.product["goal"]
+        product_v1 = deepcopy(baseline.product)
+        product_v2 = deepcopy(baseline.product)
+        product_v2["non_goals"] = [{"item": "不做云同步", "reason": "首版离线"}]
+        product_v3 = deepcopy(product_v2)
+        product_v3["launch_conditions"] = ["完成本地验收"]
+        baseline.product = deepcopy(product_v3)
+        baseline.version = 3
+        baseline.issues = [{
+            "id": "ISS-020", "role": "ba", "requirement_id": "product",
+            "field": "launch_conditions", "kind": "defect",
+            "category": "requirement_defect", "text": "缺少上线条件",
+            "counterexample": "无法判断上线门槛", "status": "pending_verification",
+            "revision_id": "REV-002", "target_refs": ["product.launch_conditions"],
+            "requirement_refs": ["product"],
+        }]
+        baseline.revisions = [
+            {"id": "REV-001", "issue_id": "ISS-020", "requirement_id": "product",
+             "action": "accept", "changed_fields": ["non_goals"], "reason": "旧轮次尝试",
+             "product_before": product_v1, "product_after": product_v2,
+             "baseline_version": 2, "baseline_hash": "old"},
+            {"id": "REV-002", "issue_id": "ISS-020", "requirement_id": "product",
+             "action": "accept", "changed_fields": ["launch_conditions"], "reason": "补充上线条件",
+             "product_before": product_v2, "product_after": product_v3,
+             "baseline_version": 3, "baseline_hash": baseline.hash},
+        ]
+        view = baseline.task_view_verification(baseline.issues, idea="测试")
+        case = view["cases"][0]
+        # 仅保留发生变化的 product 字段 diff，不回灌未变化的 product.goal
+        self.assertIn("launch_conditions", case["revision"]["product_after"])
+        self.assertNotIn("goal", case["revision"]["product_after"])
+        self.assertNotEqual(case["revision"]["product_before"], case["revision"]["product_after"])
+        # 旧版本历史修订仅保留摘要，不携带完整快照；外层不重复 product_before/after
+        self.assertEqual(len(case["revisions"]), 2)
+        self.assertNotIn("product_before", case["revisions"][0]["revision"])
+        self.assertNotIn("product_before", case["revisions"][1])
+        # 模型序列化视图去重最新修订
+        compact = _compact_model_context("verify_fix", view)
+        self.assertEqual(compact["cases"][0]["revisions"][1],
+                         {"id": "REV-002", "ref": "same_as_case.revision"})
+        self.assertNotIn("requirement_before", compact["cases"][0])
+        self.assertIn(unchanged_goal, json.dumps(view["cases"][0]["affected_current_rules"], ensure_ascii=False))
 
 
 class ProtocolErrorAggregationTest(unittest.TestCase):

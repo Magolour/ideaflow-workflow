@@ -1229,6 +1229,125 @@ FIELD_PATCH_RULE = (
 PUBLIC_ROLE_RULES = "\n" + ROLE_COMMON_RULES
 
 
+def _factor_target_refs(target_refs: list[Any]) -> tuple[list[str], list[str], list[str], list[str]]:
+    """把大量 R-xx.<field> 路径因式分解，避免把 12×16 条重复路径平铺进提示词。"""
+    req_fields: list[str] = []
+    product_fields: list[str] = []
+    decision_table_fields: list[str] = []
+    extra_refs: list[str] = []
+    for item in target_refs:
+        ref = str(item or "").strip()
+        if not ref:
+            continue
+        if ref.startswith("R-") and "." in ref:
+            _, field_name = ref.split(".", 1)
+            if field_name and field_name not in req_fields:
+                req_fields.append(field_name)
+        elif ref.startswith("product."):
+            if ref not in product_fields:
+                product_fields.append(ref)
+        elif ref.startswith("decision_table."):
+            if ref not in decision_table_fields:
+                decision_table_fields.append(ref)
+        else:
+            if ref not in extra_refs:
+                extra_refs.append(ref)
+    return req_fields, product_fields, decision_table_fields, extra_refs
+
+
+def _compact_allowed_references(refs: dict[str, Any]) -> dict[str, Any]:
+    """给模型消费的合法引用紧凑视图：剥离内部 target_catalog 与平铺的 R-xx.field 笛卡尔积。"""
+    compact: dict[str, Any] = {}
+    for key in ("requirements", "requirement_refs", "evidence_refs",
+                "issue_ids", "readonly_issue_ids", "revision_ids"):
+        value = refs.get(key)
+        if value:
+            compact[key] = list(value) if isinstance(value, (list, tuple)) else value
+    target_refs = refs.get("target_refs")
+    if isinstance(target_refs, (list, tuple)) and target_refs:
+        req_fields, product_fields, dt_fields, extra_refs = _factor_target_refs(list(target_refs))
+        if req_fields:
+            compact["requirement_fields"] = req_fields
+        if product_fields:
+            compact["product_fields"] = product_fields
+        if dt_fields:
+            compact["decision_table_fields"] = dt_fields
+        if extra_refs:
+            compact["extra_target_refs"] = extra_refs
+    return compact
+
+
+def _compact_model_context(stage: str, context: dict[str, Any]) -> dict[str, Any]:
+    """构建发送给模型的紧凑上下文，剥离内部字段、冗余目录与重复快照，不修改原 context。"""
+    model_context: dict[str, Any] = {}
+    for key, value in context.items():
+        if str(key).startswith("_"):
+            continue
+        if key == "allowed_references" and isinstance(value, dict):
+            model_context[key] = _compact_allowed_references(value)
+            continue
+        model_context[key] = value
+    if stage == "critique" and isinstance(model_context.get("requirement_draft"), dict):
+        for empty_key in ("claims", "revision_impact_summary", "existing_issues"):
+            if model_context.get(empty_key) == []:
+                model_context.pop(empty_key, None)
+    if stage == "revise_draft":
+        issues = model_context.get("issues")
+        issue_targets = model_context.get("issue_targets")
+        if isinstance(issues, list) and isinstance(issue_targets, dict) and issue_targets:
+            merged_ids = {
+                str(row.get("id")) for row in issues
+                if isinstance(row, dict) and row.get("id") and "target_path" in row
+            }
+            if set(str(k) for k in issue_targets) <= merged_ids:
+                model_context.pop("issue_targets", None)
+        draft = model_context.get("requirement_draft")
+        has_dc = (isinstance(draft, dict)
+                  and isinstance(draft.get("product"), dict)
+                  and bool(draft["product"].get("delivery_contract")))
+        if has_dc and isinstance(issues, list):
+            compact_issues = []
+            for row in issues:
+                if (isinstance(row, dict)
+                        and isinstance(row.get("must_preserve"), dict)
+                        and "delivery_contract" in row["must_preserve"]):
+                    row_copy = dict(row)
+                    row_copy["must_preserve"] = {
+                        "requirement_id": row["must_preserve"].get("requirement_id") or "product",
+                        "preserved_ref": "product.delivery_contract",
+                    }
+                    compact_issues.append(row_copy)
+                else:
+                    compact_issues.append(row)
+            model_context["issues"] = compact_issues
+    if stage == "verify_fix" and isinstance(model_context.get("cases"), list):
+        compact_cases = []
+        for case in model_context["cases"]:
+            if not isinstance(case, dict):
+                compact_cases.append(case)
+                continue
+            case_copy = dict(case)
+            latest_rev = case_copy.get("revision")
+            latest_id = str(latest_rev.get("id") or "") if isinstance(latest_rev, dict) else ""
+            if latest_id and isinstance(case_copy.get("revisions"), list):
+                compact_entries = []
+                for entry in case_copy["revisions"]:
+                    if (isinstance(entry, dict)
+                            and isinstance(entry.get("revision"), dict)
+                            and str(entry["revision"].get("id") or "") == latest_id):
+                        compact_entries.append({"id": latest_id, "ref": "same_as_case.revision"})
+                    else:
+                        compact_entries.append(entry)
+                case_copy["revisions"] = compact_entries
+            if case_copy.get("requirement_before") is None:
+                case_copy.pop("requirement_before", None)
+            if case_copy.get("requirement_after") is None:
+                case_copy.pop("requirement_after", None)
+            compact_cases.append(case_copy)
+        model_context["cases"] = compact_cases
+    return model_context
+
+
 def allowed_reference_prompt(context: dict[str, Any] | None) -> str:
     """把程序生成的合法引用目录注入提示，避免模型凭记忆填写字段路径。"""
     context = context or {}
@@ -1242,11 +1361,26 @@ def allowed_reference_prompt(context: dict[str, Any] | None) -> str:
         if isinstance(value, dict):
             return "、".join(str(item) for item in value if str(item).strip()) or "无"
         return str(value) if value else "无"
+    target_refs_raw = refs.get("target_refs")
+    if isinstance(target_refs_raw, (list, tuple)) and target_refs_raw:
+        req_fields, product_fields, dt_fields, extra_refs = _factor_target_refs(list(target_refs_raw))
+        parts: list[str] = []
+        if req_fields:
+            parts.append(f"<R-ID>.{{{','.join(req_fields)}}}")
+        if product_fields:
+            parts.append("、".join(product_fields))
+        if dt_fields:
+            parts.append("、".join(dt_fields))
+        if extra_refs:
+            parts.append("、".join(extra_refs))
+        target_refs_text = "；".join(parts) or "无"
+    else:
+        target_refs_text = _values("target_refs")
     issue_ids = _values("issue_ids")
     return (
         "\n本次合法引用目录（程序生成，只能从下列值选择）："
         f"requirement_id/requirement_refs={_values('requirement_refs')}；"
-        f"target_refs={_values('target_refs')}；"
+        f"target_refs={target_refs_text}；"
         f"evidence_refs={_values('evidence_refs')}；issue_ids={issue_ids}。"
         "requirement_refs 只能填需求 ID 或 product；R-01.rules、product.goal、decision_table.* "
         "属于 target_refs，不得填入 requirement_id 或 requirement_refs。"
@@ -1727,13 +1861,12 @@ class LLMAgent:
                               audit_path=self.audit_path)
             client._lock = self._lock
             return client.respond(stage, role, context)
-        model_context = {key: value for key, value in context.items()
-                         if not str(key).startswith("_")}
+        model_context = _compact_model_context(stage, context)
         messages = [
             {"role": "system", "content": self._system_prompt(stage, role, context)},
             {"role": "user", "content": json.dumps(
                 {"stage": stage, "role": role.id, "context": model_context},
-                ensure_ascii=False, sort_keys=True)},
+                ensure_ascii=False, sort_keys=True, separators=(",", ":"))},
         ]
         temperature = 0.2 if stage in ("synthesize", "draft", "baseline", "revise_draft") else role.temperature
         last_error = ""

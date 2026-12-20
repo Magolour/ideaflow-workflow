@@ -3097,7 +3097,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 "issue": baseline.task_view_issue(issue, include_closure=True),
                 "issue_ids": [issue["id"]],
                 "diagnosis_issues": [baseline.task_view_issue(issue, include_closure=True)],
-                "requirement_draft": baseline.task_view_draft(),
+                "requirement_draft": baseline.task_view_draft(
+                    focus_requirement_ids=baseline.focused_requirement_ids([issue])),
                 "failure_history": list(issue.get("failed_fixes") or [])[-4:],
                 "existing_issues": [baseline.task_view_issue(row)
                                     for row in baseline.issues
@@ -3375,7 +3376,9 @@ def run(idea: str, *, constraints: list[str] | None = None,
                          if set(str(i) for i in (g.get("issue_ids") or [])) & active_group_ids
                          and g.get("status") != "resolved"]
         covered_ids = {str(i) for g in active_groups for i in (g.get("issue_ids") or [])}
-        agent_draft = baseline.task_view_draft()
+        full_draft = baseline.task_view_draft()
+        focus_req_ids = baseline.focused_requirement_ids(open_issues, active_groups)
+        agent_draft = baseline.task_view_draft(focus_requirement_ids=focus_req_ids)
         agent_open = [{
             **baseline.task_view_issue(row, include_closure=False),
         } for row in baseline.issues
@@ -3434,6 +3437,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
             "baseline_version": baseline.version,
             "baseline_hash": baseline.hash,
             "requirement_draft": agent_draft,
+            "_full_requirement_draft": full_draft,
             "issues": agent_open,
             "issue_groups": compact_groups,
             "issue_targets": issue_targets,
@@ -3443,7 +3447,8 @@ def run(idea: str, *, constraints: list[str] | None = None,
             "requirement_ids": [row["id"] for row in baseline.requirements],
             "issue_ids": [str(row["id"]) for row in agent_open],
         })
-        coord_context["allowed_references"] = allowed_references(coord_context)
+        coord_context["allowed_references"] = allowed_references(
+            {**coord_context, "requirement_draft": full_draft})
         emit_progress({"type": "role_start", "phase": "discussion", "substage": "respond",
                        "role": SYNTHESIZER.id, "round": cycle})
         revisions: list[dict[str, Any]] = []

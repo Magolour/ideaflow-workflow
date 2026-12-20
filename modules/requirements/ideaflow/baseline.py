@@ -2416,7 +2416,7 @@ def normalize_revision_output(raw: Any, *, context: dict[str, Any]) -> dict[str,
     for item in context.get("issues") or []:
         if isinstance(item, dict) and item.get("id"):
             issue_lookup[str(item["id"])] = item
-    draft_payload = context.get("requirement_draft") or {}
+    draft_payload = context.get("_full_requirement_draft") or context.get("requirement_draft") or {}
     draft_requirements = {
         str(row.get("id")): row for row in (draft_payload.get("requirements") or [])
         if isinstance(row, dict) and row.get("id")
@@ -6901,11 +6901,64 @@ class Baseline:
                              "at": snapshot_now()}]
         return snapshot
 
-    def _compact_requirement(self, row: dict[str, Any]) -> dict[str, Any]:
+    def _compact_requirement(self, row: dict[str, Any], *,
+                             summary_only: bool = False) -> dict[str, Any]:
+        if summary_only:
+            keys = ("id", "name", "priority")
+            return {key: deepcopy(row[key]) for key in keys
+                    if key in row and row.get(key) not in (None, "", [], {})}
         keys = ("id", "name", "text", "user_goal", "priority", "actors",
                 "preconditions", "external_dependencies", "trigger", "normal_flow",
                 "exceptions", "rules", "acceptance", "sources", "decisions", "assumptions")
         return {key: deepcopy(row[key]) for key in keys if key in row}
+
+    def focused_requirement_ids(self, issues: list[dict[str, Any]],
+                                groups: list[dict[str, Any]] | None = None) -> set[str]:
+        """提取当前待处理问题及根因组直接涉及的需求编号集合，用于修订/诊断的局部上下文投影。"""
+        known_req_ids = {str(row.get("id") or "") for row in self.requirements if row.get("id")}
+        focused: set[str] = set()
+
+        def _collect_ref(raw: Any) -> None:
+            ref = str(raw or "").strip()
+            if not ref:
+                return
+            base = ref.split(".", 1)[0]
+            if base in known_req_ids:
+                focused.add(base)
+
+        def _collect_issue(issue: dict[str, Any]) -> None:
+            if not isinstance(issue, dict):
+                return
+            _collect_ref(issue.get("requirement_id"))
+            _collect_ref(issue.get("target_path"))
+            _collect_ref(issue.get("target_ref"))
+            for key in ("requirement_refs", "target_refs", "evidence_refs"):
+                for item in (issue.get(key) or []):
+                    _collect_ref(item)
+            if str(issue.get("requirement_id") or "") == "product":
+                dc = (self.product or {}).get("delivery_contract")
+                if isinstance(dc, dict) and isinstance(dc.get("references"), dict):
+                    for ref_val in dc["references"].values():
+                        _collect_ref(ref_val)
+
+        issue_by_id = {str(row.get("id") or ""): row for row in self.issues if isinstance(row, dict)}
+        for issue in issues or []:
+            _collect_issue(issue)
+            for member_id in (issue.get("group_issue_ids") or []):
+                member = issue_by_id.get(str(member_id))
+                if member:
+                    _collect_issue(member)
+        for group in groups or []:
+            if not isinstance(group, dict):
+                continue
+            for member_id in (group.get("issue_ids") or []):
+                member = issue_by_id.get(str(member_id))
+                if member:
+                    _collect_issue(member)
+            for report in (group.get("reports") or []):
+                if isinstance(report, dict):
+                    _collect_ref(report.get("requirement_id"))
+        return focused
 
     def task_view_issue(self, issue: dict[str, Any], *,
                         include_closure: bool = True) -> dict[str, Any]:
@@ -6935,8 +6988,13 @@ class Baseline:
             }
         return row
 
-    def task_view_draft(self, *, reference_only: bool = False) -> dict[str, Any]:
-        """当前生效内容的紧凑视图：保留业务字段，去掉历史、审查和预算。"""
+    def task_view_draft(self, *, reference_only: bool = False,
+                        focus_requirement_ids: set[str] | list[str] | None = None) -> dict[str, Any]:
+        """当前生效内容的紧凑视图：保留业务字段，去掉历史、审查和预算。
+
+        提供 focus_requirement_ids 时，仅对焦点需求保留完整字段，其余需求以精简索引呈现，
+        避免局部修订/诊断时反复发送全量无关需求正文。
+        """
         if reference_only:
             requirements = [{"id": row.get("id")} for row in self.requirements if row.get("id")]
             product = {}
@@ -6946,16 +7004,29 @@ class Baseline:
             revisions = [{"id": row.get("id")} for row in self.revisions if row.get("id")]
             table = {}
         else:
-            requirements = [self._compact_requirement(row) for row in self.requirements]
+            focus_set = ({str(rid).strip() for rid in focus_requirement_ids if str(rid).strip()}
+                         if focus_requirement_ids is not None else None)
+            requirements = [
+                self._compact_requirement(
+                    row,
+                    summary_only=(focus_set is not None and str(row.get("id") or "") not in focus_set),
+                )
+                for row in self.requirements
+            ]
             product = {key: deepcopy(self.product[key]) for key in PRODUCT_FIELDS
                        if key in (self.product or {})}
             assumptions = [{
                 key: deepcopy(row.get(key))
                 for key in ("id", "text", "verify_by", "status", "superseded_by",
                             "superseded_version", "source")
-                if key in row
+                if key in row and (key in {"id", "text", "verify_by"}
+                                   or row.get(key) not in (None, "", [], {}))
             } for row in self.effective_assumptions()]
-            decisions = [deepcopy(row) for row in self.decisions]
+            decisions = [{
+                key: deepcopy(val) for key, val in row.items()
+                if key in {"id", "scope", "choice", "reason", "policy"}
+                or val not in (None, "", [], {})
+            } for row in self.decisions if isinstance(row, dict)]
             issues = [{"id": row.get("id"), "status": row.get("status"),
                        "requirement_id": row.get("requirement_id")}
                       for row in self.issues if row.get("id")]
@@ -7030,11 +7101,6 @@ class Baseline:
             related[rid] = {key: deepcopy(row[key]) for key in keep_keys if key in row}
         if related:
             result["related_requirements"] = deepcopy(related)
-            primary = related.get(requirement_id)
-            if primary is not None:
-                result["requirement"] = deepcopy(primary)
-            else:
-                result["requirement"] = deepcopy(next(iter(related.values())))
         if requirement_id == "product" or any(ref == "product" or ref.startswith("product.")
                                               for ref in refs):
             result["product"] = {key: deepcopy(self.product[key])
@@ -7106,19 +7172,72 @@ class Baseline:
         revision_by_id = {str(row.get("id")): row for row in self.revisions
                           if isinstance(row, dict) and row.get("id")}
 
-        def _compact_revision(revision: dict[str, Any]) -> dict[str, Any]:
-            return {
+        def _diff_mapping(before: Any, after: Any) -> tuple[Any, Any]:
+            if not isinstance(before, dict) or not isinstance(after, dict):
+                return deepcopy(before), deepcopy(after)
+            if before == after:
+                return {}, {}
+            b_diff: dict[str, Any] = {}
+            a_diff: dict[str, Any] = {}
+            for key in sorted(set(before) | set(after)):
+                b_val = before.get(key)
+                a_val = after.get(key)
+                if b_val == a_val:
+                    continue
+                if key == "delivery_contract" and isinstance(b_val, dict) and isinstance(a_val, dict):
+                    sub_b, sub_a = _diff_mapping(b_val, a_val)
+                    if sub_b or sub_a:
+                        b_diff[key] = sub_b
+                        a_diff[key] = sub_a
+                else:
+                    if key in before:
+                        b_diff[key] = deepcopy(b_val)
+                    if key in after:
+                        a_diff[key] = deepcopy(a_val)
+            return b_diff, a_diff
+
+        def _compact_revision(revision: dict[str, Any], *,
+                              include_snapshots: bool = True) -> dict[str, Any]:
+            base_keys = (
+                "id", "issue_id", "requirement_id", "action",
+                "changed_fields", "reason", "version_before",
+                "baseline_version", "baseline_hash",
+            )
+            detail_keys = (
+                "assumption_updates", "decision_updates", "decision_table",
+                "acceptance_changes", "acceptance_mapping", "acceptance_review",
+                "unchanged_refs", "conditions", "new_requirement",
+                "target_refs", "requirement_refs",
+            )
+            keys = base_keys + detail_keys if include_snapshots else base_keys
+            compact = {
                 key: deepcopy(revision.get(key))
-                for key in ("id", "issue_id", "requirement_id", "action",
-                            "changed_fields", "reason",
-                            "product_before", "product_after", "assumption_updates",
-                            "decision_updates", "decision_table", "acceptance_changes",
-                            "acceptance_mapping", "acceptance_review", "unchanged_refs",
-                            "conditions", "new_requirement", "target_refs",
-                            "requirement_refs", "version_before", "hash_before",
-                            "baseline_version", "baseline_hash")
+                for key in keys
                 if key in revision and revision.get(key) not in (None, "", [], {})
             }
+            if include_snapshots and ("product_before" in revision or "product_after" in revision):
+                p_before, p_after = _diff_mapping(revision.get("product_before"),
+                                                  revision.get("product_after"))
+                if p_before or p_after:
+                    compact["product_before"] = p_before
+                    compact["product_after"] = p_after
+            return compact
+
+        def _compact_req_snapshot(before: Any, after: Any,
+                                  changed_fields: list[Any] | None) -> tuple[Any, Any]:
+            if isinstance(before, dict) and isinstance(after, dict):
+                keep = {"id", "name"}
+                for item in (changed_fields or []):
+                    if isinstance(item, str) and item.strip():
+                        keep.add(item.strip())
+                for key in set(before) | set(after):
+                    if before.get(key) != after.get(key):
+                        keep.add(key)
+                return (
+                    {k: deepcopy(before[k]) for k in sorted(keep) if k in before},
+                    {k: deepcopy(after[k]) for k in sorted(keep) if k in after},
+                )
+            return deepcopy(before), deepcopy(after)
 
         for issue in issues:
             group = self.group_for_issue(str(issue.get("id") or "")) or {}
@@ -7137,28 +7256,53 @@ class Baseline:
             if revision is not None and revision not in group_revisions:
                 group_revisions.append(revision)
             revision = group_revisions[-1] if group_revisions else revision
-            compact_revision = _compact_revision(revision) if isinstance(revision, dict) else None
-            revision_before = deepcopy(revision.get("before")) if isinstance(revision, dict) else None
-            revision_after = deepcopy(revision.get("after")) if isinstance(revision, dict) else None
-            revision_entries = [{
-                "revision": _compact_revision(entry),
-                "requirement_before": deepcopy(entry.get("before")),
-                "requirement_after": deepcopy(entry.get("after")),
-                "product_before": deepcopy(entry.get("product_before")),
-                "product_after": deepcopy(entry.get("product_after")),
-            } for entry in group_revisions]
+            latest_version = revision.get("baseline_version") if isinstance(revision, dict) else self.version
+            compact_revision = _compact_revision(revision, include_snapshots=True) if isinstance(revision, dict) else None
+            revision_before, revision_after = (
+                _compact_req_snapshot(revision.get("before"), revision.get("after"),
+                                      revision.get("changed_fields"))
+                if isinstance(revision, dict) else (None, None)
+            )
+            revision_entries: list[dict[str, Any]] = []
+            for entry in group_revisions:
+                is_current = (entry is revision
+                              or (latest_version is not None
+                                  and entry.get("baseline_version") == latest_version))
+                entry_row: dict[str, Any] = {
+                    "revision": _compact_revision(entry, include_snapshots=is_current),
+                }
+                if is_current:
+                    e_before, e_after = _compact_req_snapshot(
+                        entry.get("before"), entry.get("after"), entry.get("changed_fields"))
+                    if e_before is not None:
+                        entry_row["requirement_before"] = e_before
+                    if e_after is not None:
+                        entry_row["requirement_after"] = e_after
+                revision_entries.append(entry_row)
             target_refs = [str(ref) for ref in (issue.get("target_refs") or [])
                            if str(ref).strip()]
             if issue.get("target_path") and str(issue.get("target_path")) not in target_refs:
                 target_refs.append(str(issue.get("target_path")))
             target_current = {ref: self.target_current_value(ref) for ref in target_refs}
             must_preserve = self.revision_must_preserve(issue)
+            affected_rules = self.affected_current_rules(issue)
+            if "product.delivery_contract" in target_current:
+                if isinstance(must_preserve, dict) and "delivery_contract" in must_preserve:
+                    must_preserve = {
+                        "requirement_id": must_preserve.get("requirement_id") or "product",
+                        "preserved_ref": "product.delivery_contract",
+                    }
+                if isinstance(affected_rules.get("product"), dict) and "delivery_contract" in affected_rules["product"]:
+                    affected_rules["product"] = {
+                        key: val for key, val in affected_rules["product"].items()
+                        if key != "delivery_contract"
+                    }
             issue_view = self.task_view_issue(issue, include_closure=False)
             for drop_key in ("suggestion", "consequence", "severity", "role", "round",
                              "closed_version", "group_id", "group_root_rule", "group_issue_ids"):
                 issue_view.pop(drop_key, None)
             closure = self.task_view_issue(issue, include_closure=True)["closure_conditions"]
-            cases.append({
+            case_row: dict[str, Any] = {
                 "issue": issue_view,
                 "closure_conditions": {
                     **closure,
@@ -7171,7 +7315,7 @@ class Baseline:
                 "requirement_before": revision_before,
                 "requirement_after": revision_after,
                 "target_current_values": target_current,
-                "affected_current_rules": self.affected_current_rules(issue),
+                "affected_current_rules": affected_rules,
                 "group_id": group.get("id"),
                 "group_issue_ids": list(group.get("issue_ids") or []),
                 "group_counterexamples": list(deepcopy(group.get("counterexamples") or [])),
@@ -7182,7 +7326,8 @@ class Baseline:
                      if key in row}
                     for row in (group.get("reports") or []) if isinstance(row, dict)
                 ],
-            })
+            }
+            cases.append(case_row)
         draft = self.task_view_draft(reference_only=True)
         return {
             "task_view": "verification",
