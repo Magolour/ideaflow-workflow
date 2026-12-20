@@ -431,6 +431,27 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                         say(f"  · {stage}/{role_obj.id} 完整 JSON {observation['output_chars']} 字符，"
                             f"超过任务调整上限 {observation['adjust_above']}，已保存并记录超长原因")
             except ContractError as error:
+                if error.code == "REVISION_PROTOCOL_INVALID":
+                    # 协议示例在调用模型前即被真实校验拒绝，不是真实模型调用。
+                    baseline.budget["total_calls"] = max(
+                        0, int(baseline.budget.get("total_calls") or 0) - 1)
+                    stages = baseline.budget.get("calls_by_stage") or {}
+                    if stage in stages:
+                        stages[stage] = max(0, int(stages.get(stage) or 0) - 1)
+                        if not stages[stage]:
+                            stages.pop(stage, None)
+                    if stage == "revise_draft":
+                        baseline.budget["revision_calls"] = max(
+                            0, int(baseline.budget.get("revision_calls") or 0) - 1)
+                    if repair_task in {"field_patch", "contract_update_patch",
+                                       "delivery_contract_patch"}:
+                        baseline.budget["field_repairs"] = max(
+                            0, int(baseline.budget.get("field_repairs") or 0) - 1)
+                    elif (params.get("protocol_retry")
+                          or params.get("previous_raw_output") is not None):
+                        baseline.budget["protocol_retries"] = max(
+                            0, int(baseline.budget.get("protocol_retries") or 0) - 1)
+                    raise
                 blocks = baseline.budget.setdefault("failed_calls", [])
                 blocks.append({
                     "stage": stage, "role": role_obj.id, "code": error.code,
@@ -741,6 +762,7 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                 "baseline_hash": baseline.hash,
                 "requirement_draft": draft, "_full_requirement_draft": full_draft,
                 "issues": agent_open,
+                "acceptance_catalog": baseline.acceptance_catalog(agent_open),
                 "issue_groups": compact_groups,
                 "issue_targets": issue_targets,
                 "constraints": baseline.constraints, "policy": POLICY_TEXT,
@@ -829,6 +851,7 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                     batches.append(group_rows)
                 else:
                     batches.append([row])
+            protocol_internal_error: ContractError | None = None
             for batch_rows in batches:
                 group_key = _candidate_key(batch_rows)
                 cached = cached_candidates.get(group_key)
@@ -867,6 +890,19 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                         last_raw = getattr(error, "raw_output", last_raw)
                         batch_raw = last_raw
                         say(f"协调者修订失败（{'、'.join(group_key)}）：{error.message}")
+                        if error.code == "REVISION_PROTOCOL_INVALID":
+                            protocol_internal_error = error
+                            baseline.budget["internal_error"] = {
+                                "stage": "revise_draft",
+                                "kind": "internal_protocol_error",
+                                "code": error.code,
+                                "message": error.message,
+                                "detail": deepcopy(detail),
+                                "source_version": source_version,
+                                "at": now_iso(),
+                            }
+                            baseline.stop_reason = "internal_error"
+                            break
                         if (attempt < 2 and error.code not in _PROVIDER_NONRETRYABLE):
                             attempt_context, _detail = role_repair_context(
                                 group_context, error, stage="revise_draft",
@@ -906,16 +942,17 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                   "substage": "respond", "role": SYNTHESIZER.id, "round": cycle})
             if last_error and not revisions:
                 baseline.budget["failed_stage"] = "revise_draft"
-                baseline.budget.setdefault("output_protocol_blocks", []).append({
-                    "stage": "revise_draft", "failed_stage": "revise_draft",
-                    "role": SYNTHESIZER.id,
-                    "issue_ids": [str(row.get("id")) for row in agent_open],
-                    "error": {"code": "REVISION_OUTPUT_INVALID", "message": last_error},
-                    "baseline_version": baseline.version,
-                    "baseline_hash": baseline.hash,
-                    "at": now_iso(),
-                })
-                baseline.stop_reason = baseline.stop_reason or "protocol_recovery_failed"
+                if protocol_internal_error is None:
+                    baseline.budget.setdefault("output_protocol_blocks", []).append({
+                        "stage": "revise_draft", "failed_stage": "revise_draft",
+                        "role": SYNTHESIZER.id,
+                        "issue_ids": [str(row.get("id")) for row in agent_open],
+                        "error": {"code": "REVISION_OUTPUT_INVALID", "message": last_error},
+                        "baseline_version": baseline.version,
+                        "baseline_hash": baseline.hash,
+                        "at": now_iso(),
+                    })
+                    baseline.stop_reason = baseline.stop_reason or "protocol_recovery_failed"
                 save_cp()
                 emit({"type": "substage_end", "phase": "discussion",
                       "substage": "respond", "round": cycle})
@@ -965,6 +1002,20 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                 except ContractError as error:
                     reject_format = error.message
                     say(f"协调者修订被拒后重试失败：{error.message}")
+                    if error.code == "REVISION_PROTOCOL_INVALID":
+                        detail = role_error_detail(
+                            error, stage="revise_draft", source_version=source_version)
+                        baseline.budget["internal_error"] = {
+                            "stage": "revise_draft",
+                            "kind": "internal_protocol_error",
+                            "code": error.code,
+                            "message": error.message,
+                            "detail": deepcopy(detail),
+                            "source_version": source_version,
+                            "at": now_iso(),
+                        }
+                        baseline.stop_reason = "internal_error"
+                        break
                 if raw_retry is None:
                     break
                 try:
@@ -989,6 +1040,9 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                                "unrejected_decisions"],
                     "attempt": local_attempt,
                 })
+            if baseline.stop_reason == "internal_error":
+                save_cp()
+                return False
             rejected_ids = {str(row.get("issue_id") or "") for row in applied["rejected"]}
             applied_ids = {str(item) for item in (applied.get("applied") or [])}
             for record in candidate_log:

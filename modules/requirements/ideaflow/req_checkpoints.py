@@ -19,8 +19,17 @@ JOB_FIELDS = ("idea", "constraints", "answers", "answered_questions", "max_round
               "confirm_inputs", "state", "live_progress")
 
 
+def _fs_path(path):
+    """Windows 下为接近 MAX_PATH 的路径加扩展前缀，避免深层检查点复制失败。"""
+    text = os.path.abspath(str(path))
+    if os.name == "nt" and not text.startswith(("\\\\?\\", "\\\\.\\")):
+        return "\\\\?\\" + text
+    return text
+
+
 def _linked(path):
-    return path.is_symlink() or (path.exists() and getattr(path.lstat(), "st_file_attributes", 0)
+    probe = Path(_fs_path(path))
+    return probe.is_symlink() or (probe.exists() and getattr(probe.lstat(), "st_file_attributes", 0)
                                  & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
@@ -38,7 +47,7 @@ def _ignore(folder, names):
 
 
 def _unlock_tree(root):
-    root = Path(root)
+    root = Path(_fs_path(root))
     if not root.exists():
         return
     try:
@@ -73,22 +82,25 @@ def _cleanup(path):
         func(name)
 
     path = Path(path)
-    if not path.exists():
+    path_text = _fs_path(path)
+    if not os.path.exists(path_text):
         return
     try:
-        shutil.rmtree(path, onerror=retry)
+        shutil.rmtree(path_text, onerror=retry)
     except PermissionError:
-        _unlock_tree(path)
-        shutil.rmtree(path, onerror=retry)
+        _unlock_tree(path_text)
+        shutil.rmtree(path_text, onerror=retry)
 
 
 def _copytree(source, destination):
+    source_text = _fs_path(source)
+    destination_text = _fs_path(destination)
     try:
-        shutil.copytree(source, destination, ignore=_ignore)
+        shutil.copytree(source_text, destination_text, ignore=_ignore)
     except (PermissionError, shutil.Error):
         _cleanup(destination)
         _unlock_tree(source)
-        shutil.copytree(source, destination, ignore=_ignore)
+        shutil.copytree(source_text, destination_text, ignore=_ignore)
 
 
 def _now():

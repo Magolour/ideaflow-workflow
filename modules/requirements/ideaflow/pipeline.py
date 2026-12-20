@@ -277,7 +277,9 @@ def role_repair_context(context: dict[str, Any], error: ContractError | None, *,
           "R-01.rules 等字段路径只能放 target_refs。"
           "必须基于 previous_raw_output / previous_parse_result 只修复 validation_errors "
           "列出的全部错误字段及明确关联字段，保持未涉及内容不变，返回完整短 JSON，不要解释；"
-          "不得只修第一个错误，不得改写需求或无关字段。")
+          "不得只修第一个错误，不得改写需求或无关字段。"
+          + ("只修正错误字段并保留上次已解析的其他修订补丁，不重新生成整组修订，不新增讨论。"
+             if stage == "revise_draft" else ""))
     return repair, detail
 
 
@@ -1499,7 +1501,29 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     baseline_ref[0].budget["revision_calls"] = int(
                         baseline_ref[0].budget.get("revision_calls") or 0) + 1
                 sync_call_stats(baseline_ref[0].budget)
-        response = agent.respond(stage, role, params)
+        try:
+            response = agent.respond(stage, role, params)
+        except ContractError as error:
+            if error.code == "REVISION_PROTOCOL_INVALID":
+                with call_lock:
+                    call_stats["total_calls"] = max(0, int(call_stats["total_calls"]) - 1)
+                    stages = call_stats["calls_by_stage"]
+                    if int(stages.get(stage, 0)) > 0:
+                        stages[stage] = int(stages[stage]) - 1
+                        if not stages[stage]:
+                            stages.pop(stage, None)
+                    if kind == "format":
+                        call_stats["format_repairs"] = max(
+                            0, int(call_stats["format_repairs"]) - 1)
+                    elif kind in {"business", "verify", "diagnosis", "review_candidate"}:
+                        call_stats["business_repairs"] = max(
+                            0, int(call_stats["business_repairs"]) - 1)
+                    if baseline_ref[0] is not None:
+                        if stage == "revise_draft":
+                            baseline_ref[0].budget["revision_calls"] = max(
+                                0, int(baseline_ref[0].budget.get("revision_calls") or 0) - 1)
+                        sync_call_stats(baseline_ref[0].budget)
+            raise
         raw_text = getattr(agent, "last_raw_text", None)
         raw_available = isinstance(raw_text, str) and bool(raw_text.strip())
         if not raw_available:
@@ -1576,6 +1600,22 @@ def run(idea: str, *, constraints: list[str] | None = None,
         detail = f"{error.code} {error.message}".strip()
         state = "恢复耗尽，已记录阻塞" if exhausted else "输出无效，已记录诊断"
         say(f"  ! {role.name} 在 {stage} 阶段{state}：{detail}")
+
+    def record_internal_protocol_error(error: ContractError, *, stage: str = "revise_draft",
+                                       source_version: Any = None) -> dict[str, Any]:
+        version = baseline.version if source_version is None else source_version
+        entry = error_payload(error, stage=stage, source_version=version)
+        baseline.budget["internal_error"] = {
+            "stage": stage,
+            "kind": "internal_protocol_error",
+            "code": error.code,
+            "message": error.message,
+            "detail": entry,
+            "source_version": version,
+            "at": now_iso(),
+        }
+        baseline.stop_reason = "internal_error"
+        return entry
 
     def _role_claims_count(role_id: str) -> int:
         return sum(1 for row in board.claims if row.get("role") == role_id)
@@ -3428,6 +3468,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
             "requirement_draft": agent_draft,
             "_full_requirement_draft": full_draft,
             "issues": agent_open,
+            "acceptance_catalog": baseline.acceptance_catalog(agent_open),
             "issue_groups": compact_groups,
             "issue_targets": issue_targets,
             "constraints": baseline.constraints,
@@ -3461,6 +3502,10 @@ def run(idea: str, *, constraints: list[str] | None = None,
                             error, stage="revise_draft", source_version=baseline.version)
                         warn("revise_draft", SYNTHESIZER, error)
                         raw_revision = None
+                        if error.code == "REVISION_PROTOCOL_INVALID":
+                            record_internal_protocol_error(
+                                error, stage="revise_draft", source_version=baseline.version)
+                            break
                         if error.code in non_retryable_cli:
                             baseline.stop_reason = baseline.stop_reason or "provider_error"
                             break
@@ -3474,7 +3519,9 @@ def run(idea: str, *, constraints: list[str] | None = None,
                     repair_context["repair_error"] = (
                         f"上次修订输出格式不合格：{revision_error}"
                         + (f"（field={revision_error_detail.get('field_path')}）"
-                           if revision_error_detail.get("field_path") else ""))
+                           if revision_error_detail.get("field_path") else "")
+                        + "；只修正错误字段，保留已解析的其他修订补丁，"
+                          "不重新生成整组修订，不新增一轮讨论。")
                     raw_revision = agent_call("revise_draft", SYNTHESIZER,
                                               repair_context, kind="format")
                 except ContractError as error:
@@ -3483,6 +3530,10 @@ def run(idea: str, *, constraints: list[str] | None = None,
                         error, stage="revise_draft", source_version=baseline.version)
                     warn("revise_draft", SYNTHESIZER, error)
                     raw_revision = None
+                    if error.code == "REVISION_PROTOCOL_INVALID":
+                        record_internal_protocol_error(
+                            error, stage="revise_draft", source_version=baseline.version)
+                        break
                     if error.code in non_retryable_cli:
                         baseline.stop_reason = baseline.stop_reason or "provider_error"
                         break
@@ -3504,8 +3555,9 @@ def run(idea: str, *, constraints: list[str] | None = None,
         if not revision_format_ok:
             # 格式失败只做局部重试；仍失败时保留原版本并停止，不重新发动一轮全角色审查。
             say("协调者修订输出仍不合格，保留当前基线版本并停止推进")
-            baseline.budget["format_failure"] = revision_error_detail or {
-                "message": revision_error}
+            if baseline.stop_reason != "internal_error":
+                baseline.budget["format_failure"] = revision_error_detail or {
+                    "message": revision_error}
             board.baseline = baseline.to_json()
             checkpoint_baseline()
             emit_progress({"type": "substage_end", "phase": "discussion",
@@ -3553,6 +3605,10 @@ def run(idea: str, *, constraints: list[str] | None = None,
             except ContractError as error:
                 reject_format = error.message
                 warn("revise_draft", SYNTHESIZER, error)
+                if error.code == "REVISION_PROTOCOL_INVALID":
+                    record_internal_protocol_error(
+                        error, stage="revise_draft", source_version=baseline.version)
+                    break
             baseline.budget["local_recovery_calls"] = int(
                 baseline.budget.get("local_recovery_calls") or 0) + 1
             if raw_retry is None:
@@ -3577,6 +3633,10 @@ def run(idea: str, *, constraints: list[str] | None = None,
                            "unrejected_decisions"],
                 "attempt": local_attempt,
             })
+        if baseline.stop_reason == "internal_error":
+            emit_progress({"type": "substage_end", "phase": "discussion",
+                           "substage": "respond", "round": cycle})
+            break
         for issue in baseline.issues:
             sync_issue_objection(issue)
         board.baseline = baseline.to_json()

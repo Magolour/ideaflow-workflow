@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import unittest
 
+from ideaflow.agents import revision_protocol
 from ideaflow.baseline import (
     Baseline, mock_baseline_output, normalize_baseline_output,
     normalize_requirement, normalize_review_output, normalize_revision_output,
 )
+from ideaflow.contracts import ContractError
 
 
 class AcceptancePreservationTest(unittest.TestCase):
@@ -421,6 +423,391 @@ class GroupingPrecisionTest(unittest.TestCase):
         groups = baseline.sync_issue_groups([row for row in baseline.issues
                                              if row.get("status") == "open"])
         self.assertEqual(len(groups), 2)
+
+
+class AcceptanceRevisionReliabilityTest(unittest.TestCase):
+    OLD = [
+        "开放期进入选课页 → 列出当前学期课程且选退课按钮可用",
+        "点击选课 → 课表新增该课并提示成功",
+        "点击退课 → 课表移除该课并提示成功，关联成绩与学分按R-09回滚",
+        "关闭选课后进入选课页 → 入口禁用并显示未开放提示",
+        "选课冲突或名额满 → 即时失败提示且不产生选课",
+        "开放期选课 → 无名额满或时间冲突校验，选课成功并记录提示成功",
+    ]
+
+    def _baseline(self, constraints=None):
+        requirement = normalize_requirement({
+            "id": "R-07", "name": "学生选课退课", "text": "学生浏览课程并选课退课",
+            "priority": "must", "actors": ["学生"], "trigger": "进入选课页",
+            "normal_flow": ["点击选课", "系统记录并提示"], "exceptions": ["选课未开放时提示"],
+            "rules": ["本版不校验名额满与时间冲突"],
+            "acceptance": list(self.OLD), "sources": ["idea"],
+        }, req_id="R-07", index=0)
+        baseline = Baseline(idea="多页面教务系统", product={"goal": "教务系统"},
+                            requirements=[requirement], constraints=list(constraints or []))
+        issue = baseline._ensure_issue(
+            role_id="ba", round_no=1, requirement_id="R-07",
+            field_name="acceptance", kind="defect",
+            text="R-07 验收『选课冲突或名额满 → 即时失败提示且不产生选课』与不校验名额满冲突",
+            consequence="同一选课结果两种口径无法判定",
+            suggestion="统一按本版不校验名额满处理",
+            severity="blocking", blocking=True,
+            extra={"target_refs": ["R-07.acceptance", "R-07.rules"],
+                   "requirement_refs": ["R-07"], "rule_status": "contradiction",
+                   "counterexample": "开放期选课：规则说成功，验收说名额满失败，结果矛盾"})[0]
+        other = baseline._ensure_issue(
+            role_id="skeptic", round_no=1, requirement_id="R-07",
+            field_name="exceptions", kind="defect",
+            text="名额满异常无前提", consequence="异常不可判定",
+            suggestion="移除名额满失败异常", severity="major", blocking=True,
+            extra={"target_refs": ["R-07.exceptions", "R-07.acceptance"],
+                   "requirement_refs": ["R-07"], "rule_status": "contradiction"})[0]
+        return baseline, issue, other
+
+    def _context(self, baseline, issues):
+        return {"issue_ids": [row["id"] for row in issues],
+                "requirement_ids": ["R-07"], "issues": issues,
+                "requirement_draft": baseline.to_agent_json(),
+                "baseline_version": baseline.version, "baseline_hash": baseline.hash}
+
+    def test_saved_acceptance_field_errors_repair_without_rewriting_other_patch(self):
+        baseline, issue, other = self._baseline()
+        ids = baseline.requirement("R-07")["acceptance_ids"]
+        context = self._context(baseline, [issue, other])
+        other_revision = {
+            "issue_id": other["id"], "action": "accept", "requirement_id": "R-07",
+            "changes": {"exceptions": ["选课未开放时提示并禁用入口"]},
+            "reason": "移除无前提异常", "policy": "default",
+        }
+        saved_error_ops = [
+            {"id": "R-07-AC-05", "action": "delete",
+             "text": self.OLD[4], "reason": "删除冲突验收"},
+            {"id": self.OLD[4], "action": "remove",
+             "text": self.OLD[4], "reason": "正文被误填进 ID"},
+            {"action": "remove", "text": self.OLD[4],
+             "reason": "漏填 ID 但给出原验收正文"},
+        ]
+        for index, op in enumerate(saved_error_ops):
+            raw = {"revisions": [{
+                "issue_id": issue["id"], "action": "accept", "requirement_id": "R-07",
+                "acceptance_changes": [dict(op)], "reason": "统一口径", "policy": "default",
+            }, dict(other_revision)]}
+            normalized = normalize_revision_output(raw, context=context)["revisions"]
+            with self.subTest(case=index):
+                self.assertEqual(len(normalized), 2)
+                self.assertEqual(normalized[0]["acceptance_changes"][0]["id"], ids[4])
+                self.assertEqual(normalized[0]["acceptance_changes"][0]["action"], "remove")
+                self.assertEqual(normalized[1]["issue_id"], other["id"])
+                self.assertEqual(normalized[1]["changes"]["exceptions"],
+                                 ["选课未开放时提示并禁用入口"])
+
+    def test_saved_r4_conflict_acceptance_revision_requires_mapping_and_review(self):
+        baseline, issue, other = self._baseline()
+        ids = baseline.requirement("R-07")["acceptance_ids"]
+        raw = {"revisions": [{
+            "issue_id": issue["id"], "action": "accept", "requirement_id": "R-07",
+            "changes": {}, "acceptance_changes": [{
+                "id": ids[4], "action": "remove", "text": self.OLD[4],
+                "reason": "与R-07.rules及非目标不校验名额满口径冲突"}],
+            "target_refs": ["R-07.acceptance", "R-07.rules"],
+            "requirement_refs": ["R-07"],
+            "unchanged_refs": [{"ref": "R-07.rules", "reason": "规则已明确不校验名额满"}],
+            "proposed_resolution": "删除冲突验收", "verification": "选课不再出现名额满失败",
+            "reason": "消除名额满矛盾", "policy": "default",
+        }]}
+        rows = normalize_revision_output(raw, context=self._context(baseline, [issue]))["revisions"]
+        result = baseline.apply_revisions(rows, round_no=1)
+        self.assertEqual(result["applied"], [issue["id"]], result["rejected"])
+        updated = baseline.requirement("R-07")
+        self.assertNotIn(ids[4], updated["acceptance_ids"])
+        self.assertTrue(any(row.get("id") == ids[4]
+                            for row in updated.get("acceptance_history") or []))
+        stored = baseline.issue(issue["id"])
+        self.assertEqual(stored["status"], "pending_verification")
+        self.assertTrue(stored["guidance"]["acceptance_review_required"])
+        revision = next(row for row in baseline.revisions if row.get("issue_id") == issue["id"])
+        self.assertTrue(revision["acceptance_control"]["pending_independent_review"])
+        self.assertEqual(revision["acceptance_control"]["source_issue"], issue["id"])
+
+        # 没有来源矛盾问题、只有普通映射时仍不能绕过覆盖保护。
+        plain, plain_issue, _ = self._baseline()
+        plain.issue(plain_issue["id"]).pop("rule_status", None)
+        plain.issue(plain_issue["id"])["kind"] = "defect"
+        raw_plain = {"revisions": [{
+            "issue_id": plain_issue["id"], "action": "accept", "requirement_id": "R-07",
+            "acceptance_changes": [{
+                "id": plain.requirement("R-07")["acceptance_ids"][4],
+                "action": "remove", "text": self.OLD[4], "reason": "模型自称可删除"}],
+            "acceptance_mapping": [{
+                "from": plain.requirement("R-07")["acceptance_ids"][4],
+                "to": self.OLD[5], "reason": "模型自称等价"}],
+            "target_refs": ["R-07.acceptance", "R-07.rules"],
+            "requirement_refs": ["R-07"],
+            "unchanged_refs": [{"ref": "R-07.rules", "reason": "规则未变"}],
+            "reason": "普通删除", "policy": "default",
+        }]}
+        rows_plain = normalize_revision_output(
+            raw_plain, context=self._context(plain, [plain_issue]))["revisions"]
+        rejected = plain.apply_revisions(rows_plain, round_no=1)
+        self.assertEqual(rejected["applied"], [])
+        self.assertEqual(rejected["rejected"][0]["code"], "ACCEPTANCE_COVERAGE_LOST")
+
+    def test_grouped_issue_revision_rows_all_apply_in_same_batch(self):
+        baseline, issue, other = self._baseline()
+        groups = baseline.sync_issue_groups([issue, other])
+        self.assertTrue(groups)
+        ids = baseline.requirement("R-07")["acceptance_ids"]
+        raw = {"revisions": [{
+            "issue_id": issue["id"], "action": "accept", "requirement_id": "R-07",
+            "acceptance_changes": [{
+                "id": ids[4], "action": "remove", "text": self.OLD[4],
+                "reason": "与规则及非目标冲突"}],
+            "target_refs": ["R-07.acceptance", "R-07.rules"], "requirement_refs": ["R-07"],
+            "unchanged_refs": [{"ref": "R-07.rules", "reason": "规则一致"}],
+            "reason": "移除矛盾验收", "policy": "default",
+        }, {
+            "issue_id": other["id"], "action": "accept", "requirement_id": "R-07",
+            "changes": {"exceptions": ["选课未开放时提示并禁用入口"]},
+            "target_refs": ["R-07.exceptions", "R-07.acceptance"],
+            "requirement_refs": ["R-07"],
+            "unchanged_refs": [{"ref": "R-07.acceptance", "reason": "由同组修订移除矛盾项"}],
+            "reason": "移除无前提异常", "policy": "default",
+        }]}
+        rows = normalize_revision_output(
+            raw, context=self._context(baseline, [issue, other]))["revisions"]
+        result = baseline.apply_revisions(rows, round_no=1)
+        self.assertEqual(set(result["applied"]), {issue["id"], other["id"]}, result["rejected"])
+        updated = baseline.requirement("R-07")
+        self.assertEqual(updated["exceptions"], ["选课未开放时提示并禁用入口"])
+        self.assertNotIn(ids[4], updated["acceptance_ids"])
+
+    def test_controlled_change_cannot_weaken_hard_constraint(self):
+        baseline, issue, _ = self._baseline(constraints=["禁止使用外部数据库"])
+        ids = baseline.requirement("R-07")["acceptance_ids"]
+        new_text = "点击选课 → 从外部数据库读取课程并显示成功"
+        raw = {"revisions": [{
+            "issue_id": issue["id"], "action": "accept", "requirement_id": "R-07",
+            "acceptance_changes": [{
+                "id": ids[4], "action": "update", "text": new_text,
+                "reason": "改为外部数据库以统一口径"}],
+            "acceptance_mapping": [{
+                "from": ids[4], "to": new_text, "reason": "修改验收"}],
+            "target_refs": ["R-07.acceptance", "R-07.rules"],
+            "requirement_refs": ["R-07"],
+            "unchanged_refs": [{"ref": "R-07.rules", "reason": "规则未变"}],
+            "reason": "修改验收", "policy": "default",
+        }]}
+        rows = normalize_revision_output(raw, context=self._context(baseline, [issue]))["revisions"]
+        result = baseline.apply_revisions(rows, round_no=1)
+        self.assertEqual(result["applied"], [])
+        self.assertEqual(result["rejected"][0]["code"], "ACCEPTANCE_COVERAGE_LOST")
+        self.assertIn("硬约束", result["rejected"][0]["reason"])
+
+    def test_protocol_injects_catalog_and_uses_actual_target_acceptance(self):
+        baseline, issue, _ = self._baseline()
+        ids = baseline.requirement("R-07")["acceptance_ids"]
+        draft = baseline.task_view_draft()
+        self.assertIn("acceptance_ids", draft["requirements"][0])
+        catalog = baseline.acceptance_catalog([issue])
+        self.assertEqual([row["id"] for row in catalog["R-07"]], ids)
+        context = self._context(baseline, [issue])
+        context["requirement_draft"] = draft
+        context["acceptance_catalog"] = catalog
+        hint, rule = revision_protocol(context)
+        parsed = json.loads(hint)
+        revision = parsed["revisions"][0]
+        self.assertEqual(revision["acceptance_changes"][0]["id"], ids[4])
+        self.assertEqual(revision["acceptance_mapping"][0]["from"], ids[4])
+        self.assertIn("context.acceptance_catalog", rule)
+        for phrase in ("add/update/remove/keep", "delete", "acceptance_mapping", "硬约束"):
+            self.assertIn(phrase, rule)
+
+    def _cross_requirement_baseline(self):
+        r3 = normalize_requirement({
+            "id": "R-03", "name": "选课开关控制", "text": "管理员控制当前学期选课开关",
+            "priority": "must", "actors": ["管理员"], "trigger": "切换选课开关",
+            "normal_flow": ["管理员切换当前学期选课开关"], "exceptions": ["状态保存失败提示"],
+            "rules": ["选课开关决定学生能否选退课"],
+            "acceptance": ["管理员关闭开关 → 学生选退课被阻止并提示"],
+            "sources": ["idea"],
+        }, req_id="R-03", index=0)
+        r4 = normalize_requirement({
+            "id": "R-04", "name": "一键恢复示例数据", "text": "管理员一键恢复初始示例数据",
+            "priority": "must", "actors": ["管理员"], "trigger": "点击恢复并确认",
+            "normal_flow": ["恢复写入多学期课程、成绩、在读课程、教师班级"],
+            "exceptions": ["取消确认不改变数据"],
+            "rules": ["恢复覆盖选课与成绩"],
+            "acceptance": ["管理员确认恢复 → 选课与成绩重置为初始示例数据并提示成功"],
+            "sources": ["idea"],
+        }, req_id="R-04", index=1)
+        baseline = Baseline(idea="做一个本地教务系统", product={"goal": "教务管理"},
+                            requirements=[r3, r4])
+        issue = baseline._ensure_issue(
+            role_id="ba", round_no=1, requirement_id="R-04",
+            field_name="general", kind="defect",
+            text="R-04 恢复覆盖范围自相矛盾：normal_flow 写入多学期数据，"
+                 "rules 与 ACC-R-04-02 仅覆盖选课与成绩；R-03 选课开关未列入恢复范围",
+            consequence="恢复后是否清除新增课程无法判定", suggestion="统一恢复覆盖范围",
+            severity="blocking", blocking=True,
+            extra={"target_refs": ["R-04.normal_flow", "R-04.rules",
+                                   "R-04.acceptance", "R-03.rules"],
+                   "requirement_refs": ["R-04", "R-03"],
+                   "rule_status": "contradiction"})[0]
+        context = {
+            "issue_ids": [issue["id"]], "requirement_ids": ["R-03", "R-04"],
+            "issues": [issue], "requirement_draft": baseline.task_view_draft(),
+            "acceptance_catalog": baseline.acceptance_catalog([issue]),
+            "baseline_version": baseline.version, "baseline_hash": baseline.hash,
+        }
+        return baseline, issue, context
+
+    def test_cross_requirement_acceptance_and_rule_protocol_self_check_passes(self):
+        baseline, issue, context = self._cross_requirement_baseline()
+        hint, rule = revision_protocol(context)
+        parsed = json.loads(hint)
+        revision = parsed["revisions"][0]
+        self.assertEqual(revision.get("acceptance_requirement_id"), "R-04")
+        self.assertIn("R-04", revision["requirement_changes"])
+        self.assertIn("R-03", revision["requirement_changes"])
+        self.assertEqual(revision["acceptance_changes"][0]["id"], "ACC-R-04-01")
+        self.assertIn("acceptance_requirement_id", rule)
+        normalized = normalize_revision_output(parsed, context=context)["revisions"]
+        self.assertEqual(normalized[0]["acceptance_requirement_id"], "R-04")
+        self.assertEqual(normalized[0]["acceptance_changes"][0]["requirement_id"], "R-04")
+
+        raw = {"revisions": [{
+            "issue_id": issue["id"], "action": "accept",
+            "requirement_changes": {
+                "R-04": {
+                    "normal_flow": ["恢复写入多学期课程、成绩、在读课程、教师班级与选课开关"],
+                    "rules": ["恢复覆盖课程、成绩、选课记录与选课开关"],
+                },
+                "R-03": {"rules": ["管理员控制选课开关，开关状态纳入一键恢复范围"]},
+            },
+            "acceptance_requirement_id": "R-04",
+            "acceptance_changes": [{
+                "id": "ACC-R-04-01", "action": "update",
+                "text": "管理员确认恢复 → 课程、成绩、选课记录与选课开关重置为初始示例数据",
+                "reason": "原验收仅覆盖选课与成绩，与恢复范围矛盾"}],
+            "acceptance_mapping": [{
+                "from": "ACC-R-04-01",
+                "to": "管理员确认恢复 → 课程、成绩、选课记录与选课开关重置为初始示例数据",
+                "reason": "恢复范围统一"}],
+            "target_refs": ["R-04.normal_flow", "R-04.rules",
+                            "R-04.acceptance", "R-03.rules"],
+            "requirement_refs": ["R-04", "R-03"],
+            "reason": "统一恢复范围", "policy": "default",
+        }]}
+        rows = normalize_revision_output(raw, context=context)["revisions"]
+        result = baseline.apply_revisions(rows, round_no=1)
+        self.assertEqual(result["applied"], [issue["id"]], result["rejected"])
+        self.assertIn("选课开关", " ".join(baseline.requirement("R-03")["rules"]))
+        self.assertIn("选课开关", baseline.requirement("R-04")["acceptance"][0])
+        owners = {row.get("requirement_id") for row in baseline.revisions
+                  if row.get("issue_id") == issue["id"]}
+        self.assertEqual(owners, {"R-03", "R-04"})
+
+    def test_multi_requirement_acceptance_changes_are_organized_by_owner(self):
+        r3 = normalize_requirement({
+            "id": "R-03", "name": "选课开关控制", "text": "管理员控制选课开关",
+            "priority": "must", "actors": ["管理员"], "trigger": "切换开关",
+            "normal_flow": ["切换开关"], "exceptions": ["保存失败提示"],
+            "rules": ["开关影响选退课"],
+            "acceptance": ["管理员关闭开关 → 学生选退课被阻止并提示"],
+            "sources": ["idea"],
+        }, req_id="R-03", index=0)
+        r4 = normalize_requirement({
+            "id": "R-04", "name": "一键恢复示例数据", "text": "管理员一键恢复示例数据",
+            "priority": "must", "actors": ["管理员"], "trigger": "点击恢复",
+            "normal_flow": ["恢复初始数据"], "exceptions": ["取消不改变数据"],
+            "rules": ["恢复覆盖课程与成绩"],
+            "acceptance": ["管理员确认恢复 → 数据重置为初始示例数据并提示成功"],
+            "sources": ["idea"],
+        }, req_id="R-04", index=1)
+        baseline = Baseline(idea="做一个本地教务系统", product={"goal": "教务管理"},
+                            requirements=[r3, r4])
+        issue = baseline._ensure_issue(
+            role_id="ba", round_no=1, requirement_id="R-04",
+            field_name="general", kind="defect",
+            text="恢复范围与选课开关的验收口径都需要统一",
+            consequence="两条验收口径不一致", suggestion="按所属需求分别修订验收",
+            severity="blocking", blocking=True,
+            extra={"target_refs": ["R-04.acceptance", "R-03.acceptance"],
+                   "requirement_refs": ["R-04", "R-03"],
+                   "rule_status": "contradiction"})[0]
+        context = {
+            "issue_ids": [issue["id"]], "requirement_ids": ["R-03", "R-04"],
+            "issues": [issue], "requirement_draft": baseline.task_view_draft(),
+            "acceptance_catalog": baseline.acceptance_catalog([issue]),
+            "baseline_version": baseline.version, "baseline_hash": baseline.hash,
+        }
+        hint, _rule = revision_protocol(context)
+        revision = json.loads(hint)["revisions"][0]
+        self.assertIsInstance(revision["acceptance_changes"], dict)
+        self.assertEqual(set(revision["acceptance_changes"]), {"R-03", "R-04"})
+        rows = normalize_revision_output(json.loads(hint), context=context)["revisions"]
+        self.assertEqual(
+            {op["requirement_id"] for op in rows[0]["acceptance_changes"]},
+            {"R-03", "R-04"})
+        result = baseline.apply_revisions(rows, round_no=1)
+        self.assertEqual(result["applied"], [issue["id"]], result["rejected"])
+        self.assertIn("修订后的完整验收文本", baseline.requirement("R-03")["acceptance"][0])
+        self.assertIn("修订后的完整验收文本", baseline.requirement("R-04")["acceptance"][0])
+
+    def test_acceptance_id_from_other_requirement_or_missing_is_still_rejected(self):
+        baseline, issue, context = self._cross_requirement_baseline()
+        for bad_id in ("ACC-R-03-01", "ACC-R-04-99"):
+            raw = {"revisions": [{
+                "issue_id": issue["id"], "action": "accept",
+                "requirement_id": "R-04",
+                "acceptance_requirement_id": "R-04",
+                "acceptance_changes": [{
+                    "id": bad_id, "action": "remove", "text": "原验收",
+                    "reason": "尝试删除"}],
+                "target_refs": ["R-04.acceptance"], "requirement_refs": ["R-04"],
+                "reason": "删除验收", "policy": "default",
+            }]}
+            with self.subTest(bad_id=bad_id):
+                with self.assertRaises(ContractError) as caught:
+                    normalize_revision_output(raw, context=context)
+                self.assertEqual(caught.exception.code, "UNKNOWN_ACCEPTANCE_ITEM")
+
+        # 归属正确但把其他需求的验收 ID 塞进 R-04 目录，同样拒绝。
+        wrong_owner = {"revisions": [{
+            "issue_id": issue["id"], "action": "accept",
+            "requirement_id": "R-04",
+            "acceptance_requirement_id": "R-03",
+            "acceptance_changes": [{
+                "id": "ACC-R-04-01", "action": "remove", "text": "原验收",
+                "reason": "冒用 R-03 目录"}],
+            "target_refs": ["R-04.acceptance"], "requirement_refs": ["R-04"],
+            "reason": "冒用目录", "policy": "default",
+        }]}
+        with self.assertRaises(ContractError) as caught:
+            normalize_revision_output(wrong_owner, context=context)
+        self.assertEqual(caught.exception.code, "UNKNOWN_ACCEPTANCE_ITEM")
+
+        # 同时改 R-03/R-04 规则但未显式绑定验收所属需求：不能回退到空目录猜测。
+        missing_binding = {"revisions": [{
+            "issue_id": issue["id"], "action": "accept",
+            "requirement_changes": {
+                "R-04": {"rules": ["恢复覆盖选课与成绩"]},
+                "R-03": {"rules": ["开关纳入恢复范围"]},
+            },
+            "acceptance_changes": [{
+                "id": "ACC-R-04-01", "action": "remove", "text": "原验收",
+                "reason": "未绑定所属需求"}],
+            "target_refs": ["R-04.rules", "R-03.rules", "R-04.acceptance"],
+            "requirement_refs": ["R-04", "R-03"],
+            "reason": "未绑定", "policy": "default",
+        }]}
+        # 问题本身没有可唯一确定验收归属的 target_refs 时，也不能按问题主归属猜测。
+        context_without_target = json.loads(json.dumps(context, ensure_ascii=False))
+        context_without_target["issues"][0]["target_refs"] = ["R-04.rules", "R-03.rules"]
+        with self.assertRaises(ContractError) as caught:
+            normalize_revision_output(missing_binding, context=context_without_target)
+        self.assertEqual(caught.exception.code, "INVALID_FIELD")
+        self.assertIn("显式绑定", caught.exception.message)
 
 
 if __name__ == "__main__":

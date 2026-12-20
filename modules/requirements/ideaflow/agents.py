@@ -1046,6 +1046,7 @@ STAGE_RULES = {
     "verify_fix": "你是独立复核者。输入包含一个或多个不可变基线版本上的问题与修订案例。"
                   "逐项核对修订是否真正解决原问题及其关闭条件（原问题、原反例、需改字段、必须保留的已有行为、判定方法），"
                   "必须检查关联的 acceptance、rules、产品字段、assumptions、decisions 是否同步一致且没有降低原有验收覆盖；"
+                  "若修订包含 acceptance_changes 或 acceptance_mapping，必须逐项核对旧验收、映射原因、新验收是否保留用户硬约束和必要行为覆盖，并确认原矛盾已真实消除；仅凭映射自述不能通过。"
                   "accept 必须确认需求稿及冲突来源发生实质变化且覆盖问题，refute 必须确认理由与依据。"
                   "只能返回 context.issue_ids 中本批分配的 issue_id，每个编号恰好一条 check，不得引用其他编号；"
                   "未真正解决时 verified=false 且必须写明具体未解决理由；新发现问题只能说明，不能混进本问题通过结论；不要给通过。"
@@ -1436,6 +1437,67 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
     draft = context.get("requirement_draft") if isinstance(context.get("requirement_draft"), dict) else {}
     draft_reqs = {str(row.get("id")): row for row in (draft.get("requirements") or [])
                   if isinstance(row, dict) and row.get("id")}
+    acceptance_catalog: dict[str, list[dict[str, str]]] = {}
+    raw_catalog = context.get("acceptance_catalog")
+    if isinstance(raw_catalog, dict):
+        for raw_rid, raw_items in raw_catalog.items():
+            if not isinstance(raw_items, list):
+                continue
+            rows = []
+            for item in raw_items:
+                if isinstance(item, dict) and str(item.get("id") or "").strip():
+                    rows.append({"id": str(item.get("id")).strip(),
+                                 "text": str(item.get("text") or "")})
+            if rows:
+                acceptance_catalog[str(raw_rid)] = rows
+    if not acceptance_catalog:
+        for draft_rid, draft_row in draft_reqs.items():
+            ids = [str(item) for item in (draft_row.get("acceptance_ids") or [])]
+            texts = [str(item) for item in (draft_row.get("acceptance") or [])]
+            rows = [
+                {"id": ids[index] if index < len(ids) else "", "text": text}
+                for index, text in enumerate(texts)
+                if (ids[index] if index < len(ids) else "").strip()
+            ]
+            if rows:
+                acceptance_catalog[draft_rid] = rows
+
+    def _target_acceptance(issue_row: dict[str, Any],
+                           target_rids: list[str]) -> dict[str, str] | None:
+        candidates: list[dict[str, str]] = []
+        for target_rid in target_rids:
+            for item in acceptance_catalog.get(target_rid) or []:
+                if item not in candidates:
+                    candidates.append(item)
+        if not candidates:
+            return None
+        issue_text = " ".join(str(issue_row.get(key) or "") for key in
+                              ("text", "counterexample", "suggestion"))
+        for item in candidates:
+            if item.get("id") and (
+                    item["id"] in issue_text
+                    or any(item["id"] in str(ref) for ref in (issue_row.get("target_refs") or []))):
+                return item
+        query = re.sub(r"\s+", "", issue_text)
+
+        def overlap(text: str) -> int:
+            clean = re.sub(r"\s+", "", str(text or ""))
+            score = 0
+            for size in range(3, 9):
+                for index in range(max(0, len(clean) - size + 1)):
+                    if clean[index:index + size] in query:
+                        score += size * size
+            return score
+
+        scored = [(overlap(item.get("text", "")), index, item)
+                  for index, item in enumerate(candidates)]
+        best = max(scored, key=lambda row: (row[0], -row[1]))
+        if best[0] > 0:
+            return best[2]
+        if len(candidates) > 1:
+            seed = sum(ord(char) for char in str(issue_row.get("id") or ""))
+            return candidates[seed % len(candidates)]
+        return candidates[0]
     decision_ids = [str(row.get("id")) for row in (draft.get("decisions") or [])
                     if isinstance(row, dict) and row.get("id")]
     assumption_ids = [str(row.get("id")) for row in (draft.get("assumptions") or [])
@@ -1447,6 +1509,7 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
     need_decision_updates = False
     need_assumption_updates = False
     invalid_acceptance_ids: list[str] = []
+    need_acceptance_any = False
 
     for row in issues:
         issue_id = str(row.get("id") or "ISS-001")
@@ -1459,6 +1522,7 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
         product_fields: list[str] = []
         table_keys: list[str] = []
         need_acceptance = False
+        acceptance_rids: list[str] = []
         need_assumptions: list[str] = []
         need_decisions: list[str] = []
         decision_table_target = any(ref.startswith("decision_table.") for ref in refs)
@@ -1467,6 +1531,8 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
             nonlocal need_acceptance
             if candidate_field == "acceptance":
                 need_acceptance = True
+                if candidate_rid.startswith("R-") and candidate_rid not in acceptance_rids:
+                    acceptance_rids.append(candidate_rid)
             elif candidate_rid and candidate_rid != "product" and candidate_field in (
                     _REVISION_SCALAR_FIELDS | _REVISION_LIST_FIELDS):
                 bucket = fields_by_req.setdefault(candidate_rid, [])
@@ -1528,29 +1594,90 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
                 name: ("完整文本" if name in _PRODUCT_SCALAR_FIELDS else ["完整条目"])
                 for name in product_fields}
         if need_acceptance:
-            target_rid = next(iter(fields_by_req), "") or (rid if rid != "product" else "")
-            req_row = draft_reqs.get(target_rid) if target_rid else None
-            acc_items = list((req_row or {}).get("acceptance") or [])
-            acc_ids = [str(item) for item in ((req_row or {}).get("acceptance_ids") or [])
-                       if str(item).strip()]
-            if not acc_ids and acc_items:
-                acc_ids = acceptance_item_ids(req_row or {})
-            invalid_acc_ids = [
-                acc_ids[index] for index, item_text in enumerate(acc_items)
-                if index < len(acc_ids) and not is_valid_acceptance(item_text)
-            ]
-            for item_id in invalid_acc_ids:
-                if item_id not in invalid_acceptance_ids:
-                    invalid_acceptance_ids.append(item_id)
-            focus_ids = invalid_acc_ids or acc_ids
-            if focus_ids:
-                example["acceptance_changes"] = [{
-                    "id": focus_ids[0], "action": "update",
-                    "text": "按动作→可观察结果重写的完整验收文本", "reason": "替换不可判定条目"}]
+            need_acceptance_any = True
+            if not acceptance_rids and rid.startswith("R-"):
+                acceptance_rids.append(rid)
+
+            def _acceptance_focus_ids(candidate_rid: str) -> tuple[list[str], list[str]]:
+                req_row = draft_reqs.get(candidate_rid) if candidate_rid else None
+                acc_items = list((req_row or {}).get("acceptance") or [])
+                acc_ids = [str(item) for item in ((req_row or {}).get("acceptance_ids") or [])
+                           if str(item).strip()]
+                if not acc_ids and acc_items:
+                    acc_ids = acceptance_item_ids(req_row or {})
+                invalid_acc_ids = [
+                    acc_ids[index] for index, item_text in enumerate(acc_items)
+                    if index < len(acc_ids) and not is_valid_acceptance(item_text)
+                ]
+                for item_id in invalid_acc_ids:
+                    if item_id not in invalid_acceptance_ids:
+                        invalid_acceptance_ids.append(item_id)
+                return invalid_acc_ids, acc_ids
+
+            if len(acceptance_rids) <= 1:
+                target_rid = acceptance_rids[0] if acceptance_rids else ""
+                invalid_ids, acc_ids = _acceptance_focus_ids(target_rid)
+                focus_ids = invalid_ids or acc_ids
+                target_item = _target_acceptance(row, [target_rid]) if target_rid else None
+                if target_rid:
+                    example["acceptance_requirement_id"] = target_rid
+                if invalid_ids:
+                    new_text = "按动作→可观察结果重写的完整验收文本"
+                    example["acceptance_changes"] = [{
+                        "id": invalid_ids[0], "action": "update",
+                        "text": new_text, "reason": "替换不可判定条目"}]
+                    example["acceptance_mapping"] = [{
+                        "from": invalid_ids[0], "to": new_text,
+                        "reason": "替换不可判定验收条目"}]
+                elif focus_ids:
+                    focus_id = (target_item["id"] if target_item and target_item.get("id")
+                                else focus_ids[0])
+                    new_text = "修订后的完整验收文本：动作 → 可观察预期"
+                    example["acceptance_changes"] = [{
+                        "id": focus_id, "action": "update",
+                        "text": new_text,
+                        "reason": "原冲突、关联决定、修改原因、保留的用户要求和需独立复核的变化"}]
+                    example["acceptance_mapping"] = [{
+                        "from": focus_id, "to": new_text,
+                        "reason": "原冲突、关联决定与修改依据"}]
+                else:
+                    example["acceptance_changes"] = [{
+                        "action": "add",
+                        "text": "完整验收文本，包含动作和可观察预期", "reason": "补充可判定验收"}]
             else:
-                example["acceptance_changes"] = [{
-                    "action": "add",
-                    "text": "完整验收文本，包含动作和可观察预期", "reason": "补充可判定验收"}]
+                changes_by_rid: dict[str, list[dict[str, Any]]] = {}
+                mappings_by_rid: list[dict[str, Any]] = []
+                for target_rid in acceptance_rids:
+                    invalid_ids, acc_ids = _acceptance_focus_ids(target_rid)
+                    focus_ids = invalid_ids or acc_ids
+                    target_item = _target_acceptance(row, [target_rid])
+                    if invalid_ids:
+                        new_text = "按动作→可观察结果重写的完整验收文本"
+                        changes_by_rid[target_rid] = [{
+                            "id": invalid_ids[0], "action": "update",
+                            "text": new_text, "reason": "替换不可判定条目"}]
+                        mappings_by_rid.append({
+                            "from": invalid_ids[0], "to": new_text,
+                            "reason": "替换不可判定验收条目"})
+                    elif focus_ids:
+                        focus_id = (target_item["id"] if target_item and target_item.get("id")
+                                    else focus_ids[0])
+                        new_text = "修订后的完整验收文本：动作 → 可观察预期"
+                        changes_by_rid[target_rid] = [{
+                            "id": focus_id, "action": "update",
+                            "text": new_text,
+                            "reason": "原冲突、关联决定、修改原因、保留的用户要求和需独立复核的变化"}]
+                        mappings_by_rid.append({
+                            "from": focus_id, "to": new_text,
+                            "reason": "原冲突、关联决定与修改依据"})
+                    else:
+                        changes_by_rid[target_rid] = [{
+                            "action": "add",
+                            "text": "完整验收文本，包含动作和可观察预期",
+                            "reason": "补充可判定验收"}]
+                example["acceptance_changes"] = changes_by_rid
+                if mappings_by_rid:
+                    example["acceptance_mapping"] = mappings_by_rid
         if table_keys:
             example["decision_table"] = {key: "完整文本" for key in table_keys}
         if need_assumptions:
@@ -1604,6 +1731,8 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
 
     multi_target = any(len([str(ref) for ref in (row.get("target_refs") or []) if str(ref)]) > 1
                        for row in issues)
+    if need_acceptance_any and "acceptance_mapping" not in containers:
+        containers.append("acceptance_mapping")
     if multi_target and "unchanged_refs" not in containers:
         containers.append("unchanged_refs")
     assumption_rule = ""
@@ -1629,6 +1758,23 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
         )
         if "decision_updates" not in containers:
             containers.append("decision_updates")
+    acceptance_rule = ""
+    if need_acceptance_any:
+        acceptance_rule = (
+            "验收修改：本次目标验收目录（ID—原文）见 context.acceptance_catalog；"
+            "acceptance_changes 必须显式绑定验收所属需求：只改一个需求时在修订项顶层写 "
+            "acceptance_requirement_id（该验收所属的 R-ID），即使同一修订还通过 requirement_changes "
+            "修改了其他需求，也不能省略或改填其他需求；同一问题修改多份需求的验收时，"
+            "将 acceptance_changes 写成按所属需求 ID 分组的对象（如 {\"R-04\":[...],\"R-03\":[...]}），"
+            "或为每条验收项写明 requirement_id；"
+            "修改已有验收时 id 必须逐字复制所属需求目录中的稳定 ID，不自行编写、不改格式、"
+            "不把验收正文放进 id，也不得拿其他需求的验收目录猜测归属；"
+            "acceptance_changes.action 只能是 add/update/remove/keep，删除使用 remove，不能使用 delete；"
+            "update/remove/keep 必须引用已有验收 ID，新增使用 add，编号由程序维护；"
+            "修改已有验收时必须提交 acceptance_mapping（from 为旧验收 ID 或原文，to 为新验收文本，"
+            "reason 写明原冲突、关联决定和修改原因），并说明保留的用户要求和需独立复核的变化；"
+            "不得借映射弱化用户硬约束；本版明确排除的规则不得在异常或验收中重新引入。"
+        )
     rule = (
         "只处理本批给定问题，逐项返回 revisions；本次必须完整覆盖 issue_ids："
         + "、".join(issue_ids)
@@ -1645,6 +1791,7 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
         + ("字段类型：" + "；".join(field_lines) + "。" if field_lines else "")
         + assumption_rule
         + decision_rule
+        + acceptance_rule
         + ("未修改的 target_refs 必须在顶层 unchanged_refs 中逐项声明，格式为 "
            "[{\"ref\":\"未修改的目标路径\",\"reason\":\"保持一致的依据\"}]，"
            "不能只改其中一个目标而忽略问题关联的其他目标；" if multi_target else "")

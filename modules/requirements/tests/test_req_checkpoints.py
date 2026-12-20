@@ -161,6 +161,24 @@ class RequirementCheckpoints(unittest.TestCase):
         self.assertIsNone(self.store.get(jid).error)
         self.assertFalse((self.target / "spec.json").exists())
 
+    def test_long_requirements_path_checkpoint_copy_and_restore(self):
+        self.addCleanup(req_checkpoints._cleanup, self.base)
+        target = self.base / "req_long"
+        nested = target / "discussion" / (
+            "20261220-142233-" + "完整网页端教务管理系统" * 10)
+        nested.mkdir(parents=True)
+        marker = nested / "initial_draft_attempts.json"
+        marker.write_text('{"attempts": [1]}', encoding="utf-8")
+        checkpoint_store = req_checkpoints.ReqCheckpointStore(self.base)
+        meta = checkpoint_store.create(target.name, "manual", "长路径")
+        self.assertTrue((checkpoint_store.root / target.name / meta["checkpoint_id"] /
+                         "files" / "discussion").is_dir())
+        marker.write_text('{"attempts": [2]}', encoding="utf-8")
+        restored = checkpoint_store.restore(target.name, meta["checkpoint_id"])
+        self.assertTrue(restored["ok"])
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8")),
+                         {"attempts": [1]})
+
     def test_restart_recovers_interrupted_swap(self):
         self.target.mkdir()
         marker = self.target / "branch.txt"
