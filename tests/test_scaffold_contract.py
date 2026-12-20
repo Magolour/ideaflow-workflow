@@ -295,3 +295,29 @@ class InterfaceContractTest(unittest.TestCase):
             sc.build_scaffold_contract(self._strict_spec("tokenize(value: str, *, mode) -> str"))
         with self.assertRaisesRegex(sc.ScaffoldError, "AMBIGUOUS_INTERFACE"):
             sc.build_scaffold_contract(self._strict_spec("tokenize(value: str, *args) -> str"))
+
+    def test_strict_contract_isolates_legacy_expression_str_inference_for_list_and_dict_returns(self):
+        list_spec = self._strict_spec("parse_tokens(payload: str) -> list[str]")
+        list_spec["modules"][0]["name"] = "表达式解析模块"
+        list_spec["modules"][0]["responsibility"] = "解析表达式文本并返回词法列表"
+        list_contract = sc.build_scaffold_contract(list_spec)
+        list_export = list_contract["modules"][0]["exports"][0]
+        self.assertEqual(list_export["returns"]["type"], "list[str]")
+        self.assertEqual(list_export["contract_source"], "strict_spec")
+        self.assertEqual(list_export["signature"], "parse_tokens(payload: str) -> list[str]")
+
+        dict_spec = self._strict_spec("count_tokens(payload: str) -> dict[str, int]")
+        dict_spec["modules"][0]["name"] = "表达式词频统计"
+        dict_spec["modules"][0]["responsibility"] = "统计表达式中各项出现次数并返回字典"
+        dict_contract = sc.build_scaffold_contract(dict_spec)
+        dict_export = dict_contract["modules"][0]["exports"][0]
+        self.assertEqual(dict_export["returns"]["type"], "dict[str, int]")
+        self.assertEqual(dict_export["contract_source"], "strict_spec")
+        self.assertEqual(dict_export["signature"], "count_tokens(payload: str) -> dict[str, int]")
+
+    def test_strict_contract_rejects_untyped_expression_payload_instead_of_inferring_str(self):
+        spec = self._strict_spec("parse_expr(payload: str)")
+        spec["modules"][0]["name"] = "表达式解析"
+        spec["modules"][0]["responsibility"] = "解析表达式文本"
+        with self.assertRaisesRegex(sc.ScaffoldError, "AMBIGUOUS_INTERFACE"):
+            sc.build_scaffold_contract(spec)

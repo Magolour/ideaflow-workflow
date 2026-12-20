@@ -785,6 +785,111 @@ def refresh_delivery_manifest(root):
     assembly.write_g1_manifest(root, read(root / "app_manifest.json"))
 
 
+_DOC_FILES = {"README.md", "app_manifest.json", "manifest.json", "requirements.txt", "requirements.lock"}
+_PACKAGING_FILES = {"project_files.json"}
+
+
+def classify_deterministic_review_finding(finding: dict, scaffold: dict, *,
+                                          root: Path | None = None) -> str | None:
+    """识别最终评审中应走确定性分支（禁止交模型随意删改）的文档/产物归属/打包缺陷。"""
+    if not isinstance(finding, dict):
+        return None
+    raw_file = str(finding.get("file") or "").replace("\\", "/").lstrip("./")
+    rule = str(finding.get("rule") or "").upper()
+    text = " ".join(str(finding.get(k) or "") for k in ("rule", "evidence", "suggestion")).lower()
+    if raw_file in _DOC_FILES or any(tok in rule for tok in ("README", "MANIFEST", "DOC_CONTRACT")):
+        return "deterministic:docs"
+    if raw_file in _PACKAGING_FILES or any(
+        tok in rule for tok in ("ARTIFACT_OWNERSHIP", "UNEXPECTED_FILE", "PACKAGING", "PACKAGE", "G1_MANIFEST")
+    ) or any(tok in text for tok in ("未登记文件", "残留文件", "产物归属", "打包清单")):
+        return "deterministic:artifacts"
+    if root is not None and raw_file and not raw_file.startswith("tests/"):
+        try:
+            from delivery_files import unexpected_product_files
+            if raw_file in set(unexpected_product_files(root, scaffold)):
+                return "deterministic:artifacts"
+        except Exception:
+            pass
+    return None
+
+
+def apply_deterministic_review_repair(root: Path, scaffold: dict, profile: dict, kind: str, *,
+                                      round_no: int = 1) -> dict:
+    """确定性修复产物归属、打包清单与 README/manifest 缺陷（不调用模型，不改 tests/，不随意删文件）。"""
+    from delivery_files import canonical_product_files, unexpected_product_files
+
+    root = Path(root).resolve()
+    baseline = module_repair.snapshot_tests(root, scaffold)
+    changed: list[str] = []
+    quarantined: list[str] = []
+
+    if kind == "deterministic:artifacts":
+        extras = [p for p in unexpected_product_files(root, scaffold) if not p.startswith("tests/")]
+        q_root = control_root(root) / "quarantine" / f"FR-R{round_no}"
+        for rel in extras:
+            src = (root / rel).resolve()
+            if root not in src.parents or not src.is_file():
+                continue
+            dst = q_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            quarantined.append(rel)
+            changed.append(rel)
+
+    manifest_path = root / str((scaffold.get("assembly") or {}).get("manifest_path") or "app_manifest.json")
+    manifest = read(manifest_path) if manifest_path.is_file() else {}
+    if manifest:
+        entry = manifest.get("entrypoint") if isinstance(manifest.get("entrypoint"), dict) else {}
+        entry_path = str(entry.get("path") or "").strip()
+        if assembly._delivery_kind(manifest, scaffold) == "static_web" and entry_path:
+            cmd = entry.get("start_command")
+            if (isinstance(cmd, list) and len(cmd) >= 2
+                    and Path(str(cmd[0])).stem.lower() in {"python", "python3", "py"}
+                    and str(cmd[1]).replace("\\", "/").lstrip("./") == entry_path.replace("\\", "/").lstrip("./")):
+                entry["start_command"] = [
+                    "python", "-c", f"import webbrowser; webbrowser.open('{entry_path}')"]
+            if not str(entry.get("url") or "").lower().startswith("file://") and (root / entry_path).is_file():
+                entry["url"] = (root / entry_path).resolve().as_uri()
+            manifest["entrypoint"] = entry
+        files = canonical_product_files(root, scaffold)
+        if "README.md" not in files:
+            files.append("README.md")
+        readme_text = assembly.generate_readme(manifest, scaffold, sorted(set(files)), profile)
+        doc_problems = assembly.validate_readme_and_manifest(manifest, readme_text, scaffold=scaffold)
+        if doc_problems:
+            raise ValueError("确定性文档修复校验失败：" + "；".join(doc_problems))
+        readme_path = root / "README.md"
+        old_readme = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else None
+        if old_readme != readme_text:
+            assembly._write_text(readme_path, readme_text)
+            changed.append("README.md")
+        old_manifest = manifest_path.read_text(encoding="utf-8") if manifest_path.is_file() else None
+        scaffold_contract.write_json(manifest_path, manifest)
+        if manifest_path.read_text(encoding="utf-8") != old_manifest:
+            changed.append(manifest_path.relative_to(root).as_posix())
+        pf_path = root / "project_files.json"
+        old_pf = pf_path.read_text(encoding="utf-8") if pf_path.is_file() else None
+        assembly.write_json(pf_path, {"files": sorted(set(files))})
+        if pf_path.read_text(encoding="utf-8") != old_pf:
+            changed.append("project_files.json")
+        g1_path = root / "manifest.json"
+        old_g1 = g1_path.read_text(encoding="utf-8") if g1_path.is_file() else None
+        assembly.write_g1_manifest(root, manifest)
+        if g1_path.read_text(encoding="utf-8") != old_g1:
+            changed.append("manifest.json")
+
+    mutated = module_repair.verify_tests_unchanged(root, scaffold, baseline)
+    if mutated:
+        raise ValueError(f"TEST_MUTATION: 确定性返修期间测试文件发生变动：{', '.join(mutated)}")
+
+    return {
+        "changed": bool(changed),
+        "kind": kind,
+        "quarantined": quarantined,
+        "files": [{"path": p} for p in sorted(set(changed))],
+    }
+
+
 def mark_manifest_verified(root):
     """Update only the live delivery files. The gate report stays in its immutable attempt."""
     path = root / "app_manifest.json"
