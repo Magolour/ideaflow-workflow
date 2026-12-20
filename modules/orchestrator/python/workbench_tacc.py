@@ -136,13 +136,60 @@ def _acceptance_contract(spec):
         if not isinstance(row, dict):
             continue
         item = {key: row.get(key) for key in (
-            "id", "requirement_id", "criterion", "input", "expected", "source_acceptance_id",
+            "id", "requirement_id", "module_ids", "criterion", "input", "expected",
+            "verify", "source_acceptance_id",
             "preconditions", "errors", "state_changes", "origin",
             "required_categories", "categories", "category_applicability",
             "category_reasons", "waived_categories", "not_applicable_categories",
             "category_waivers") if row.get(key) not in (None, "")}
         rows.append(item)
     return rows
+
+
+_NON_RETRYABLE_SPEC_CODES = {"CATEGORY_REASON_MISSING", "BAD_CATEGORY_APPLICABILITY"}
+
+
+def _is_non_retryable_spec_error(exc: Exception) -> bool:
+    code = str(getattr(exc, "reason", "") or getattr(exc, "code", "") or "")
+    return code in _NON_RETRYABLE_SPEC_CODES
+
+
+def _compact_scaffold_modules(modules: list[dict]) -> list[dict]:
+    """精简骨架模块导出中的重复说明文字，保留全部签名、类型、错误与契约字段。"""
+    compacted: list[dict] = []
+    for module in modules:
+        if not isinstance(module, dict):
+            continue
+        row = dict(module)
+        raw_exports = module.get("exports")
+        if isinstance(raw_exports, list):
+            exports: list[dict] = []
+            for exp in raw_exports:
+                if not isinstance(exp, dict):
+                    continue
+                item = {k: v for k, v in exp.items() if k != "contract_source"}
+                in_desc = str(item.get("input_contract") or "")
+                out_desc = str(item.get("output_contract") or "")
+                if isinstance(item.get("params"), list):
+                    params = []
+                    for p in item["params"]:
+                        if isinstance(p, dict):
+                            cp = dict(p)
+                            if in_desc and cp.get("description") == in_desc:
+                                cp.pop("description", None)
+                            params.append(cp)
+                        else:
+                            params.append(p)
+                    item["params"] = params
+                if isinstance(item.get("returns"), dict):
+                    ret = dict(item["returns"])
+                    if out_desc and ret.get("description") == out_desc:
+                        ret.pop("description", None)
+                    item["returns"] = ret
+                exports.append(item)
+            row["exports"] = exports
+        compacted.append(row)
+    return compacted
 
 
 def _paired_profile(spec):
@@ -299,6 +346,8 @@ def stdin_session_cases(spec: dict, entry_file: str) -> list[dict]:
 
 def require_execution_capability(spec: dict) -> None:
     """在调用画像模型前检查执行能力与规格字段；缺失立即阻断，避免空耗模型调用。"""
+    if isinstance(spec, dict) and spec.get("acceptance"):
+        testgen.acceptance_categories_map(spec)
     if not requires_stdin_session(spec):
         return
     if not STDIN_SESSION_SUPPORTED:
@@ -682,12 +731,18 @@ def app_type_of(spec, profile=None):
     return _app_type(spec, profile)
 
 
-def _compact_profile_spec(spec):
+def _compact_profile_spec(spec, *, omit_modules: bool = False,
+                          omit_acceptance: bool = False):
     """Keep only fields needed to derive the product profile and test plan."""
     keep = ("spec_id", "version", "architecture", "modules", "acceptance",
             "app_type", "delivery_contract", "acceptance_contract", "product", "requirements",
             "decisions", "non_goals", "open_items", "constraints", "stdin_session")
-    compact = {key: spec[key] for key in keep if key in spec}
+    skip = set()
+    if omit_modules:
+        skip.add("modules")
+    if omit_acceptance:
+        skip.add("acceptance")
+    compact = {key: spec[key] for key in keep if key in spec and key not in skip}
     return compact or dict(spec)
 
 
@@ -713,11 +768,13 @@ def product_profile(spec, provider, *, use_paired=True):
               else _CLI_PROFILE_SYSTEM_PROMPT)
     if requires_stdin_session(spec):
         prompt += _CLI_STDIN_SESSION_RULES
+    scaffold_modules = _compact_scaffold_modules(
+        scaffold_contract.build_scaffold_contract(spec)["modules"])
     return provider(
         prompt,
-        json.dumps({**_compact_profile_spec(spec),
+        json.dumps({**_compact_profile_spec(spec, omit_modules=True, omit_acceptance=True),
                     "acceptance_contract": _acceptance_contract(spec),
-                    "scaffold_modules": scaffold_contract.build_scaffold_contract(spec)["modules"]},
+                    "scaffold_modules": scaffold_modules},
                    ensure_ascii=False), request_id="profile")
 
 
@@ -996,7 +1053,7 @@ def prepare(root, spec, provider, *, use_paired=True, on_retry=None):
         except Exception as exc:
             last_error = exc
             error_text = f"{type(exc).__name__}: {exc}"
-            if permanent(exc) or paired is not None or attempt >= 2:
+            if permanent(exc) or _is_non_retryable_spec_error(exc) or paired is not None or attempt >= 2:
                 raise
             scope_label, previous_excerpt, target_scaffold = _extract_retry_scope(
                 error_text, profile, scaffold_modules)
@@ -1013,12 +1070,13 @@ def prepare(root, spec, provider, *, use_paired=True, on_retry=None):
                                         if isinstance(profile, dict) and isinstance(profile.get("modules"), dict)
                                         else []),
                 "previous_excerpt": previous_excerpt,
-                "scaffold_modules": target_scaffold,
+                "scaffold_modules": _compact_scaffold_modules(target_scaffold),
                 "acceptance_contract": _acceptance_contract(spec),
                 "requirement": _PROFILE_RETRY_PATCH_HINT + "\n" + requirement,
             }
             if scope_label == "full_profile":
-                repair_payload["spec"] = _compact_profile_spec(spec)
+                repair_payload["spec"] = _compact_profile_spec(
+                    spec, omit_modules=True, omit_acceptance=True)
             if app_type == "web":
                 import web_project as _web_project
                 repair_payload["acceptance_text"] = _web_project._acceptance_text_by_id(spec)
