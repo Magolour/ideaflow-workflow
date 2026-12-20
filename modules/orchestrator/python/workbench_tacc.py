@@ -174,6 +174,164 @@ def _normalize_entry_command(command, entry_file):
     return ["python", entry_file, *command[idx + 1:]]
 
 
+# 执行侧能力开关：stdin_session 已由 tacc/runner.py 实现；若被移除，必须在调用画像模型前阻断。
+STDIN_SESSION_SUPPORTED = True
+STDIN_STEP_ASSERTIONS = {
+    "stdout_contains", "stderr_contains", "stdout_equals", "stderr_equals",
+    "stdout_nonempty", "stderr_nonempty",
+}
+STDIN_STEP_KEYS = {"input", "timeout_seconds", *STDIN_STEP_ASSERTIONS}
+_CLI_STDIN_SESSION_RULES = (
+    '若规格声明了 stdin_session（交互式连续会话），外部用例 execution 必须使用 '
+    'mode:"stdin_session"、command 以 ["python", <entry>] 开头的启动 argv、'
+    'stdin_steps:[{input,stdout_contains/stderr_contains,...}]、state_scope:"process"、eof:true；'
+    '不得把连续会话拆成多条独立 argv 命令。'
+)
+
+
+def _stdin_session_block(spec):
+    block = spec.get("stdin_session")
+    if isinstance(block, dict):
+        return block
+    contract = spec.get("delivery_contract")
+    if isinstance(contract, dict) and str(contract.get("interaction") or "").strip().lower() in {
+            "stdin_session", "interactive", "repl"}:
+        return {}
+    return None
+
+
+def requires_stdin_session(spec) -> bool:
+    if _stdin_session_block(spec) is not None:
+        return True
+    for row in spec.get("acceptance") or []:
+        if not isinstance(row, dict):
+            continue
+        execution = row.get("execution")
+        if isinstance(execution, dict) and str(execution.get("mode") or "") == "stdin_session":
+            return True
+        if isinstance(row.get("stdin_session"), dict):
+            return True
+    return False
+
+
+def _stdin_steps_problem(steps) -> str:
+    if not isinstance(steps, list) or not steps:
+        return "stdin_session 缺少非空 stdin_steps"
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            return f"stdin_steps[{index}] 必须是对象"
+        unknown = sorted(set(step) - STDIN_STEP_KEYS)
+        if unknown:
+            return f"stdin_steps[{index}] 含不支持的字段：{', '.join(unknown)}"
+        raw_input = step.get("input")
+        if isinstance(raw_input, list):
+            if not raw_input or not all(isinstance(item, str) for item in raw_input):
+                return f"stdin_steps[{index}].input 必须是非空字符串或字符串数组"
+        elif not isinstance(raw_input, str):
+            return f"stdin_steps[{index}].input 必须是字符串或字符串数组"
+        if not (set(step) & STDIN_STEP_ASSERTIONS):
+            return f"stdin_steps[{index}] 缺少逐步输出断言"
+    return ""
+
+
+def _session_case(item: dict, default_start, default_eof, default_scope,
+                  entry_file: str) -> dict:
+    acc = str(item.get("acc") or item.get("acceptance_id") or item.get("id") or "")
+    if not acc:
+        raise ValueError("stdin_session 用例缺少 acc")
+    start = item.get("start_argv") or item.get("command") or default_start or ["python", entry_file]
+    if not isinstance(start, list) or not start or not all(isinstance(part, str) for part in start):
+        raise ValueError(f"stdin_session 用例 {acc} 的启动 argv 必须是非空字符串数组")
+    start = _normalize_entry_command(list(start), entry_file)
+    steps = item.get("steps") or item.get("stdin_steps")
+    problem = _stdin_steps_problem(steps)
+    if problem:
+        raise ValueError(f"stdin_session 用例 {acc} 不合法：{problem}")
+    category = str(item.get("category") or "normal")
+    if category not in {"normal", "boundary", "error"}:
+        raise ValueError(f"stdin_session 用例 {acc} 的 category 非法：{category!r}")
+    return {
+        "acc": acc,
+        "category": category,
+        "test_ref": str(item.get("test_ref") or f"cli-session:{acc}"),
+        "oracle_ref": str(item.get("oracle_ref") or f"spec.json#{acc}"),
+        "source_ref": str(item.get("source_ref") or f"spec.json#{acc}"),
+        "execution": {
+            "mode": "stdin_session",
+            "command": start,
+            "stdin_steps": steps,
+            "eof": bool(item.get("eof", default_eof)),
+            "state_scope": str(item.get("state_scope") or default_scope or "process"),
+        },
+        "expected": dict(item.get("expected") or {"exit_code": 0}),
+    }
+
+
+def stdin_session_cases(spec: dict, entry_file: str) -> list[dict]:
+    """把规格声明的 stdin_session（启动 argv、stdin 步骤、状态作用域、EOF/退出）转成外部用例。"""
+    block = spec.get("stdin_session") if isinstance(spec.get("stdin_session"), dict) else {}
+    default_start = block.get("start_argv") or block.get("command")
+    default_eof = bool(block.get("eof", True))
+    default_scope = str(block.get("state_scope") or "process")
+    rows: list[dict] = []
+    covered: set[str] = set()
+    for item in block.get("cases") or []:
+        if not isinstance(item, dict):
+            raise ValueError("stdin_session.cases 每项必须是对象")
+        row = _session_case(item, default_start, default_eof, default_scope, entry_file)
+        rows.append(row)
+        covered.add(row["acc"])
+    for row in spec.get("acceptance") or []:
+        if not isinstance(row, dict):
+            continue
+        session = row.get("stdin_session")
+        if not isinstance(session, dict):
+            continue
+        acc = str(row.get("id") or "")
+        if acc in covered:
+            continue
+        merged = {**session, "acc": acc,
+                  "category": session.get("category") or row.get("category") or "normal"}
+        rows.append(_session_case(merged, default_start, default_eof, default_scope, entry_file))
+        covered.add(acc)
+    return rows
+
+
+def require_execution_capability(spec: dict) -> None:
+    """在调用画像模型前检查执行能力与规格字段；缺失立即阻断，避免空耗模型调用。"""
+    if not requires_stdin_session(spec):
+        return
+    if not STDIN_SESSION_SUPPORTED:
+        raise ValueError("执行器缺少 stdin_session 能力，已在调用画像模型前阻断")
+    block = spec.get("stdin_session")
+    row_sessions = [row for row in spec.get("acceptance") or []
+                    if isinstance(row, dict) and isinstance(row.get("stdin_session"), dict)]
+    if not isinstance(block, dict) and not row_sessions:
+        raise ValueError(
+            "规格声明了 stdin_session，但缺少结构化 stdin_session 字段"
+            "（start_argv / steps / cases / eof / state_scope），已在调用画像模型前阻断")
+    block = block if isinstance(block, dict) else {}
+    if not block.get("cases") and not row_sessions:
+        raise ValueError("stdin_session 规格缺少 cases（stdin 步骤与断言），已在调用画像模型前阻断")
+    items = list(block.get("cases") or []) + [row["stdin_session"] for row in row_sessions]
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("stdin_session.cases 每项必须是对象，已在调用画像模型前阻断")
+        problem = _stdin_steps_problem(item.get("steps") or item.get("stdin_steps"))
+        if problem:
+            raise ValueError(f"stdin_session 规格不合法：{problem}，已在调用画像模型前阻断")
+
+
+def _execution_mode(case: dict) -> str:
+    execution = case.get("execution") if isinstance(case, dict) else None
+    if not isinstance(execution, dict):
+        return "argv"
+    mode = str(execution.get("mode") or "").strip()
+    if mode:
+        return mode
+    return "stdin_session" if execution.get("stdin_steps") else "argv"
+
+
 def _normalize_profile_commands(profile, entry_file):
     if not isinstance(profile, dict):
         return profile
@@ -317,6 +475,21 @@ def validate_acceptance_execution_mapping(spec: dict, profile: dict, entry_file:
     if not acceptance:
         return
     external = [row for row in (profile.get("external_cases") or []) if isinstance(row, dict)]
+    session_accs: set[str] = set()
+    for case in external:
+        if _execution_mode(case) != "stdin_session":
+            continue
+        session_accs.update(_acc_ids(case.get("acc")))
+        execution = case.get("execution") or {}
+        if not isinstance(execution, dict) or not isinstance(execution.get("command"), list) \
+                or not execution["command"]:
+            raise ValueError(f"stdin_session 用例缺少启动 argv：{case.get('acc')}")
+        problem = _stdin_steps_problem(execution.get("stdin_steps"))
+        if problem:
+            raise ValueError(f"stdin_session 用例 {case.get('acc')} 不合法：{problem}")
+        if _command_arguments(execution["command"], entry_file) is None:
+            raise ValueError(
+                f"stdin_session 用例 {case.get('acc')} 的启动 argv 无法解析：{execution['command']}")
     covered: set[str] = set()
     for row in external:
         covered.update(_acc_ids(row.get("acc")))
@@ -328,6 +501,9 @@ def validate_acceptance_execution_mapping(spec: dict, profile: dict, entry_file:
         acc_id = str(row.get("id") or "")
         if acc_id and acc_id not in covered:
             raise ValueError(f"验收 {acc_id} 缺少执行映射（external_cases/unit_tests 均未覆盖）")
+        if acc_id in session_accs:
+            # stdin_session 的输入是会话步骤而非单条 argv，不走 argv 等价校验
+            continue
         input_text = str(row.get("input") or "").strip()
         expected_text = str(row.get("expected") or "").strip()
         if not input_text and not expected_text:
@@ -510,12 +686,13 @@ def _compact_profile_spec(spec):
     """Keep only fields needed to derive the product profile and test plan."""
     keep = ("spec_id", "version", "architecture", "modules", "acceptance",
             "app_type", "delivery_contract", "acceptance_contract", "product", "requirements",
-            "decisions", "non_goals", "open_items", "constraints")
+            "decisions", "non_goals", "open_items", "constraints", "stdin_session")
     compact = {key: spec[key] for key in keep if key in spec}
     return compact or dict(spec)
 
 
 def product_profile(spec, provider, *, use_paired=True):
+    require_execution_capability(spec)
     app_type = _app_type(spec)
     capability = _capability(spec)
     project_adapters.adapter_for(spec, None, require_explicit=True)
@@ -534,6 +711,8 @@ def product_profile(spec, provider, *, use_paired=True):
     prompt = (_STATIC_WEB_PROFILE_SYSTEM_PROMPT if capability == "static_web"
               else _WEB_PROFILE_SYSTEM_PROMPT if app_type == "web"
               else _CLI_PROFILE_SYSTEM_PROMPT)
+    if requires_stdin_session(spec):
+        prompt += _CLI_STDIN_SESSION_RULES
     return provider(
         prompt,
         json.dumps({**_compact_profile_spec(spec),
@@ -571,9 +750,16 @@ def _validate_profile_and_plan(spec, profile, policy):
     scaffold_contract.build_manifest_draft(spec, scaffold, profile=profile, created_at=scaffold["created_at"])
     entry = ["python", entry_file]
     checks = [profile.get("health_check", {})] + [
-        case.get("execution", {}) for case in profile.get("external_cases", [])]
+        case.get("execution", {}) for case in profile.get("external_cases", [])
+        if _execution_mode(case) != "stdin_session"]
     if any(check.get("command", [])[:2] != entry for check in checks):
         raise ValueError("CLI 探活和外部测试必须直接运行工程入口")
+    for case in profile.get("external_cases", []):
+        if _execution_mode(case) != "stdin_session":
+            continue
+        command = (case.get("execution") or {}).get("command") or []
+        if not command or str(command[0]).lower() not in {"python", "python3", "py"}:
+            raise ValueError("stdin_session 启动 argv 必须使用 python 解释器")
     entry_source = assembly.generate_entry_source(scaffold, profile)
     problems = assembly.check_entry_calls(entry_source, scaffold)
     if problems:
@@ -597,11 +783,13 @@ def canonical_cli_external_cases(spec: dict, entry_file: str) -> list[dict]:
     cannot silently rewrite inputs or expectations.
     """
     rows: list[dict] = []
+    session_rows = stdin_session_cases(spec, entry_file) if requires_stdin_session(spec) else []
+    session_accs = {row["acc"] for row in session_rows}
     for row in spec.get("acceptance") or []:
         if not isinstance(row, dict):
             continue
         acc_id = str(row.get("id") or "")
-        if not acc_id:
+        if not acc_id or acc_id in session_accs:
             continue
         input_text = str(row.get("input") or "").strip()
         expected_text = str(row.get("expected") or "").strip()
@@ -648,10 +836,12 @@ def canonical_cli_external_cases(spec: dict, entry_file: str) -> list[dict]:
             "execution": {"command": ["python", entry_file, *(argv or [])]},
             "expected": expected or {"exit_code": 0},
         })
+    rows.extend(session_rows)
     return rows
 
 
 def prepare(root, spec, provider, *, use_paired=True):
+    require_execution_capability(spec)
     app_type = _app_type(spec)
     capability = _capability(spec)
     project_adapters.adapter_for(spec, None, require_explicit=True)
@@ -664,10 +854,14 @@ def prepare(root, spec, provider, *, use_paired=True):
 
     def canonicalize(candidate):
         if (paired is None and app_type == "cli" and isinstance(candidate, dict)
-                and stage_context.has_declared_delivery(spec)):
-            try:
-                contract = stage_context.delivery_contract(spec, candidate)
-            except ValueError:
+                and (stage_context.has_declared_delivery(spec)
+                     or requires_stdin_session(spec))):
+            if stage_context.has_declared_delivery(spec):
+                try:
+                    contract = stage_context.delivery_contract(spec, candidate)
+                except ValueError:
+                    contract = {}
+            else:
                 contract = {}
             if contract.get("source") != "legacy_standard":
                 entry = str(contract.get("entry") or "main.py")

@@ -191,6 +191,82 @@
             "stdin": {
               "type": "string"
             },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "argv",
+                "stdin_session"
+              ],
+              "description": "CLI 执行模型：argv 单次调用；stdin_session 单进程连续 stdin 会话"
+            },
+            "stdin_steps": {
+              "type": "array",
+              "minItems": 1,
+              "description": "stdin_session 的逐步输入与逐步输出断言",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "input"
+                ],
+                "properties": {
+                  "input": {
+                    "type": [
+                      "string",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "stdout_contains": {
+                    "type": [
+                      "string",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "stderr_contains": {
+                    "type": [
+                      "string",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "stdout_equals": {
+                    "type": "string"
+                  },
+                  "stderr_equals": {
+                    "type": "string"
+                  },
+                  "stdout_nonempty": {
+                    "type": "boolean"
+                  },
+                  "stderr_nonempty": {
+                    "type": "boolean"
+                  },
+                  "timeout_seconds": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  }
+                }
+              }
+            },
+            "eof": {
+              "type": "boolean",
+              "description": "stdin_session 结束时是否关闭 stdin（默认 true）"
+            },
+            "state_scope": {
+              "type": "string",
+              "enum": [
+                "process"
+              ],
+              "description": "stdin_session 状态作用域：process 表示同一进程内共享内存状态"
+            },
             "cwd": {
               "type": "string"
             },

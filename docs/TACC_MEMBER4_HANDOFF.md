@@ -62,7 +62,35 @@ python scripts/freeze_baseline.py \
 
 attempt 目录下还会生成 `environment/`、`functional/`、`g1/`、`acceptance_cases.json`、`environment/cleanup.json`。
 
-## 6. 已知限制
+## 6. 交互式 CLI（`stdin_session`）字段约定
+
+规格侧（与成员 2 对齐）在 `spec.json` 顶层声明：
+
+```json
+"stdin_session": {
+  "start_argv": ["python", "main.py"],
+  "state_scope": "process",
+  "eof": true,
+  "cases": [{
+    "acc": "ACC-01",
+    "category": "normal",
+    "steps": [
+      {"input": "add S001 张三 软件2301", "stdout_contains": "added S001 张三 软件2301"},
+      {"input": "get S001", "stdout_contains": "get S001 张三 软件2301"}
+    ],
+    "expected": {"exit_code": 0}
+  }]
+}
+```
+
+也可在单条 `acceptance[]` 上挂 `stdin_session`（同一字段集）。执行侧用例固定为
+`execution.mode = "stdin_session"`、`command = start_argv`、`stdin_steps`、
+`state_scope = "process"`、`eof = true`；`stdin_steps[].input` 支持字符串或字符串数组，
+逐步断言支持 `stdout_contains` / `stderr_contains` / `stdout_equals` / `stderr_equals` /
+`stdout_nonempty` / `stderr_nonempty`。`workbench_tacc` 在调用画像模型前检查能力与字段，
+缺失立即阻断；`tacc/runner.py` 在同一进程内连续写入 stdin 并逐步校验输出。
+
+## 7. 已知限制
 
 - 入口行为首版只对 `app_type: cli` 强制；
 - 包装脚本（`run.py` 再调 CLI）没有可验证证据，会被拒绝；

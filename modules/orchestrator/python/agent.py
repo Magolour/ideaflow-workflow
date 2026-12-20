@@ -44,7 +44,8 @@ import file_scope
 import review_gate
 import project_review
 from process_capture import run_command as _capture_process
-from model_failure import ProviderUnavailable, permanent
+from model_failure import (MAX_RETRY_ATTEMPTS, ProviderUnavailable, backoff,
+                           permanent, retryable, supports_temperature)
 import workbench_tacc
 from project_manager import ProjectManager
 from project_store import atomic_write
@@ -183,6 +184,20 @@ def _file_hash(path: Path) -> str:
 def _environment() -> str:
     return (f"python {platform.python_version()} / {platform.system()} "
             f"{platform.release()}")
+
+
+def _model_issue_severity(row) -> str:
+    """模型建议定级：明确 high/blocking/critical 才升级为阻断，其余按 minor。"""
+    if isinstance(row, dict):
+        for key in ("severity", "risk", "risk_level", "level", "priority"):
+            value = row.get(key)
+            if isinstance(value, str) and value.strip().lower() in {
+                    "blocking", "high", "critical", "high_risk", "阻断", "高"}:
+                return "blocking"
+        for key in ("blocking", "blocking_risk", "is_blocking"):
+            if row.get(key) is True:
+                return "blocking"
+    return "minor"
 
 
 def _decode_output(data: bytes | str | None) -> str:
@@ -397,9 +412,10 @@ def chat_json(system: str, user: str, config=None) -> dict:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "temperature": 0.2,
             "response_format": {"type": "json_object"},
         }
+        if supports_temperature(model):
+            payload["temperature"] = 0.2
         payload.update(config.get("extra_body", {}))
         request = urllib.request.Request(
             f"{base_url}/chat/completions",
@@ -408,20 +424,32 @@ def chat_json(system: str, user: str, config=None) -> dict:
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {api_key}"},
         )
-        try:
-            with urllib.request.urlopen(request, timeout=config["timeout"]) as response:
-                data = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace").replace(api_key, "••••")[:300]
-            if exc.code in {401, 402, 403}:
-                raise ProviderUnavailable('authentication' if exc.code != 402 else 'quota',
-                                          f'模型接口 HTTP {exc.code}：{detail}') from None
-            if exc.code in {404, 408, 409, 429} or exc.code >= 500:
-                errors.append(f"{model} HTTP {exc.code}: {detail}")
+        data = None
+        for attempt in range(MAX_RETRY_ATTEMPTS + 1):
+            try:
+                with urllib.request.urlopen(request, timeout=config["timeout"]) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace").replace(api_key, "••••")[:300]
+                if exc.code in {401, 402, 403}:
+                    # 认证/配额错误不重试，直接上抛为不可恢复
+                    raise ProviderUnavailable('authentication' if exc.code != 402 else 'quota',
+                                              f'模型接口 HTTP {exc.code}：{detail}') from None
+                if exc.code in {404, 408, 409, 429} or exc.code >= 500:
+                    errors.append(f"{model} HTTP {exc.code}: {detail}")
+                    if exc.code in {404} or not retryable(exc) or attempt >= MAX_RETRY_ATTEMPTS:
+                        break
+                    time.sleep(backoff(attempt))
+                    continue
+                raise SystemExit(f"模型接口 HTTP {exc.code}：{detail}")
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                errors.append(f"{model} 不可达: {exc}")
+                if not retryable(exc) or attempt >= MAX_RETRY_ATTEMPTS:
+                    break
+                time.sleep(backoff(attempt))
                 continue
-            raise SystemExit(f"模型接口 HTTP {exc.code}：{detail}")
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            errors.append(f"{model} 不可达: {exc}")
+        if data is None:
             continue
 
         content = data["choices"][0]["message"]["content"].strip()
@@ -1512,6 +1540,8 @@ class RealtimeAgent:
     def _review(self, spec, plan):
         if spec is None:
             return None
+        # 模型高风险建议策略：模型未标级时按 minor 提示；明确标 high/blocking/critical
+        # 的建议升级为阻断项，由人工在计划门决定是否退回，不再静默当普通建议。
         review = review_plan(spec, plan)
         if self._cli and self.auto_deps:
             extra = self._provider(
@@ -1544,10 +1574,14 @@ class RealtimeAgent:
                 message = message.strip()
                 if not message:
                     continue
-                review["issues"].append({"code": "CLI_REVIEW", "severity": "minor",
-                                         "message": message[:500]})
-                review["counts"]["minor"] += 1
+                severity = _model_issue_severity(row)
+                review["issues"].append({"code": "CLI_REVIEW", "severity": severity,
+                                         "source": "model", "message": message[:500]})
+                review["counts"][severity] = review["counts"].get(severity, 0) + 1
                 review["counts"]["total"] += 1
+            review["policy"] = {"model_default": "minor",
+                                "model_high_risk": "blocking",
+                                "rule": "模型明确标记 high/blocking/critical 的风险建议升级为阻断项"}
         return review
 
     def _publish_plan_for_approval(self) -> None:
@@ -1558,8 +1592,9 @@ class RealtimeAgent:
             review = self.plan_review
             (self.out_dir / "plan_review.json").write_text(
                 json.dumps(review, ensure_ascii=False, indent=2), encoding="utf-8")
+            blocking = int((review.get("counts") or {}).get("blocking") or 0)
             self.emit("system", "plan", self.plan_id, "plan_validated",
-                      f"计划质量检查：{len(review['issues'])} 个问题"
+                      f"计划质量检查：{len(review['issues'])} 个问题（阻断 {blocking} 项）"
                       if review["issues"] else "计划质量检查通过")
         self._open_gate("plan_approval", self.plan_id,
                         f"计划 {self.plan_id} v{self.plan['version']} 待批准")
@@ -2687,10 +2722,36 @@ class RealtimeAgent:
             if missing_command:
                 exit_code = -1
         except subprocess.TimeoutExpired as exc:
-            output = f"TIMEOUT after {EXEC_TIMEOUT:.0f}s"
+            diagnostics = getattr(exc, "diagnostics", None) or {
+                "kind": "CLI_TIMEOUT", "timeout_seconds": float(EXEC_TIMEOUT),
+                "command": command, "cwd": str(cwd),
+                "session": {"pid": None, "cwd": str(cwd)},
+                "process_tree": [], "stdout_tail": _decode_output(exc.stdout),
+                "stderr_tail": _decode_output(exc.stderr),
+            }
+            try:
+                folder = cwd / "artifacts" / "timeouts"
+                folder.mkdir(parents=True, exist_ok=True)
+                safe_task = "".join(ch if ch.isalnum() or ch in "-_" else "_"
+                                    for ch in str(task.get("task_id") or "task"))
+                path = folder / f"{safe_task}-{int(time.time() * 1000)}.json"
+                path.write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+                diagnostics_path = str(path)
+            except OSError:
+                diagnostics_path = ""
             stdout = _decode_output(exc.stdout)
             stderr = _decode_output(exc.stderr)
-            output = f"{output}\n{stdout}\n{stderr}".strip()
+            tree = diagnostics.get("process_tree") or []
+            summary = (
+                f"TIMEOUT after {EXEC_TIMEOUT:.0f}s\n"
+                f"DIAGNOSTICS: kind={diagnostics.get('kind')} "
+                f"timeout={diagnostics.get('timeout_seconds')}s "
+                f"session={json.dumps(diagnostics.get('session') or {}, ensure_ascii=False)} "
+                f"process_tree={json.dumps(tree[:20], ensure_ascii=False)}"
+                + (f"\nLOG: {diagnostics_path}" if diagnostics_path else "")
+            )
+            output = f"{summary}\n{stdout}\n{stderr}".strip()
         except OSError as exc:
             output = f"START_FAILED: {exc}"
         except Exception as exc:  # 执行器不允许吞异常

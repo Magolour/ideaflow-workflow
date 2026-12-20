@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import llm_profiles
 from codegen import target_path
 from cli_provider import CLIError, backend_name, json_provider
-from model_failure import ProviderUnavailable
+from model_failure import ProviderUnavailable, supports_temperature
 
 _runtime_models = {"default": {}, "roles": {}}
 
@@ -96,9 +96,10 @@ def chat_json(system: str, user: str) -> dict:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "temperature": 0.2,
             "response_format": {"type": "json_object"},
         }
+        if supports_temperature(model):
+            payload["temperature"] = 0.2
         payload.update(config.get("extra_body", {}))
         request = urllib.request.Request(
             f"{base_url}/chat/completions",

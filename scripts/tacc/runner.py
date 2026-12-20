@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,14 @@ UNIT_PROBE = REPO_ROOT / "scripts" / "tacc" / "unittest_probe.py"
 FRAMEWORK_EXPECTED = {"exit_code"}
 EXTERNAL_EXPECTED = {"stdout", "stderr", "stdout_contains", "stderr_contains",
                      "stderr_nonempty", "exit_code", "exit_code_nonzero"}
+# 执行模型：argv 是每条用例独立进程；stdin_session 是单进程内连续 stdin 会话。
+EXECUTION_MODES = ("argv", "stdin_session")
+STDIN_SESSION_SUPPORTED = True
+STDIN_STEP_ASSERTIONS = {
+    "stdout_contains", "stderr_contains", "stdout_equals", "stderr_equals",
+    "stdout_nonempty", "stderr_nonempty",
+}
+STDIN_STEP_KEYS = {"input", "timeout_seconds", *STDIN_STEP_ASSERTIONS}
 WEB_EXPECTED = {
     "http": {"status", "json_contains", "json_equals", "list_contains",
              "header_contains", "body_contains"},
@@ -44,8 +54,51 @@ def _env(workspace: Path, env: dict[str, str] | None = None) -> dict[str, str]:
     result = dict(env) if env else dict(os.environ)
     result.setdefault("PYTHONPATH", str(workspace))
     result["PYTHONIOENCODING"] = "utf-8"
+    result["PYTHONUTF8"] = "1"
     result["PYTHONDONTWRITEBYTECODE"] = "1"
     return result
+
+
+def execution_mode(case: dict[str, Any]) -> str:
+    """区分 argv 与 stdin_session；缺省为 argv，兼容既有用例。"""
+    execution = case.get("execution")
+    if not isinstance(execution, dict):
+        return "argv"
+    mode = str(execution.get("mode") or "").strip()
+    if not mode:
+        return "stdin_session" if execution.get("stdin_steps") else "argv"
+    return mode
+
+
+def _stdin_steps_problem(execution: dict[str, Any]) -> str:
+    steps = execution.get("stdin_steps")
+    if not isinstance(steps, list) or not steps:
+        return "stdin_session 用例缺少非空 execution.stdin_steps"
+    scope = execution.get("state_scope")
+    if scope is not None and str(scope) != "process":
+        return f"stdin_session 只支持 state_scope=process，收到 {scope!r}"
+    if "eof" in execution and not isinstance(execution["eof"], bool):
+        return "execution.eof 必须是布尔值"
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            return f"stdin_steps[{index}] 必须是对象"
+        unknown = sorted(set(step) - STDIN_STEP_KEYS)
+        if unknown:
+            return f"stdin_steps[{index}] 含不支持的字段：{', '.join(unknown)}"
+        raw_input = step.get("input")
+        if isinstance(raw_input, list):
+            if not raw_input or not all(isinstance(item, str) for item in raw_input):
+                return f"stdin_steps[{index}].input 必须是非空字符串或字符串数组"
+        elif not isinstance(raw_input, str):
+            return f"stdin_steps[{index}].input 必须是字符串或字符串数组"
+        timeout = step.get("timeout_seconds")
+        if timeout is not None and (isinstance(timeout, bool)
+                                    or not isinstance(timeout, (int, float))
+                                    or timeout <= 0):
+            return f"stdin_steps[{index}].timeout_seconds 必须是正数"
+        if not (set(step) & STDIN_STEP_ASSERTIONS):
+            return f"stdin_steps[{index}] 缺少逐步输出断言"
+    return ""
 
 
 def _assertion_problem(case: dict[str, Any]) -> str:
@@ -56,10 +109,25 @@ def _assertion_problem(case: dict[str, Any]) -> str:
     if unsupported:
         return f"不支持的断言字段：{', '.join(unsupported)}"
     if executor == "cli":
-        if case["level"] == "external" and not (
-                {"stdout", "stderr", "stdout_contains", "stderr_contains",
-                 "stderr_nonempty"} & set(expected)):
-            return "external case 必须断言 stdout 或 stderr，不能只断言退出码"
+        mode = execution_mode(case)
+        if mode not in EXECUTION_MODES:
+            return f"不支持的 CLI 执行模型：{mode}"
+        if mode == "stdin_session":
+            if not STDIN_SESSION_SUPPORTED:
+                return "执行器未配置 stdin_session 能力"
+            execution = case.get("execution")
+            if not isinstance(execution, dict) or not isinstance(execution.get("command"), list) \
+                    or not execution["command"]:
+                return "stdin_session 用例缺少 execution.command"
+            if "stdin" in execution and execution["stdin"] not in ("", None):
+                return "stdin_session 用例请使用 stdin_steps，不要同时写 execution.stdin"
+            return _stdin_steps_problem(execution)
+        if case.get("level") == "external":
+            if isinstance(case.get("execution"), dict) and case["execution"].get("stdin_steps"):
+                return "argv 用例不能携带 stdin_steps"
+            if not ({"stdout", "stderr", "stdout_contains", "stderr_contains",
+                     "stderr_nonempty"} & set(expected)):
+                return "external case 必须断言 stdout 或 stderr，不能只断言退出码"
     elif executor == "http":
         if not expected:
             return "HTTP 用例缺少可观察断言"
@@ -113,6 +181,213 @@ def _compare_expected(expected: dict[str, Any], *, stdout: str, stderr: str,
     if expected.get("exit_code_nonzero") and exit_code == 0:
         problems.append("exit_code 应非零，实际为 0")
     return problems
+
+
+def _kill_session(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=5, **hidden_process_kwargs())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _step_assertions(step: dict[str, Any]) -> dict[str, Any]:
+    return {key: step[key] for key in STDIN_STEP_ASSERTIONS if key in step}
+
+
+def _stdin_expectations_met(assertions: dict[str, Any], stdout: str,
+                            stderr: str) -> list[str]:
+    """逐步断言：返回尚未满足的断言描述列表。"""
+    problems: list[str] = []
+    for key, value in assertions.items():
+        if key in {"stdout_contains", "stderr_contains"}:
+            stream = stdout if key == "stdout_contains" else stderr
+            tokens = value if isinstance(value, list) else [value]
+            for token in tokens:
+                if str(token) not in stream:
+                    problems.append(f"{key}={token!r}")
+        elif key in {"stdout_equals", "stderr_equals"}:
+            stream = stdout if key == "stdout_equals" else stderr
+            actual = stream.replace("\r\n", "\n").rstrip("\n")
+            expected = str(value).replace("\r\n", "\n").rstrip("\n")
+            if actual != expected:
+                problems.append(f"{key} 期望 {expected!r}，实际 {actual!r}")
+        elif key == "stdout_nonempty" and value and not stdout.strip():
+            problems.append("stdout 不应为空")
+        elif key == "stderr_nonempty" and value and not stderr.strip():
+            problems.append("stderr 不应为空")
+    return problems
+
+
+def _run_stdin_session(case: dict[str, Any], root: Path, interpreter: str,
+                       env: dict[str, str] | None, timeout: float,
+                       started: float) -> dict[str, Any]:
+    """单进程内连续 stdin 输入、共享内存状态与逐步输出断言。"""
+    execution = case["execution"]
+    argv = [interpreter if part == "python" else part for part in execution["command"]]
+    base = {
+        "case_id": case["case_id"], "command": " ".join(argv),
+        "stdout_tail": "", "stderr_tail": "",
+        "resolved_test_ids": [str(case["test_ref"])],
+    }
+    session_env = _env(root, env)
+    session_env["PYTHONUNBUFFERED"] = "1"
+    try:
+        process = subprocess.Popen(
+            argv, cwd=str(root), env=session_env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            **hidden_process_kwargs(new_group=True))
+    except OSError as error:
+        return {**base, "status": "error", "code": "CASE_EXEC_ERROR", "exit_code": None,
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "detail": f"stdin_session 启动失败：{error}", "exec_complete": False}
+
+    buffers: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    lock = threading.Lock()
+
+    def pump(stream, key: str) -> None:
+        try:
+            while True:
+                chunk = stream.read1(4096) if hasattr(stream, "read1") else stream.read(1024)
+                if not chunk:
+                    break
+                with lock:
+                    buffers[key].extend(chunk)
+        except (OSError, ValueError):
+            pass
+
+    readers = [threading.Thread(target=pump, args=(process.stdout, "stdout"), daemon=True),
+               threading.Thread(target=pump, args=(process.stderr, "stderr"), daemon=True)]
+    for reader in readers:
+        reader.start()
+
+    def snapshot(key: str) -> str:
+        with lock:
+            return bytes(buffers[key]).decode("utf-8", "replace")
+
+    deadline = started + timeout
+    step_rows: list[dict[str, Any]] = []
+    session_info = {
+        "mode": "stdin_session",
+        "state_scope": str(execution.get("state_scope") or "process"),
+        "eof": bool(execution.get("eof", True)),
+    }
+    steps = execution.get("stdin_steps") or []
+
+    def finish(status: str, code: str, detail: str, exit_code: int | None,
+               *, complete: bool) -> dict[str, Any]:
+        return {
+            **base, "status": status, "code": code, "exit_code": exit_code,
+            "duration_ms": int((time.perf_counter() - started) * 1000),
+            "stdout_tail": _tail(snapshot("stdout")),
+            "stderr_tail": _tail(snapshot("stderr")),
+            "detail": detail, "exec_complete": complete,
+            "session": {**session_info, "steps": step_rows},
+        }
+
+    try:
+        for index, step in enumerate(steps):
+            raw_input = step["input"]
+            lines = raw_input if isinstance(raw_input, list) else [raw_input]
+            payload = "".join(line if line.endswith("\n") else line + "\n"
+                              for line in lines).encode("utf-8")
+            try:
+                if process.stdin is None:
+                    raise BrokenPipeError("stdin 已关闭")
+                process.stdin.write(payload)
+                process.stdin.flush()
+            except (BrokenPipeError, OSError):
+                return finish("failed", "SESSION_EXITED",
+                              f"第 {index + 1} 步写入 stdin 时进程已退出（exit={process.poll()}）",
+                              process.poll(), complete=False)
+            assertions = _step_assertions(step)
+            step_timeout = float(step.get("timeout_seconds") or max(1.0, deadline - time.monotonic()))
+            step_deadline = min(deadline, time.monotonic() + step_timeout)
+            pending: list[str] = []
+            while True:
+                pending = _stdin_expectations_met(assertions, snapshot("stdout"), snapshot("stderr"))
+                if not pending:
+                    break
+                if process.poll() is not None:
+                    # 进程已退出，给读取线程一点时间把剩余输出抽干
+                    time.sleep(0.05)
+                    pending = _stdin_expectations_met(assertions, snapshot("stdout"),
+                                                      snapshot("stderr"))
+                    break
+                if time.monotonic() >= step_deadline:
+                    break
+                time.sleep(0.05)
+            if pending:
+                reason = ("；".join(pending))[:300]
+                if process.poll() is not None:
+                    step_rows.append({"index": index, "status": "failed",
+                                      "detail": f"进程提前退出且未满足断言：{reason}"})
+                    return finish("failed", "SESSION_STEP_FAILED",
+                                  f"第 {index + 1} 步进程提前退出（exit={process.poll()}），"
+                                  f"未满足：{reason}", process.poll(), complete=False)
+                step_rows.append({"index": index, "status": "error",
+                                  "detail": f"超时未满足：{reason}"})
+                _kill_session(process)
+                return finish("error", "CASE_TIMEOUT",
+                              f"第 {index + 1} 步超过 {step_timeout:g} 秒未满足：{reason}",
+                              None, complete=False)
+            step_rows.append({"index": index, "status": "passed"})
+            if time.monotonic() >= deadline:
+                _kill_session(process)
+                return finish("error", "CASE_TIMEOUT",
+                              f"stdin_session 总预算 {timeout:g} 秒已耗尽", None,
+                              complete=False)
+
+        eof = bool(execution.get("eof", True))
+        if eof:
+            try:
+                if process.stdin is not None:
+                    process.stdin.close()
+            except OSError:
+                pass
+        else:
+            _kill_session(process)
+        try:
+            exit_code = process.wait(timeout=max(0.5, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _kill_session(process)
+            return finish("error", "CASE_TIMEOUT",
+                          f"stdin_session 关闭输入后 {timeout:g} 秒内未退出", None,
+                          complete=False)
+        for reader in readers:
+            reader.join(timeout=0.5)
+        problems = _compare_expected(case.get("expected") or {},
+                                     stdout=snapshot("stdout"),
+                                     stderr=snapshot("stderr"), exit_code=exit_code)
+        if problems:
+            return finish("failed", "EXPECTED_MISMATCH", "；".join(problems)[:400],
+                          exit_code, complete=True)
+        return finish("passed", "OK", "", exit_code, complete=True)
+    finally:
+        if process.poll() is None:
+            _kill_session(process)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
 
 
 def _run_unittest(case: dict[str, Any], workspace: Path, python: str,
@@ -267,10 +542,12 @@ def _run_web_case(case: dict[str, Any], workspace: Path, web: dict[str, Any] | N
                 "detail": evidence.get("blocked_reason") or detail or "检查被阻塞",
                 "duration_ms": duration, "web_evidence": evidence}
     if status == "failed":
-        return {**base, "status": "failed", "code": "EXPECTED_MISMATCH",
+        return {**base, "status": "failed",
+                "code": str(row.get("code") or "EXPECTED_MISMATCH"),
                 "detail": detail or "Web 检查失败", "duration_ms": duration,
                 "web_evidence": evidence}
-    return {**base, "status": "error", "code": "CHECK_NOT_RUN",
+    return {**base, "status": "error",
+            "code": str(row.get("code") or "CHECK_NOT_RUN"),
             "detail": detail or "检查未执行", "duration_ms": duration,
             "web_evidence": evidence}
 
@@ -304,6 +581,8 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
         if str(case.get("executor") or "cli") != "cli":
             return _run_web_case(case, root, web, timeout, started)
         if case["level"] == "external":
+            if execution_mode(case) == "stdin_session":
+                return _run_stdin_session(case, root, interpreter, env, timeout, started)
             argv, stdin = _external_command(case, interpreter)
             completed = subprocess.run(
                 argv, cwd=root, env=_env(root, env), input=stdin, capture_output=True,

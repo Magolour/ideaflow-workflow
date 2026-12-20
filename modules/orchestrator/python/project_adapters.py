@@ -1022,6 +1022,7 @@ class WebAdapter(ProjectAdapter):
             "url": session.url,
             "check_id": check_id,
             "steps": steps,
+            "project_root": str(session.workspace),
             "screenshot_dir": str(screenshot_dir),
             "timeout_ms": int(check.get("timeout_ms") or 15000),
             "fail_on_console_error": bool(check.get("fail_on_console_error", True)),
@@ -1035,16 +1036,22 @@ class WebAdapter(ProjectAdapter):
                 env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
                 **hidden_process_kwargs())
         except subprocess.TimeoutExpired:
-            return {**base, "status": "failed", "detail": "浏览器驱动执行超时"}
+            return {**base, "status": "error", "code": "RUNNER_TIMEOUT",
+                    "category": "runner", "target": "runner",
+                    "detail": "浏览器驱动执行超时"}
         except OSError as error:
-            return {**base, "status": "blocked", "detail": f"浏览器驱动无法启动：{error}"}
+            return {**base, "status": "blocked", "code": "RUNNER_START_FAILED",
+                    "category": "runner", "target": "runner",
+                    "detail": f"浏览器驱动无法启动：{error}"}
         parsed = _parse_driver_output(completed.stdout)
         if parsed is None:
             detail = (completed.stderr or completed.stdout or "").strip()[:300]
             if completed.returncode == 3:
-                return {**base, "status": "blocked",
+                return {**base, "status": "blocked", "code": "RUNNER_UNAVAILABLE",
+                        "category": "runner", "target": "runner",
                         "detail": detail or "浏览器驱动不可用"}
-            return {**base, "status": "failed",
+            return {**base, "status": "error", "code": "RUNNER_BAD_OUTPUT",
+                    "category": "runner", "target": "runner",
                     "detail": f"浏览器驱动输出无法解析（exit={completed.returncode}）：{detail}"}
         driver_status = str(parsed.get("status") or "failed")
         evidence = {
@@ -1054,8 +1061,15 @@ class WebAdapter(ProjectAdapter):
             "screenshots": parsed.get("screenshots") or [],
         }
         if driver_status == "blocked":
-            return {**base, "status": "blocked",
+            return {**base, "status": "blocked", "code": "RUNNER_UNAVAILABLE",
+                    "category": "runner", "target": "runner",
                     "detail": str(parsed.get("reason") or "浏览器驱动不可用"),
+                    "evidence": evidence}
+        if driver_status == "error":
+            return {**base, "status": "error",
+                    "code": str(parsed.get("code") or "RUNNER_ERROR"),
+                    "category": "runner", "target": "runner",
+                    "detail": str(parsed.get("reason") or "浏览器运行器错误"),
                     "evidence": evidence}
         if completed.returncode != 0 or driver_status != "passed":
             return {**base, "status": "failed",
@@ -1086,6 +1100,8 @@ class WebAdapter(ProjectAdapter):
                 continue
             if failure.get("status") not in {"failed", "blocked", "error"}:
                 continue
+            if str(failure.get("category") or "") == "runner":
+                continue  # 运行器/地址类错误不派给前端业务返修
             target = failure.get("repair_target") or failure.get("target")
             if not target:
                 kind = failure.get("type")

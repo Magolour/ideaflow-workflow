@@ -14,9 +14,12 @@ Install the reproducible dependency with::
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 import time
 from pathlib import Path
+from urllib.parse import unquote, urljoin, urlsplit
 
 
 BLOCKED_EXIT = 3
@@ -33,18 +36,67 @@ def _blocked(reason: str) -> int:
     return BLOCKED_EXIT
 
 
-def _target_url(base: str, path: str) -> str:
-    if path.startswith("http://") or path.startswith("https://"):
+def _file_uri_path(uri: str) -> Path:
+    """把合法 file:// URI 转成本机路径；拒绝 file://index.html 这类非法写法。"""
+    parts = urlsplit(uri)
+    if parts.scheme != "file":
+        raise ValueError(f"不是 file URI：{uri!r}")
+    if parts.netloc not in {"", "localhost"}:
+        raise ValueError(f"非法 file URI（主机部分不能是 {parts.netloc!r}）：{uri!r}")
+    if not parts.path.startswith("/"):
+        raise ValueError(f"非法 file URI（缺少绝对路径）：{uri!r}")
+    raw = unquote(parts.path)
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:", raw):
+        raw = raw[1:]
+    return Path(raw).resolve()
+
+
+def _base_project_dir(base_parts) -> Path:
+    raw = unquote(base_parts.path)
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:", raw):
+        raw = raw[1:]
+    target = Path(raw).resolve()
+    # 入口文件（index.html / app.py）取所在目录；目录 URI 取自身
+    return target if base_parts.path.endswith("/") or target.is_dir() else target.parent
+
+
+def _target_url(base: str, path: str, project_root: str | Path | None = None) -> str:
+    """结构化解析目标地址：区分空路径复用、相对资源与合法绝对 file:// URI。
+
+    file:// 目标必须落在项目目录内；拒绝 file://index.html 等非法写法。
+    """
+    base = str(base or "").strip()
+    path = str(path or "").strip()
+    base_parts = urlsplit(base)
+    if base_parts.scheme not in {"http", "https", "file"}:
+        raise ValueError(f"浏览器驱动基地址非法：{base!r}")
+    if path.startswith("//"):
+        raise ValueError(f"非法路径（禁止协议相对地址）：{path!r}")
+    if path.startswith(("http://", "https://")):
         return path
     if not path:
         return base
-    if not path.startswith("/"):
-        path = "/" + path
-    return base.rstrip("/") + path
+
+    if path.startswith("file:"):
+        resolved = path
+    elif base_parts.scheme in {"http", "https"}:
+        # http 基地址同样按结构化 URI 解析：基地址带页面路径时相对资源回到同目录
+        return urljoin(base if base_parts.path else base + "/", path)
+    else:
+        # file 基地址：相对资源按入口文件所在目录解析
+        resolved = urljoin(base, path)
+
+    if urlsplit(resolved).scheme == "file":
+        target = _file_uri_path(resolved)
+        root = Path(project_root).resolve() if project_root else _base_project_dir(base_parts)
+        if not target.is_relative_to(root):
+            raise ValueError(f"file URI 越出项目目录：{resolved!r}（项目目录 {root}）")
+    return resolved
 
 
 def _run(page, request: dict, screenshot_dir: Path) -> dict:
     base_url = str(request.get("url") or "")
+    project_root = request.get("project_root") or None
     default_timeout = int(request.get("timeout_ms") or 15000)
     steps = request.get("steps") or []
     console_errors: list[str] = []
@@ -77,8 +129,17 @@ def _run(page, request: dict, screenshot_dir: Path) -> dict:
         entry = {"index": index, "action": action}
         try:
             if action == "goto":
-                page.goto(_target_url(base_url, str(step.get("path") or "")),
-                          wait_until="domcontentloaded", timeout=timeout)
+                try:
+                    target_url = _target_url(base_url, str(step.get("path") or ""), project_root)
+                except ValueError as error:
+                    entry["status"] = "error"
+                    entry["detail"] = f"RUNNER_URL_INVALID: {error}"
+                    step_results.append(entry)
+                    return {"status": "error", "code": "RUNNER_URL_INVALID",
+                            "reason": str(error), "steps": step_results,
+                            "console_errors": console_errors,
+                            "screenshots": screenshots}
+                page.goto(target_url, wait_until="domcontentloaded", timeout=timeout)
             elif action == "fill":
                 page.fill(str(step["selector"]), str(step.get("value", "")), timeout=timeout)
             elif action == "press":
