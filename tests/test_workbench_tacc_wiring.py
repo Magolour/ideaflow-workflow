@@ -604,6 +604,55 @@ class WiringTest(unittest.TestCase):
         with self.assertRaisesRegex(testgen.TestgenError, "缺少 acc"):
             testgen._module_plan("M-01", scaffold_module, profile, ["ACC-01"])
 
+    def test_build_unit_test_source_wraps_long_calls_and_passes_style_gate(self):
+        import style_gate
+        import testgen
+
+        module = {
+            "module_id": "MOD-M-10",
+            "file_path": "web_backend.py",
+            "import_path": "web_backend",
+            "test_file": "tests/test_web_backend.py",
+            "responsibility": "Web 接口路由分发与参数校验",
+            "exports": [
+                {"name": "handle_request", "kind": "function",
+                 "signature": "handle_request(method: str, path: str, payload: dict) -> tuple[int, dict]"},
+            ],
+            "allowed_imports": [],
+        }
+        long_call = (
+            "handle_request('POST', '/api/admin/courses', "
+            "{'course_code': 'CS-2026-ADV-001', 'course_name': '分布式系统设计与工程实践', "
+            "'teacher_id': 'teacher_zhang_001', 'room': '教学楼C6-302', 'credits': 4})"
+        )
+        long_expect = [
+            201,
+            {
+                "status": "created",
+                "course_code": "CS-2026-ADV-001",
+                "message": "课程创建成功，已在2025-2026学年第一学期排课列表中生效并可供学生浏览与选课",
+            },
+        ]
+        plan = {
+            "revision": 1,
+            "cases": [
+                {"method": "test_normal_create", "export": "handle_request",
+                 "category": "normal", "call": long_call, "expect": long_expect,
+                 "acc": ["ACC-01"], "setup_calls": [long_call]},
+                {"method": "test_boundary_empty", "export": "handle_request",
+                 "category": "boundary", "call": "handle_request('POST', '/api/admin/courses', {})",
+                 "expect": [400, {"error": "课程编号与名称不能为空"}], "acc": ["ACC-01"]},
+                {"method": "test_error_raises", "export": "handle_request",
+                 "category": "error", "call": long_call, "raises": "ValueError",
+                 "message": "排课时间冲突：当前教师或教室在同一时间槽已被占用，请更换时间槽或教室",
+                 "acc": ["ACC-01"]},
+            ],
+        }
+        source = testgen.build_unit_test_source(module, plan)
+        for lineno, line in enumerate(source.splitlines(), start=1):
+            self.assertLessEqual(len(line), style_gate.MAX_LINE_LENGTH, f"line {lineno}: {line}")
+        testgen.require_unit_test_quality(source, module, plan)
+
     def test_prepare_project_emits_profile_validation_failed_event(self):
         spec = json.loads((SPECS / "wordcount.spec.json").read_text(encoding="utf-8"))
         good = json.loads((SPECS / "wordcount.app.json").read_text(encoding="utf-8"))

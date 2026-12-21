@@ -641,11 +641,144 @@ def _contains_array(value) -> bool:
         isinstance(value, dict) and any(_contains_array(v) for v in value.values()))
 
 
+def _wrap_string_constant(value: str, indent: str, max_len: int) -> list[str]:
+    """把超长字符串折成 Python 隐式拼接的多行括号表达式，AST 与单行完全等价。"""
+    inner_indent = indent + "    "
+    budget = max(16, max_len - len(inner_indent) - 4)
+    chunks: list[str] = []
+    cur = ""
+    for ch in value:
+        cand = cur + ch
+        if cur and len(repr(cand)) > budget:
+            chunks.append(repr(cur))
+            cur = ch
+        else:
+            cur = cand
+    if cur or not chunks:
+        chunks.append(repr(cur))
+    if len(chunks) == 1:
+        return [f"{indent}{chunks[0]}"]
+    return [f"{indent}(", *(f"{inner_indent}{chunk}" for chunk in chunks), f"{indent})"]
+
+
+def _format_ast_node(node: ast.AST, indent: str, max_len: int) -> list[str]:
+    """递归格式化超长 AST 表达式，保证每行不超过 max_len 且 AST 语义完全等价。"""
+    single = ast.unparse(node)
+    if len(indent) + len(single) <= max_len:
+        return [f"{indent}{single}"]
+
+    child_indent = indent + "    "
+
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return _wrap_string_constant(node.value, indent, max_len)
+
+    if isinstance(node, ast.Call):
+        func_src = ast.unparse(node.func)
+        items: list[tuple[str, ast.AST]] = [("", arg) for arg in node.args]
+        for kw in node.keywords:
+            prefix = f"{kw.arg}=" if kw.arg is not None else "**"
+            items.append((prefix, kw.value))
+        if not items:
+            return [f"{indent}{single}"]
+        out = [f"{indent}{func_src}("]
+        for prefix, val in items:
+            if prefix:
+                val_single = ast.unparse(val)
+                if len(child_indent) + len(prefix) + len(val_single) + 1 <= max_len:
+                    out.append(f"{child_indent}{prefix}{val_single},")
+                else:
+                    sub = _format_ast_node(val, child_indent, max_len - 1)
+                    sub[0] = f"{child_indent}{prefix}{sub[0].lstrip()}"
+                    sub[-1] += ","
+                    out.extend(sub)
+            else:
+                sub = _format_ast_node(val, child_indent, max_len - 1)
+                sub[-1] += ","
+                out.extend(sub)
+        out.append(f"{indent})")
+        return out
+
+    if isinstance(node, ast.Dict):
+        if not node.keys:
+            return [f"{indent}{{}}"]
+        out = [f"{indent}{{"]
+        for k, v in zip(node.keys, node.values):
+            if k is None:
+                sub = _format_ast_node(v, child_indent, max_len - 3)
+                sub[0] = f"{child_indent}**{sub[0].lstrip()}"
+                sub[-1] += ","
+                out.extend(sub)
+                continue
+            k_src = ast.unparse(k)
+            v_single = ast.unparse(v)
+            if len(child_indent) + len(k_src) + 2 + len(v_single) + 1 <= max_len:
+                out.append(f"{child_indent}{k_src}: {v_single},")
+            else:
+                sub = _format_ast_node(v, child_indent, max_len - 1)
+                first_line = f"{child_indent}{k_src}: {sub[0].lstrip()}"
+                if len(first_line) <= max_len:
+                    sub[0] = first_line
+                    sub[-1] += ","
+                    out.extend(sub)
+                else:
+                    val_lines = _format_ast_node(v, child_indent + "    ", max_len)
+                    out.append(f"{child_indent}{k_src}: (")
+                    out.extend(val_lines)
+                    out.append(f"{child_indent}),")
+        out.append(f"{indent}}}")
+        return out
+
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        if not node.elts:
+            return [f"{indent}{single}"]
+        opener, closer = ("[", "]") if isinstance(node, ast.List) else (
+            ("(", ")") if isinstance(node, ast.Tuple) else ("{", "}"))
+        out = [f"{indent}{opener}"]
+        for elt in node.elts:
+            sub = _format_ast_node(elt, child_indent, max_len - 1)
+            sub[-1] += ","
+            out.extend(sub)
+        out.append(f"{indent}{closer}")
+        return out
+
+    return [f"{indent}{single}"]
+
+
+def _format_expr(expr_str: str, indent: str, *, suffix: str = "") -> list[str]:
+    """把单行表达式按 style_gate.MAX_LINE_LENGTH 自动安全折行。"""
+    max_len = style_gate.MAX_LINE_LENGTH
+    if len(indent) + len(expr_str) + len(suffix) <= max_len:
+        return [f"{indent}{expr_str}{suffix}"]
+    try:
+        node = ast.parse(expr_str, mode="eval").body
+    except SyntaxError:
+        return [f"{indent}{expr_str}{suffix}"]
+    lines = _format_ast_node(node, indent, max_len - len(suffix))
+    lines[-1] += suffix
+    return lines
+
+
+def _format_import_lines(import_path: str, used: list[str], indent: str = "") -> list[str]:
+    single = f"{indent}from {import_path} import {', '.join(used)}  # noqa: E402"
+    if len(single) <= style_gate.MAX_LINE_LENGTH:
+        return [single]
+    child_indent = indent + "    "
+    return [
+        f"{indent}from {import_path} import (  # noqa: E402",
+        *(f"{child_indent}{name}," for name in used),
+        f"{indent})",
+    ]
+
+
 def _wrapped_call(indent: str, prefix: str, args: list[str]) -> list[str]:
     single = f"{indent}{prefix}({', '.join(args)})"
     if len(single) <= style_gate.MAX_LINE_LENGTH:
         return [single]
-    return [f"{indent}{prefix}(", *(f"{indent}    {arg}," for arg in args), f"{indent})"]
+    lines = [f"{indent}{prefix}("]
+    for arg in args:
+        lines.extend(_format_expr(arg, indent + "    ", suffix=","))
+    lines.append(f"{indent})")
+    return lines
 
 
 def build_unit_test_source(module: dict, plan: dict) -> str:
@@ -684,11 +817,11 @@ def build_unit_test_source(module: dict, plan: dict) -> str:
     for root in sys_path_roots([module]):
         target = "PROJECT_ROOT" if root == "." else f'PROJECT_ROOT / "{root}"'
         lines.append(f"sys.path.insert(0, str({target}))")
-    import_line = f"from {module['import_path']} import {', '.join(used)}  # noqa: E402"
+    import_lines = _format_import_lines(module["import_path"], used)
     if isolated:
         lines.extend(['', 'import importlib.util', 'from unittest.mock import patch', '', ''])
     else:
-        lines.extend(['', import_line, '', ''])
+        lines.extend(['', *import_lines, '', ''])
     if any(_contains_array(case.get("expect")) for case in plan["cases"]):
         lines.extend([
             "def _norm(v):",
@@ -721,8 +854,9 @@ def build_unit_test_source(module: dict, plan: dict) -> str:
     for case in plan["cases"]:
         lines.append(f"    def {case['method']}(self):")
         if isolated:
-            lines.append('        ' + import_line)
-            lines.extend('        ' + step for step in case.get('setup_calls', []))
+            lines.extend(_format_import_lines(module["import_path"], used, indent="        "))
+            for step in case.get('setup_calls', []):
+                lines.extend(_format_expr(step, "        "))
         if "expect" in case:
             actual, expected = case["call"], _repr(case["expect"])
             if _contains_array(case["expect"]):
@@ -735,12 +869,12 @@ def build_unit_test_source(module: dict, plan: dict) -> str:
         else:
             if case.get("message"):
                 lines.append(f"        with self.assertRaises({case['raises']}) as ctx:")
-                lines.append(f"            {case['call']}")
+                lines.extend(_format_expr(case['call'], "            "))
                 lines.extend(_wrapped_call(
                     "        ", "self.assertIn", [_repr(case["message"]), "str(ctx.exception)"]))
             else:
                 lines.append(f"        with self.assertRaises({case['raises']}):")
-                lines.append(f"            {case['call']}")
+                lines.extend(_format_expr(case['call'], "            "))
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
