@@ -133,6 +133,8 @@ def validate_web_profile(spec: dict, profile: dict, scaffold: dict) -> None:
     covered: set[tuple[str, str]] = set()
     check_ids: set[str] = set()
     check_owners: dict[tuple[str, str], str] = {}
+    category_errors: list[str] = []
+    assertion_errors: list[str] = []
     has_browser = False
     for check in checks:
         if not isinstance(check, dict):
@@ -155,15 +157,13 @@ def validate_web_profile(spec: dict, profile: dict, scaffold: dict) -> None:
         for acc in acc_ids:
             applicable = categories_by_acc.get(str(acc), ("normal", "boundary", "error"))
             if category not in applicable:
-                raise WebProjectError(
-                    "WEB_CATEGORY_NOT_APPLICABLE",
+                category_errors.append(
                     f"Web 检查 {check_id} 使用了验收 {acc} 已明确排除的类别 {category}")
         haystack = " ".join(acceptance_text.get(str(acc), "") for acc in acc_ids)
         if haystack:
             for token in _assertion_tokens(check):
                 if token not in haystack:
-                    raise WebProjectError(
-                        "WEB_ASSERTION_MISMATCH",
+                    assertion_errors.append(
                         f"Web 检查 {check_id} 对验收 {'、'.join(str(a) for a in acc_ids)} "
                         f"替换了业务断言：检查值 {token!r} 不在冻结验收 input/expected 中")
         assertion_payload = json.dumps(
@@ -182,6 +182,15 @@ def validate_web_profile(spec: dict, profile: dict, scaffold: dict) -> None:
             has_browser = True
         for acc in acc_ids:
             covered.add((str(acc), category))
+    if category_errors:
+        detail = (category_errors[0] if len(category_errors) == 1
+                  else f"共 {len(category_errors)} 处类别不适用：" + "；".join(category_errors[:20]))
+        raise WebProjectError("WEB_CATEGORY_NOT_APPLICABLE", detail)
+    if assertion_errors:
+        detail = (assertion_errors[0] if len(assertion_errors) == 1
+                  else f"共 {len(assertion_errors)} 处业务断言不匹配（请一次性全部修正）："
+                       + "；".join(assertion_errors[:20]))
+        raise WebProjectError("WEB_ASSERTION_MISMATCH", detail)
     missing_scenarios = [f"{acc}:{category}" for acc in acceptance_ids
                          for category in categories_by_acc.get(
                              acc, ("normal", "boundary", "error"))
@@ -973,6 +982,7 @@ def validate_static_profile(spec: dict, profile: dict, scaffold: dict) -> None:
         raise WebProjectError("WEB_BROWSER_CHECK_MISSING",
                               "静态 Web 至少需要一条 browser 检查，以 file:// 做真实浏览器验收")
     acceptance_text = _acceptance_text_by_id(spec)
+    static_assertion_errors: list[str] = []
     for check in checks:
         acc_ids = check.get("acceptance_ids") or ([check["acc"]] if check.get("acc") else [])
         haystack = " ".join(acceptance_text.get(str(acc), "") for acc in acc_ids)
@@ -984,11 +994,15 @@ def validate_static_profile(spec: dict, profile: dict, scaffold: dict) -> None:
                     # 离线/源码约束的结构化反例断言，不是改写业务预期值。
                     continue
                 if token not in haystack:
-                    raise WebProjectError(
-                        "WEB_ASSERTION_MISMATCH",
+                    static_assertion_errors.append(
                         f"Web 检查 {check.get('id')} 对验收 "
                         f"{'、'.join(str(a) for a in acc_ids)} 替换了业务断言："
                         f"检查值 {token!r} 不在冻结验收 input/expected 中")
+    if static_assertion_errors:
+        detail = (static_assertion_errors[0] if len(static_assertion_errors) == 1
+                  else f"共 {len(static_assertion_errors)} 处业务断言不匹配（请一次性全部修正）："
+                       + "；".join(static_assertion_errors[:20]))
+        raise WebProjectError("WEB_ASSERTION_MISMATCH", detail)
     missing_acc = [acc for acc in acceptance_ids if acc not in covered]
     if missing_acc:
         raise WebProjectError("WEB_COVERAGE", "静态 Web 检查未覆盖验收：" + "、".join(missing_acc))

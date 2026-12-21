@@ -374,6 +374,29 @@ class WebContractAndSafetyTest(unittest.TestCase):
         ]
         self.assertEqual(self.adapter.resolve_repair_targets(failures), ["web/frontend"])
 
+    def test_validate_web_profile_batches_multiple_assertion_mismatches(self):
+        import scaffold_contract as sc
+        import web_project
+
+        pipeline_fixture = ROOT / "tests" / "fixtures" / "web_notes_pipeline"
+        spec = json.loads((pipeline_fixture / "spec.json").read_text(encoding="utf-8"))
+        profile = json.loads((pipeline_fixture / "profile.json").read_text(encoding="utf-8"))
+        scaffold = sc.build_scaffold_contract(spec)
+        profile["web"]["checks"] = [
+            {"id": "CHK-A", "type": "page", "path": "/", "category": "normal",
+             "acceptance_ids": ["ACC-01"], "must_contain": ["不存在文本甲"]},
+            {"id": "CHK-B", "type": "browser", "path": "/", "category": "error",
+             "acceptance_ids": ["ACC-01"],
+             "steps": [{"action": "expect_text", "text": "不存在文本乙"}]},
+        ]
+        with self.assertRaises(web_project.WebProjectError) as ctx:
+            web_project.validate_web_profile(spec, profile, scaffold)
+        self.assertEqual(ctx.exception.code, "WEB_ASSERTION_MISMATCH")
+        msg = str(ctx.exception)
+        self.assertIn("共 2 处业务断言不匹配", msg)
+        self.assertIn("CHK-A", msg)
+        self.assertIn("CHK-B", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
