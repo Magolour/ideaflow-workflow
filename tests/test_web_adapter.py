@@ -397,6 +397,18 @@ class WebContractAndSafetyTest(unittest.TestCase):
         self.assertIn("CHK-A", msg)
         self.assertIn("CHK-B", msg)
 
+    def test_validate_web_profile_normalizes_mod_prefix_in_backend_module(self):
+        import scaffold_contract as sc
+        import web_project
+
+        pipeline_fixture = ROOT / "tests" / "fixtures" / "web_notes_pipeline"
+        spec = json.loads((pipeline_fixture / "spec.json").read_text(encoding="utf-8"))
+        profile = json.loads((pipeline_fixture / "profile.json").read_text(encoding="utf-8"))
+        scaffold = sc.build_scaffold_contract(spec)
+        profile["web"]["backend"]["module"] = "MOD-M-01"
+        web_project.validate_web_profile(spec, profile, scaffold)
+        self.assertEqual(profile["web"]["backend"]["module"], "M-01")
+
 
 if __name__ == "__main__":
     unittest.main()

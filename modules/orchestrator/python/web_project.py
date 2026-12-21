@@ -208,11 +208,20 @@ def validate_web_profile(spec: dict, profile: dict, scaffold: dict) -> None:
         raise WebProjectError(
             "WEB_BACKEND_CONTRACT",
             "Web 契约必须声明 backend.module 与 backend.function（纯函数 API 分发入口）")
-    spec_module = _spec_module_map(spec).get(str(backend["module"]))
+    spec_modules = _spec_module_map(spec)
+    raw_backend_module = str(backend["module"]).strip()
+    if raw_backend_module not in spec_modules and raw_backend_module.startswith("MOD-"):
+        stripped = raw_backend_module[4:]
+        if stripped in spec_modules:
+            raw_backend_module = stripped
+            backend["module"] = stripped
+    spec_module = spec_modules.get(raw_backend_module)
     if spec_module is None:
+        valid_ids = "、".join(spec_modules.keys())
         raise WebProjectError(
-            "WEB_BACKEND_CONTRACT", f"Web backend 指向不存在的模块：{backend['module']}")
-    scaffold_module = _scaffold_module_for(scaffold, str(backend["module"]))
+            "WEB_BACKEND_CONTRACT",
+            f"Web backend 指向不存在的模块：{backend['module']}（请使用规格模块 ID：{valid_ids}）")
+    scaffold_module = _scaffold_module_for(scaffold, raw_backend_module)
     if scaffold_module is None or scaffold_module.get("language") != "python":
         raise WebProjectError(
             "WEB_BACKEND_CONTRACT", "Web backend 必须是 Python 骨架模块")
