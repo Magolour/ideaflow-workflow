@@ -24,6 +24,7 @@ from .pipeline import (AnswerGate, RunResult, _pending_items, _technical_errors,
                        require_resolved_blockers, role_error_detail,
                        role_repair_context, save_checkpoint)
 from .proposal import render_proposal
+from .req_checkpoints import _fs_path
 from .snapshot import reconcile_discussion_answers
 from .triage import triage_questions
 from .question_gate import audit_human_gate
@@ -104,15 +105,17 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
     if baseline.status != "published":
         source_checkpoint = target / "checkpoint.json"
         archive_path = ""
-        if source_checkpoint.is_file():
-            original = source_checkpoint.read_bytes()
+        if Path(_fs_path(source_checkpoint)).is_file():
+            original = Path(_fs_path(source_checkpoint)).read_bytes()
             digest = hashlib.sha256(original).hexdigest()[:12]
             archive_dir = target / "failed_checkpoints"
-            archive_dir.mkdir(parents=True, exist_ok=True)
+            archive_root = Path(_fs_path(archive_dir))
+            archive_root.mkdir(parents=True, exist_ok=True)
             archived = archive_dir / (
                 f"{source_checkpoint.stem}.v{baseline.version}.{digest}.json")
-            if not archived.exists():
-                archived.write_bytes(original)
+            archived_fs = Path(_fs_path(archived))
+            if not archived_fs.exists():
+                archived_fs.write_bytes(original)
             archive_path = str(archived.relative_to(target)).replace("\\", "/")
         rule_file = Path(__file__).with_name("baseline.py")
         rule_hash = (hashlib.sha256(rule_file.read_bytes()).hexdigest()

@@ -10,6 +10,8 @@ from urllib.parse import urlencode
 from unittest.mock import patch
 
 from ideaflow.agents import MockAgent
+from ideaflow.feedback import FeedbackStore
+from ideaflow.req_checkpoints import ReqCheckpointStore
 from ideaflow.server import make_server
 from ideaflow.spec import save_spec
 from ideaflow.specflow import run
@@ -180,3 +182,19 @@ class FeedbackApiTest(unittest.TestCase):
         self.assertIn("所选验收项之外", result["error"])
         self.assertEqual(agent.repairs, 0)
         self.assertFalse((self.base / preview["result_run_id"]).exists())
+
+    def test_feedback_work_dir_stays_within_windows_path_limit(self):
+        need = max(0, 100 - len(str(self.base)))
+        base = self.base / ("p" * need) if need else self.base
+        store = FeedbackStore(ReqCheckpointStore(base))
+        result_id = f"{'req_' + 'a' * 32}-fb-{'b' * 16}"
+        target, work = store._work_dir(result_id)
+        segment = "20261221-035607-" + "完整网页端教务管理系统" * 2
+        longest = work / "discussion" / segment / "initial_draft_attempts.json"
+        legacy = (base / ".req_feedback" / result_id.split("-fb-")[0]
+                  / ("FB-" + "c" * 16) / ("d" * 32) / result_id
+                  / "discussion" / segment / "initial_draft_attempts.json")
+        self.assertGreater(len(str(legacy)), 260)
+        self.assertLessEqual(len(str(longest)), 259)
+        self.assertEqual(work.name, result_id)
+        self.assertEqual(target.name, result_id)

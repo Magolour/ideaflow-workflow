@@ -1553,10 +1553,18 @@ def _discussion_view(board: dict[str, Any] | None, events: list[dict[str, Any]])
         "claims": claims,
         "assumptions": list(board.get("assumptions") or []),
         "objections": objections,
+        "responses": list(board.get("responses") or []),
         "options": list(board.get("options") or []),
         "stances": board.get("stances") or {},
         "decisions": list(board.get("decisions") or []),
         "open_questions": list(board.get("open_questions") or []),
+        "reviews": list(board.get("reviews") or baseline_obj.get("reviews") or []),
+        "issues": list(baseline_obj.get("issues") or []),
+        "revisions": list(baseline_obj.get("revisions") or []),
+        "events": list(events or []),
+        "divergence": board.get("divergence") or {},
+        "termination": board.get("termination"),
+        "consensus": board.get("consensus") or {},
         "baseline": board.get("baseline"),
     }
 

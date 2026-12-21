@@ -842,15 +842,9 @@ function advanceReqPhaseWatch(job, view, stage) {
   }
   if (job.state === "running" && reqPhaseWatch.stage !== livePhaseStage) {
     const previousStage = reqPhaseWatch.stage;
-    const order = { discussion: 0, snapshot: 1, draft: 2, review: 3, spec: 4 };
-    if (job.live_result && job.live_result.snapshot
-        && previousStage === "discussion" && (order[livePhaseStage] || 0) > 1) {
-      // 快照已落盘：先让快照页面展示内容并标记完成，再进入草案/评审/规格。
-      reqPhaseWatch.stage = "snapshot";
-      if (view === "process" && stage === previousStage) return "snapshot";
-      return "";
-    }
     reqPhaseWatch.stage = livePhaseStage;
+    // 讨论完成后停留在讨论页展示完整记录，由用户手动进入快照/方案等后续阶段。
+    if (previousStage === "discussion") return "";
     if (view === "process" && stage === previousStage) return livePhaseStage;
   }
   return "";
@@ -897,7 +891,6 @@ async function loadJob(force = true) {
     && ["done", "error"].includes(S.job.state)
     && (S.job.state === "error" || (S.jobResult && S.jobResult.run_id && S.runDetail && S.runDetail.id === S.jobResult.run_id));
   if (!force && (S.job?.detached || alreadyTerminal)) return;
-  const wasDone = S.job?.id === jobId && S.job.state === "done";
   const wasPaused = S.job?.id === jobId && S.job.state === "awaiting_human";
   jobLoading = true;
   try {
@@ -935,10 +928,7 @@ async function loadJob(force = true) {
       } catch (error) {
         setError("run", error);
       }
-      if (!wasDone && S.job.state === "done" && !S.progress?.total
-          && S.mode === "live" && S.view === "process"
-          && ["discussion", "snapshot", "draft", "review"].includes(S.stage)) selectStage("spec");
-      else paint();
+      paint();
       return;
     }
   } catch (error) {
@@ -3929,10 +3919,12 @@ const DISC_LEGACY_STAGES = ["synthesize", "sign", "guard"];
 const DISC_KIND_LABEL = {
   claim: "主张", objection: "异议", response: "回应", option: "候选方案",
   decision: "综合决策", assumption: "关键假设", question: "未决问题", event: "讨论动态",
+  review: "角色审查", issue: "审查问题", revision: "修订记录",
 };
 const DISC_KIND_ICON = {
   claim: "message-circle", objection: "alert", response: "check-circle", option: "layers",
   decision: "sparkles", assumption: "circle", question: "target", event: "activity",
+  review: "search", issue: "alert", revision: "edit",
 };
 
 function liveProgressOf() {
@@ -4041,6 +4033,10 @@ function discussionTranscript(data, disc, res) {
       row, opts,
     });
   };
+  const pickList = (...values) => values.find((value) => Array.isArray(value) && value.length) || [];
+  const baseline = (discObj.baseline && typeof discObj.baseline === "object") ? discObj.baseline
+    : ((res && res.baseline && typeof res.baseline === "object") ? res.baseline
+      : ((data.baseline && typeof data.baseline === "object") ? data.baseline : {}));
   const claims = data.claims ?? discObj.claims ?? [];
   const objections = data.objections ?? discObj.objections ?? [];
   const responses = data.responses ?? discObj.responses ?? [];
@@ -4048,6 +4044,9 @@ function discussionTranscript(data, disc, res) {
   const decisions = data.decisions ?? discObj.decisions ?? [];
   const assumptions = data.board?.assumptions ?? discObj.assumptions ?? [];
   const openQuestions = data.board?.open_questions ?? discObj.open_questions ?? [];
+  const reviews = pickList(discObj.reviews, data.reviews, data.board?.reviews, baseline.reviews);
+  const issues = pickList(discObj.issues, data.issues, baseline.issues);
+  const revisions = pickList(discObj.revisions, data.revisions, baseline.revisions);
 
   claims.forEach((row) => add("claim", row.role, row));
   objections.forEach((row) => {
@@ -4067,6 +4066,29 @@ function discussionTranscript(data, disc, res) {
   decisions.forEach((row) => add("decision", row.role || "synthesizer", row));
   assumptions.forEach((row) => add("assumption", row.role || "system", row));
   openQuestions.forEach((row) => add("question", row.role || "system", row));
+  reviews.forEach((row) => {
+    const ids = Array.isArray(row.issue_ids) ? row.issue_ids : [];
+    add("review", row.role || "system", {
+      ...row,
+      text: ids.length
+        ? `审查需求稿 v${row.baseline_version ?? "?"}：提出 ${ids.length} 个问题（${ids.join("、")}）`
+        : `审查需求稿 v${row.baseline_version ?? "?"}：未提出新问题`,
+    }, {
+      id: row.task_id || `${row.role || "role"}-${row.round || ""}`,
+      time: row.reviewed_at || row.ts || "", round: row.round,
+    });
+  });
+  issues.forEach((row) => add("issue", row.role || "system", row, {
+    id: row.id, time: (row.resolution && row.resolution.at) || row.ts || "", round: row.round,
+  }));
+  revisions.forEach((row) => add("revision", "synthesizer", {
+    ...row,
+    text: `${row.id || "修订"} · ${row.issue_id || "—"} → ${row.requirement_id || "—"}：`
+      + `${(Array.isArray(row.changed_fields) ? row.changed_fields : []).join("、") || row.action || "更新"}`,
+  }, {
+    id: row.id, time: (row.verified && row.verified.at) || row.created_at || row.ts || "",
+    round: row.round,
+  }));
 
   if (!msgs.length) {
     const events = data.events || (res && res.events) || [];
@@ -4133,6 +4155,20 @@ function discussionMessageHtml(msg, data) {
     tags.push(row.blocking ? '<span class="badge sev-blocking">阻断</span>' : '<span class="badge kind">可延后</span>');
     if (row.status) tags.push(enumBadge(row.status));
     if (row.resolution) subs.push(`<div class="disc-sub"><b>处理结果</b> · ${esc(row.resolution)}</div>`);
+  } else if (msg.kind === "review") {
+    tags.push(`<span class="badge kind">${esc(detailText(row.verdict || "已审查"))}</span>`);
+    if (row.issue_ids?.length) tags.push(`<span class="badge kind">问题 ${esc(row.issue_ids.join(" / "))}</span>`);
+  } else if (msg.kind === "issue") {
+    if (row.severity) tags.push(severityBadge(row.severity));
+    if (row.status) tags.push(enumBadge(row.status));
+    if (row.requirement_id) tags.push(`<span class="badge kind">${esc(row.requirement_id)}</span>`);
+    if (row.resolution?.note) {
+      subs.push(`<div class="disc-sub"><b>${esc(row.resolution.verified_by || "复核")} 复核</b> · ${esc(row.resolution.note)}</div>`);
+    }
+  } else if (msg.kind === "revision") {
+    if (row.issue_id) tags.push(`<span class="badge kind">${esc(row.issue_id)}</span>`);
+    if (row.requirement_id) tags.push(`<span class="badge kind">${esc(row.requirement_id)}</span>`);
+    tags.push(row.verified ? '<span class="badge passed">已复核</span>' : '<span class="badge blocked">待复核</span>');
   } else if (msg.kind === "event") {
     const stageLabel = DISC_STAGE_LABELS[msg.opts.stage] || msg.opts.stage;
     if (stageLabel) tags.push(`<span class="badge kind">${esc(stageLabel)}</span>`);
@@ -4166,7 +4202,7 @@ function discussionFeedCard(data, disc, res) {
           <div class="disc-typing"><span class="typing-dots"><i></i><i></i><i></i></span>正在思考并组织观点…</div>
         </div></div>`).join("") : "";
   const live = Boolean(disc?.feed_seq);
-  const shown = live ? msgs : msgs.slice(0, 80);
+  const shown = msgs.slice(0, 300);
   return `<section class="card disc-room-card">
     <h4>${icon("message-circle")}讨论现场<span class="count">${msgs.length} 条发言 / 记录</span></h4>
     ${shown.length || typing
@@ -4176,37 +4212,125 @@ function discussionFeedCard(data, disc, res) {
   </section>`;
 }
 
-function discussionActivityCard(events) {
-  if (!Array.isArray(events) || !events.length) return "";
-  const rows = events.slice(-40).reverse().map((row) => {
-    const actorRaw = String(row.actor || "");
-    const role = actorRaw.includes(":") ? actorRaw.split(":").slice(1).join(":") : actorRaw;
-    const isHuman = actorRaw.startsWith("human:");
-    const isSystem = !actorRaw || actorRaw === "system";
-    const roleId = isHuman ? "human" : (isSystem ? "host" : role);
-    const roleLabel = isHuman ? `人工 · ${role}` : (isSystem ? "系统" : (role || "AI 角色"));
-    const avatar = isSystem
+function discussionTimelineEntries(data = {}, disc = null, res = null) {
+  const safeData = data || {};
+  const safeDisc = disc || {};
+  const pickList = (...values) => values.find((value) => Array.isArray(value) && value.length) || [];
+  const baseline = (safeDisc.baseline && typeof safeDisc.baseline === "object") ? safeDisc.baseline
+    : ((res?.baseline && typeof res.baseline === "object") ? res.baseline : {});
+  const events = pickList(safeData.events, res && res.events, safeDisc.events);
+  const reviews = pickList(safeDisc.reviews, safeData.reviews, safeData.board && safeData.board.reviews, baseline.reviews);
+  const claims = pickList(safeData.claims, safeDisc.claims);
+  const assumptions = pickList(safeData.board && safeData.board.assumptions, safeDisc.assumptions);
+  const clean = (value, limit = 110) => panClip(String(value || "").replace(/\s+/g, " ").trim(), limit);
+  const entries = [];
+  const claimEvents = [];
+  events.forEach((row, index) => {
+    const action = String(row?.action || row?.type || "");
+    if (action === "claims_written") { claimEvents.push(row); return; }
+    const stage = String(row?.stage || "");
+    const titles = {
+      run_created: "创建运行", clarify_questions: "需求澄清", baseline_drafted: "需求初稿",
+      baseline_revision_round: "自动修订", baseline_published: "发布门禁",
+      consensus_decided: "达成共识", substage_skipped: "跳过阶段",
+    };
+    entries.push({
+      index, ts: row?.ts || "", round: row?.round,
+      actorRaw: String(row?.actor || "system"), stage,
+      action: titles[action] || DISC_STAGE_LABELS[stage] || action || "动态",
+      detail: clean(row?.detail || row?.summary || textOf(row), 110),
+    });
+  });
+  if (claimEvents.length) {
+    const ts = claimEvents.map((row) => row?.ts).filter(Boolean).sort().pop() || "";
+    const last = claimEvents[claimEvents.length - 1] || {};
+    entries.push({
+      index: events.length + 1, ts, round: last.round ?? 1,
+      actorRaw: "system", stage: "diverge", action: "独立发散",
+      detail: `${claimEvents.length} 个角色完成发散，共 ${claims.length} 条主张、${assumptions.length} 条假设`,
+    });
+  }
+  const reviewRounds = new Map();
+  reviews.forEach((row) => {
+    const round = row?.round ?? "";
+    if (!reviewRounds.has(round)) reviewRounds.set(round, { roles: new Set(), issues: new Set(), ts: "" });
+    const bucket = reviewRounds.get(round);
+    if (row?.role) bucket.roles.add(row.role);
+    (Array.isArray(row?.issue_ids) ? row.issue_ids : []).forEach((id) => bucket.issues.add(id));
+    if (row?.reviewed_at && (!bucket.ts || row.reviewed_at > bucket.ts)) bucket.ts = row.reviewed_at;
+  });
+  reviewRounds.forEach((bucket, round) => {
+    entries.push({
+      index: events.length + reviewRounds.size + entries.length, ts: bucket.ts, round,
+      actorRaw: "system", stage: "critique", action: "角色审查",
+      detail: `第 ${round} 轮审查：${bucket.roles.size} 个角色完成`
+        + (bucket.issues.size ? `，提出 ${bucket.issues.size} 个问题` : "，未提出问题"),
+    });
+  });
+  entries.sort((a, b) => {
+    const at = Date.parse(a.ts || "");
+    const bt = Date.parse(b.ts || "");
+    const aOk = Number.isFinite(at);
+    const bOk = Number.isFinite(bt);
+    if (aOk && bOk && at !== bt) return at - bt;
+    if (aOk !== bOk) return aOk ? -1 : 1;
+    if ((a.round ?? -1) !== (b.round ?? -1)) return (a.round ?? -1) - (b.round ?? -1);
+    return a.index - b.index;
+  });
+  return entries;
+}
+
+function discussionTimelineActor(entry, data) {
+  const actorRaw = String(entry?.actorRaw || "system");
+  const role = actorRaw.includes(":") ? actorRaw.split(":").slice(1).join(":") : actorRaw;
+  const isHuman = actorRaw.startsWith("human:");
+  const isSystem = !actorRaw || actorRaw === "system" || actorRaw === "host";
+  const label = isHuman ? `人工 · ${role}` : (isSystem ? "系统" : roleDisplayName(role, data || {}));
+  const roleId = isHuman ? "human" : (isSystem ? "host" : role);
+  return { actorRaw, roleId, label, isSystem };
+}
+
+function discussionTimelineButton(data = {}, disc = null, res = null) {
+  const count = discussionTimelineEntries(data, disc, res).length;
+  if (!count) return "";
+  return `<button class="btn ghost small" data-discussion-timeline>${icon("clock")}讨论时间线 <span class="muted">${count}</span></button>`;
+}
+
+function discussionTimelineModalHtml(data = {}, disc = null, res = null) {
+  const entries = discussionTimelineEntries(data, disc, res);
+  if (!entries.length) return '<p class="muted">暂无讨论时间线记录。</p>';
+  const rows = entries.map((entry) => {
+    const actor = discussionTimelineActor(entry, data);
+    const avatar = actor.isSystem
       ? `<span class="disc-avatar" style="background:#F1F5F9;color:#475569;width:30px;height:30px;border-radius:9px">${icon("activity")}</span>`
-      : roleAvatar(roleId, roleLabel, "disc-avatar");
-    const time = row.ts ? fmtClock(row.ts) : (row.at != null ? `${row.at}s` : "");
-    const stage = DISC_STAGE_LABELS[row.stage] || row.stage || "";
-    const action = row.action || row.type || "";
-    return `<div class="disc-msg" style="grid-template-columns:38px minmax(0,1fr);gap:10px">
+      : roleAvatar(actor.roleId, actor.label, "disc-avatar");
+    const time = entry.ts ? fmtClock(entry.ts) : (entry.round != null ? `第 ${entry.round} 轮` : "");
+    const stage = DISC_STAGE_LABELS[entry.stage] || entry.stage || "";
+    return `<div class="disc-msg" style="grid-template-columns:30px minmax(0,1fr);gap:9px">
       ${avatar}
       <div class="disc-bubble" style="border-radius:4px 11px 11px 11px;padding:9px 11px">
         <div class="disc-head" style="margin-bottom:3px">
-          <span class="disc-role-name">${esc(roleLabel)}</span>
+          <span class="disc-role-name">${esc(actor.label)}</span>
           ${stage ? `<span class="badge kind">${esc(stage)}</span>` : ""}
-          ${row.round != null ? `<span class="badge kind">第 ${esc(row.round)} 轮</span>` : ""}
-          ${action ? `<span class="disc-id">${esc(action)}</span>` : ""}
+          ${entry.round != null ? `<span class="badge kind">第 ${esc(entry.round)} 轮</span>` : ""}
           <span class="disc-time">${esc(time)}</span>
         </div>
-        <div class="disc-text" style="font-size:12.5px">${esc(row.detail || row.summary || textOf(row))}</div>
+        <div class="disc-text" style="font-size:12.5px"><b>${esc(entry.action)}</b>${entry.detail ? ` · ${esc(entry.detail)}` : ""}</div>
       </div>
     </div>`;
   }).join("");
-  return `<section class="card"><h4>${icon("activity")}讨论事件时间线<span class="count">${events.length} 条</span></h4>
-    <div class="disc-feed" style="gap:9px">${rows}</div></section>`;
+  return `<div class="disc-feed" style="gap:9px">${rows}</div>`;
+}
+
+function openDiscussionTimeline() {
+  const result = getResult() || {};
+  const disc = result.discussion || (viewRunDetail() || {}).discussion || {};
+  openModal({
+    title: "讨论时间线",
+    hint: "按时间汇总讨论、审查与发布进展。",
+    content: discussionTimelineModalHtml(discussionData(), disc, result),
+    needReason: false,
+  });
 }
 
 const BEFORE_ROLE_IDS = ["ba", "user", "tech", "innovation", "risk", "skeptic"];
@@ -4222,7 +4346,7 @@ function liveDiscussionPhase(logs) {
   return phase;
 }
 
-function stageLivePostDiscussion(lp, logs, extraHtml, transcript) {
+function stageLivePostDiscussion(lp, logs, extraHtml, transcript, data = null, disc = null, result = null) {
   const running = jobRunning();
   const step = (lp && lp.spec_step) || "snapshot";
   const labels = {
@@ -4238,13 +4362,13 @@ function stageLivePostDiscussion(lp, logs, extraHtml, transcript) {
       <div class="disc-text" style="font-size:12.5px">${esc(row.text || "")}</div>
     </div></div>`).join("");
   return `<div class="page">
-    ${pageHero("六角色讨论", `讨论已完成 · 当前：${label}${running ? "" : "（已结束）"}`, "")}
+    ${pageHero("六角色讨论", `讨论已完成 · 当前：${label}${running ? "" : "（已结束）"}`, discussionTimelineButton(data, disc, result))}
     ${extraHtml || ""}
     <section class="live-panel${running ? " is-running" : ""}">
       <div class="live-head">
         <span class="live-badge ${running ? "is-live" : "is-done"}"><span class="pulse"></span>${running ? "LIVE" : "已结束"}</span>
         <strong class="live-title">讨论与发布门禁已完成 · 正在${esc(label)}</strong>
-        <span class="live-meta">结果生成后会在这里自动切换为完整讨论记录${running ? " · 页面每 2 秒刷新" : ""}</span>
+        <span class="live-meta">讨论记录保留在本页，可随时从左侧进入下一阶段${running ? " · 页面每 2 秒刷新" : ""}</span>
       </div>
       <div class="live-progress-line"><i style="width:100%"></i></div>
       <div class="stage-track">${stages.map((row) => `<span class="stage-pill done">${icon("check")}${esc(row.label)}</span>`).join("")}</div>
@@ -4262,8 +4386,8 @@ function stageLiveDiscussion(extraHtml = "", result = null) {
   const logs = jobLogs();
   const disc = result?.discussion;
   const data = disc ? discussionData() : null;
-  const transcript = disc ? discussionFeedCard(data, disc, result) + discussionActivityCard(data.events) : "";
-  if (discussionLiveFinished(lp)) return stageLivePostDiscussion(lp, logs, extraHtml, transcript);
+  const transcript = disc ? discussionFeedCard(data, disc, result) : "";
+  if (discussionLiveFinished(lp)) return stageLivePostDiscussion(lp, logs, extraHtml, transcript, data, disc, result);
   const running = jobRunning();
   const stages = discussionStagesFor(disc, lp);
   const activeIds = (lp && lp.active_roles) || [];
@@ -4317,7 +4441,7 @@ function stageLiveDiscussion(extraHtml = "", result = null) {
       : `已完成 <b>${doneCount}/${stages.length}</b> 个子阶段${running ? " · 页面每 2 秒刷新" : ""}`)
       + (liveAction ? ` · ${esc(liveAction)}` : "") + (batchInfo ? ` · ${esc(batchInfo)}` : "");
   return `<div class="page">
-    ${pageHero("六角色讨论", `需求分析${running ? "进行中" : "已结束"} · 第 ${lp && lp.round != null ? esc(lp.round) : "—"} 轮 · ${esc(leadPhase)}`, "")}
+    ${pageHero("六角色讨论", `需求分析${running ? "进行中" : "已结束"} · 第 ${lp && lp.round != null ? esc(lp.round) : "—"} 轮 · ${esc(leadPhase)}`, discussionTimelineButton(data, disc, result))}
     ${extraHtml || ""}
     <section class="live-panel${running ? " is-running" : ""}">
       <div class="live-head">
@@ -4547,9 +4671,8 @@ function pageDiscussion() {
       ["说明", quoteVal(row.note)],
     ])
   ) : "";
-  const events = data.events || res.events || disc.events || [];
   return `<div class="page">
-    ${pageHero("六角色讨论", `第 ${detailText(disc.round)} 轮 · ${disc.stage ? (DISC_STAGE_LABELS[disc.stage] || disc.stage) : "讨论记录"}`, `<div class="steps">${steps}</div>`)}
+    ${pageHero("六角色讨论", `第 ${detailText(disc.round)} 轮 · ${disc.stage ? (DISC_STAGE_LABELS[disc.stage] || disc.stage) : "讨论记录"}`, `<div class="steps">${steps}</div>${discussionTimelineButton(data, disc, res)}`)}
     ${resumeBanner}
     ${baselineCard}
     ${pendingCard}
@@ -4573,7 +4696,6 @@ function pageDiscussion() {
       <aside class="stage-side">
         ${discussionStatStrip(disc, data)}
         <div class="role-grid">${roles}${synthCard}</div>
-        ${discussionActivityCard(events)}
       </aside>
     </div>
   </div>`;
@@ -9219,6 +9341,10 @@ function bindStaticEvents() {
   });
 
   document.addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-discussion-timeline]")) {
+      openDiscussionTimeline();
+      return;
+    }
     const inspReset = ev.target.closest("[data-insp-reset]");
     if (inspReset) {
       S.selected = null;

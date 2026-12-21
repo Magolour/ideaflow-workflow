@@ -716,11 +716,16 @@ def _discussion_payload(board: Any, discussion: Any) -> dict[str, Any] | None:
         "claims": board.claims,
         "assumptions": board.assumptions,
         "objections": board.objections,
+        "responses": getattr(board, "responses", []),
         "options": board.options,
         "stances": board.stances,
         "decisions": board.decisions,
         "open_questions": board.open_questions,
-        "reviews": board.reviews,
+        "reviews": (getattr(board, "reviews", None)
+                    or (baseline_obj.get("reviews") if isinstance(baseline_obj, dict) else None)
+                    or []),
+        "issues": (baseline_obj.get("issues") if isinstance(baseline_obj, dict) else None) or [],
+        "revisions": (baseline_obj.get("revisions") if isinstance(baseline_obj, dict) else None) or [],
         "divergence": board.divergence,
         "key_opinions": key_opinions(board),
         "termination": board.termination,

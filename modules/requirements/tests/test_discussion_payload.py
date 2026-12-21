@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from pathlib import Path
 
 from ideaflow.agents import MockAgent
+from ideaflow.server import load_run
 from ideaflow.specflow import run
 
 
@@ -49,6 +51,18 @@ class DiscussionPayloadTest(unittest.TestCase):
         self.assertTrue(self.disc["key_opinions"])
         self.assertIn(self.disc["consensus"]["state"],
                       ("consensus", "pending_verification", "no_consensus"))
+
+    def test_reviews_issues_revisions_and_events_are_exposed_in_payload_and_history(self) -> None:
+        for key in ("events", "reviews", "issues", "revisions", "responses"):
+            self.assertIn(key, self.disc)
+        detail = load_run(Path(self.result.out_dir).parent, Path(self.result.out_dir).name)
+        history = detail["discussion"]
+        for key in ("events", "reviews", "issues", "revisions", "responses"):
+            self.assertIn(key, history)
+        self.assertEqual(len(history["events"]), len(self.disc["events"]))
+        self.assertEqual(len(history["reviews"]), len(self.disc["reviews"]))
+        self.assertEqual(len(history["issues"]), len(self.disc["issues"]))
+        self.assertEqual(len(history["revisions"]), len(self.disc["revisions"]))
 
     def test_without_discussion_payload_is_none(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

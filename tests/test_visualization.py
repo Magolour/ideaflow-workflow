@@ -283,7 +283,7 @@ const sendEvent = async packet => { sent.push(packet); };
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证需求阶段自动跟随")
     def test_req_phase_auto_follow_never_yanks_manual_navigation(self):
-        """需求 job 运行中：阶段推进时只跟随仍停在上一阶段页面的用户，手动打开其他页面/总览不被弹走。"""
+        """讨论完成后不自动跳走；后续阶段推进时只跟随仍停在上一阶段页面的用户。"""
         js = self.js
         start = js.index("let reqPhaseWatch =")
         end = js.index("async function loadJob(", start)
@@ -297,13 +297,93 @@ const job = (id, phase, state = "running") => ({ id, state, live_progress: { pha
 
 assert.equal(advanceReqPhaseWatch(job("job-1", "discussion"), "process", "discussion"), "");
 assert.equal(advanceReqPhaseWatch(job("job-1", "discussion"), "process", "spec"), "");
-assert.equal(advanceReqPhaseWatch(job("job-1", "snapshot"), "process", "discussion"), "snapshot");
+assert.equal(advanceReqPhaseWatch(job("job-1", "snapshot"), "process", "discussion"), "");
 assert.equal(advanceReqPhaseWatch(job("job-1", "snapshot"), "process", "snapshot"), "");
 assert.equal(advanceReqPhaseWatch(job("job-1", "draft"), "process", "spec"), "");
 assert.equal(advanceReqPhaseWatch(job("job-1", "review"), "overview", "snapshot"), "");
 assert.equal(advanceReqPhaseWatch(job("job-1", "spec"), "panorama", "review"), "");
 assert.equal(advanceReqPhaseWatch(job("job-2", "draft"), "process", "discussion"), "");
 assert.equal(advanceReqPhaseWatch(job("job-2", "review"), "process", "draft"), "review");
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证讨论时间线补全")
+    def test_discussion_timeline_includes_reviews_issues_and_revisions(self):
+        js = self.js
+        start = js.index("function discussionTranscript(")
+        end = js.index("function discussionMessageHtml(", start)
+        src = js[start:end]
+        self.assertIn("data-discussion-timeline", js)
+        self.assertIn("function discussionTimelineEntries", js)
+        self.assertIn("function discussionTimelineButton", js)
+        self.assertIn("function discussionTimelineModalHtml", js)
+        self.assertNotIn("discussionActivityCard(", js)
+        self.assertIn('add("review"', js)
+        self.assertIn('add("issue"', js)
+        self.assertIn('add("revision"', js)
+        self.assertNotIn('["discussion", "snapshot", "draft", "review"].includes(S.stage)) selectStage("spec")', js)
+        script = r"""
+const assert = require("node:assert/strict");
+""" + src + r"""
+const baseline = {
+  reviews: [{ role: "ba", round: 1, baseline_version: 1, issue_ids: ["ISS-001"],
+    verdict: "issues", reviewed_at: "2026-12-21T12:03:13+08:00" }],
+  issues: [{ id: "ISS-001", role: "ba", round: 1, requirement_id: "R-01",
+    text: "缺少异常与边界规则", status: "resolved", severity: "major",
+    resolution: { at: "2026-12-21T12:05:00+08:00", verified_by: "ba", note: "已补充异常" } }],
+  revisions: [{ id: "REV-001", issue_id: "ISS-001", requirement_id: "R-01",
+    action: "accept", changed_fields: ["exceptions"], reason: "补充异常边界",
+    created_at: "2026-12-21T12:05:00+08:00",
+    verified: { at: "2026-12-21T12:05:48+08:00" } }],
+  claims: [], objections: [], responses: [], options: [], decisions: [],
+  assumptions: [], open_questions: [],
+};
+const msgs = discussionTranscript({}, { baseline }, {});
+const kinds = new Set(msgs.map((msg) => msg.kind));
+assert.ok(kinds.has("review"));
+assert.ok(kinds.has("issue"));
+assert.ok(kinds.has("revision"));
+assert.ok(msgs.find((msg) => msg.kind === "review").text.includes("ISS-001"));
+assert.ok(msgs.find((msg) => msg.kind === "issue").text.includes("缺少异常与边界规则"));
+assert.ok(msgs.find((msg) => msg.kind === "revision").text.includes("REV-001"));
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证讨论时间线摘要")
+    def test_discussion_timeline_modal_is_compact_and_grouped(self):
+        js = self.js
+        start = js.index("function discussionTimelineEntries(")
+        end = js.index("function discussionTimelineActor(", start)
+        src = js[start:end]
+        script = r"""
+const assert = require("node:assert/strict");
+const DISC_STAGE_LABELS = { clarify: "需求澄清", diverge: "独立发散", baseline: "需求初稿",
+  critique: "审查需求稿", respond: "修订与复核", gate: "门禁与发布" };
+const panClip = (text, limit = 110) => String(text || "").slice(0, limit);
+const textOf = (row) => row && (row.detail || row.summary) || "";
+""" + src + r"""
+const events = [
+  { ts: "2026-12-21T03:56:07+00:00", actor: "system", action: "run_created", detail: "实例创建", stage: "", round: 0 },
+  { ts: "2026-12-21T03:58:00+00:00", actor: "ba", action: "claims_written", detail: "需求分析：2 条主张", stage: "diverge", round: 1 },
+  { ts: "2026-12-21T03:58:00+00:00", actor: "user", action: "claims_written", detail: "用户视角：2 条主张", stage: "diverge", round: 1 },
+  { ts: "2026-12-21T04:01:02+00:00", actor: "synthesizer", action: "baseline_drafted", detail: "需求基线 v1：9 条需求", stage: "critique", round: 1 },
+  { ts: "2026-12-21T04:11:47+00:00", actor: "host", action: "baseline_published", detail: "需求基线 BL-001 v4 通过质量门禁并自动发布", stage: "critique", round: 3 },
+];
+const data = { events, claims: [{}, {}], board: { assumptions: [{}] } };
+const disc = { reviews: [
+  { role: "ba", round: 1, issue_ids: ["ISS-001"], reviewed_at: "2026-12-21T04:00:00+00:00" },
+  { role: "tech", round: 1, issue_ids: ["ISS-002"], reviewed_at: "2026-12-21T04:00:05+00:00" },
+] };
+const entries = discussionTimelineEntries(data, disc, {});
+assert.ok(entries.some((row) => row.action === "独立发散" && row.detail.includes("2 个角色") && row.detail.includes("2 条主张")));
+assert.ok(entries.some((row) => row.action === "角色审查" && row.detail.includes("2 个角色") && row.detail.includes("2 个问题")));
+assert.equal(entries[0].action, "创建运行");
+assert.equal(entries[entries.length - 1].action, "发布门禁");
+assert.ok(entries.every((row) => String(row.detail || "").length <= 110));
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
                                 capture_output=True, timeout=20)

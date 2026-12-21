@@ -376,6 +376,7 @@ class Blackboard:
 
         order = ["clarify", "diverge", "baseline", "critique", "respond", "gate"]
         stage_keys = [*order, *sorted(completed.difference(order))]
+        baseline_obj = self.baseline if isinstance(self.baseline, dict) else {}
         return deepcopy({
             "stage": self.stage, "round": self.round,
             "stages": [{"key": key, "done": key in completed} for key in stage_keys],
@@ -390,7 +391,10 @@ class Blackboard:
             "claims": self.claims, "assumptions": self.assumptions,
             "objections": self.objections, "responses": self.responses,
             "options": self.options, "stances": self.stances, "decisions": self.decisions,
-            "open_questions": self.open_questions, "events": events.events[-50:],
+            "open_questions": self.open_questions, "events": events.events,
+            "reviews": self.reviews or baseline_obj.get("reviews") or [],
+            "issues": baseline_obj.get("issues") or [],
+            "revisions": baseline_obj.get("revisions") or [],
             "termination": self.termination,
             "consensus": {"state": self.consensus_state(),
                           "label": CONSENSUS_LABEL[self.consensus_state()],

@@ -5,12 +5,11 @@ from pathlib import Path
 import re
 from shutil import copyfile
 from threading import RLock, Thread
-from uuid import uuid4
 
 from .baseline import Baseline, acceptance_item_ids
 from .contracts import ContractError
 from .replay import append as append_replay
-from .req_checkpoints import _copytree, _safe
+from .req_checkpoints import _cleanup, _copytree, _safe
 from .resolutions import _answer_lock
 from .revisions import upstream_compliance_problems
 from .snapshot import load as load_snapshot
@@ -247,6 +246,12 @@ class FeedbackStore:
             raise ContractError("UNKNOWN_FEEDBACK", "建议编号无效", "feedback_id")
         return _safe(_safe(self._directory(run_id) / feedback_id) / "suggestion.json")
 
+    def _work_dir(self, result_run_id):
+        target = self.checkpoints.target(result_run_id)
+        # 临时工作目录保持短路径：结果运行名直接放在 .fbwork 下，避免长路径复制和归档失败。
+        work = _safe(self.checkpoints.base / ".fbwork" / target.name)
+        return target, work
+
     def _read(self, path):
         result = read_json(path)
         if result["status"] == "running" and result["id"] not in self.running:
@@ -289,8 +294,9 @@ class FeedbackStore:
                 raise ContractError("STALE_VERSION", "建议所依据的原版本已变化，请重新提交影响分析", "feedback_id")
             agent = get_agent()
             design_only = record["impact"]["stage"] == "spec"
-            target = self.checkpoints.target(record["result_run_id"])
-            work = path.parent / uuid4().hex / target.name
+            target, work = self._work_dir(record["result_run_id"])
+            if work.exists():
+                _cleanup(work)
             work.mkdir(parents=True)
             self._stage(source, work, design_only)
             checkpoint = None if design_only else _revise_checkpoint(source, work, record)
