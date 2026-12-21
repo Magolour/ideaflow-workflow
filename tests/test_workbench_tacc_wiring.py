@@ -551,6 +551,59 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(merged["web"]["checks"], [{"id": "good"}])
         self.assertEqual(merged["modules"], previous["modules"])
 
+    def test_merge_profile_patch_aligns_mod_prefix_with_existing_short_key(self):
+        import workbench_tacc
+
+        previous = {
+            "modules": {
+                "M-01": {"unit_tests": [{"name": "missing_acc"}]},
+                "M-02": {"unit_tests": [{"name": "keep"}]},
+            }
+        }
+        merged = workbench_tacc._merge_profile_patch(
+            previous,
+            {"patch": {"modules": {"MOD-M-01": {"unit_tests": [{"name": "fixed", "acc": ["ACC-01"]}]}}}},
+        )
+        self.assertNotIn("MOD-M-01", merged["modules"])
+        self.assertEqual(merged["modules"]["M-01"]["unit_tests"][0]["acc"], ["ACC-01"])
+        self.assertEqual(merged["modules"]["M-02"], previous["modules"]["M-02"])
+
+        previous_prefixed = {"modules": {"MOD-M-01": {"unit_tests": [{"name": "old"}]}}}
+        merged2 = workbench_tacc._merge_profile_patch(
+            previous_prefixed,
+            {"modules": {"M-01": {"unit_tests": [{"name": "new", "acc": ["ACC-01"]}]}}},
+        )
+        self.assertNotIn("M-01", merged2["modules"])
+        self.assertEqual(merged2["modules"]["MOD-M-01"]["unit_tests"][0]["name"], "new")
+
+    def test_testgen_accepts_string_acc_and_acceptance_ids_alias(self):
+        import testgen
+
+        scaffold_module = {
+            "module_id": "MOD-M-01",
+            "exports": [{"name": "ping", "kind": "function", "signature": "ping(x: str) -> str"}],
+        }
+        profile = {
+            "modules": {
+                "MOD-M-01": {
+                    "unit_tests": [
+                        {"category": "normal", "name": "n1", "export": "ping",
+                         "call": "ping('a')", "expect": "a", "acc": "ACC-01"},
+                        {"category": "boundary", "name": "b1", "export": "ping",
+                         "call": "ping('')", "expect": "", "acceptance_ids": ["ACC-01"]},
+                        {"category": "error", "name": "e1", "export": "ping",
+                         "call": "ping('bad')", "raises": "ValueError", "acceptance_ids": "ACC-01"},
+                    ]
+                }
+            }
+        }
+        plan = testgen._module_plan("M-01", scaffold_module, profile, ["ACC-01"])
+        self.assertEqual([c["acc"] for c in plan["cases"]], [["ACC-01"], ["ACC-01"], ["ACC-01"]])
+
+        profile["modules"]["MOD-M-01"]["unit_tests"][0].pop("acc")
+        with self.assertRaisesRegex(testgen.TestgenError, "缺少 acc"):
+            testgen._module_plan("M-01", scaffold_module, profile, ["ACC-01"])
+
     def test_prepare_project_emits_profile_validation_failed_event(self):
         spec = json.loads((SPECS / "wordcount.spec.json").read_text(encoding="utf-8"))
         good = json.loads((SPECS / "wordcount.app.json").read_text(encoding="utf-8"))

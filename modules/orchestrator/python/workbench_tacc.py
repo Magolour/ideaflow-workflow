@@ -866,9 +866,23 @@ def canonical_cli_external_cases(spec: dict, entry_file: str) -> list[dict]:
 _PROFILE_RETRY_PATCH_HINT = (
     "【增量补丁模式】严禁重写未报错的模块与字段。"
     "只需输出包含待修正字段的局部 JSON 对象（或 {\"patch\": {...}}），"
-    "例如仅输出 {\"modules\": {\"MOD-M-02\": {...}}} 或 {\"web\": {\"checks\": [...]}}；"
+    "例如仅输出 {\"modules\": {\"M-02\": {...}}}（模块键名请与 previous_excerpt.modules 保持一致）"
+    "或 {\"web\": {\"checks\": [...]}}；"
     "宿主会自动把补丁合并回原画像，未提及的模块与字段保持不变。"
 )
+
+
+def _resolve_module_patch_key(modules: dict, mod_id: str) -> str:
+    """对齐 M-xx 与 MOD-M-xx 键名，避免补丁写入新键导致旧模块配置未被覆盖。"""
+    if mod_id in modules:
+        return mod_id
+    if isinstance(mod_id, str):
+        if mod_id.startswith("MOD-") and mod_id[4:] in modules:
+            return mod_id[4:]
+        prefixed = f"MOD-{mod_id}"
+        if prefixed in modules:
+            return prefixed
+    return mod_id
 
 
 def _merge_profile_patch(previous: dict, reply) -> dict:
@@ -883,10 +897,11 @@ def _merge_profile_patch(previous: dict, reply) -> dict:
         if key == "modules" and isinstance(value, dict) and isinstance(previous.get("modules"), dict):
             modules = dict(previous["modules"])
             for mod_id, mod_val in value.items():
-                if isinstance(mod_val, dict) and isinstance(modules.get(mod_id), dict):
-                    modules[mod_id] = {**modules[mod_id], **mod_val}
+                target_key = _resolve_module_patch_key(modules, mod_id)
+                if isinstance(mod_val, dict) and isinstance(modules.get(target_key), dict):
+                    modules[target_key] = {**modules[target_key], **mod_val}
                 else:
-                    modules[mod_id] = mod_val
+                    modules[target_key] = mod_val
             merged["modules"] = modules
         elif key == "web" and isinstance(value, dict) and isinstance(previous.get("web"), dict):
             merged["web"] = {**previous["web"], **value}

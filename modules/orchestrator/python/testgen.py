@@ -416,6 +416,8 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
     profile_modules = (profile or {}).get("modules") or {}
     entry = profile_modules.get(spec_module_id)
     if not isinstance(entry, dict):
+        entry = profile_modules.get(scaffold_module["module_id"])
+    if not isinstance(entry, dict):
         raise TestgenError(
             "MISSING_TEST_INPUT",
             f"产品画像缺少模块 {spec_module_id} 的 unit_tests：没有预期输出就无法生成合格单测",
@@ -480,8 +482,15 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
                 "BAD_CASE",
                 f"{spec_module_id} unit_tests[{index}] 必须且只能给出 expect/expect_almost/raises 之一",
             )
-        acc = raw.get("acc") or []
-        acc = [str(item) for item in acc] if isinstance(acc, list) else []
+        raw_acc = raw.get("acc")
+        if raw_acc is None or raw_acc == [] or raw_acc == "":
+            raw_acc = raw.get("acceptance_ids")
+        if isinstance(raw_acc, str):
+            acc = [raw_acc.strip()] if raw_acc.strip() else []
+        elif isinstance(raw_acc, list):
+            acc = [str(item).strip() for item in raw_acc if str(item).strip()]
+        else:
+            acc = []
         if not acc:
             raise TestgenError(
                 "BAD_CASE", f"{spec_module_id} unit_tests[{index}] 缺少 acc，无法做 ACC 覆盖映射")
