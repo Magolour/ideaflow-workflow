@@ -234,7 +234,8 @@ def generate_asset(task: dict, out_dir: str | Path, chat, module: dict,
         try:
             reply = chat(system_prompt, user)
         except Exception as exc:  # noqa: BLE001 - 只对 JSON 格式故障做有限重试
-            if getattr(exc, "code", "") == "CLI_BAD_JSON" and attempt == 0:
+            if (getattr(exc, "code", "") == "CLI_BAD_JSON"
+                    or isinstance(exc, (ValueError, json.JSONDecodeError))) and attempt == 0:
                 user = (
                     user
                     + "\n\n上次输出不是合法 JSON 对象（可能包含工具调用文本）。"
@@ -734,7 +735,8 @@ def generate_scaffolded(task: dict, out_dir: str | Path, chat, module: dict,
         try:
             reply = chat(system, user)
         except Exception as exc:  # noqa: BLE001 - 只对 JSON 格式故障做有限重试
-            if getattr(exc, "code", "") == "CLI_BAD_JSON" and style_attempt == 0:
+            if (getattr(exc, "code", "") == "CLI_BAD_JSON"
+                    or isinstance(exc, (ValueError, json.JSONDecodeError))) and style_attempt == 0:
                 user = (
                     user
                     + "\n\n上次模型输出无法解析为合法 JSON 对象。请只输出一个 JSON 对象，"
@@ -746,6 +748,14 @@ def generate_scaffolded(task: dict, out_dir: str | Path, chat, module: dict,
         code, test_code, notes = parse_pair_reply(reply, include_test=require_test or write_test)
         problems = validate_module_source(code, module, scaffold)
         if problems:
+            if style_attempt == 0:
+                user = (
+                    user + "\n\n上一轮模块源码：\n```python\n" + code + "\n```\n"
+                    + "骨架契约检查失败（必须逐条修复，不得越权 import，严格按 exports 签名实现）：\n"
+                    + "\n".join(f"- {item}" for item in problems)
+                    + "\n请重新输出完整 JSON。"
+                )
+                continue
             raise CodegenError("CONTRACT_VIOLATION", "；".join(problems))
         if require_test and not test_code:
             raise CodegenError("MISSING_TEST", f"{module['module_id']} 没有配对单测")

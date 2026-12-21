@@ -27,7 +27,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import llm_profiles
 from codegen import target_path
 from cli_provider import CLIError, backend_name, json_provider
-from model_failure import ProviderUnavailable, supports_temperature
+from model_failure import (
+    ProviderUnavailable,
+    env_extra_body,
+    format_bad_json_error,
+    mark_disable_thinking,
+    parse_chat_json_response,
+    should_disable_thinking,
+    supports_temperature,
+)
 
 _runtime_models = {"default": {}, "roles": {}}
 
@@ -76,7 +84,7 @@ def resolve_connection(role, fallback_url, candidates):
         "model": candidates[0] if candidates else "",
         "candidates": candidates,
         "timeout": float(os.getenv("AI_TIMEOUT", "90")),
-        "extra_body": {},
+        "extra_body": env_extra_body(),
     }
 
 
@@ -102,6 +110,8 @@ def chat_json(system: str, user: str) -> dict:
         if supports_temperature(model):
             payload["temperature"] = 0.2
         payload.update(config.get("extra_body", {}))
+        if should_disable_thinking(base_url, model, payload):
+            payload["reasoning_effort"] = "none"
         request = urllib.request.Request(
             f"{base_url}/chat/completions",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -124,14 +134,29 @@ def chat_json(system: str, user: str) -> dict:
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             errors.append(f"{model} 不可达: {exc}")
             continue
-        content = body["choices"][0]["message"]["content"].strip()
-        if content.startswith("```"):
-            content = content.strip("`")
-            content = content[4:] if content.lower().startswith("json") else content
-        start, end = content.find("{"), content.rfind("}")
-        if start == -1 or end <= start:
-            raise RuntimeError("模型未返回 JSON 对象")
-        return json.loads(content[start:end + 1])
+        parsed, meta = parse_chat_json_response(body)
+        if parsed is not None:
+            return parsed
+        if meta.get("thinking_truncated") and payload.get("reasoning_effort") != "none":
+            retry_payload = {**payload, "reasoning_effort": "none"}
+            retry_request = urllib.request.Request(
+                f"{base_url}/chat/completions",
+                data=json.dumps(retry_payload, ensure_ascii=False).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {api_key}"},
+            )
+            try:
+                with urllib.request.urlopen(retry_request, timeout=timeout) as response:
+                    retry_body = json.loads(response.read().decode("utf-8"))
+                parsed, retry_meta = parse_chat_json_response(retry_body)
+                if parsed is not None:
+                    mark_disable_thinking(base_url, model)
+                    return parsed
+                meta = retry_meta
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+                pass
+        raise RuntimeError(format_bad_json_error(meta))
     raise RuntimeError("所有模型均不可用：" + "；".join(errors))
 
 

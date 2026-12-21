@@ -502,6 +502,40 @@ class CodegenScaffoldTest(unittest.TestCase):
         self.assertIn("allow_test_mutation_in_heal", user)
         self.assertIn('"test_code"', user)
 
+    def test_generate_scaffolded_retries_once_on_contract_violation_and_bad_json(self):
+        from codegen import generate_scaffolded
+
+        calls = []
+
+        def fake_chat_contract(system, user):
+            calls.append(user)
+            if len(calls) == 1:
+                return {"code": "import requests\n\ndef tokenize(expression):\n    return []\n"}
+            return {"code": self.module_source("MOD-M-01"), "notes": "fixed"}
+
+        result = generate_scaffolded(
+            self.task("MOD-M-01"), self.out, chat=fake_chat_contract,
+            module=self.modules["MOD-M-01"], scaffold=self.contract,
+            require_test=False, write_test=False)
+        self.assertEqual(2, len(calls))
+        self.assertIn("越权 import", calls[1])
+        self.assertEqual(result["path"], "src/calccore/parser.py")
+
+        json_calls = []
+
+        def fake_chat_bad_json(system, user):
+            json_calls.append(user)
+            if len(json_calls) == 1:
+                raise ValueError("模型未返回 JSON 对象")
+            return {"code": self.module_source("MOD-M-01"), "notes": "fixed"}
+
+        result2 = generate_scaffolded(
+            self.task("MOD-M-01"), self.out, chat=fake_chat_bad_json,
+            module=self.modules["MOD-M-01"], scaffold=self.contract,
+            require_test=False, write_test=False)
+        self.assertEqual(2, len(json_calls))
+        self.assertEqual(result2["path"], "src/calccore/parser.py")
+
 
 class WorkbenchCodegenIntegrationTest(unittest.TestCase):
     """工作台既有执行路径：agent._execute_task -> codegen.generate -> 模块+配对单测。"""

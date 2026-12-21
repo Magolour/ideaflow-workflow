@@ -218,7 +218,11 @@ class ProjectReviewTest(unittest.TestCase):
     def test_gate_blocks_when_final_review_not_passed(self):
         runtime = agent.RealtimeAgent(self.root, mock=False, upload_path=self.root / "uploaded.json")
         runtime.spec = SPEC
-        runtime.tasks = {"T1": {"task_id": "T1", "status": "done"}}
+        runtime.tasks = {"T1": {"task_id": "T1", "name": "say hi", "kind": "code",
+                                "priority": 1, "suggested_role": "ai",
+                                "deliverable": "src/app.py", "acceptance_items": [],
+                                "status": "done", "attempts": 1, "last_error": "",
+                                "artifact_ids": [], "evidence": []}}
         runtime.delivery = {"delivery_id": "DLV-0001", "status": "draft", "items": []}
         runtime.delivery_checks = {
             "t_acc": {"status": "passed", "exit_code": 0},
@@ -368,6 +372,109 @@ class ProjectReviewTest(unittest.TestCase):
         self.assertFalse((app_root / "stale_junk.py").exists())
         self.assertTrue((control_root(app_root) / "quarantine" / "FR-R1" / "stale_junk.py").is_file())
         self.assertTrue((app_root / "manifest.json").is_file())
+
+    def test_project_files_skips_redundant_metadata_content_and_reads_tacc_report(self):
+        (self.root / "spec.json").write_text(json.dumps(SPEC), encoding="utf-8")
+        (self.root / "spec.v1.json").write_text(json.dumps(SPEC), encoding="utf-8")
+        (self.root / "manifest.json").write_text(json.dumps({"files": []}), encoding="utf-8")
+        (self.root / "tests").mkdir(exist_ok=True)
+        (self.root / "tests/t_acc_cases.json").write_text(json.dumps({"cases": []}), encoding="utf-8")
+        report_file = self.root / "acceptance_report.json"
+        report_file.write_text(json.dumps({
+            "status": "passed",
+            "coverage": {
+                "covered_acceptance_ids": ["ACC-01", "ACC-02"],
+                "missing_acceptance_ids": [],
+                "executed_cases": 4,
+                "required_cases": 4,
+            },
+            "checks": [{"id": "functional_check", "status": "passed", "message": "ok"}],
+        }), encoding="utf-8")
+        context = project_review.build_context(
+            self.root, SPEC,
+            delivery_checks={"t_acc": {"status": "passed", "exit_code": 0,
+                                       "report_path": str(report_file)}})
+        by_path = {row["path"]: row for row in context["project"]["files"]}
+        self.assertIsNotNone(by_path["src/app.py"]["content"])
+        for meta_path in ("spec.json", "spec.v1.json", "manifest.json", "tests/t_acc_cases.json"):
+            self.assertIn(meta_path, by_path)
+            self.assertIsNone(by_path[meta_path]["content"])
+        tacc_ev = context["deterministic_evidence"]["t_acc"]
+        self.assertEqual(tacc_ev["coverage"]["covered_acceptance_ids"], ["ACC-01", "ACC-02"])
+        self.assertEqual(tacc_ev["checks"][0]["id"], "functional_check")
+
+    def test_run_review_compacts_on_context_length_error_and_includes_test_summaries(self):
+        (self.root / "tests").mkdir(exist_ok=True)
+        (self.root / "tests/test_app.py").write_text(
+            "import unittest\n" + ("# padding\n" * 400)
+            + "class T(unittest.TestCase):\n"
+            + "    def test_hello_works(self):\n"
+            + "        self.assertEqual(1, 1)\n",
+            encoding="utf-8")
+        calls = []
+
+        def provider(system, user, request_id=None):
+            calls.append((request_id, user))
+            if len(calls) == 1:
+                raise SystemExit("模型接口 HTTP 400：the prompt is longer than the context length")
+            return passed_report()
+
+        context = project_review.build_context(
+            self.root, SPEC,
+            tasks=[{"task_id": "T1T", "kind": "test", "status": "done",
+                    "acceptance": "passed", "evidence": [{"exit_code": 0}]}])
+        summary, report = project_review.run_review(provider, self.root, SPEC, context=context)
+        self.assertEqual(summary["status"], "passed")
+        self.assertEqual([c[0] for c in calls], ["final_review", "final_review:compact"])
+        compact_payload = json.loads(calls[1][1])
+        self.assertTrue(compact_payload.get("compact_mode"))
+        self.assertEqual(compact_payload["deterministic_evidence"]["test_tasks"][0]["task_id"], "T1T")
+
+    def test_final_review_failed_repair_opens_human_gate_and_keeps_review_without_deadlock(self):
+        (self.root / "tests").mkdir(exist_ok=True)
+        (self.root / "tests/test_app.py").write_text(
+            "import unittest\nfrom src.app import hello\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_hello(self):\n        self.assertEqual(hello('a'), 'hi a')\n",
+            encoding="utf-8")
+        (self.root / "spec.json").write_text(json.dumps(SPEC), encoding="utf-8")
+        scaffold = {
+            "modules": [{
+                "module_id": "MOD-M-01", "task_id": "T1", "file_path": "src/app.py",
+                "test_file": "tests/test_app.py", "import_path": "src.app",
+                "exports": [{"name": "hello", "kind": "function", "signature": "hello(name: str) -> str"}],
+                "allowed_imports": [], "responsibility": "say hi",
+                "requirement_ids": ["R-01"], "language": "python",
+            }],
+            "testing": {"test_dir": "tests"},
+            "assembly": {"entry_file": "main.py", "must_import_modules": ["MOD-M-01"]},
+        }
+        (self.root / "scaffold_contract.json").write_text(json.dumps(scaffold), encoding="utf-8")
+        runtime = agent.RealtimeAgent(self.root, mock=False, auto_exec=True,
+                                      upload_path=self.root / "uploaded.json")
+        runtime.started = True
+        runtime.spec = SPEC
+        runtime.tasks = {"T1": {"task_id": "T1", "name": "say hi", "kind": "code",
+                                "priority": 1, "suggested_role": "ai",
+                                "deliverable": "src/app.py", "acceptance_items": [],
+                                "status": "done", "attempts": 1, "last_error": "",
+                                "artifact_ids": [], "evidence": []}}
+        runtime._build = {"scaffold": scaffold, "profile": {}, "plan": {}}
+        runtime._final_review_round = 1
+        review = {**blocking_report(), "status": "issues_found"}
+        runtime.delivery_checks = {"t_acc": {"status": "passed", "exit_code": 0}, "final_review": review}
+        # 模拟返修返回原样代码（无有效变更）
+        unchanged_code = (self.root / "src/app.py").read_text(encoding="utf-8")
+        runtime.provider = lambda system, user, request_id=None: {"code": unchanged_code, "notes": "no change"}
+        repaired = runtime._schedule_final_review_repair(review)
+        self.assertFalse(repaired)
+        # 必须保留 final_review 结果并打开人工门，绝不能死锁在 running
+        self.assertEqual(runtime.delivery_checks["final_review"]["status"], "issues_found")
+        self.assertTrue(runtime.pending_gates)
+        self.assertEqual(runtime.pending_gates[0]["gate_type"], "task_failed")
+        self.assertEqual(runtime.pending_gates[0]["object_id"], "FR-R1")
+        runtime._maybe_complete()
+        self.assertEqual(runtime.status, "waiting_human")
 
 
 if __name__ == "__main__":

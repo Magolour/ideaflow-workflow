@@ -8,6 +8,7 @@ edits project files and never overrides deterministic failures.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
@@ -60,7 +61,9 @@ SYSTEM_PROMPT = (
     "评审必须覆盖以下通用维度，不假设语言、框架、入口文件名或产品类型："
     + "；".join(REQUIRED_REVIEW_DIMENSIONS) + "。"
     "确定性测试、T-ACC 与人工签收仍是独立事实：你既不能凭空认可它们，也不能用自己的判断覆盖明确的确定性失败。"
-    "所有 finding 必须引用上下文中真实存在的相对文件路径与 1-based 行号，并写清可核对的 evidence；"
+    "所有 finding 必须引用上下文中真实存在的相对文件路径与 1-based 正整数 line（禁止为 null），并写清可核对的 evidence；"
+    "requirement_refs 只能填需求 ID（如 R-01，禁止把 ACC-xx 放进 requirement_refs），acceptance_refs 只能填验收 ID（如 ACC-01）；"
+    "不得以“如果/假设/可能”等未经源码证实的推测作为 blocking finding 或 mismatch；只有在源码中确认存在真实逻辑缺陷、签名不符或功能缺失时才报 blocking/mismatch；"
     "不要为了凑数编造问题，也不要因为已有测试通过就跳过语义核对。"
     "必须对 spec.acceptance 中每一个验收 ID 在 checked_acceptance 中给出 covered/missing/mismatch 和 evidence。"
     "只输出一个 JSON 对象，不要 Markdown 围栏或额外解释。输出形状："
@@ -129,6 +132,21 @@ def _numbered(text: str, limit: int) -> tuple[str, bool]:
     return "\n".join(f"{index:4d}| {line}" for index, line in enumerate(lines, 1)), False
 
 
+# 已在 context.spec / context.project.manifest / context.project.modules / t_acc 中结构化提供的
+# 平台元数据或自动生成清单文件，仅登记路径与字节数，不重复内联正文以防上下文膨胀。
+_REDUNDANT_METADATA_FILES = {
+    "spec.json", "manifest.json", "app_manifest.json",
+    "scaffold_contract.json", "tests/t_acc_cases.json",
+}
+
+
+def _is_redundant_metadata_file(relative: Path) -> bool:
+    posix = relative.as_posix()
+    if posix in _REDUNDANT_METADATA_FILES:
+        return True
+    return bool(re.fullmatch(r"spec\.v\d+\.json", posix))
+
+
 def project_files(root) -> tuple[list[dict], dict]:
     root = Path(root).resolve()
     entries: list[dict] = []
@@ -152,6 +170,8 @@ def project_files(root) -> tuple[list[dict], dict]:
             entries.append({"path": relative.as_posix(), "bytes": raw,
                             "language": language or "other", "content": None,
                             "truncated": False})
+        if _is_redundant_metadata_file(relative):
+            continue
         if suffix in TEXT_SUFFIXES or path.name in {"Dockerfile", "Makefile", "README"}:
             text = _read_text(path)
             if text is not None and total_chars < MAX_TOTAL_FILE_CHARS and entries:
@@ -234,6 +254,33 @@ def _existing_reviews(root: Path) -> list[dict]:
     return rows[:20]
 
 
+def _tacc_report_summary(t_acc: dict) -> dict:
+    """从 acceptance_report.json 提取紧凑的确定性验收摘要（不读取巨大明细）。"""
+    summary = {key: t_acc.get(key)
+               for key in ("status", "exit_code", "category", "attempt",
+                           "detail", "failures") if key in t_acc}
+    report_path = t_acc.get("report_path")
+    if isinstance(report_path, str) and report_path.strip():
+        report = _read_json(Path(report_path))
+        if report:
+            cov = report.get("coverage") if isinstance(report.get("coverage"), dict) else {}
+            if cov:
+                summary["coverage"] = {
+                    k: cov.get(k)
+                    for k in ("covered_acceptance_ids", "missing_acceptance_ids",
+                              "executed_cases", "required_cases")
+                    if k in cov
+                }
+            checks = [
+                {"id": row.get("id"), "status": row.get("status"),
+                 "message": str(row.get("message") or "")[:120]}
+                for row in (report.get("checks") or []) if isinstance(row, dict)
+            ]
+            if checks:
+                summary["checks"] = checks[:12]
+    return summary
+
+
 def build_context(root, spec: dict, *, plan: dict | None = None,
                   scaffold: dict | None = None, tasks=None,
                   delivery_checks: dict | None = None) -> dict:
@@ -258,9 +305,7 @@ def build_context(root, spec: dict, *, plan: dict | None = None,
                          for row in (task.get("evidence") or []) if isinstance(row, dict)],
         })
     t_acc = (delivery_checks or {}).get("t_acc") or {}
-    t_acc_summary = {key: t_acc.get(key)
-                     for key in ("status", "exit_code", "category", "attempt",
-                                 "detail", "failures") if key in t_acc}
+    t_acc_summary = _tacc_report_summary(t_acc)
     manifest_scaffold = {key: scaffold.get(key) for key in
                          ("modules", "assembly", "testing", "shared_exceptions") if key in scaffold}
     return {
@@ -465,22 +510,202 @@ def write_report(root, report: dict) -> tuple[str, str, str]:
             hashlib.sha256(payload.encode("utf-8")).hexdigest())
 
 
+_CONTEXT_LIMIT_HINTS = (
+    "context length",
+    "context_length",
+    "maximum context",
+    "prompt is longer than",
+    "too many tokens",
+    "token limit",
+    "prompt too long",
+    "input is too long",
+    "finish_reason=length",
+)
+
+
+def _is_context_length_error(exc: BaseException) -> bool:
+    text = str(exc or "").lower()
+    return any(hint in text for hint in _CONTEXT_LIMIT_HINTS)
+
+
+def _file_priority(entry: dict) -> tuple[int, str]:
+    path = str(entry.get("path") or "").lower()
+    if path.startswith("src/") or path in {"main.py", "app.py", "server.py", "index.html"}:
+        return (0, path)
+    if path.endswith((".py", ".js", ".ts", ".html", ".css")) and not path.startswith("tests/"):
+        return (1, path)
+    if path.startswith("tests/"):
+        return (2, path)
+    if path == "readme.md":
+        return (3, path)
+    return (4, path)
+
+
+def _summarize_test_file(numbered_text: str) -> dict | None:
+    """提取被压缩省略的 Python 测试文件的真实测试方法名与断言数，不编造内容。"""
+    raw = "\n".join(re.sub(r"^\s*\d+\|\s?", "", line) for line in numbered_text.splitlines())
+    try:
+        tree = ast.parse(raw)
+    except SyntaxError:
+        return None
+    methods: list[str] = []
+    assert_count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            methods.append(node.name)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr.startswith("assert"):
+            assert_count += 1
+        elif isinstance(node, ast.Assert):
+            assert_count += 1
+    if not methods:
+        return None
+    return {"methods": methods[:20], "assert_count": assert_count}
+
+
+def _compact_context(context: dict, *, file_char_budget: int, per_file_cap: int) -> dict:
+    """在模型触发上下文长度超限时压缩冗余字段，优先保留源码、入口、规格验收与确定性证据。"""
+    project = context.get("project") if isinstance(context.get("project"), dict) else {}
+    raw_files = [item for item in (project.get("files") or []) if isinstance(item, dict)]
+    ordered = sorted(raw_files, key=_file_priority)
+    remaining = max(500, int(file_char_budget))
+    compact_files: list[dict] = []
+    other_files: list[str] = []
+    test_summaries: list[dict] = []
+    for entry in ordered:
+        content = entry.get("content")
+        path = str(entry.get("path") or "")
+        priority = _file_priority(entry)[0]
+        if isinstance(content, str) and content and remaining > 0:
+            cap = min(per_file_cap, remaining)
+            # 核心源码与入口优先完整保留；测试/文档若剩余额度不足以展示有效内容则放回摘要，避免截断在文件头引发误报。
+            if priority >= 2 and len(content) > cap and cap < 600:
+                if path.lower().endswith(".py") and path.lower().startswith("tests/"):
+                    summary = _summarize_test_file(content)
+                    if summary:
+                        test_summaries.append({"path": path, **summary})
+                if path:
+                    other_files.append(path)
+                continue
+            text = content[:cap] if len(content) > cap else content
+            compact_files.append({
+                "path": path,
+                "content": text,
+                "truncated": bool(entry.get("truncated") or len(content) > cap),
+            })
+            remaining -= len(text)
+        else:
+            if isinstance(content, str) and content and path.lower().endswith(".py") and path.lower().startswith("tests/"):
+                summary = _summarize_test_file(content)
+                if summary:
+                    test_summaries.append({"path": path, **summary})
+            if path:
+                other_files.append(path)
+    spec = context.get("spec") if isinstance(context.get("spec"), dict) else {}
+    compact_spec = {
+        key: spec.get(key)
+        for key in ("spec_id", "version", "app_type", "architecture", "mapping", "acceptance", "non_goals")
+        if key in spec and spec.get(key) is not None
+    }
+    if isinstance(spec.get("modules"), list):
+        compact_spec["modules"] = [
+            {k: m.get(k) for k in ("id", "name", "deliverable", "interfaces", "requirement_ids") if k in m}
+            for m in spec["modules"] if isinstance(m, dict)
+        ]
+    manifest = project.get("manifest") if isinstance(project.get("manifest"), dict) else {}
+    compact_manifest = {
+        key: manifest.get(key)
+        for key in ("app_name", "app_type", "entrypoint")
+        if key in manifest
+    }
+    evidence = context.get("deterministic_evidence") if isinstance(context.get("deterministic_evidence"), dict) else {}
+    t_acc = evidence.get("t_acc") if isinstance(evidence.get("t_acc"), dict) else {}
+    checks = evidence.get("checks") if isinstance(evidence.get("checks"), dict) else {}
+    plan = context.get("plan") if isinstance(context.get("plan"), dict) else {}
+    test_tasks = []
+    for row in plan.get("tasks") or []:
+        if not isinstance(row, dict) or row.get("kind") != "test":
+            continue
+        ev_list = [e for e in (row.get("evidence") or []) if isinstance(e, dict)]
+        last_ev = ev_list[-1] if ev_list else {}
+        test_tasks.append({
+            "task_id": row.get("task_id"),
+            "status": row.get("status"),
+            "acceptance": row.get("acceptance"),
+            "exit_code": last_ev.get("exit_code"),
+        })
+    return {
+        "review_version": context.get("review_version", REVIEW_VERSION),
+        "compact_mode": True,
+        "compact_note": (
+            "当前为受限上下文压缩视图：已优先内联核心源码与入口文件；"
+            "未内联的测试文件已在 test_summaries 中列出真实测试方法名与断言数，"
+            "且 deterministic_evidence.test_tasks 与 t_acc 记录了真实单测与验收执行结果，"
+            "请结合核心源码与上述真实证据判断各 ACC 是否 covered，不要仅因测试正文未完整内联就判 missing。"
+        ),
+        "project": {
+            "name": project.get("name"),
+            "project_type": project.get("project_type"),
+            "manifest": compact_manifest,
+            "files": compact_files,
+            "test_summaries": test_summaries,
+            "other_files": other_files,
+        },
+        "spec": compact_spec,
+        "deterministic_evidence": {
+            "t_acc": {k: t_acc.get(k) for k in ("status", "exit_code", "detail", "coverage", "checks") if k in t_acc},
+            "checks": {k: v.get("status") for k, v in checks.items() if isinstance(v, dict)},
+            "test_tasks": test_tasks,
+            "accepted_task_count": evidence.get("accepted_task_count", 0),
+        },
+    }
+
+
 def run_review(provider, root, spec: dict, *, context: dict | None = None,
                request_id: str = "final_review", max_attempts: int = 2) -> tuple[dict, dict]:
     """Call the reviewer model, validate citations/shape, return a report summary."""
     root = Path(root).resolve()
     context = context or build_context(root, spec)
     system, user = build_prompt(context)
+    known_req, known_acc = _known_ids(spec or {})
+    compact_budgets = [(16000, 3200), (6500, 1800), (3400, 1400), (2200, 800)]
+    compact_index = 0
     errors: list[str] = []
     raw = None
-    for attempt in range(max(1, max_attempts)):
+    attempt = 0
+    total_attempts = 0
+    max_validation_attempts = max(1, max_attempts)
+    while attempt < max_validation_attempts:
+        total_attempts += 1
+        if errors:
+            hints = [
+                f"允许的 requirement_refs: {sorted(known_req)}",
+                f"允许的 acceptance_refs / checked_acceptance: {sorted(known_acc)}",
+                "每条 finding 的 line 必须是 >= 1 的整数（不能为 null），file 必须存在于项目中。",
+            ]
+            call_user = (
+                user + "\n\n上次输出校验失败，请逐条修正后重新返回完整 JSON：\n"
+                + "\n".join(errors) + "\n提示：\n" + "\n".join(hints)
+            )
+        else:
+            call_user = user
+        call_req_id = (
+            request_id if total_attempts == 1
+            else (f"{request_id}:compact" if compact_index > 0 and not errors else f"{request_id}:retry")
+        )
         try:
-            raw = provider(system, user if attempt == 0 else user + "\n\n上次输出校验失败，请修正后重新返回 JSON：\n"
-                           + "\n".join(errors), request_id=request_id if attempt == 0
-                           else f"{request_id}:retry")
+            raw = provider(system, call_user, request_id=call_req_id)
         except (Exception, SystemExit) as exc:
+            if _is_context_length_error(exc) and compact_index < len(compact_budgets):
+                file_budget, per_file_cap = compact_budgets[compact_index]
+                compact_index += 1
+                compact_ctx = _compact_context(
+                    context, file_char_budget=file_budget, per_file_cap=per_file_cap)
+                system = SYSTEM_PROMPT
+                user = json.dumps(compact_ctx, ensure_ascii=False, separators=(",", ":"))
+                continue
             errors = [f"评审模型调用失败：{type(exc).__name__}: {exc}"]
             break
+        attempt += 1
         report, errors = validate(raw, root=root, spec=spec)
         if report is not None:
             report["reviewer"] = {**(report.get("reviewer") or {}),
@@ -492,7 +717,7 @@ def run_review(provider, root, spec: dict, *, context: dict | None = None,
                 "report_path": str(root / json_rel), "report_json": json_rel,
                 "report_md": md_rel, "report_hash": report_hash,
                 "counts": report["counts"], "summary": report["summary"],
-                "reviewer": report["reviewer"], "attempts": attempt + 1,
+                "reviewer": report["reviewer"], "attempts": total_attempts,
                 "checked_acceptance": report["checked_acceptance"],
                 "findings": report["findings"][:20], "errors": [],
             }
@@ -512,7 +737,7 @@ def run_review(provider, root, spec: dict, *, context: dict | None = None,
         "report_path": str(root / json_rel), "report_json": json_rel,
         "report_md": md_rel, "report_hash": report_hash,
         "counts": report["counts"], "summary": report["summary"],
-        "reviewer": report["reviewer"], "attempts": max(1, max_attempts),
+        "reviewer": report["reviewer"], "attempts": total_attempts,
         "checked_acceptance": [], "findings": [], "errors": errors,
     }
     return summary, report

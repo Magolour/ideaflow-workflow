@@ -332,6 +332,45 @@ class ExternalErrorGradingTest(unittest.TestCase):
             self.assertEqual("CLI_TIMEOUT", payload["kind"])
             self.assertTrue(payload["process_tree"])
 
+    def test_thinking_truncated_response_retries_with_reasoning_effort_none_and_caches(self):
+        captured = []
+
+        def fake_urlopen(request, timeout=None):
+            body = json.loads(request.data.decode("utf-8"))
+            captured.append(body)
+            if len(captured) == 1:
+                return self.Response({"choices": [{
+                    "finish_reason": "length",
+                    "message": {"content": "", "reasoning": "thinking " * 200},
+                }]})
+            return self.Response({"choices": [{
+                "finish_reason": "stop",
+                "message": {"content": '{"ok": true}'},
+            }]})
+
+        model_failure._NO_THINKING_ENDPOINTS.clear()
+        self.addCleanup(model_failure._NO_THINKING_ENDPOINTS.clear)
+        cfg = {**self.config(), "candidates": ["qwen3.5:4b"]}
+        with patch.object(agent.urllib.request, "urlopen", side_effect=fake_urlopen):
+            first = agent.chat_json("s", "u", cfg)
+            second = agent.chat_json("s", "u", cfg)
+        self.assertEqual({"ok": True}, first)
+        self.assertEqual({"ok": True}, second)
+        self.assertEqual(3, len(captured))
+        self.assertNotIn("reasoning_effort", captured[0])
+        self.assertEqual("none", captured[1].get("reasoning_effort"))
+        # 缓存生效：第二次调用直接携带 reasoning_effort="none"，无需再次撞截断
+        self.assertEqual("none", captured[2].get("reasoning_effort"))
+
+    def test_env_extra_body_propagates_to_plan_adapter_resolve_connection(self):
+        import plan_adapter
+
+        with patch.dict(os.environ, {
+            "AI_EXTRA_BODY": '{"reasoning_effort":"none","model":"blocked","api_key":"x"}',
+        }):
+            cfg = plan_adapter.resolve_connection("codegen", "http://127.0.0.1:1/v1", ["m1"])
+        self.assertEqual({"reasoning_effort": "none"}, cfg["extra_body"])
+
 
 class PlanReviewSeverityTest(unittest.TestCase):
     def test_model_high_risk_is_upgraded_to_blocking(self):

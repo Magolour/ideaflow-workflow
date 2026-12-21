@@ -1,7 +1,86 @@
 """Provider failures stay separate from invalid model output and product defects."""
 
+import json as _json
+import os as _os
 import time as _time
 import urllib.error as _urlerror
+
+
+_RESERVED_EXTRA_BODY_KEYS = {"model", "messages", "api_key"}
+_NO_THINKING_ENDPOINTS: set[tuple[str, str]] = set()
+
+
+def env_extra_body() -> dict:
+    """从环境变量 AI_EXTRA_BODY 解析附加请求体；非法或非对象时安全退回空字典。"""
+    raw = _os.getenv("AI_EXTRA_BODY", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = _json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {k: v for k, v in parsed.items() if k not in _RESERVED_EXTRA_BODY_KEYS}
+
+
+def should_disable_thinking(base_url: str, model: str, payload: dict) -> bool:
+    if "reasoning_effort" in payload:
+        return False
+    return (str(base_url or "").rstrip("/"), str(model or "").strip()) in _NO_THINKING_ENDPOINTS
+
+
+def mark_disable_thinking(base_url: str, model: str) -> None:
+    _NO_THINKING_ENDPOINTS.add((str(base_url or "").rstrip("/"), str(model or "").strip()))
+
+
+def parse_chat_json_response(data: dict) -> tuple[dict | None, dict]:
+    """解析 OpenAI 兼容响应中的 JSON 对象，并返回截断/思考耗尽诊断信息。"""
+    choices = data.get("choices") if isinstance(data, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    finish_reason = str(choice.get("finish_reason") or "").strip().lower()
+    raw_content = message.get("content")
+    text = raw_content.strip() if isinstance(raw_content, str) else ""
+    reasoning_raw = message.get("reasoning") or message.get("reasoning_content") or ""
+    reasoning = reasoning_raw if isinstance(reasoning_raw, str) else ""
+    meta = {
+        "finish_reason": finish_reason,
+        "content_chars": len(text),
+        "reasoning_chars": len(reasoning),
+        "thinking_truncated": finish_reason == "length" and bool(reasoning.strip()),
+    }
+    cleaned = text
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        cleaned = cleaned[4:] if cleaned.lower().startswith("json") else cleaned
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start == -1 or end <= start:
+        return None, meta
+    try:
+        parsed = _json.loads(cleaned[start:end + 1])
+    except ValueError:
+        try:
+            parsed, _ = _json.JSONDecoder().raw_decode(cleaned, start)
+        except ValueError:
+            return None, meta
+    if not isinstance(parsed, dict):
+        return None, meta
+    return parsed, meta
+
+
+def format_bad_json_error(meta: dict) -> str:
+    if meta.get("thinking_truncated"):
+        return (
+            f"模型思考耗尽输出上限且未返回完整 JSON 对象"
+            f"（finish_reason=length，reasoning={meta.get('reasoning_chars', 0)} 字符）"
+        )
+    if meta.get("finish_reason") == "length":
+        return (
+            f"模型输出被截断且未返回完整 JSON 对象"
+            f"（finish_reason=length，content={meta.get('content_chars', 0)} 字符）"
+        )
+    return "模型未返回 JSON 对象"
 
 
 class ProviderUnavailable(RuntimeError):

@@ -45,7 +45,9 @@ import review_gate
 import project_review
 from process_capture import run_command as _capture_process
 from model_failure import (MAX_RETRY_ATTEMPTS, ProviderUnavailable, backoff,
-                           permanent, retryable, supports_temperature)
+                           format_bad_json_error, mark_disable_thinking,
+                           parse_chat_json_response, permanent, retryable,
+                           should_disable_thinking, supports_temperature)
 import workbench_tacc
 from project_manager import ProjectManager
 from project_store import atomic_write
@@ -417,6 +419,8 @@ def chat_json(system: str, user: str, config=None) -> dict:
         if supports_temperature(model):
             payload["temperature"] = 0.2
         payload.update(config.get("extra_body", {}))
+        if should_disable_thinking(base_url, model, payload):
+            payload["reasoning_effort"] = "none"
         request = urllib.request.Request(
             f"{base_url}/chat/completions",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -452,14 +456,29 @@ def chat_json(system: str, user: str, config=None) -> dict:
         if data is None:
             continue
 
-        content = data["choices"][0]["message"]["content"].strip()
-        if content.startswith("```"):
-            content = content.strip("`")
-            content = content[4:] if content.lower().startswith("json") else content
-        start, end = content.find("{"), content.rfind("}")
-        if start == -1 or end <= start:
-            raise ValueError("模型未返回 JSON 对象")
-        return json.loads(content[start:end + 1])
+        parsed, meta = parse_chat_json_response(data)
+        if parsed is not None:
+            return parsed
+        if meta.get("thinking_truncated") and payload.get("reasoning_effort") != "none":
+            retry_payload = {**payload, "reasoning_effort": "none"}
+            retry_request = urllib.request.Request(
+                f"{base_url}/chat/completions",
+                data=json.dumps(retry_payload, ensure_ascii=False).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {api_key}"},
+            )
+            try:
+                with urllib.request.urlopen(retry_request, timeout=config["timeout"]) as response:
+                    retry_data = json.loads(response.read().decode("utf-8"))
+                parsed, retry_meta = parse_chat_json_response(retry_data)
+                if parsed is not None:
+                    mark_disable_thinking(base_url, model)
+                    return parsed
+                meta = retry_meta
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+                pass
+        raise ValueError(format_bad_json_error(meta))
     raise SystemExit("所有模型均不可用：" + "；".join(errors))
 
 
@@ -1956,7 +1975,7 @@ class RealtimeAgent:
             else:
                 config_box['value'] = resolve_connection(role, DEFAULT_BASE_URL, _model_candidates())
                 reply = chat_json(system, user, config_box['value'])
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             record('error', error=f'{type(exc).__name__}: {exc}')
             if self.started:
                 self.emit('system', 'model_call', call_id, 'model_call_failed',
@@ -2594,7 +2613,16 @@ class RealtimeAgent:
                         self.status = "waiting_human"
                         return
                     if any(row["status"] not in TERMINAL for row in self.tasks.values()):
-                        self.status = "waiting_human" if self.pending_gates else "running"
+                        if self.pending_gates:
+                            self.status = "waiting_human"
+                        elif all(row["status"] in TERMINAL | {"blocked", "failed"}
+                                 for row in self.tasks.values()):
+                            self.status = "blocked"
+                            self.emit("system", "instance", self.instance_id, "instance_blocked",
+                                      "存在失败或阻塞任务，等待人工处理")
+                            self._write_summary()
+                        else:
+                            self.status = "running"
                         return
                     self._create_delivery()
                 self.status = {
@@ -3739,12 +3767,20 @@ class RealtimeAgent:
         self.emit("ai", "task", task_id, "task_done" if changed_any else "task_failed",
                   "最终评审返修改动：" + "、".join(sorted(set(changed_paths)))
                   if changed_any else task["last_error"])
-        if changed_any and not failed_rechecks and not proposals                 and self._build and (self.out_dir / "app_manifest.json").is_file():
+        succeeded = bool(changed_any and not failed_rechecks and not proposals)
+        if succeeded and self._build and (self.out_dir / "app_manifest.json").is_file():
             workbench_tacc.refresh_delivery_manifest(self.out_dir)
         self.delivery = None
-        if isinstance(self.delivery_checks, dict):
-            self.delivery_checks.pop("final_review", None)
-        return bool(changed_any and not failed_rechecks and not proposals)
+        if succeeded:
+            if isinstance(self.delivery_checks, dict):
+                self.delivery_checks.pop("final_review", None)
+        else:
+            self._open_gate(
+                "task_failed", task_id,
+                f"最终评审返修 {task_id} 未能自动修复：{task['last_error']}",
+                reason=task["last_error"],
+            )
+        return succeeded
 
     def tacc_report(self):
         meta = (self.delivery_checks or {}).get("t_acc") or {}
