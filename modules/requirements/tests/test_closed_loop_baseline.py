@@ -542,6 +542,60 @@ class AdvancedClosedLoopTest(unittest.TestCase):
             self.assertTrue((target / "baseline.json").exists())
             self.assertTrue((target / "proposal.md").exists())
 
+    def test_resume_refutes_false_acceptance_comparison_using_cited_records(self):
+        from ideaflow.blackboard import Blackboard, EventLog
+
+        original = requirement()
+        target_req = requirement("R-02", name="清空输入", text="用户可以清空输入框",
+                                 user_goal="输入更正", acceptance=[])
+        drafted = baseline(requirements=[original, target_req], reviews=False)
+        missing = next(row for row in drafted.ensure_structural_issues(round_no=1)
+                       if row["requirement_id"] == "R-02" and row["field"] == "acceptance")
+        acceptance = "输入数字后点击清空 → 输入框为空"
+        drafted.apply_revisions([{"issue_id": missing["id"], "requirement_id": "R-02",
+                                  "action": "accept", "reason": "补齐清空操作的验收", "policy": "default",
+                                  "acceptance_changes": [{"action": "add", "text": acceptance}]}], round_no=1)
+        added_revision = drafted.revisions[-1]["id"]
+        drafted.apply_verifications([{"issue_id": missing["id"], "verified": True,
+                                      "note": "操作及预期结果符合需求"}], role_id="ba")
+        issue = drafted._ensure_issue(
+            role_id="tech", round_no=2, requirement_id="R-02", field_name="acceptance",
+            kind="acceptance", text="新增验收逐字复制了 R-01，未验收清空操作",
+            consequence="清空操作无法验收", suggestion="补清空操作验收", severity="major",
+            extra={"evidence_refs": ["R-01", added_revision]})[0]
+        drafted.stop_reason = "patch_rejected"
+        drafted.budget["limit"] = 3
+        board = Blackboard(drafted.idea, [])
+        board.baseline = drafted.to_json()
+        case = self
+
+        class EvidenceAgent(MockAgent):
+            def respond(self, stage, role, context):
+                if stage == "revise_draft":
+                    evidence = next(row for row in context["issues"]
+                                    if row["id"] == issue["id"])["acceptance_evidence"]
+                    case.assertEqual(evidence["current"], [acceptance])
+                    case.assertEqual(evidence["comparisons"], [{"requirement_id": "R-01",
+                                      "acceptance": original["acceptance"], "exact_matches": []}])
+                    case.assertEqual(evidence["revisions"][0]["after"], [acceptance])
+                    return {"revisions": [{"issue_id": issue["id"], "requirement_id": "R-02",
+                                           "action": "refute", "reason": "引用修订实际已验收清空操作"}]}
+                if stage == "verify_fix" and issue["id"] in context["issue_ids"]:
+                    review = next(row for row in context["cases"] if row["issue"]["id"] == issue["id"])
+                    case.assertEqual(review["revision"]["action"], "refute")
+                    case.assertEqual(review["issue"]["acceptance_evidence"]["current"], [acceptance])
+                return super().respond(stage, role, context)
+
+        with tempfile.TemporaryDirectory() as folder:
+            checkpoint = save_checkpoint(
+                Path(folder), board, EventLog(), idea=drafted.idea, constraints=[], answers={}, options=[],
+                max_rounds=3, threshold=0.7, created_at="2026-12-17T00:00:00+08:00", agent_name="mock", warnings=[])
+            result = resume_final_gate(checkpoint, agent=EvidenceAgent())
+        published = Baseline.from_json(result.report["baseline"])
+        self.assertTrue(published.gate["passed"])
+        self.assertEqual(published.issue(issue["id"])["status"], "resolved")
+        self.assertEqual(published.requirement("R-02")["acceptance"], [acceptance])
+
 
 class UniqueDecisionAndFailureLoopTest(unittest.TestCase):
     def test_history_suggestions_keep_old_assumption_but_not_active(self):

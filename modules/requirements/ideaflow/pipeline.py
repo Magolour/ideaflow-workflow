@@ -3587,6 +3587,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 "reason": row.get("reason"), "allowed": row.get("allowed"),
                 "baseline_version": row.get("baseline_version"),
                 "current_version": baseline.version,
+                **({"diff": row["diff"]} if row.get("code") == "ACCEPTANCE_COVERAGE_LOST" and row.get("diff") else {}),
             } for row in applied["rejected"]]
             retry_context = deepcopy(coord_context)
             retry_context["rejection_feedback"] = feedback
@@ -3594,6 +3595,7 @@ def run(idea: str, *, constraints: list[str] | None = None,
                 "上次修订被业务校验拒绝（仍未应用）："
                 + "；".join(f"{item['issue_id']} {item['reason']}" for item in feedback[:4])
                 + "。请只修正被拒绝项的字段、动作或取值，保持其他有效内容；"
+                  "如验收异议与现有验收和引用修订不符，可提交 refute 供独立复核；无需改写已覆盖的条目。"
                   "不得改写硬约束、删除原有验收，也不要改动未涉及的需求。")
             emit_progress({"type": "role_start", "phase": "discussion", "substage": "respond",
                            "role": SYNTHESIZER.id, "round": cycle})

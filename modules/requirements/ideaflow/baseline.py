@@ -7310,10 +7310,15 @@ class Baseline:
                 "target_ref", "origin", "related_issue_id", "root_cause_key",
                 "closed_version", "constraint", "forbidden_subject", "candidate_id",
                 "candidate_text", "evidence", "suggested_target", "objection_id",
-                "left_ref", "left_text", "right_ref", "right_text",
+                "left_ref", "left_text", "right_ref", "right_text", "evidence_refs",
                 "group_id", "group_root_rule", "group_issue_ids")
         row = {key: deepcopy(issue[key]) for key in keys
                if key in issue and issue.get(key) not in (None, "", [], {})}
+        if row.get("evidence_refs") and (row.get("field") == "acceptance" or any(
+                ref.endswith(".acceptance") for ref in row.get("target_refs") or [])):
+            evidence = self._acceptance_issue_evidence(row)
+            if evidence:
+                row["acceptance_evidence"] = evidence
         if include_closure:
             target_fields = list(issue.get("target_refs") or [])
             if not target_fields and issue.get("target_path"):
@@ -7326,6 +7331,31 @@ class Baseline:
                 "how_to_verify": issue.get("verification") or issue.get("method") or "",
             }
         return row
+
+    def _acceptance_issue_evidence(self, issue: dict[str, Any]) -> dict[str, Any]:
+        """把引用还原为可逐项核对的验收原文，不从异议描述推断验收内容。"""
+        evidence_refs = set(issue["evidence_refs"])
+        target_id = issue.get("requirement_id")
+        target = next((req for req in self.requirements if req.get("id") == target_id), {})
+        current = list(target.get("acceptance") or [])
+        cited_requirements = {ref.split(".", 1)[0] for ref in evidence_refs} - {target_id}
+        comparisons = []
+        for req in self.requirements:
+            if req.get("id") in cited_requirements:
+                other = list(req.get("acceptance") or [])
+                comparisons.append({"requirement_id": req["id"], "acceptance": other,
+                                    "exact_matches": [text for text in current if text in other]})
+        revisions = []
+        for revision in self.revisions:
+            before, after = revision.get("before"), revision.get("after")
+            if (revision.get("id") in evidence_refs and isinstance(after, dict)
+                    and "acceptance" in after):
+                revisions.append({"id": revision["id"], "requirement_id": revision.get("requirement_id"),
+                                  "before": before.get("acceptance", []) if isinstance(before, dict) else [],
+                                  "after": after["acceptance"]})
+        if not comparisons and not revisions:
+            return {}
+        return {"current": current, "comparisons": comparisons, "revisions": deepcopy(revisions)}
 
     def task_view_draft(self, *, reference_only: bool = False,
                         focus_requirement_ids: set[str] | list[str] | None = None) -> dict[str, Any]:

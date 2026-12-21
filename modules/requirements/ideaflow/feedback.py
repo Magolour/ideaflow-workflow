@@ -133,11 +133,14 @@ def _revise_checkpoint(source, work, suggestion):
     path, state, baseline = _baseline_checkpoint(source, snapshot)
     target = suggestion["target"]
     field, req_id = target["field"], target["id"]
+    source_version = baseline.version
     issues = baseline._ensure_issue(
         role_id="human", round_no=1, requirement_id=req_id, field_name=field,
-        kind="human_feedback", text=suggestion["reason"], consequence=f"需重新审核 {req_id}.{field}",
+        kind="human_feedback", text=f"核对人工确认的 {req_id}.{field} 修订",
+        consequence="需要核对新内容与现行约束、规则及验收是否一致",
         suggestion=suggestion["text"], severity="blocking",
-        extra={"feedback_id": suggestion["id"], "reported_by": suggestion["actor"]})
+        extra={"feedback_id": suggestion["id"], "reported_by": suggestion["actor"],
+               "counterexample": f"原条目内容：{suggestion['before']}"})
     if not issues:
         raise ContractError("BASELINE_BUSY", "基线仍有该字段的待处理问题", "snapshot")
     patch = {"issue_id": issues[0]["id"], "requirement_id": req_id, "action": "accept",
@@ -161,6 +164,7 @@ def _revise_checkpoint(source, work, suggestion):
     baseline.budget["human_feedback_scope"] = {
         "target_ref": f"{req_id}.{field}", "acceptance_id": target.get("acceptance_id", ""),
         "before": suggestion["before"], "after": suggestion["text"],
+        "source_version": source_version, "issue_id": issues[0]["id"],
     }
     state["board"]["baseline"] = baseline.to_json()
     state["cache_path"] = str(work / "model_cache.json")
@@ -230,6 +234,35 @@ def apply_spec_feedback(target, snapshot, drafts, reviews, features, claim_refs,
     return spec
 
 
+def _discussion_for_feedback(feed, feedback_id, source_version, source_event_seq):
+    """Only expose records created or revisited by this repair."""
+    reviews = [row for row in feed.get("reviews", []) if (row.get("baseline_version") or 0) > source_version]
+    revisions = [row for row in feed.get("revisions", []) if (row.get("baseline_version") or 0) > source_version]
+    issue_ids = {row.get("issue_id") for row in revisions}
+    issue_ids.update(issue_id for row in reviews for issue_id in row.get("issue_ids") or [])
+    issues = [row for row in feed.get("issues", []) if row.get("feedback_id") == feedback_id
+              or row.get("id") in issue_ids or (row.get("opened_version") or 0) > source_version]
+
+    def project(rows, fields):
+        return [deepcopy({key: row[key] for key in fields if key in row}) for row in rows[-80:]]
+
+    projected_issues = project(issues, ("id", "role", "text", "severity", "status", "requirement_id", "round"))
+    for original, visible in zip(issues[-80:], projected_issues):
+        verification = original.get("resolution") or original.get("last_verification") or {}
+        if verification.get("note"):
+            visible["verification_note"] = verification["note"]
+            visible["verification_role"] = verification.get("verified_by") or verification.get("role")
+    return {
+        "stage": feed.get("stage"), "round": feed.get("round"),
+        "stages": [row for row in feed.get("stages", []) if row.get("key") in {"critique", "respond", "gate"}],
+        "reviews": project(reviews, ("role", "task_id", "baseline_version", "issue_ids", "reviewed_at", "round")),
+        "issues": projected_issues,
+        "revisions": project(revisions, ("id", "issue_id", "requirement_id", "action", "changed_fields",
+                                        "reason", "created_at", "round", "verified")),
+        "events": [row for row in feed.get("events", []) if (row.get("seq") or 0) > source_event_seq][-50:],
+    }
+
+
 class FeedbackStore:
     def __init__(self, checkpoints):
         self.checkpoints = checkpoints
@@ -261,13 +294,64 @@ class FeedbackStore:
                 self._finish(path, result, read_json(flow))
             else:
                 result.update(status="interrupted", error="上次修复被中断，可使用同一建议重新开始")
+                if "live_progress" in result:
+                    result["live_progress"]["active_roles"] = []
+                write_json(path, result)
+        if ("discussion" not in result and result["impact"]["stage"] == "baseline"
+                and result.get("started_at") and result["status"] != "running"):
+            discussion = self._saved_discussion(path, result)
+            if discussion is not None:
+                result["discussion"] = discussion
                 write_json(path, result)
         return result
+
+    def _saved_discussion(self, path, result):
+        target, work = self._work_dir(result["result_run_id"])
+        roots = [target, work, *path.parent.glob(f"*/{target.name}")]
+        for root in roots:
+            for checkpoint in _safe(root).glob("discussion/*/checkpoint.json"):
+                try:
+                    state = read_json(_safe(checkpoint))
+                except (OSError, ValueError):
+                    continue
+                baseline = (state.get("board") or {}).get("baseline") or {}
+                origin = next((issue for issue in baseline.get("issues", [])
+                               if issue.get("feedback_id") == result["id"]), None)
+                if origin:
+                    events = [event for event in state.get("events", [])
+                              if event.get("ts", "") >= result["started_at"]]
+                    return _discussion_for_feedback({**baseline, "events": events}, result["id"],
+                                                    origin.get("opened_version") or 0, 0)
+        return None
 
     def list(self, run_id):
         with self.lock:
             rows = [self._read(_safe(path)) for path in self._directory(run_id).glob("FB-*/suggestion.json")
                     if _safe(path.parent).is_dir()]
+            current = self.checkpoints.target(run_id)
+            seen = {current.name}
+            while (flow_path := _safe(current / "flow.json")).is_file():
+                try:
+                    flow = read_json(flow_path)
+                    origin = flow.get("feedback") if isinstance(flow, dict) else None
+                    if not isinstance(origin, dict):
+                        break
+                    source = self.checkpoints.target(origin.get("source_run_id"))
+                    if source.name in seen:
+                        break
+                    record_path = self._record(source.name, origin.get("id"))
+                    if not record_path.is_file():
+                        break
+                    record = self._read(record_path)
+                except (OSError, ValueError, ContractError):
+                    break
+                if (record.get("run_id") != source.name or record.get("id") != origin.get("id")
+                        or record.get("result_run_id") != current.name
+                        or record.get("status") not in {"passed", "blocked"}):
+                    break
+                rows.append(record)
+                seen.add(source.name)
+                current = source
             return sorted(rows, key=lambda row: row["created_at"], reverse=True)
 
     def analyze(self, source, payload):
@@ -300,7 +384,9 @@ class FeedbackStore:
             work.mkdir(parents=True)
             self._stage(source, work, design_only)
             checkpoint = None if design_only else _revise_checkpoint(source, work, record)
-            record.update(status="running", started_at=now_iso(), error="")
+            record.pop("finished_at", None)
+            record.update(status="running", started_at=now_iso(), error="", discussion=None, activity=[],
+                          progress="", live_progress={"active_roles": [], "done_roles": [], "failed_roles": []})
             write_json(path, record)
             self.running.add(record["id"])
             try:
@@ -335,13 +421,52 @@ class FeedbackStore:
         def progress(message):
             with self.lock:
                 record["progress"] = message
+                record["activity"] = [*record["activity"][-39:], {"text": message, "ts": now_iso()}]
                 write_json(path, record)
 
         try:
+            state = read_json(checkpoint) if checkpoint else {}
+            baseline = (state.get("board") or {}).get("baseline") or {}
+            scope = (baseline.get("budget") or {}).get("human_feedback_scope") or {}
+            source_version = scope.get("source_version", 0)
+            source_event_seq = max((event.get("seq", 0) for event in state.get("events", [])), default=0)
+
+            def on_progress(event):
+                with self.lock:
+                    live = record["live_progress"]
+                    kind = event["type"]
+                    if kind == "discussion_updated":
+                        record["discussion"] = _discussion_for_feedback(
+                            event["discussion"], record["id"], source_version, source_event_seq)
+                    elif kind == "spec_step_start":
+                        live["spec_step"] = event["spec_step"]
+                        live["active_roles"] = []
+                    elif kind == "spec_step_end":
+                        live.setdefault("completed_spec_steps", []).append(event["spec_step"])
+                    elif kind in {"substage_start", "substage_end", "role_start", "role_done", "role_failed"}:
+                        live.update(substage=event["substage"], round=event.get("round"))
+                        if kind == "substage_start":
+                            live.update(active_roles=[], done_roles=[], failed_roles=[])
+                            live["completed_substages"] = [stage for stage in live.get("completed_substages", [])
+                                                           if stage != event["substage"]]
+                        elif kind == "substage_end":
+                            live["active_roles"] = []
+                            live.setdefault("completed_substages", []).append(event["substage"])
+                        else:
+                            role = event["role"]
+                            for key in ("active_roles", "done_roles", "failed_roles"):
+                                live[key] = [item for item in live[key] if item != role]
+                            role_status = {"role_start": "active_roles", "role_done": "done_roles", "role_failed": "failed_roles"}
+                            live[role_status[kind]].append(role)
+                    else:
+                        return
+                    write_json(path, record)
+
             append_replay(work, "discussion" if checkpoint else "spec", "human_feedback",
                           record["reason"], feedback_id=record["id"], source_run_id=record["run_id"])
             run(raw_text, target_dir=work, agent=agent, discuss=bool(checkpoint or (work / "features.json").is_file()),
-                checkpoint=checkpoint, resume_artifacts=checkpoint is None, progress=progress, feedback=record)
+                checkpoint=checkpoint, resume_artifacts=checkpoint is None, progress=progress,
+                on_progress_event=on_progress, feedback=record)
             with self.lock:
                 if target.exists():
                     raise ContractError("FEEDBACK_RESULT_EXISTS", "建议的结果运行已经存在", "feedback_id")
@@ -353,6 +478,7 @@ class FeedbackStore:
                     self._finish(path, record, read_json(target / "flow.json"))
                 else:
                     record.update(status="failed", error=getattr(error, "message", str(error)), finished_at=now_iso())
+                    record["live_progress"]["active_roles"] = []
                     write_json(path, record)
         finally:
             with self.lock:
@@ -362,4 +488,6 @@ class FeedbackStore:
     def _finish(path, record, flow):
         record.update(status="passed" if flow["status"] == "confirmed" else "blocked",
                       result=flow["spec"], finished_at=now_iso())
+        if "live_progress" in record:
+            record["live_progress"]["active_roles"] = []
         write_json(path, record)

@@ -3790,6 +3790,85 @@ assert.equal(discussionStagesFor(null, nextRound).filter(s => s.done).length, 3)
                                 capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证人工建议完成后的规格导航")
+    def test_feedback_poll_opens_confirmed_spec_and_keeps_history_viewable(self):
+        app_js = (ROOT / "modules" / "visualization" / "web" / "app.js").read_text(encoding="utf-8")
+        script = r"""
+const assert = require("node:assert/strict");
+const visits = [];
+const requests = [];
+const discussionRoom = {innerHTML: ""};
+const location = {assign: href => visits.push(href)};
+const stageHost = {innerHTML: "", querySelectorAll: () => [], querySelector: (selector) => {
+  const runId = /data-feedback-run="([^"]+)"/.exec(stageHost.innerHTML)?.[1];
+  return selector === "[data-feedback-run]" && runId ? {dataset: {feedbackRun: runId}} : null;
+}};
+const elements = {"[data-feedback-discussion]": discussionRoom, "#view-process": stageHost,
+  "#view-graph": {}, "#view-board": {}};
+const document = {querySelector: selector => elements[selector] || null,
+  querySelectorAll: () => []};
+const feedback = {
+  id: "FB-001", run_id: "source", target: {id: "R-06"}, text: "更新验收说明",
+  impact: {stage: "baseline", recheck: ["baseline"], reuse: [], requirements: ["R-06"], modules: [], acceptance: []},
+  status: "failed", error: "复核发现冲突", live_progress: {completed_substages: ["respond", "critique"]},
+  discussion: {stages: []}
+};
+const fetch = async (path) => {
+  requests.push(path);
+  return {ok: true, text: async () => JSON.stringify({suggestions: [feedback]})};
+};
+""" + app_js.rsplit("init();", 1)[0] + r"""
+(async () => {
+  S.jobResult = {run_id: "source"};
+  S.stage = "discussion";
+  S.view = "process";
+  const active = {runId: "source", id: feedback.id, followResult: true};
+  S.feedbackDiscussion = active;
+  await loadFeedback("source", true);
+  assert.equal(visits.length, 0);
+  assert.match(discussionRoom.innerHTML, /复核发现冲突/);
+  feedback.status = "blocked";
+  await loadFeedback("source", true);
+  assert.equal(visits.length, 0);
+
+  Object.assign(feedback, {status: "passed", error: "", result_run_id: "result-run", result: {version: 4}});
+  S.feedbackDiscussion = {...active, followResult: false};
+  await loadFeedback("source", true);
+  assert.equal(visits.length, 0);
+  assert.match(discussionRoom.innerHTML, /<b>3\/3<\/b>/);
+
+  S.feedbackDiscussion = active;
+  S.view = "records";
+  await loadFeedback("source", true);
+  assert.equal(visits.length, 0);
+  S.view = "process";
+  await loadFeedback("source", true);
+  await loadFeedback("source", true);
+  assert.deepEqual(visits, ["?run=result-run#stage=spec&view=process"]);
+
+  S.jobResult = null;
+  S.stage = "spec";
+  S.runDetail = {id: "result-run", flow: {feedback: {id: feedback.id, source_run_id: "source"}},
+    spec: {spec_id: "SPEC-001", version: 4, status: "confirmed", modules: [], hash: "new-hash"}};
+  renderOverlay = () => {};
+  renderView();
+  assert.ok(requests.includes("/api/req/suggestions?run_id=result-run"));
+  await new Promise(resolve => setImmediate(resolve));
+  const revised = pageSpec();
+  assert.match(revised, /role="status"[^>]*>.*修改成功.*规格 v4/);
+  assert.match(revised, /更新验收说明/);
+  assert.match(revised, /已应用到规格 v4/);
+  assert.match(revised, /data-feedback-view="FB-001"/);
+  assert.doesNotMatch(revised, /查看本次修订的原版本|查看规格 v4/);
+  assert.match(feedbackDiscussionHtml({runId: "result-run", id: feedback.id}), /<b>3\/3<\/b>/);
+  S.runDetail.spec.status = "blocked";
+  assert.doesNotMatch(pageSpec(), /修改成功/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证事件流同步")
     def test_poll_resets_events_on_new_run_and_dedups_seq(self):
         app_js = (ROOT / "modules" / "visualization" / "web" / "app.js").read_text(

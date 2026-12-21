@@ -3120,6 +3120,10 @@ function renderView() {
     if (setHTMLIfChanged(stageHost, stagePage(S.stage))) {
       stageHost.querySelectorAll("details[data-detail-key]").forEach(el => { el.open = opened.has(el.dataset.detailKey); });
     }
+    if (S.stage === "spec" || S.stage === "snapshot") {
+      const feedbackRunId = stageHost.querySelector?.("[data-feedback-run]")?.dataset?.feedbackRun;
+      if (feedbackRunId) void loadFeedback(feedbackRunId);
+    }
   }
   renderOverlay();
 }
@@ -3968,10 +3972,14 @@ function discussionStagesFor(disc, lp) {
   });
 }
 
-function discussionLivePanel(disc, data, res) {
-  const lp = liveProgressOf();
-  const running = jobRunning();
-  const stages = discussionStagesFor(disc, lp);
+function discussionLivePanel(disc, data, res, { lp = liveProgressOf(), running = jobRunning(), feedbackStatus = "" } = {}) {
+  const completed = lp?.completed_substages || disc?.stages?.filter((row) => row.done).map((row) => row.key) || [];
+  const published = feedbackStatus === "passed" || disc?.stages?.some((row) => row.key === "gate" && row.done);
+  const stages = feedbackStatus ? ["respond", "critique", "gate"].map((key) => {
+    const done = completed.includes(key) || (key === "gate" && published);
+    return { key, label: DISC_STAGE_LABELS[key], done,
+      active: running && lp?.spec_step === "discussion" && lp.substage === key && !done };
+  }) : discussionStagesFor(disc, lp);
   const doneCount = stages.filter((row) => row.done).length;
   const current = stages.find((row) => row.active);
   const currentLabel = current ? current.label : (lp && lp.substage ? (DISC_STAGE_LABELS[lp.substage] || lp.substage) : "");
@@ -3990,9 +3998,12 @@ function discussionLivePanel(disc, data, res) {
     .slice(0, 8)
     .map((id) => chip(id, "done")).join("");
   const percent = stages.length ? Math.round((doneCount / stages.length) * 100) : 0;
-  const badgeCls = running ? "is-live" : (disc ? "is-done" : "is-idle");
-  const badgeText = running ? "正在讨论" : (disc ? "讨论完成" : "等待开始");
-  let title = running ? `六角色正在协作${currentLabel ? " · " + currentLabel : ""}` : (disc ? "六角色讨论已完成" : "讨论尚未开始");
+  const badgeCls = running ? "is-live" : ((feedbackStatus ? feedbackStatus === "passed" : disc) ? "is-done" : "is-idle");
+  const badgeText = feedbackStatus ? (FEEDBACK_STATUS[feedbackStatus] || feedbackStatus)
+    : (running ? "正在讨论" : (disc ? "讨论完成" : "等待开始"));
+  const title = feedbackStatus ? (FEEDBACK_STAGES[lp?.spec_step] && lp.spec_step !== "discussion"
+    ? FEEDBACK_STAGES[lp.spec_step] : (currentLabel || "定向复核"))
+    : (running ? `六角色正在协作${currentLabel ? " · " + currentLabel : ""}` : (disc ? "六角色讨论已完成" : "讨论尚未开始"));
   const metaBits = [];
   if (round != null) metaBits.push(`第 <b>${esc(round)}</b> 轮`);
   if (stages.length) metaBits.push(`已完成 <b>${doneCount}/${stages.length}</b> 个子阶段`);
@@ -4164,6 +4175,8 @@ function discussionMessageHtml(msg, data) {
     if (row.requirement_id) tags.push(`<span class="badge kind">${esc(row.requirement_id)}</span>`);
     if (row.resolution?.note) {
       subs.push(`<div class="disc-sub"><b>${esc(row.resolution.verified_by || "复核")} 复核</b> · ${esc(row.resolution.note)}</div>`);
+    } else if (row.verification_note) {
+      subs.push(`<div class="disc-sub"><b>${esc(roleDisplayName(row.verification_role || "system", data))} 复核</b> · ${esc(row.verification_note)}</div>`);
     }
   } else if (msg.kind === "revision") {
     if (row.issue_id) tags.push(`<span class="badge kind">${esc(row.issue_id)}</span>`);
@@ -4191,11 +4204,10 @@ function discussionMessageHtml(msg, data) {
   </div>`;
 }
 
-function discussionFeedCard(data, disc, res) {
+function discussionFeedCard(data, disc, res, { lp = liveProgressOf(), running = jobRunning() } = {}) {
   const msgs = discussionTranscript(data, disc, res);
-  const lp = liveProgressOf();
   const activeIds = (lp && lp.active_roles) || [];
-  const typing = jobRunning() && activeIds.length
+  const typing = running && activeIds.length
     ? activeIds.map((id) => `<div class="disc-msg">
         ${roleAvatar(id, roleDisplayName(id, data), "disc-avatar")}
         <div class="disc-bubble"><div class="disc-head"><span class="disc-role-name">${esc(roleDisplayName(id, data))}</span><span class="disc-role-id">${esc(id)}</span></div>
@@ -4529,6 +4541,9 @@ function baselineLoopCard(baseline) {
 }
 
 function pageDiscussion() {
+  if (!fullReplay() && S.feedbackDiscussion?.runId === runIdOf()) {
+    return `<div class="page" data-feedback-discussion>${feedbackDiscussionHtml(S.feedbackDiscussion)}</div>`;
+  }
   const resumeBanner = reqResumeBanner();
   const pendingCard = pendingHumanCard();
   const answeredCard = answeredHumanCard();
@@ -5295,38 +5310,43 @@ const FEEDBACK_ENDPOINT = "/api/req/suggestions";
 const FEEDBACK_STAGES = {
   clarification: "澄清", divergence: "角色主张", discussion: "讨论结果", baseline: "需求基线",
   snapshot: "需求快照", features: "功能清单", drafts: "方案草案", review: "草案评审",
-  spec: "设计规格", audit: "规格门禁",
+  spec: "设计规格", audit: "规格门禁", done: "修复完成",
 };
+const FEEDBACK_STATUS = { analyzed: "等待确认", running: "修复中", passed: "门禁通过",
+  blocked: "门禁未通过", failed: "修复失败", interrupted: "修复中断" };
 
-function feedbackRunLink(runId, stage = "spec") {
-  return `?run=${encodeURIComponent(runId)}#stage=${stage}`;
+function feedbackRunLink(runId) {
+  return `?run=${encodeURIComponent(runId)}#stage=spec&view=process`;
 }
 
-function feedbackListHtml(state) {
+function feedbackResultLink(row, runId) {
+  return row.run_id === runId && row.result && row.result_run_id && ["passed", "blocked"].includes(row.status)
+    ? `<a class="btn ghost small" href="${feedbackRunLink(row.result_run_id)}">查看规格 v${esc(row.result.version)}</a>` : "";
+}
+
+function feedbackListHtml(state, runId) {
   if (state.error) return `<p class="muted" role="alert">${esc(state.error)}</p>`;
   if (!state.rows) return '<p class="muted">正在读取建议记录…</p>';
   if (!state.rows.length) return '<p class="muted">还没有人工建议。</p>';
-  const status = { analyzed: "等待确认", running: "修复中", passed: "门禁通过",
-    blocked: "门禁未通过", failed: "修复失败", interrupted: "修复中断" };
   const labels = (items) => items.map((key) => FEEDBACK_STAGES[key] || key).join(" → ");
   return state.rows.map((row) => {
     const { impact } = row;
     const refs = [...impact.requirements, ...impact.modules, ...impact.acceptance].join("、");
     const details = [row.snapshot ? `快照 v${row.snapshot.version}` : "",
       row.spec ? `规格 v${row.spec.version}` : ""].filter(Boolean).join(" · ");
-    const canApply = ["analyzed", "failed", "interrupted"].includes(row.status);
-    const result = row.result && ["passed", "blocked"].includes(row.status)
-      ? `<a class="btn ghost small" href="${feedbackRunLink(row.result_run_id)}">查看规格 v${esc(row.result.version)}</a>` : "";
+    const canApply = row.run_id === runId && ["analyzed", "failed", "interrupted"].includes(row.status);
+    const applied = row.status === "passed" && row.result ? ` · 已应用到规格 v${row.result.version}` : "";
     const legacyError = /^['"](ACC-[^'"]+)['"] is not in list$/.exec(row.error || "");
     const message = legacyError ? `上次修订时未能匹配验收编号 ${legacyError[1]}。` : (row.error || row.progress);
     const summary = impact.stage === "baseline" ? "复核需求并更新规格" : "复核设计规格";
     return `<article class="feedback-record">
-      <p><b>${esc(row.target.id)} · ${esc(status[row.status] || row.status)}</b><br>${esc(panClip(row.text, 85))}</p>
-      <p class="muted">${summary}</p>
+      <p><b>${esc(row.target.id)} · ${esc(FEEDBACK_STATUS[row.status] || row.status)}</b><br>${esc(panClip(row.text, 85))}</p>
+      <p class="muted">${summary}${esc(applied)}</p>
       ${message ? `<p class="muted" role="status">${esc(panClip(message, 150))}</p>` : ""}
       <div class="row-actions">
         ${canApply ? `<button class="btn primary small" data-feedback-apply="${esc(row.id)}">${row.status === "analyzed" ? "确认并修复" : "重试此建议"}</button>` : ""}
-        ${result}
+        ${row.status !== "analyzed" ? `<button class="btn ghost small" data-feedback-view="${esc(row.id)}">${impact.stage === "baseline" ? "查看讨论" : "查看修订进度"}</button>` : ""}
+        ${feedbackResultLink(row, runId)}
       </div>
       <details data-feedback-id="${esc(row.id)}">
         <summary>影响明细</summary>
@@ -5338,6 +5358,42 @@ function feedbackListHtml(state) {
       </details>
     </article>`;
   }).join("");
+}
+
+function feedbackDiscussionHtml(selection) {
+  const state = feedbackLists.get(selection.runId);
+  const row = state?.rows?.find((entry) => entry.id === selection.id);
+  const back = '<button class="btn ghost" data-feedback-discussion-back>返回人工建议</button>';
+  if (!row) return `${pageHero("人工建议", "", back)}<p role="status">${esc(state?.error || "正在读取修订记录…")}</p>`;
+  const baseline = row.impact.stage === "baseline";
+  const title = baseline ? "人工建议讨论" : "人工建议规格修订";
+  const running = row.status === "running";
+  const lp = row.live_progress || {};
+  const disc = row.discussion || {stages: []};
+  const result = feedbackResultLink(row, selection.runId);
+  const activity = (row.activity || []).slice(-20).reverse();
+  const logs = activity.length ? `<ol class="claim-list">${activity.map((item) =>
+    `<li><span class="muted mono">${esc(fmtClock(item.ts))}</span> ${esc(item.text)}</li>`).join("")}</ol>` : "";
+  return `${pageHero(title, `${row.target.id} · ${FEEDBACK_STATUS[row.status] || row.status}`, `<div class="row-actions">${back}${result}</div>`)}
+    ${stageDataCard("本次建议", `<p>${esc(row.text)}</p>${row.error ? `<p class="muted" role="alert">${esc(row.error)}</p>` : ""}`)}
+    ${baseline && (row.discussion || running) ? discussionLivePanel(disc, disc, null, {lp, running, feedbackStatus: row.status}) : ""}
+    ${baseline && (row.discussion || running) ? discussionFeedCard(disc, disc, null, {lp, running}) : ""}
+    ${row.discussion?.events?.length ? stageDataCard("讨论时间线", discussionTimelineModalHtml(disc, disc)) : ""}
+    ${logs ? stageDataCard("修订动态", logs) : (row.progress ? stageDataCard("修订动态", `<p>${esc(row.progress)}</p>`) : "")}
+    ${state?.error ? `<p role="alert">${esc(state.error)}</p>` : ""}`;
+}
+
+function openFeedbackDiscussion(runId, id, row = null) {
+  if (row) {
+    const state = feedbackLists.get(runId) || {rows: []};
+    state.rows = [row, ...(state.rows || []).filter((entry) => entry.id !== id)];
+    feedbackLists.set(runId, state);
+  }
+  const current = row || feedbackLists.get(runId)?.rows?.find((entry) => entry.id === id);
+  S.feedbackDiscussion = {runId, id, returnStage: S.stage === "snapshot" ? "snapshot" : "spec",
+    followResult: current?.status === "running" || row?.status === "passed"};
+  selectStage("discussion");
+  void loadFeedback(runId, true);
 }
 
 async function loadFeedback(runId, force = false) {
@@ -5357,23 +5413,35 @@ async function loadFeedback(runId, force = false) {
     const payload = await getJson(`${FEEDBACK_ENDPOINT}?run_id=${encodeURIComponent(runId)}`);
     state.rows = payload.suggestions || [];
     state.error = "";
-    if (state.rows.some((row) => row.status === "running")) {
-      state.timer = setTimeout(() => { void loadFeedback(runId, true); }, 2000);
-    }
   } catch (error) {
     state.error = errorMessage(error);
   } finally {
     state.loading = false;
+    if (state.rows?.some((row) => row.status === "running")) {
+      state.timer = setTimeout(() => { void loadFeedback(runId, true); }, 2000);
+    }
     document.querySelectorAll("[data-feedback-list]").forEach((list) => {
       if (list.closest("[data-feedback-run]").dataset.feedbackRun === runId) {
         const expanded = new Map(Array.from(list.querySelectorAll("details"),
           (item) => [item.dataset.feedbackId, item.open]));
-        list.innerHTML = feedbackListHtml(state);
+        list.innerHTML = feedbackListHtml(state, runId);
         list.querySelectorAll("details").forEach((item) => {
           if (expanded.has(item.dataset.feedbackId)) item.open = expanded.get(item.dataset.feedbackId);
         });
       }
     });
+    const selection = S.feedbackDiscussion;
+    if (selection?.runId === runId && S.stage === "discussion" && S.view === "process"
+        && !fullReplay() && runIdOf() === runId) {
+      const result = selection.followResult && state.rows?.find((row) => row.id === selection.id);
+      if (result?.status === "passed" && result.result_run_id) {
+        S.feedbackDiscussion = null;
+        location.assign(feedbackRunLink(result.result_run_id));
+        return;
+      }
+      const room = document.querySelector("[data-feedback-discussion]");
+      if (room) room.innerHTML = feedbackDiscussionHtml(selection);
+    }
     if (state.refreshAgain) {
       state.refreshAgain = false;
       void loadFeedback(runId, true);
@@ -5384,15 +5452,13 @@ async function loadFeedback(runId, force = false) {
 function feedbackCard(runId, page, artifact) {
   if (!runId || !artifact?.hash || fullReplay() || jobRunning()) return "";
   if (page === "snapshot" && !artifact.publication?.baseline_hash) return "";
-  const source = viewRunDetail()?.flow?.feedback;
-  const records = feedbackLists.get(runId);
+  const records = feedbackLists.get(runId) || {};
   return `<section class="card" data-feedback-run="${esc(runId)}">
     <div class="row-actions"><h4>人工建议</h4>
       <button class="btn ghost small" data-feedback-compose="${page}">提交建议</button>
-      <button class="btn ghost small" data-feedback-refresh>${records ? "刷新记录" : "查看记录"}</button>
+      <button class="btn ghost small" data-feedback-refresh>刷新记录</button>
     </div>
-    ${source?.source_run_id ? `<p><a href="${feedbackRunLink(source.source_run_id, page)}">查看本次修订的原版本</a></p>` : ""}
-    <div data-feedback-list>${records ? feedbackListHtml(records) : ""}</div>
+    <div data-feedback-list>${feedbackListHtml(records, runId)}</div>
   </section>`;
 }
 
@@ -5699,6 +5765,7 @@ function pageSpec() {
       <a class="btn ghost" href="/api/download?run_id=${encodeURIComponent(runId)}&amp;artifact=spec-input" download>导出 JSON</a>
     </div>` : "";
   const specStatusText = SPEC_STATUS_LABEL[spec.status] || spec.status || "";
+  const feedbackApplied = spec.status === "confirmed" && viewRunDetail()?.flow?.feedback?.id;
   const decisionsCard = collapsibleCard(
     "spec-decisions",
     "关键决策",
@@ -5745,6 +5812,7 @@ function pageSpec() {
       ${!scheduleConflict ? `<p class="muted">这是范围/价值冲突：A/B/C 选项不能直接提交，请点「自定义修订需求 ${esc(affectedReqs[0] || "")}」修改需求原文，保存后系统会升版并重新审查。</p>` : ""}</div>` : "";
   return `<div class="page">
     ${pageHero("设计规格", `${spec.spec_id || spec.id || ""} v${spec.version || ""} · ${modules.length} 个模块 · ${specStatusText}${versionsText}`, exports)}
+    ${feedbackApplied ? `<div class="gate-banner confirmed" role="status">${icon("check")}<span><b>修改成功</b> · 人工建议已通过门禁，当前显示规格 v${esc(spec.version)}</span></div>` : ""}
     ${resumeBanner}
     ${specGateBanner(true, { showConfirmed: true })}
     <div class="stage-layout">
@@ -8246,6 +8314,7 @@ function selectTask(taskId) {
   render();
 }
 function selectStage(stageKey) {
+  if (stageKey !== "discussion") S.feedbackDiscussion = null;
   S.stage = stageKey;
   S.view = stageKey === "graph" ? "graph" : "process";
   S.selected = null;
@@ -9296,14 +9365,21 @@ function bindStaticEvents() {
       return;
     }
     if (event.target.closest("[data-spec-revision]")) { requestSpecRevision(); return; }
-    const feedbackAction = event.target.closest("[data-feedback-compose],[data-feedback-refresh],[data-feedback-apply]");
+    if (event.target.closest("[data-feedback-discussion-back]")) {
+      selectStage(S.feedbackDiscussion?.returnStage || "spec");
+      return;
+    }
+    const feedbackAction = event.target.closest("[data-feedback-compose],[data-feedback-refresh],[data-feedback-apply],[data-feedback-view]");
     if (feedbackAction) {
       const runId = feedbackAction.closest("[data-feedback-run]").dataset.feedbackRun;
       if (feedbackAction.dataset.feedbackCompose) composeFeedback(runId, feedbackAction.dataset.feedbackCompose);
+      else if (feedbackAction.dataset.feedbackView) openFeedbackDiscussion(runId, feedbackAction.dataset.feedbackView);
       else if (feedbackAction.dataset.feedbackApply) {
         feedbackAction.disabled = true;
         postJson(FEEDBACK_ENDPOINT, {run_id: runId, action: "apply", feedback_id: feedbackAction.dataset.feedbackApply})
-          .then(() => loadFeedback(runId, true)).catch((error) => toast(errorMessage(error), "error"))
+          .then((row) => {
+            if (runIdOf() === runId) openFeedbackDiscussion(runId, row.id, row);
+          }).catch((error) => toast(errorMessage(error), "error"))
           .finally(() => { feedbackAction.disabled = false; });
       } else void loadFeedback(runId, true);
       return;

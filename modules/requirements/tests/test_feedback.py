@@ -4,7 +4,7 @@ import unittest
 from http.client import HTTPConnection
 from dataclasses import replace
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic, sleep
 from urllib.parse import urlencode
 from unittest.mock import patch
@@ -15,7 +15,7 @@ from ideaflow.req_checkpoints import ReqCheckpointStore
 from ideaflow.server import make_server
 from ideaflow.spec import save_spec
 from ideaflow.specflow import run
-from ideaflow.storage import read_json
+from ideaflow.storage import read_json, write_json
 
 
 class FeedbackApiTest(unittest.TestCase):
@@ -44,11 +44,13 @@ class FeedbackApiTest(unittest.TestCase):
         response = self.client.getresponse()
         return response.status, json.load(response)
 
-    def submit(self, target, text):
-        artifact = getattr(self.source, target["artifact"])
+    def submit(self, target, text, *, run_id=None, expected=None):
+        if expected is None:
+            artifact = getattr(self.source, target["artifact"])
+            expected = {"version": artifact.version, "hash": artifact.hash}
         status, preview = self.request("/api/req/suggestions", {
-            "action": "analyze", "run_id": self.source.run_id, "target": target, "text": text,
-            "expected": {"version": artifact.version, "hash": artifact.hash},
+            "action": "analyze", "run_id": run_id or self.source.run_id, "target": target, "text": text,
+            "expected": expected,
             "actor": "测试人员", "reason": "澄清演示操作",
         })
         self.assertEqual(status, 201, preview)
@@ -57,12 +59,15 @@ class FeedbackApiTest(unittest.TestCase):
         return preview
 
     def apply_and_wait(self, preview):
-        request = {"action": "apply", "run_id": self.source.run_id, "feedback_id": preview["id"]}
+        request = {"action": "apply", "run_id": preview["run_id"], "feedback_id": preview["id"]}
         status, result = self.request("/api/req/suggestions", request)
         self.assertEqual(status, 202, result)
+        return self.wait_for_feedback(preview)
+
+    def wait_for_feedback(self, preview):
         deadline = monotonic() + 8
         while monotonic() < deadline:
-            _, data = self.request("/api/req/suggestions?" + urlencode({"run_id": self.source.run_id}))
+            _, data = self.request("/api/req/suggestions?" + urlencode({"run_id": preview["run_id"]}))
             record = next(row for row in data["suggestions"] if row["id"] == preview["id"])
             if record["status"] != "running":
                 return record
@@ -99,6 +104,11 @@ class FeedbackApiTest(unittest.TestCase):
         self.assertIn("divergence", preview["impact"]["reuse"])
         result = self.apply_and_wait(preview)
         self.assertEqual(result["status"], "passed", result)
+        self.assertIn("gate", result["live_progress"]["completed_substages"])
+        status, detail = self.request("/api/run?" + urlencode({"id": result["result_run_id"]}))
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(detail["flow"]["feedback"]["id"], preview["id"])
+        self.assertEqual(detail["spec"]["version"], result["result"]["version"])
         revised = self.base / result["result_run_id"]
         baseline = read_json(revised / "baseline.json")
         snap = read_json(revised / "snapshot.json")
@@ -125,6 +135,28 @@ class FeedbackApiTest(unittest.TestCase):
         self.assertTrue(any(row.get("evidence", {}).get("target_ref") == module["id"]
                             for row in report["issues"]))
         self.assertEqual(read_json(self.source.out_dir / "spec.json")["status"], self.source.spec.status)
+
+    def test_revised_run_lists_its_applied_suggestions_across_versions(self):
+        req = self.source.snapshot.requirements[0]
+        first = self.submit({"artifact": "snapshot", "field": "text", "id": req["id"]},
+                            req["text"] + "，在本机界面显示登记结果。")
+        self.submit({"artifact": "spec", "field": "name", "id": self.source.spec.modules[0]["id"]},
+                    "另一个入口名称")
+        v2 = self.apply_and_wait(first)
+        self.assertEqual(v2["status"], "passed", v2)
+        current_spec = read_json(self.base / v2["result_run_id"] / "spec.json")
+        second = self.submit({"artifact": "spec", "field": "name", "id": current_spec["modules"][0]["id"]},
+                             "设备登记入口", run_id=v2["result_run_id"],
+                             expected={key: v2["result"][key] for key in ("version", "hash")})
+        v3 = self.apply_and_wait(second)
+        self.assertEqual(v3["status"], "passed", v3)
+
+        status, body = self.request("/api/req/suggestions?" + urlencode({"run_id": v3["result_run_id"]}))
+        self.assertEqual(status, 200, body)
+        history = {row["id"]: row for row in body["suggestions"]}
+        self.assertEqual(set(history), {first["id"], second["id"]})
+        self.assertEqual(history[first["id"]]["discussion"], v2["discussion"])
+        self.assertEqual(history[second["id"]]["result"]["version"], v3["result"]["version"])
 
     def test_acceptance_suggestion_keeps_the_original_acceptance_number(self):
         req = read_json(self.source.out_dir / "baseline.json")["requirements"][0]
@@ -182,6 +214,63 @@ class FeedbackApiTest(unittest.TestCase):
         self.assertIn("所选验收项之外", result["error"])
         self.assertEqual(agent.repairs, 0)
         self.assertFalse((self.base / preview["result_run_id"]).exists())
+
+    def test_feedback_discussion_keeps_live_verifier_and_actual_rejection(self):
+        req = self.source.snapshot.requirements[0]
+        replacement = req["text"] + "，完成后在列表中高亮新增设备。"
+        preview = self.submit({"artifact": "snapshot", "field": "text", "id": req["id"]}, replacement)
+        ready, release = Event(), Event()
+
+        class Verifier(MockAgent):
+            verified_case = None
+            repairs = 0
+
+            def respond(self, stage, role, context):
+                if stage == "revise_draft":
+                    self.repairs += 1
+                if stage == "verify_fix" and context.get("human_feedback_scope"):
+                    self.verified_case = context
+                    ready.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test did not release verifier")
+                    raw = super().respond(stage, role, context)
+                    raw["checks"][0].update(verified=False, note="高亮行为与当前展示规则不一致")
+                    return raw
+                return super().respond(stage, role, context)
+
+        agent = Verifier()
+        endpoint = "/api/req/suggestions"
+        query = endpoint + "?" + urlencode({"run_id": self.source.run_id})
+        with patch.object(self.handler, "_feedback_agent", return_value=agent):
+            status, response = self.request(endpoint, {"action": "apply", "run_id": self.source.run_id,
+                                                       "feedback_id": preview["id"]})
+            self.assertEqual(status, 202, response)
+            try:
+                self.assertTrue(ready.wait(5))
+                _, current = self.request(query)
+                running = current["suggestions"][0]
+                self.assertEqual(running["status"], "running")
+                self.assertIn("ba", running["live_progress"]["active_roles"])
+                self.assertTrue(running["discussion"]["issues"])
+                self.assertFalse(running["discussion"]["reviews"])
+                self.assertEqual(agent.verified_case["human_feedback_scope"]["after"], replacement)
+                self.assertNotEqual(agent.verified_case["cases"][0]["issue"]["text"], preview["reason"])
+            finally:
+                release.set()
+            result = self.wait_for_feedback(preview)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertIn("建议未通过独立复核", result["error"])
+        self.assertEqual(result["live_progress"]["active_roles"], [])
+        self.assertIn("高亮行为与当前展示规则不一致",
+                      [row.get("verification_note") for row in result["discussion"]["issues"]])
+        self.assertEqual(agent.repairs, 0)
+        self.assertFalse((self.base / preview["result_run_id"]).exists())
+        record = self.base / ".req_feedback" / self.source.run_id / preview["id"] / "suggestion.json"
+        result.pop("discussion")
+        write_json(record, result)
+        _, history = self.request(query)
+        self.assertIn("高亮行为与当前展示规则不一致", [row.get("verification_note")
+                      for row in history["suggestions"][0]["discussion"]["issues"]])
 
     def test_feedback_work_dir_stays_within_windows_path_limit(self):
         need = max(0, 100 - len(str(self.base)))

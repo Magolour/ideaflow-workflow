@@ -928,6 +928,16 @@ class JobStore:
                             "patch_rejected": "补丁被拒绝，尚未修改需求稿",
                             "no_progress": "本轮没有有效进展",
                         }.get(details["stop_reason"], details["stop_reason"])
+                    if details["stop_reason"] == "patch_rejected":
+                        active_ids = {row.get("id") for row in open_issues}
+                        rejection = next((row for attempt in reversed(budget.get("revision_rejections") or [])
+                                          for row in reversed(attempt.get("rejected") or [])
+                                          if row.get("issue_id") in active_ids
+                                          and row.get("baseline_version") == baseline.get("version")
+                                          and row.get("reason")), None)
+                        if rejection:
+                            details["current_action"] += (
+                                f"（{rejection['issue_id']} {str(rejection['reason'])[:200]}）")
             except (OSError, ValueError, TypeError):
                 pass
         if not details["stop_reason"]:

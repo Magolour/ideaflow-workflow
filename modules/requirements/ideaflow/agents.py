@@ -1048,6 +1048,8 @@ STAGE_RULES = {
                   "必须检查关联的 acceptance、rules、产品字段、assumptions、decisions 是否同步一致且没有降低原有验收覆盖；"
                   "若修订包含 acceptance_changes 或 acceptance_mapping，必须逐项核对旧验收、映射原因、新验收是否保留用户硬约束和必要行为覆盖，并确认原矛盾已真实消除；仅凭映射自述不能通过。"
                   "accept 必须确认需求稿及冲突来源发生实质变化且覆盖问题，refute 必须确认理由与依据。"
+                  "验收异议的 acceptance_evidence 提供实际验收和引用修订，具体对照原问题及反例，"
+                  "仅文字重复判断错误但仍漏测时，拒绝反驳并指出尚未覆盖的行为。"
                   "只能返回 context.issue_ids 中本批分配的 issue_id，每个编号恰好一条 check，不得引用其他编号；"
                   "未真正解决时 verified=false 且必须写明具体未解决理由；新发现问题只能说明，不能混进本问题通过结论；不要给通过。"
                   "上下文中的其他 issue_id 只读参考，不得顺手复核或返回；不要复述完整问题、补丁和历史。"
@@ -1104,6 +1106,8 @@ DRAFT_REVIEW_RULE = (
     "target_refs 只能使用 requirement_draft 中真实存在的路径；platform 等产品短引用规范写 product.platform，"
     "output_rules、error_handling、input_form、scope、pending_facts 等规范写 decision_table.<key>。"
     "ISS-*/REV-* 仅可作为 evidence_refs 的过程证据，不能写入 target_refs 或 requirement_refs；"
+    "断言验收重复或缺失时，先逐项核对当前生效验收，写出可核对的原文或具体缺项；"
+    "历史修订摘要只有编号、原因时，不得据此断言它的验收条数或原文。"
     "ASM-* 只能作为 evidence_refs，不能写入 requirement_refs；不存在或越界编号会被拒绝。"
     "requirement_defect 进入需求修订；fact_to_verify 进入证据/探测核验，不能把假设当事实强迫改写需求；"
     "implementation_risk 转入下游工程任务；optional_enhancement 归档，不升级为本版阻断。"
@@ -1773,6 +1777,8 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
             "update/remove/keep 必须引用已有验收 ID，新增使用 add，编号由程序维护；"
             "修改已有验收时必须提交 acceptance_mapping（from 为旧验收 ID 或原文，to 为新验收文本，"
             "reason 写明原冲突、关联决定和修改原因），并说明保留的用户要求和需独立复核的变化；"
+            "若有 acceptance_evidence，先比较当前条目、引用需求的 exact_matches 和历史修订原文；"
+            "只有仍缺失或冲突的行为才修订。若证据反驳了问题的前提且原反例已无效，提交 refute 给独立复核。"
             "不得借映射弱化用户硬约束；本版明确排除的规则不得在异常或验收中重新引入。"
         )
     rule = (
@@ -1795,7 +1801,8 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
         + ("未修改的 target_refs 必须在顶层 unchanged_refs 中逐项声明，格式为 "
            "[{\"ref\":\"未修改的目标路径\",\"reason\":\"保持一致的依据\"}]，"
            "不能只改其中一个目标而忽略问题关联的其他目标；" if multi_target else "")
-        + "每个修订必须给出真实变化和 reason；assumption_updates、decision_updates、"
+        + "action=accept 必须给出真实变化和 reason；action=refute 只填写反驳依据，不提交改动。"
+          "assumption_updates、decision_updates、"
           "decision_table、acceptance_changes 只能放在修订项顶层。"
           "系统拥有的版本、哈希、调用状态与独立复核证明由程序维护，不得填写 acceptance_review、"
           "verified、reviewer 等伪签核字段；协调者只能提交候选等待独立复核。"
@@ -1844,6 +1851,7 @@ def resolve_output_protocol(stage: str, context: dict[str, Any] | None = None
                 phase = "final_review" if context.get("review_phase") == "final_review" else "first_review"
                 return phase, DRAFT_REVIEW_HINT, (DRAFT_REVIEW_RULE +
                     "\n当前任务是人工建议的定向复核。核对 human_feedback_scope 中的原值和新值，"
+                    "以确认的新值为需求内容，提交理由仅供追溯。"
                     "检查本次改动引入的问题，以及它与现有规则、硬约束和验收的直接冲突。"
                     "仅报告与改动直接相关且有证据的问题；保留已发布的其他业务口径。"
                     "如果只是把原验收说明写得更清楚，且覆盖与预期一致，请返回空 issues。")
@@ -1857,6 +1865,11 @@ def resolve_output_protocol(stage: str, context: dict[str, Any] | None = None
             return "revise_draft", hint, rule
         return "revise_draft", STAGE_HINTS["revise_draft"], STAGE_RULES["revise_draft"]
     if stage == "verify_fix":
+        if context.get("human_feedback_scope"):
+            return "verify_fix", STAGE_HINTS["verify_fix"], (STAGE_RULES["verify_fix"] +
+                "\n人工建议以 human_feedback_scope.after 的确认文本为准。"
+                "提交理由和历史问题供追溯，不能作为新增条件或替换正文。"
+                "按目标条目的实际修订检查规则、硬约束和验收；如存在冲突，引用具体条目并给出依据。")
         return "verify_fix", STAGE_HINTS["verify_fix"], STAGE_RULES["verify_fix"]
     if stage in {"clarify", "diverge"}:
         return stage, STAGE_HINTS[stage], STAGE_RULES[stage]

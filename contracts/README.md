@@ -174,6 +174,8 @@ python -m unittest discover -s tests -v
 3. 讨论进行中或等待人工答复时，可选的 `job.live_result.discussion` 提供已写入黑板的主张、异议、回应、决定和待确认项，以及最近 50 条事件。每次更新递增当前任务的 `discussion.feed_seq`，前端可直接替换该视图。人工操作仍使用独立的 `state_version`。完整历史从运行详情读取。
 4. 人工建议分析提交 `{run_id, action:"analyze", target:{artifact, id, field, acceptance_id?}, expected:{version, hash}, actor, text, reason}`。`snapshot` 支持需求 `text` 和单条 `acceptance`，后者填写原验收编号。`spec` 支持模块 `name` 和 `responsibility`。分析持久化 `before`、快照与规格引用和 `impact`（`stage`、`recheck`、`reuse`、`requirements`、`modules`、`acceptance`）。确认提交 `{run_id, action:"apply", feedback_id}`。源版本变化返回 `409 STALE_VERSION`。执行状态包括 `analyzed`、`running`、`passed`、`blocked`、`failed`、`interrupted`。`passed` 和可查看阻断证据的 `blocked` 返回 `result_run_id` 及 `result:{id,version,hash}`，通过 `/api/run` 获取新版本。原运行和已绑定的下游计划继续引用原版本。修订版设计规格需要通过正常门禁再用于新计划。
    定向修改单条验收时，`impact.acceptance` 列出所选编号。该版本仍需完成当前基线的角色审查；复核发现要改动所选验收项以外的规则时，保留审查问题并停止发布建议结果。
+   建议执行后可选返回 `live_progress`（阶段和角色状态）、`activity`（最近修订动态）及 `discussion`（本次建议涉及的审查、异议、修订和验证结论）。失败后仍可读取已得到的记录。仅修改规格的建议会返回修订进度，有实际需求复核时才返回相应讨论内容。
+   GET 返回当前运行提交的建议，以及生成当前版本所经过的建议记录。沿各版本的 `flow.feedback` 追溯，旁支上的其他建议留在其提交版本。记录中的 `run_id` 仍是建议的提交版本，`result_run_id` 是修订后的版本。
 
 ## 变更规则
 

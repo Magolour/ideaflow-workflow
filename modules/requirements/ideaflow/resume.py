@@ -49,12 +49,18 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
     from .roles import ALL_ROLES, DISCUSSION_ROLES, SYNTHESIZER, role_card, role_doc_versions
 
     say = progress or (lambda message: None)
-    completed_substages = {row["stage"] for row in events.events if row.get("stage") and row["stage"] != "gate"}
+    baseline = Baseline.from_json(board.baseline)
+    feedback_scope = baseline.budget.get("human_feedback_scope") or {}
+    completed_substages = set() if feedback_scope else {
+        row["stage"] for row in events.events if row.get("stage") and row["stage"] != "gate"}
 
     def publish_discussion() -> None:
         if on_progress_event is not None:
-            on_progress_event({"type": "discussion_updated",
-                               "discussion": board.discussion_feed(events, completed_substages)})
+            feed = board.discussion_feed(events, completed_substages)
+            if feedback_scope:
+                feed.update(reviews=deepcopy(baseline.reviews), issues=deepcopy(baseline.issues),
+                            revisions=deepcopy(baseline.revisions))
+            on_progress_event({"type": "discussion_updated", "discussion": feed})
 
     def emit(event: dict[str, Any]) -> None:
         if on_progress_event is not None:
@@ -62,8 +68,12 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
             if event.get("type") == "substage_end":
                 completed_substages.add(event["substage"])
                 publish_discussion()
+            elif feedback_scope:
+                if event.get("type") == "substage_start":
+                    completed_substages.discard(event["substage"])
+                elif event.get("type") == "role_done":
+                    publish_discussion()
 
-    baseline = Baseline.from_json(board.baseline)
     baseline.role_docs = role_doc_versions(
         [*[role.id for role in DISCUSSION_ROLES], SYNTHESIZER.id])
     if baseline.stop_reason == "initial_draft_invalid" and not baseline.requirements:
@@ -495,6 +505,8 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                     chunk = rows[index:index + 4]
                     say(f"  · 复核中：{verifier.name}（{len(chunk)} 项）")
                     context = deepcopy(baseline.task_view_verification(chunk, idea=board.idea))
+                    if feedback_scope.get("issue_id") in context["issue_ids"]:
+                        context["human_feedback_scope"] = deepcopy(feedback_scope)
                     context["allowed_references"] = allowed_references(context)
                     checks = None
                     current_raw = None
@@ -550,14 +562,14 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                             f"{detail.get('message') or detail.get('code')}")
                         save_cp()
                         continue
-                    emit({"type": "role_done", "phase": "discussion",
-                          "substage": "respond", "role": verifier.id,
-                          "round": board.round})
                     say(f"  · 复核完成：{verifier.name}（{len(chunk)} 项）")
                     baseline.apply_verifications(checks, role_id=verifier.id)
                     baseline.budget["verification_calls"] = int(
                         baseline.budget.get("verification_calls") or 0) + 1
                     save_cp()
+                    emit({"type": "role_done", "phase": "discussion",
+                          "substage": "respond", "role": verifier.id,
+                          "round": board.round})
             if (not any(row.get("status") == "pending_verification"
                         for row in baseline.issues)
                     and baseline.stop_reason == "verification_output_blocked"):
@@ -977,6 +989,7 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                     "reason": row.get("reason"), "allowed": row.get("allowed"),
                     "baseline_version": row.get("baseline_version"),
                     "current_version": baseline.version,
+                    **({"diff": row["diff"]} if row.get("code") == "ACCEPTANCE_COVERAGE_LOST" and row.get("diff") else {}),
                 } for row in applied["rejected"]]
                 rejected_ids = {str(row.get("issue_id") or "")
                                 for row in applied["rejected"]}
@@ -994,6 +1007,7 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                     + "；".join(f"{item['issue_id']} {item['reason']}"
                                 for item in feedback[:4])
                     + "。请只修正被拒绝项的字段、动作或取值，保持其他有效内容；"
+                      "如验收异议与现有验收和引用修订不符，可提交 refute 供独立复核；无需改写已覆盖的条目。"
                       "未修改的 target_refs 用 unchanged_refs 说明依据；"
                       "不得改写硬约束、删除原有验收，也不要改动未涉及的需求。")
                 baseline.budget["local_recovery_calls"] = int(
@@ -1284,8 +1298,16 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
 
         max_cycles = int(baseline.budget.get("limit") or 6)
         say(f"恢复需求基线：当前 v{baseline.version}，继续未完成的审查/修订/复核")
+        initial_feedback_review = bool(feedback_scope and any(
+            row["status"] == "pending_verification" for row in baseline.issues))
+        if initial_feedback_review:
+            board.stage = events.stage = "respond"
+            board.round = events.round = 1
+            emit({"type": "substage_start", "phase": "discussion", "substage": "respond", "round": board.round})
         publish_discussion()
         verify_pending()
+        if initial_feedback_review:
+            emit({"type": "substage_end", "phase": "discussion", "substage": "respond", "round": board.round})
         baseline.refresh_decision_issues()
         baseline.sync_constraint_candidates()
         baseline.sync_behavior_candidates()
@@ -1296,8 +1318,13 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
         max_repairs = max(2, max_cycles * 2)
         recovery_work_done = bool(reevaluated_issues)
         acceptance_repair_at_limit = False
-        feedback_scope = baseline.budget.get("human_feedback_scope") or {}
         while not gate["passed"]:
+            rejected_feedback = next((row for row in baseline.open_issues()
+                                      if row["id"] == feedback_scope.get("issue_id")
+                                      and row["status"] == "open" and row.get("failed_fixes")), None)
+            if rejected_feedback:
+                baseline.stop_reason = "feedback_verification_failed"
+                break
             if budget_out():
                 break
             if baseline.drain_issue_backlog(limit=2):
@@ -1486,6 +1513,12 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
             json.dumps(board.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
         (target / "events.jsonl").write_text(events.to_jsonl() + "\n", encoding="utf-8")
         save_cp()
+        if feedback_scope:
+            publish_discussion()
+        if baseline.stop_reason == "feedback_verification_failed":
+            issue = baseline.issue(feedback_scope["issue_id"])
+            note = issue["failed_fixes"][-1].get("note") or issue["text"]
+            raise ContractError("FEEDBACK_VERIFICATION_FAILED", f"建议未通过独立复核：{note}", "discussion")
         if baseline.stop_reason == "feedback_scope_changed":
             details = [f"{issue['id']} {issue['text']}" for issue in baseline.open_issues()
                        if issue["id"] in baseline.budget["feedback_scope_issues"]]
@@ -1517,6 +1550,8 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
         "blocking": len(baseline.open_issues()), "baseline": baseline.gate,
     })
     board.stage = "proposal"
+    if feedback_scope:
+        events.stage = "gate"
     events.emit("host", "baseline_published",
                 f"需求基线 {baseline.baseline_id} v{baseline.version} 通过质量门禁并自动发布",
                 object_type="baseline", object_id=baseline.baseline_id, version=board.version)
@@ -1555,6 +1590,8 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
         json.dumps({**report, "idea": data.get("idea"), "constraints": board.constraints,
                     "created_at": data.get("created_at"), "agent": agent.name},
                    ensure_ascii=False, indent=2), encoding="utf-8")
+    if feedback_scope:
+        emit({"type": "substage_end", "phase": "discussion", "substage": "gate", "round": board.round})
     return RunResult(run_id=target.name, out_dir=target, board=board, events=events,
                      proposal_path=proposal_path, report=report)
 
