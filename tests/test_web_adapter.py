@@ -437,6 +437,110 @@ class WebContractAndSafetyTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "WEB_ASSERTION_MISMATCH")
         self.assertIn("篡改未填值999", str(ctx.exception))
 
+    def test_semantic_web_assertions_allow_concrete_terms_and_errors_while_blocking_tampering(self):
+        import scaffold_contract as sc
+        import web_project
+
+        spec = json.loads((ROOT / "cases" / "specs" / "jiaowu.spec.json").read_text(encoding="utf-8"))
+        scaffold = sc.build_scaffold_contract(spec)
+        profile = {
+            "app_type": "web",
+            "web": {
+                "start_command": ["python", "main.py"],
+                "health_path": "/api/health",
+                "health_expect": {"status": 200},
+                "backend": {"module": "M-06", "function": "handle_request"},
+                "checks": [
+                    {"id": "http-acc01-reset", "type": "http", "method": "POST",
+                     "path": "/api/admin/reset", "expect_status": 200,
+                     "expect_json_contains": {"current_term": "2025-2026-1", "status": "ok"},
+                     "acceptance_ids": ["ACC-01"], "category": "normal"},
+                    {"id": "browser-acc02-switch", "type": "browser", "path": "/",
+                     "steps": [{"action": "expect_text", "text": "2025-2026-1"}],
+                     "acceptance_ids": ["ACC-02"], "category": "normal"},
+                    {"id": "http-acc02-forbidden", "type": "http", "method": "POST",
+                     "path": "/api/admin/sections", "expect_status": 403,
+                     "expect_json_contains": {"error": "无权操作"},
+                     "acceptance_ids": ["ACC-02"], "category": "error"},
+                    {"id": "http-acc03-create", "type": "http", "method": "POST",
+                     "path": "/api/admin/courses",
+                     "json": {"code": "CS201", "name": "算法设计", "credits": 3},
+                     "expect_status": 201,
+                     "expect_json_contains": {"code": "CS201", "name": "算法设计"},
+                     "acceptance_ids": ["ACC-03"], "category": "normal"},
+                    {"id": "http-acc03-conflict", "type": "http", "method": "POST",
+                     "path": "/api/admin/sections", "expect_status": 409,
+                     "expect_json_contains": {"error": "教师时间冲突"},
+                     "acceptance_ids": ["ACC-03"], "category": "error"},
+                    {"id": "http-acc04-ok", "type": "http", "method": "POST",
+                     "path": "/api/admin/enrollment-window", "json": {"open": False},
+                     "expect_status": 200, "expect_json_contains": {"status": "closed"},
+                     "acceptance_ids": ["ACC-04"], "category": "normal"},
+                    {"id": "http-acc04-closed", "type": "http", "method": "POST",
+                     "path": "/api/student/enroll", "expect_status": 409,
+                     "expect_json_contains": {"error": "选课窗口已关闭"},
+                     "acceptance_ids": ["ACC-04"], "category": "error"},
+                    {"id": "http-acc05-enroll", "type": "http", "method": "POST",
+                     "path": "/api/student/enroll", "expect_status": 200,
+                     "expect_json_contains": {"status": "enrolled"},
+                     "acceptance_ids": ["ACC-05"], "category": "normal"},
+                    {"id": "browser-acc06-full", "type": "browser", "path": "/",
+                     "steps": [{"action": "expect_text", "text": "容量已满"}],
+                     "acceptance_ids": ["ACC-06"], "category": "boundary"},
+                    {"id": "http-acc06-conflict", "type": "http", "method": "POST",
+                     "path": "/api/student/enroll", "expect_status": 409,
+                     "expect_json_contains": {"error": "时间冲突"},
+                     "acceptance_ids": ["ACC-06"], "category": "error"},
+                    {"id": "http-acc07-history", "type": "http", "method": "GET",
+                     "path": "/api/student/timetable?term=2024-2025-2", "expect_status": 200,
+                     "expect_json_contains": {"term": "2024-2025-2"},
+                     "acceptance_ids": ["ACC-07"], "category": "normal"},
+                    {"id": "http-acc08-roster", "type": "http", "method": "GET",
+                     "path": "/api/teacher/sections", "expect_status": 200,
+                     "expect_json_contains": {"term": "2025-2026-1"},
+                     "acceptance_ids": ["ACC-08"], "category": "normal"},
+                    {"id": "http-acc08-forbidden", "type": "http", "method": "POST",
+                     "path": "/api/teacher/grades", "expect_status": 403,
+                     "expect_json_contains": {"error": "无权操作"},
+                     "acceptance_ids": ["ACC-08"], "category": "error"},
+                    {"id": "http-acc09-ok", "type": "http", "method": "POST",
+                     "path": "/api/teacher/grades", "json": {"score": 92},
+                     "expect_status": 200, "expect_json_contains": {"status": "ok"},
+                     "acceptance_ids": ["ACC-09"], "category": "normal"},
+                    {"id": "http-acc09-boundary", "type": "http", "method": "POST",
+                     "path": "/api/teacher/grades", "json": {"score": 100},
+                     "expect_status": 200, "expect_json_contains": {"status": "ok"},
+                     "acceptance_ids": ["ACC-09"], "category": "boundary"},
+                    {"id": "http-acc09-invalid", "type": "http", "method": "POST",
+                     "path": "/api/teacher/grades", "json": {"score": 101},
+                     "expect_status": 400,
+                     "expect_json_contains": {"error": "成绩须为0至100的整数"},
+                     "acceptance_ids": ["ACC-09"], "category": "error"},
+                    {"id": "http-acc10-normal", "type": "http", "method": "GET",
+                     "path": "/api/student/transcript", "expect_status": 200,
+                     "expect_json_contains": {"status": "ok"},
+                     "acceptance_ids": ["ACC-10"], "category": "normal"},
+                    {"id": "http-acc10-boundary", "type": "http", "method": "GET",
+                     "path": "/api/student/transcript", "expect_status": 200,
+                     "expect_json_contains": {"term": "2024-2025-2"},
+                     "acceptance_ids": ["ACC-10"], "category": "boundary"},
+                ],
+            },
+        }
+        web_project.validate_web_profile(spec, profile, scaffold)
+
+        # Explicit literal error text in frozen acceptance must still reject tampering.
+        notes_fixture = ROOT / "tests" / "fixtures" / "web_notes_pipeline"
+        notes_spec = json.loads((notes_fixture / "spec.json").read_text(encoding="utf-8"))
+        notes_profile = json.loads((notes_fixture / "profile.json").read_text(encoding="utf-8"))
+        notes_scaffold = sc.build_scaffold_contract(notes_spec)
+        err_check = next(c for c in notes_profile["web"]["checks"] if c["id"] == "api-reject-empty")
+        err_check["expect_json_contains"] = {"error": "无权操作"}
+        with self.assertRaises(web_project.WebProjectError) as ctx:
+            web_project.validate_web_profile(notes_spec, notes_profile, notes_scaffold)
+        self.assertEqual(ctx.exception.code, "WEB_ASSERTION_MISMATCH")
+        self.assertIn("无权操作", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

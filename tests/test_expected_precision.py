@@ -60,6 +60,56 @@ class ExpectedPrecisionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             workbench_tacc.canonical_cli_external_cases(spec, "main.py")
 
+    def test_chinese_expected_with_embedded_digits_matches_exact_text(self):
+        acceptance = [{
+            "id": "ACC-09", "requirement_id": "R-08",
+            "input": "输入 101",
+            "expected": "提示成绩须为0至100的数值，数据不保存",
+            "category_applicability": {"error": "required"},
+        }]
+        profile = {"modules": {"M-05": {"unit_tests": [{
+            "acc": ["ACC-09"], "call": "validate_score(101)",
+            "expect": "提示成绩须为0至100的数值，数据不保存",
+        }]}}}
+        workbench_tacc._validate_profile_unit_tests(acceptance, profile)
+
+        # Leading/trailing digit boundaries must still prevent '5 分' matching '15 分'.
+        boundary_acc = [{
+            "id": "ACC-02", "requirement_id": "R-01",
+            "input": "输入 7 和 8", "expected": "输出 15 分",
+            "category_applicability": {"normal": "required"},
+        }]
+        bad_profile = {"modules": {"M-01": {"unit_tests": [{
+            "acc": ["ACC-02"], "call": "add(7, 8)", "expect": "5 分",
+        }]}}}
+        with self.assertRaisesRegex(ValueError, "单测预期与冻结契约不一致"):
+            workbench_tacc._validate_profile_unit_tests(boundary_acc, bad_profile)
+
+    def test_web_service_unit_tests_skip_cross_layer_http_input_mismatch_but_keep_category_gate(self):
+        acceptance = [{
+            "id": "ACC-01", "requirement_id": "R-01",
+            "input": "访问 GET /api/health 与首页 /；修改数据后以管理员执行 POST /api/admin/reset",
+            "expected": "health 返回 200；页面显示预置多学期数据；重置后恢复初始状态",
+            "categories": ["normal"],
+            "category_reasons": {"boundary": "无数值边界", "error": "由 ACC-02 覆盖"},
+        }]
+        profile = {
+            "app_type": "web",
+            "web": {"checks": []},
+            "modules": {"M-01": {"unit_tests": [{
+                "acc": ["ACC-01"],
+                "category": "normal",
+                "call": 'load_state("tests/_tmp/jiaowu_store_load.json")',
+                "expect": {"current_term": "2025-2026-1"},
+            }]}},
+        }
+        workbench_tacc._validate_profile_unit_tests(acceptance, profile, capability="web_service")
+
+        # Excluded category must still be rejected even for web_service unit tests.
+        profile["modules"]["M-01"]["unit_tests"][0]["category"] = "boundary"
+        with self.assertRaisesRegex(ValueError, "类别不适用"):
+            workbench_tacc._validate_profile_unit_tests(acceptance, profile, capability="web_service")
+
 
 if __name__ == "__main__":
     unittest.main()

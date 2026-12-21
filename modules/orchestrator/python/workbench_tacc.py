@@ -583,10 +583,29 @@ def _literal_tokens(node) -> list[str]:
     return tokens
 
 
-def _validate_profile_unit_tests(acceptance: list[dict], profile: dict) -> None:
+_WEB_ACTION_INPUT_RE = re.compile(
+    r"(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/|/api/|页面|首页|浏览器|点击|切换)",
+    re.IGNORECASE,
+)
+
+
+def _is_web_profile(profile: dict, capability: str = "") -> bool:
+    if capability in {"web_service", "static_web"}:
+        return True
+    if not isinstance(profile, dict):
+        return False
+    return str(profile.get("app_type") or "").strip().lower() in {"web", "web_service", "static_web"} or isinstance(
+        profile.get("web"), dict
+    )
+
+
+def _validate_profile_unit_tests(
+    acceptance: list[dict], profile: dict, *, capability: str = ""
+) -> None:
     """画像模块单测保留 ACC 编号时，输入与预期也必须来自同一冻结验收。"""
     by_id = {str(row.get("id")): row for row in acceptance if row.get("id")}
     modules = profile.get("modules") if isinstance(profile.get("modules"), dict) else {}
+    is_web = _is_web_profile(profile, capability)
     for module in modules.values():
         if not isinstance(module, dict):
             continue
@@ -607,7 +626,10 @@ def _validate_profile_unit_tests(acceptance: list[dict], profile: dict) -> None:
             input_text = str(row.get("input") or "").strip()
             expected_text = str(row.get("expected") or "").strip()
             call = str(case.get("call") or "").strip()
-            if input_text and call:
+            # Web 项目的冻结验收输入/预期描述的是 HTTP/浏览器端到端操作（由 web.checks 强校验），
+            # 底层 Python 模块单测处于函数抽象层，不强行用 HTTP/页面自然语言 token 匹配函数入参或返回值。
+            skip_cross_layer_input = is_web or bool(_WEB_ACTION_INPUT_RE.search(input_text))
+            if input_text and call and not skip_cross_layer_input:
                 try:
                     tokens = [tok for tok in _literal_tokens(ast.parse(call, mode="eval").body) if tok]
                 except SyntaxError:
@@ -623,16 +645,19 @@ def _validate_profile_unit_tests(acceptance: list[dict], profile: dict) -> None:
                     raise ValueError(
                         f"验收 {acc_ids[0]} 的单测输入与冻结契约不一致：契约输入 {input_text[:80]!r}，"
                         f"画像调用 {call[:80]!r}")
-            if expected_text and "expect" in case:
+            if expected_text and "expect" in case and not is_web:
                 rendered = str(case.get("expect")).strip()
-                expected_values = re.findall(r"[A-Za-z0-9_.+-]+", expected_text)
 
                 def value_present(text: str) -> bool:
+                    if not text:
+                        return False
                     if re.fullmatch(r"[A-Za-z0-9_.+-]+", text):
                         return bool(re.search(
                             rf"(?<![A-Za-z0-9_.+-]){re.escape(text)}(?![A-Za-z0-9_.+-])",
                             expected_text))
-                    return text in expected_text
+                    prefix = r"(?<![A-Za-z0-9_.+-])" if re.match(r"[A-Za-z0-9_.+-]", text[0]) else ""
+                    suffix = r"(?![A-Za-z0-9_.+-])" if re.match(r"[A-Za-z0-9_.+-]", text[-1]) else ""
+                    return bool(re.search(prefix + re.escape(text) + suffix, expected_text))
 
                 def structured_leaves(value) -> list[str]:
                     leaves: list[str] = []
@@ -661,9 +686,7 @@ def _validate_profile_unit_tests(acceptance: list[dict], profile: dict) -> None:
                     literal_ok = bool(leaves) and all(
                         value_present(item) for item in leaves if item)
                 else:
-                    literal_ok = bool(rendered) and (
-                        rendered in expected_text and not expected_values
-                        or rendered in expected_values)
+                    literal_ok = bool(rendered) and value_present(rendered)
                 if rendered and not literal_ok:
                     raise ValueError(
                         f"验收 {acc_ids[0]} 的单测预期与冻结契约不一致：契约预期 {expected_text[:80]!r}，"
@@ -738,7 +761,7 @@ def _validate_profile_and_plan(spec, profile, policy):
     if capability in {"web_service", "static_web"}:
         _validate_profile_unit_tests(
             [row for row in spec.get("acceptance") or [] if isinstance(row, dict)],
-            profile)
+            profile, capability=capability)
         scaffold_contract.build_manifest_draft(
             spec, scaffold, profile=profile, created_at=scaffold["created_at"])
         plan, cases = web_project.build_case_mapping(spec, scaffold, profile, policy)

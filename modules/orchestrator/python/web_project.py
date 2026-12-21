@@ -12,6 +12,7 @@ import copy
 import json
 import re
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 
 import assembly
 import scaffold_contract
@@ -38,7 +39,7 @@ def _scaffold_module_for(scaffold: dict, spec_module_id: str) -> dict | None:
 
 
 def _fill_input_values(check: dict) -> set[str]:
-    """提取检查项自身填表输入值，避免把表单输入（如填分 '85'）误判成替换了业务断言。"""
+    """提取检查项自身表单与请求输入值，避免把自身提交并回显的输入误判成替换了业务断言。"""
     values: set[str] = set()
 
     def add(value) -> None:
@@ -48,6 +49,12 @@ def _fill_input_values(check: dict) -> set[str]:
                 values.add(clean)
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             values.add(str(value))
+        elif isinstance(value, dict):
+            for item in value.values():
+                add(item)
+        elif isinstance(value, list):
+            for item in value:
+                add(item)
 
     fill = check.get("fill")
     if isinstance(fill, dict):
@@ -60,35 +67,216 @@ def _fill_input_values(check: dict) -> set[str]:
     for step in check.get("steps") or []:
         if isinstance(step, dict) and step.get("action") == "fill":
             add(step.get("value") if "value" in step else step.get("text"))
+    for key in ("json", "body"):
+        if key in check:
+            add(check.get(key))
+    path = check.get("path")
+    if isinstance(path, str) and "?" in path:
+        for _, val in parse_qsl(urlsplit(path).query, keep_blank_values=False):
+            add(val)
     return values
+
+
+def _assertion_token_entries(check: dict) -> list[tuple[str, str]]:
+    """Return ``(token, key_hint)`` pairs for observable string assertions."""
+    entries: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(value, key_hint: str = "") -> None:
+        if isinstance(value, str):
+            clean = value.strip()
+            if clean and not any(ch in clean for ch in ("=", "#")) and len(clean) <= 120:
+                pair = (clean, key_hint)
+                if pair not in seen:
+                    seen.add(pair)
+                    entries.append(pair)
+        elif isinstance(value, dict):
+            for k, item in value.items():
+                add(item, str(k).strip().lower() or key_hint)
+        elif isinstance(value, list):
+            for item in value:
+                add(item, key_hint)
+
+    for key in ("expect_json_contains", "expect_list_contains", "expect_body_contains",
+                "expect_header", "must_contain"):
+        add(check.get(key), key)
+    for key in ("expect_text", "wait_text", "text"):
+        add(check.get(key), key)
+    for step in check.get("steps") or []:
+        if isinstance(step, dict):
+            if step.get("action") in {"expect_text", "expect_no_text"}:
+                add(step.get("text") if "text" in step else step.get("value"),
+                    str(step.get("action")))
+    return entries
 
 
 def _assertion_tokens(check: dict) -> list[str]:
     tokens: list[str] = []
-
-    def add(value) -> None:
-        if isinstance(value, str):
-            clean = value.strip()
-            if clean and not any(ch in clean for ch in ("=", "#")) and len(clean) <= 120:
-                if clean not in tokens:
-                    tokens.append(clean)
-        elif isinstance(value, dict):
-            for item in value.values():
-                add(item)
-        elif isinstance(value, list):
-            for item in value:
-                add(item)
-
-    for key in ("expect_json_contains", "expect_list_contains", "expect_body_contains",
-                "expect_header", "must_contain"):
-        add(check.get(key))
-    for key in ("expect_text", "wait_text", "text"):
-        add(check.get(key))
-    for step in check.get("steps") or []:
-        if isinstance(step, dict):
-            if step.get("action") in {"expect_text", "expect_no_text"}:
-                add(step.get("text") if "text" in step else step.get("value"))
+    for token, _ in _assertion_token_entries(check):
+        if token not in tokens:
+            tokens.append(token)
     return tokens
+
+
+_ERROR_FIELD_KEYS = {"error", "message", "detail", "msg", "reason"}
+_GENERIC_STATUS_TOKENS = {
+    "ok", "healthy", "up", "ready", "reset", "success", "passed",
+    "readonly", "open", "closed", "active", "inactive",
+    "enrolled", "dropped", "deleted", "created", "updated",
+    "admin", "teacher", "student",
+}
+_ERROR_SEMANTIC_HINT_RE = re.compile(
+    r"(无权|权限|越权|禁止|冲突|已满|满员|容量|关闭|重复|已修|非法|无效|范围|超出|"
+    r"不存在|只读|错误|失败|不能|不可|须为|必须|不能为空|不允许|拒绝|拦截|"
+    r"forbidden|unauthorized|conflict|closed|invalid|not found|denied|full|duplicate)",
+    re.IGNORECASE,
+)
+_SEMANTIC_ACCEPTANCE_RE = re.compile(
+    r"(预置|多学期|示例|数据|状态|重置|角色|视图|越权|排课|冲突|窗口|选课|退课|余量|"
+    r"课表|名单|成绩|统计|学分|GPA|只读|拦截|原因|列表|创建|查询|/api/)",
+    re.IGNORECASE,
+)
+_EXPLICIT_ERROR_LITERAL_RE = re.compile(
+    r"(?:返回\s*4\d\d\s*[与和并及]\s*([^\s；;，,。]{2,24})|"
+    r"(?:错误|提示|返回|显示)\s*[\"「『']([^\"」』']{2,40})[\"」』'])"
+)
+_GENERIC_ERROR_PHRASES = (
+    "原因", "提示", "错误信息", "错误提示", "明确", "说明", "拦截原因", "拒绝", "越权",
+)
+_STRUCTURED_CODE_RE = re.compile(
+    r"^(?:\d{4}-\d{4}-[123]|[A-Za-z][A-Za-z0-9_-]{1,24}\d[A-Za-z0-9_-]*)$"
+)
+
+
+def _has_explicit_error_literal(haystack: str) -> bool:
+    for match in _EXPLICIT_ERROR_LITERAL_RE.finditer(haystack):
+        phrase = (match.group(1) or match.group(2) or "").strip()
+        if phrase and not any(generic in phrase for generic in _GENERIC_ERROR_PHRASES):
+            return True
+    return False
+
+
+def _acceptance_context_by_id(spec: dict) -> dict[str, str]:
+    """Build per-ACC frozen context including linked requirement, decisions and modules."""
+    req_map = {str(r.get("id")): str(r.get("text") or "")
+               for r in spec.get("requirements") or [] if isinstance(r, dict) and r.get("id")}
+    dec_by_req: dict[str, list[str]] = {}
+    for dec in spec.get("decisions") or []:
+        if not isinstance(dec, dict):
+            continue
+        text = " ".join(str(dec.get(k) or "") for k in ("scope", "choice"))
+        for rid in dec.get("requirement_ids") or []:
+            dec_by_req.setdefault(str(rid), []).append(text)
+    mod_map: dict[str, str] = {}
+    for mod in spec.get("modules") or []:
+        if not isinstance(mod, dict) or not mod.get("id"):
+            continue
+        parts = [str(mod.get("name") or ""), str(mod.get("responsibility") or "")]
+        parts.extend(str(item) for item in mod.get("acceptance_items") or [])
+        for iface in mod.get("interfaces") or []:
+            if isinstance(iface, dict):
+                parts.append(str(iface.get("name") or ""))
+                parts.append(str(iface.get("output_contract") or ""))
+        mod_map[str(mod["id"])] = " ".join(parts)
+    dc = spec.get("delivery_contract") if isinstance(spec.get("delivery_contract"), dict) else {}
+    dc_text = str(dc.get("error_semantics") or "")
+    rows: dict[str, str] = {}
+    for row in spec.get("acceptance") or []:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        parts: list[str] = []
+        rid = str(row.get("requirement_id") or "")
+        if rid in req_map:
+            parts.append(req_map[rid])
+        parts.extend(dec_by_req.get(rid, []))
+        for mid in row.get("module_ids") or []:
+            if str(mid) in mod_map:
+                parts.append(mod_map[str(mid)])
+        if dc_text:
+            parts.append(dc_text)
+        rows[str(row["id"])] = " ".join(parts)
+    return rows
+
+
+def _http_check_anchored(check: dict, haystack: str) -> bool:
+    if str(check.get("type") or "") != "http":
+        return False
+    status = check.get("expect_status")
+    if isinstance(status, int) and str(status) in haystack:
+        return True
+    path = str(check.get("path") or "").split("?", 1)[0].strip()
+    if path and path != "/" and path in haystack:
+        return True
+    return False
+
+
+def _is_allowed_semantic_assertion(
+    token: str, key_hint: str, check: dict, haystack: str, extended_haystack: str,
+) -> bool:
+    """Distinguish valid concrete assertions for semantic acceptances from tampered values."""
+    if token in extended_haystack:
+        return True
+    check_type = str(check.get("type") or "")
+    category = str(check.get("category") or "normal")
+    status = check.get("expect_status")
+    is_semantic_acc = bool(_SEMANTIC_ACCEPTANCE_RE.search(haystack))
+    explicit_err_literal = _has_explicit_error_literal(haystack)
+
+    # 1. HTTP error response message against a semantic 4xx/5xx acceptance (no fixed error text).
+    if (check_type == "http" and isinstance(status, int) and status >= 400
+            and str(status) in haystack and key_hint in _ERROR_FIELD_KEYS
+            and not explicit_err_literal):
+        return True
+
+    # 2. Browser/page error or boundary message against a semantic error acceptance.
+    if (check_type in {"browser", "page"} and category in {"error", "boundary"}
+            and not explicit_err_literal
+            and _ERROR_SEMANTIC_HINT_RE.search(token)
+            and (is_semantic_acc or bool(re.search(r"4\d\d|错误|拦截|拒绝|提示|原因", haystack)))):
+        return True
+
+    # 3. Structured codes/identifiers (e.g. term '2025-2026-1', course 'CS101') or status enums
+    #    used to concretize a semantic acceptance.
+    if is_semantic_acc and (
+            token.lower() in _GENERIC_STATUS_TOKENS or bool(_STRUCTURED_CODE_RE.match(token))):
+        return True
+
+    # 4. Anchored HTTP check on a semantic acceptance (e.g. verifying seeded data fields on
+    #    GET /api/student/transcript or POST /api/admin/reset when status/path match).
+    if (is_semantic_acc and _http_check_anchored(check, haystack)
+            and key_hint not in {"must_contain", "expect_text", "wait_text", "text",
+                                 "expect_no_text"}):
+        if isinstance(status, int) and status >= 400 and explicit_err_literal:
+            return False
+        return True
+
+    return False
+
+
+def _collect_assertion_mismatches(
+    check: dict, acc_ids: list, acceptance_text: dict[str, str],
+    context_text: dict[str, str], *, is_static: bool = False,
+) -> list[str]:
+    haystack = " ".join(acceptance_text.get(str(acc), "") for acc in acc_ids)
+    if not haystack:
+        return []
+    extended = haystack + " " + " ".join(context_text.get(str(acc), "") for acc in acc_ids)
+    fill_inputs = _fill_input_values(check)
+    errors: list[str] = []
+    for token, key_hint in _assertion_token_entries(check):
+        if token in fill_inputs or token in haystack:
+            continue
+        if is_static and (token.startswith("<") or re.fullmatch(
+                r"(?:fetch\(|XMLHttpRequest|localStorage|sessionStorage|"
+                r"type\s*=\s*[\"']module[\"']|https?://\S*)", token)):
+            # 离线/源码约束的结构化反例断言，不是改写业务预期值。
+            continue
+        if _is_allowed_semantic_assertion(token, key_hint, check, haystack, extended):
+            continue
+        errors.append(
+            f"Web 检查 {check.get('id')} 对验收 {'、'.join(str(a) for a in acc_ids)} "
+            f"替换了业务断言：检查值 {token!r} 不在冻结验收 input/expected 中")
+    return errors
 
 
 def _acceptance_text_by_id(spec: dict) -> dict[str, str]:
@@ -144,6 +332,7 @@ def validate_web_profile(spec: dict, profile: dict, scaffold: dict) -> None:
     if not isinstance(checks, list) or not checks:
         raise WebProjectError("WEB_CHECKS", "Web 画像缺少验收 checks")
     acceptance_text = _acceptance_text_by_id(spec)
+    context_text = _acceptance_context_by_id(spec)
     acceptance_ids = [str(row.get("id")) for row in spec.get("acceptance") or []
                       if isinstance(row, dict) and row.get("id")]
     known = set(acceptance_ids)
@@ -177,16 +366,8 @@ def validate_web_profile(spec: dict, profile: dict, scaffold: dict) -> None:
             if category not in applicable:
                 category_errors.append(
                     f"Web 检查 {check_id} 使用了验收 {acc} 已明确排除的类别 {category}")
-        haystack = " ".join(acceptance_text.get(str(acc), "") for acc in acc_ids)
-        if haystack:
-            fill_inputs = _fill_input_values(check)
-            for token in _assertion_tokens(check):
-                if token in fill_inputs:
-                    continue
-                if token not in haystack:
-                    assertion_errors.append(
-                        f"Web 检查 {check_id} 对验收 {'、'.join(str(a) for a in acc_ids)} "
-                        f"替换了业务断言：检查值 {token!r} 不在冻结验收 input/expected 中")
+        assertion_errors.extend(
+            _collect_assertion_mismatches(check, acc_ids, acceptance_text, context_text))
         assertion_payload = json.dumps(
             {key: value for key, value in check.items()
              if key not in {"id", "category", "acceptance_ids", "acc", "target"}},
@@ -1012,25 +1193,13 @@ def validate_static_profile(spec: dict, profile: dict, scaffold: dict) -> None:
         raise WebProjectError("WEB_BROWSER_CHECK_MISSING",
                               "静态 Web 至少需要一条 browser 检查，以 file:// 做真实浏览器验收")
     acceptance_text = _acceptance_text_by_id(spec)
+    context_text = _acceptance_context_by_id(spec)
     static_assertion_errors: list[str] = []
     for check in checks:
         acc_ids = check.get("acceptance_ids") or ([check["acc"]] if check.get("acc") else [])
-        haystack = " ".join(acceptance_text.get(str(acc), "") for acc in acc_ids)
-        if haystack:
-            fill_inputs = _fill_input_values(check)
-            for token in _assertion_tokens(check):
-                if token in fill_inputs:
-                    continue
-                if token.startswith("<") or re.fullmatch(
-                        r"(?:fetch\(|XMLHttpRequest|localStorage|sessionStorage|"
-                        r"type\s*=\s*[\"']module[\"']|https?://\S*)", token):
-                    # 离线/源码约束的结构化反例断言，不是改写业务预期值。
-                    continue
-                if token not in haystack:
-                    static_assertion_errors.append(
-                        f"Web 检查 {check.get('id')} 对验收 "
-                        f"{'、'.join(str(a) for a in acc_ids)} 替换了业务断言："
-                        f"检查值 {token!r} 不在冻结验收 input/expected 中")
+        static_assertion_errors.extend(
+            _collect_assertion_mismatches(
+                check, acc_ids, acceptance_text, context_text, is_static=True))
     if static_assertion_errors:
         detail = (static_assertion_errors[0] if len(static_assertion_errors) == 1
                   else f"共 {len(static_assertion_errors)} 处业务断言不匹配（请一次性全部修正）："
