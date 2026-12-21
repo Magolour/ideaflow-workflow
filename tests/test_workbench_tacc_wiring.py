@@ -653,6 +653,60 @@ class WiringTest(unittest.TestCase):
             self.assertLessEqual(len(line), style_gate.MAX_LINE_LENGTH, f"line {lineno}: {line}")
         testgen.require_unit_test_quality(source, module, plan)
 
+    def test_testgen_normalizes_multiline_calls_and_aggregates_multi_module_errors(self):
+        import testgen
+
+        scaffold_module = {
+            "module_id": "MOD-M-01",
+            "exports": [{"name": "ping", "kind": "function", "signature": "ping(x: str) -> str"}],
+        }
+        profile = {
+            "modules": {
+                "M-01": {
+                    "unit_tests": [
+                        {"category": "normal", "name": "n1", "export": "ping",
+                         "call": "ping(\n    'ok'\n)", "expect": "ok", "acc": ["ACC-01"],
+                         "setup_calls": ["ping(\n    'init'\n)", {"call": "ping('seed')"}, ""]},
+                        {"category": "boundary", "name": "b1", "export": "ping",
+                         "call": "ping('')", "expect": "", "acc": ["ACC-01"]},
+                        {"category": "error", "name": "e1", "export": "ping",
+                         "call": "ping('bad')", "raises": "ValueError", "acc": ["ACC-01"]},
+                    ]
+                }
+            }
+        }
+        plan = testgen._module_plan("M-01", scaffold_module, profile, ["ACC-01"])
+        self.assertEqual(plan["cases"][0]["call"], "ping('ok')")
+        self.assertEqual(plan["cases"][0]["setup_calls"], ["ping('init')", "ping('seed')"])
+
+        # Multi-statement setup_calls must still be rejected.
+        profile["modules"]["M-01"]["unit_tests"][0]["setup_calls"] = ["ping('a')\nping('b')"]
+        with self.assertRaisesRegex(testgen.TestgenError, "必须是单行调用"):
+            testgen._module_plan("M-01", scaffold_module, profile, ["ACC-01"])
+
+        # plan_unit_tests should aggregate errors across multiple modules at once.
+        spec = {
+            "acceptance": [{"id": "ACC-01", "requirement_id": "R-01", "module_ids": ["M-01", "M-02"]}],
+            "modules": [
+                {"id": "M-01", "requirement_ids": ["R-01"]},
+                {"id": "M-02", "requirement_ids": ["R-01"]},
+            ],
+        }
+        scaffold = {
+            "revision": 1,
+            "modules": [
+                {"module_id": "MOD-M-01", "language": "python",
+                 "exports": [{"name": "f1", "kind": "function", "signature": "f1() -> int"}]},
+                {"module_id": "MOD-M-02", "language": "python",
+                 "exports": [{"name": "f2", "kind": "function", "signature": "f2() -> int"}]},
+            ],
+        }
+        with self.assertRaises(testgen.TestgenError) as caught:
+            testgen.plan_unit_tests(spec, scaffold, {"modules": {}})
+        self.assertIn("共 2 个模块单测有误", str(caught.exception))
+        self.assertIn("M-01", str(caught.exception))
+        self.assertIn("M-02", str(caught.exception))
+
     def test_prepare_project_emits_profile_validation_failed_event(self):
         spec = json.loads((SPECS / "wordcount.spec.json").read_text(encoding="utf-8"))
         good = json.loads((SPECS / "wordcount.app.json").read_text(encoding="utf-8"))

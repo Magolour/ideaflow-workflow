@@ -410,6 +410,25 @@ def source_problems(source, tree, module):
     return problems + list(_call_problems(tree, module)) + list(_conflicts(module, _source_assertions(tree)))
 
 
+def _normalize_single_expr(raw_value, *, allow_dict_call: bool = False) -> str:
+    """将单条合法 Python 表达式（含折行写法或 {"call": ...}）归一化为单行；多语句或非法返回空。"""
+    if allow_dict_call and isinstance(raw_value, dict):
+        raw_value = raw_value.get("call")
+    if not isinstance(raw_value, str):
+        return ""
+    text = raw_value.strip()
+    if not text:
+        return ""
+    if "\n" not in text:
+        return text
+    try:
+        node = ast.parse(text, mode="eval").body
+    except SyntaxError:
+        return ""
+    normalized = ast.unparse(node).strip()
+    return "" if "\n" in normalized else normalized
+
+
 def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | None,
                  acceptance_ids: list[str], *, revision: int = 1,
                  required_categories: tuple[str, ...] = REQUIRED_CATEGORIES) -> dict:
@@ -458,24 +477,29 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
         if category not in REQUIRED_CATEGORIES:
             raise TestgenError(
                 "BAD_CASE", f"{spec_module_id} unit_tests[{index}] 的 category 非法：{category!r}")
-        call = str(raw.get("call") or "").strip()
-        if not call or "\n" in call:
+        call = _normalize_single_expr(raw.get("call"))
+        if not call:
             raise TestgenError("BAD_CASE", f"{spec_module_id} unit_tests[{index}] 缺少单行 call")
         _check_call(call, scaffold_module["module_id"], index, set(exports))
         setup = raw.get('setup_calls', [])
         if not isinstance(setup, list):
             raise TestgenError('BAD_CASE', f'{spec_module_id} unit_tests[{index}] setup_calls 必须是数组')
+        normalized_setup: list[str] = []
         for step in setup:
             label = f'{spec_module_id} unit_tests[{index}] setup_calls'
-            if not isinstance(step, str) or not step.strip() or '\n' in step:
+            if isinstance(step, str) and not step.strip():
+                continue
+            step_expr = _normalize_single_expr(step, allow_dict_call=True)
+            if not step_expr:
                 raise TestgenError('BAD_CASE', f'{label} 必须是单行调用')
-            _check_call(step.strip(), spec_module_id, index, set(exports))
-            node = ast.parse(step.strip(), mode='eval').body
+            _check_call(step_expr, spec_module_id, index, set(exports))
+            node = ast.parse(step_expr, mode='eval').body
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id not in exports:
                 raise TestgenError('BAD_CASE', f'{label} 必须调用本模块导出')
             problems = list(_call_problems(node, scaffold_module))
             if problems:
                 raise TestgenError('BAD_CASE', f'{label}：{problems[0]}')
+            normalized_setup.append(ast.unparse(node))
         kinds = [key for key in ("expect", "expect_almost", "raises") if key in raw]
         if len(kinds) != 1:
             raise TestgenError(
@@ -508,8 +532,8 @@ def _module_plan(spec_module_id: str, scaffold_module: dict, profile: dict | Non
             "name": str(raw.get("name") or f"{category}_{export_name}_{index + 1}"),
             "timeout_seconds": raw.get("timeout_seconds", 30),
         }
-        if setup:
-            case['setup_calls'] = [ast.unparse(ast.parse(step.strip(), mode='eval').body) for step in setup]
+        if normalized_setup:
+            case['setup_calls'] = normalized_setup
         if "expect" in raw:
             case["expect"] = raw["expect"]
         elif "expect_almost" in raw:
@@ -587,6 +611,7 @@ def plan_unit_tests(spec: dict, scaffold: dict, profile: dict | None, *,
         )
     spec_modules = {str(module.get("id")): module for module in spec.get("modules") or []}
     plan: dict[str, dict] = {}
+    module_errors: list[TestgenError] = []
     for module in scaffold.get("modules") or []:
         if str(module.get("language") or "python") != "python":
             continue
@@ -608,10 +633,21 @@ def plan_unit_tests(spec: dict, scaffold: dict, profile: dict | None, *,
         if not applicable:
             applicable.update(REQUIRED_CATEGORIES)
         module_categories = tuple(cat for cat in REQUIRED_CATEGORIES if cat in applicable)
-        plan[module["module_id"]] = _module_plan(
-            source_id, module, profile, acceptance_ids,
-            revision=int(scaffold.get("revision") or 1),
-            required_categories=module_categories)
+        try:
+            plan[module["module_id"]] = _module_plan(
+                source_id, module, profile, acceptance_ids,
+                revision=int(scaffold.get("revision") or 1),
+                required_categories=module_categories)
+        except TestgenError as error:
+            module_errors.append(error)
+    if module_errors:
+        if len(module_errors) == 1:
+            raise module_errors[0]
+        raise TestgenError(
+            module_errors[0].reason,
+            f"共 {len(module_errors)} 个模块单测有误（请一次性全部修正）："
+            + "；".join(err.detail for err in module_errors[:20]),
+        )
     return plan
 
 
