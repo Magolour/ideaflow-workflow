@@ -409,6 +409,34 @@ class WebContractAndSafetyTest(unittest.TestCase):
         web_project.validate_web_profile(spec, profile, scaffold)
         self.assertEqual(profile["web"]["backend"]["module"], "M-01")
 
+    def test_fill_input_values_are_not_flagged_as_assertion_mismatch(self):
+        import scaffold_contract as sc
+        import web_project
+
+        pipeline_fixture = ROOT / "tests" / "fixtures" / "web_notes_pipeline"
+        spec = json.loads((pipeline_fixture / "spec.json").read_text(encoding="utf-8"))
+        profile = json.loads((pipeline_fixture / "profile.json").read_text(encoding="utf-8"))
+        scaffold = sc.build_scaffold_contract(spec)
+        # Top-level fill and step fill values (e.g. grade '85' not spelled out in generic acceptance)
+        # plus echoing the filled input back must not trigger WEB_ASSERTION_MISMATCH.
+        browser_check = next(c for c in profile["web"]["checks"] if c.get("type") == "browser")
+        browser_check["fill"] = {"#score": "85"}
+        browser_check["steps"] = [
+            {"action": "fill", "selector": "#score", "value": "85"},
+            {"action": "click", "selector": "#save"},
+            {"action": "expect_text", "text": "85"},
+        ]
+        self.assertNotIn("85", web_project._assertion_tokens(
+            {"fill": {"#score": "85"}, "steps": [{"action": "fill", "selector": "#score", "value": "85"}]}))
+        web_project.validate_web_profile(spec, profile, scaffold)
+
+        # Fabricated assertion that was neither in frozen acceptance nor filled must still fail.
+        browser_check["steps"].append({"action": "expect_text", "text": "篡改未填值999"})
+        with self.assertRaises(web_project.WebProjectError) as ctx:
+            web_project.validate_web_profile(spec, profile, scaffold)
+        self.assertEqual(ctx.exception.code, "WEB_ASSERTION_MISMATCH")
+        self.assertIn("篡改未填值999", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

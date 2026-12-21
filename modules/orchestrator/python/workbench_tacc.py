@@ -943,6 +943,14 @@ def permanent(exc):
     return provider_permanent(exc)
 
 
+def _profile_retry_limit(spec: dict, scaffold_modules: list[dict]) -> int:
+    """按规格规模自适应 profile:retry 上限：小型规格 2 次，大型规格（>=6 模块或 >=8 验收）放宽至 4 次。"""
+    acc_count = len([row for row in (spec.get("acceptance") or []) if isinstance(row, dict)])
+    if len(scaffold_modules) >= 6 or acc_count >= 8:
+        return 4
+    return 2
+
+
 def prepare(root, spec, provider, *, use_paired=True, on_retry=None):
     require_execution_capability(spec)
     testgen.validate_acceptance_categories(spec)
@@ -994,8 +1002,10 @@ def prepare(root, spec, provider, *, use_paired=True, on_retry=None):
         + _COMMON_PROFILE_PROTOCOL + _CLI_PROFILE_RULES
     )
     last_error: Exception | None = None
+    prev_error_text: str | None = None
     scaffold_modules = scaffold_contract.build_scaffold_contract(spec)["modules"]
-    for attempt in range(3):
+    max_retries = _profile_retry_limit(spec, scaffold_modules)
+    for attempt in range(max_retries + 1):
         try:
             scaffold, plan, cases = _validate_profile_and_plan(spec, profile, policy)
             last_error = None
@@ -1003,8 +1013,10 @@ def prepare(root, spec, provider, *, use_paired=True, on_retry=None):
         except Exception as exc:
             last_error = exc
             error_text = f"{type(exc).__name__}: {exc}"
-            if permanent(exc) or paired is not None or attempt >= 2:
+            if (permanent(exc) or paired is not None or attempt >= max_retries
+                    or (attempt >= 2 and error_text == prev_error_text)):
                 raise
+            prev_error_text = error_text
             scope_label, previous_excerpt, target_scaffold = _extract_retry_scope(
                 error_text, profile, scaffold_modules)
             if callable(on_retry):

@@ -578,3 +578,57 @@ class WiringTest(unittest.TestCase):
         self.assertIn(target_key, events[0]["detail"])
         self.assertIsNotNone(self.a._build)
 
+    def test_large_spec_allows_up_to_four_converging_profile_retries_and_stops_on_stall(self):
+        import workbench_tacc
+
+        spec = json.loads((SPECS / "jiaowu.spec.json").read_text(encoding="utf-8"))
+        scaffold_modules = workbench_tacc.scaffold_contract.build_scaffold_contract(spec)["modules"]
+        self.assertEqual(workbench_tacc._profile_retry_limit(spec, scaffold_modules), 4)
+        small_spec = json.loads((SPECS / "wordcount.spec.json").read_text(encoding="utf-8"))
+        small_mods = workbench_tacc.scaffold_contract.build_scaffold_contract(small_spec)["modules"]
+        self.assertEqual(workbench_tacc._profile_retry_limit(small_spec, small_mods), 2)
+
+        # Simulate a large spec converging on the 3rd retry (attempt index 3 -> profile:retry:3)
+        seen = []
+
+        def provider(system, user, request_id=None):
+            seen.append(request_id)
+            return {"app_type": "web", "app_name": "jw", "summary": "jw", "web": {}}
+
+        errors = [
+            ValueError("err round 1 (128 mismatches)"),
+            ValueError("err round 2 (7 mismatches)"),
+            ValueError("err round 3 (1 mismatch)"),
+            None,
+        ]
+        call_idx = {"n": 0}
+
+        def fake_validate(s, p, pol):
+            idx = call_idx["n"]
+            call_idx["n"] += 1
+            if errors[idx] is not None:
+                raise errors[idx]
+            return ({"created_at": "2026-12-21T00:00:00Z", "modules": scaffold_modules}, {}, {})
+
+        out = self.out / "large-retry-converge"
+        out.mkdir()
+        with patch.object(workbench_tacc, "_validate_profile_and_plan", side_effect=fake_validate), \
+                patch.object(workbench_tacc.scaffold_contract, "write_stage1"):
+            workbench_tacc.prepare(out, spec, provider, use_paired=False)
+        self.assertEqual(seen, ["profile", "profile:retry", "profile:retry:2", "profile:retry:3"])
+
+        # Same error repeating after attempt 2 should stop early instead of burning remaining retries.
+        stalled_seen = []
+
+        def stalled_provider(system, user, request_id=None):
+            stalled_seen.append(request_id)
+            return {"app_type": "web", "app_name": "jw", "summary": "jw", "web": {}}
+
+        out2 = self.out / "large-retry-stall"
+        out2.mkdir()
+        with patch.object(workbench_tacc, "_validate_profile_and_plan",
+                          side_effect=ValueError("same stuck error")), \
+                self.assertRaisesRegex(ValueError, "same stuck error"):
+            workbench_tacc.prepare(out2, spec, stalled_provider, use_paired=False)
+        self.assertEqual(stalled_seen, ["profile", "profile:retry", "profile:retry:2"])
+

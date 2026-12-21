@@ -37,6 +37,32 @@ def _scaffold_module_for(scaffold: dict, spec_module_id: str) -> dict | None:
     return None
 
 
+def _fill_input_values(check: dict) -> set[str]:
+    """提取检查项自身填表输入值，避免把表单输入（如填分 '85'）误判成替换了业务断言。"""
+    values: set[str] = set()
+
+    def add(value) -> None:
+        if isinstance(value, str):
+            clean = value.strip()
+            if clean:
+                values.add(clean)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            values.add(str(value))
+
+    fill = check.get("fill")
+    if isinstance(fill, dict):
+        for value in fill.values():
+            add(value)
+    elif isinstance(fill, list):
+        for item in fill:
+            if isinstance(item, dict):
+                add(item.get("value"))
+    for step in check.get("steps") or []:
+        if isinstance(step, dict) and step.get("action") == "fill":
+            add(step.get("value") if "value" in step else step.get("text"))
+    return values
+
+
 def _assertion_tokens(check: dict) -> list[str]:
     tokens: list[str] = []
 
@@ -58,17 +84,9 @@ def _assertion_tokens(check: dict) -> list[str]:
         add(check.get(key))
     for key in ("expect_text", "wait_text", "text"):
         add(check.get(key))
-    fill = check.get("fill")
-    if isinstance(fill, dict):
-        for value in fill.values():
-            add(value)
-    elif isinstance(fill, list):
-        for item in fill:
-            if isinstance(item, dict):
-                add(item.get("value"))
     for step in check.get("steps") or []:
         if isinstance(step, dict):
-            if step.get("action") in {"expect_text", "expect_no_text", "fill"}:
+            if step.get("action") in {"expect_text", "expect_no_text"}:
                 add(step.get("text") if "text" in step else step.get("value"))
     return tokens
 
@@ -161,7 +179,10 @@ def validate_web_profile(spec: dict, profile: dict, scaffold: dict) -> None:
                     f"Web 检查 {check_id} 使用了验收 {acc} 已明确排除的类别 {category}")
         haystack = " ".join(acceptance_text.get(str(acc), "") for acc in acc_ids)
         if haystack:
+            fill_inputs = _fill_input_values(check)
             for token in _assertion_tokens(check):
+                if token in fill_inputs:
+                    continue
                 if token not in haystack:
                     assertion_errors.append(
                         f"Web 检查 {check_id} 对验收 {'、'.join(str(a) for a in acc_ids)} "
@@ -189,7 +210,7 @@ def validate_web_profile(spec: dict, profile: dict, scaffold: dict) -> None:
     if assertion_errors:
         detail = (assertion_errors[0] if len(assertion_errors) == 1
                   else f"共 {len(assertion_errors)} 处业务断言不匹配（请一次性全部修正）："
-                       + "；".join(assertion_errors[:20]))
+                       + "；".join(assertion_errors[:50]))
         raise WebProjectError("WEB_ASSERTION_MISMATCH", detail)
     missing_scenarios = [f"{acc}:{category}" for acc in acceptance_ids
                          for category in categories_by_acc.get(
@@ -996,7 +1017,10 @@ def validate_static_profile(spec: dict, profile: dict, scaffold: dict) -> None:
         acc_ids = check.get("acceptance_ids") or ([check["acc"]] if check.get("acc") else [])
         haystack = " ".join(acceptance_text.get(str(acc), "") for acc in acc_ids)
         if haystack:
+            fill_inputs = _fill_input_values(check)
             for token in _assertion_tokens(check):
+                if token in fill_inputs:
+                    continue
                 if token.startswith("<") or re.fullmatch(
                         r"(?:fetch\(|XMLHttpRequest|localStorage|sessionStorage|"
                         r"type\s*=\s*[\"']module[\"']|https?://\S*)", token):
@@ -1010,7 +1034,7 @@ def validate_static_profile(spec: dict, profile: dict, scaffold: dict) -> None:
     if static_assertion_errors:
         detail = (static_assertion_errors[0] if len(static_assertion_errors) == 1
                   else f"共 {len(static_assertion_errors)} 处业务断言不匹配（请一次性全部修正）："
-                       + "；".join(static_assertion_errors[:20]))
+                       + "；".join(static_assertion_errors[:50]))
         raise WebProjectError("WEB_ASSERTION_MISMATCH", detail)
     missing_acc = [acc for acc in acceptance_ids if acc not in covered]
     if missing_acc:
