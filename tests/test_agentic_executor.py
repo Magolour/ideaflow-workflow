@@ -1,0 +1,608 @@
+"""Exercise the real workspace, subprocesses and workbench without a model."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "modules/orchestrator/python"))
+import agent
+import assembly
+import agentic_executor as executor
+
+
+SERVER = """
+import argparse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path in ('/', '/api/health') else 404)
+        self.end_headers()
+p = argparse.ArgumentParser()
+p.add_argument('--host')
+p.add_argument('--port', type=int)
+args = p.parse_args()
+HTTPServer((args.host, args.port), Handler).serve_forever()
+"""
+
+
+class AgenticTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.raw = (ROOT / "cases/specs/wordcount.spec.json").read_bytes()
+        self.spec = json.loads(self.raw)
+        (self.root / "spec.json").write_bytes(self.raw)
+        self.build = executor.prepare_agentic(self.root, self.spec)
+        self.module = self.build["scaffold"]["modules"][0]
+        self.task = dict(task_id="T1", name="分词", write_paths=[self.module["file_path"]])
+        self.source = self.root / self.module["file_path"]
+
+    def execute(self, runner):
+        return executor.execute_code_task(self.root, self.spec, self.build, self.task, runner=runner)
+
+    def install_test(self):
+        (self.root / self.module["test_file"]).write_text(
+            f"import unittest\nimport {self.module['import_path']} as m\n"
+            "class Check(unittest.TestCase):\n    def test_split(self):\n"
+            "        self.assertEqual(m.split_words('a b'), ['a', 'b'])\n")
+
+    def test_parallel_workspace_and_runtime(self):
+        ready = threading.Barrier(2)
+        entered = threading.Event()
+
+        def run(index):
+            module = self.build["scaffold"]["modules"][index]
+            name = module["file_path"]
+
+            def cli(out_dir, **kwargs):
+                if entered.is_set():
+                    self.fail("overlapping writers")
+                entered.set()
+                threading.Event().wait(.1)
+                (out_dir / name).write_text("pass")
+                entered.clear()
+                return {"exit_code": 0}
+
+            ready.wait(5)
+            return executor.execute_code_task(self.root, self.spec, self.build,
+                dict(task_id=module["task_id"], write_paths=[name]), runner=cli)
+
+        with ThreadPoolExecutor(2) as pool:
+            self.assertTrue(all(r["changed"] for r in list(pool.map(run, range(2)))))
+
+    def test_runtime_updates_survive_contract_rollback(self):
+        names = ["events.jsonl", "decisions.jsonl", "runtime_state.json", "replay/log"]
+        (self.root / "replay").mkdir()
+        def update(out_dir, **kwargs):
+            for name in names:
+                (out_dir / name).write_bytes(b"new")
+            self.source.write_text("pass")
+            return {"exit_code": 0}
+        self.execute(update)
+        with self.assertRaisesRegex(executor.AgenticExecutionError, "FROZEN_FILE_TAMPERED"):
+            with executor.protect_files(self.root):
+                (self.root / "events.jsonl").write_bytes(b"later")
+                (self.root / "spec.json").write_bytes(b"bad")
+        self.assertEqual((self.root / "events.jsonl").read_bytes(), b"later")
+        self.assertEqual((self.root / "spec.json").read_bytes(), self.raw)
+        for name in names[1:]:
+            self.assertEqual((self.root / name).read_bytes(), b"new")
+
+    def test_candidate_failure_and_escape(self):
+        self.install_test()
+        self.source.write_bytes(b"pass")
+        def bad(out_dir, **kwargs):
+            (out_dir / self.module["file_path"]).write_text("def split_words(t): return []")
+            return {"exit_code": 0}
+        result = executor.repair_task(self.root, self.spec, self.build, self.task, {}, runner=bad)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(self.source.read_bytes(), b"pass")
+        def escape(out_dir, **kwargs):
+            (out_dir / "extra.py").touch()
+            return bad(out_dir)
+        with self.assertRaisesRegex(executor.AgenticExecutionError, "PATH_VIOLATION"):
+            executor.repair_task(self.root, self.spec, self.build, self.task, {}, runner=escape)
+        self.assertFalse((self.root / "extra.py").exists())
+        self.assertEqual(self.source.read_bytes(), b"pass")
+
+    def test_done_join(self):
+        app = agent.RealtimeAgent(self.root, upload_path=self.root / "input")
+        self.addCleanup(app.close)
+        app._build = self.build
+        app.spec = self.spec
+        app.tasks = {str(i): dict(task_id=str(i), name="code", kind="code", status="running",
+                                  attempts=0, suggested_role="ai", priority="high",
+                                  deliverable="code", acceptance_items=[],
+                                  write_paths=[m["file_path"]])
+                     for i, m in enumerate(self.build["scaffold"]["modules"][:2])}
+        barrier = threading.Barrier(2)
+        def finish(task):
+            barrier.wait(5)
+            app._finish_task(task, {"exit_code": 0})
+        def assemble(*args):
+            self.assertTrue(all(t["status"] == "done" for t in app.tasks.values()))
+        with patch.object(executor, "assemble_agentic", side_effect=assemble) as call:
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(finish, app.tasks.values()))
+            app._finish_task(app.tasks["0"], {"exit_code": 0})
+            call.assert_called_once()
+            self.assertTrue(self.build["assembled"])
+
+    def test_prepare(self):
+        files = [self.root / name for name in ("scaffold_contract.json", "app_manifest.json")]
+        before = [p.read_bytes() for p in files]
+        with patch("agent.workbench_tacc.prepare", side_effect=AssertionError):
+            build = executor.prepare_agentic(self.root, self.spec)
+        self.assertEqual(before, [p.read_bytes() for p in files])
+        self.assertEqual(build["mode"], "agentic")
+        self.assertEqual(json.loads(before[1])["entrypoint"]["path"], "main.py")
+        for path in ("tests/__init__.py", "src/textstats/__init__.py"):
+            self.assertTrue((self.root / path).is_file())
+
+    def test_generation_and_repair(self):
+        def generate(out_dir, prompt, timeout):
+            for token in ("spec.json", "split_words", "ACC-01", "py_compile", "unittest"):
+                self.assertIn(token, prompt)
+            self.source.write_bytes(b"def split_words(text):\n    return []\n")
+            return {"exit_code": 0, "stdout_tail": "done"}
+        result = self.execute(generate)
+        self.assertEqual(result["lines"], 2)
+        self.assertEqual(result["content_hash"], hashlib.sha256(self.source.read_bytes()).hexdigest())
+        self.assertEqual(result["changed_files"], [self.module["file_path"]])
+
+        self.install_test()
+
+        def fix(out_dir, prompt, timeout):
+            self.assertIn("AssertionError", prompt)
+            self.assertIn("broken result", prompt)
+            (out_dir / self.module["file_path"]).write_bytes(b"def split_words(text): return text.split()\n")
+            return {"exit_code": 0}
+        repaired = executor.repair_task(self.root, self.spec, self.build, self.task, {
+            "command": "python -m unittest", "stdout_tail": "broken result",
+            "stderr_tail": "AssertionError"}, runner=fix)
+        self.assertTrue(repaired["changed"])
+        self.assertIn("text.split()", self.source.read_text())
+
+    def test_frozen_rollback_even_on_exception(self):
+        original = (self.root / "scaffold_contract.json").read_bytes()
+        def corrupt(out_dir, prompt, timeout):
+            (out_dir / "spec.json").unlink()
+            (out_dir / "scaffold_contract.json").write_bytes(b"bad")
+            (out_dir / "plan-new.json").write_bytes(b"bad")
+            raise RuntimeError("runner crashed")
+        with self.assertRaisesRegex(executor.AgenticExecutionError, "FROZEN_FILE_TAMPERED"):
+            self.execute(corrupt)
+        self.assertEqual((self.root / "spec.json").read_bytes(), self.raw)
+        self.assertEqual((self.root / "scaffold_contract.json").read_bytes(), original)
+        self.assertFalse((self.root / "plan-new.json").exists())
+
+    def test_missing_empty_or_failed(self):
+        for data, code in ((None, 0), (b"  ", 0), (b"ok", 1)):
+            if data:
+                self.source.write_bytes(data)
+            with self.assertRaises(executor.AgenticExecutionError):
+                self.execute(lambda **kw: {"exit_code": code})
+
+    def test_custom_subprocess(self):
+        command = [sys.executable, "-c",
+                   "import sys,pathlib; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())",
+                   self.module["file_path"]]
+        with patch.dict(os.environ, IDEAFLOW_AGENTIC_CLI_CMD=json.dumps(command)):
+            self.execute(None)
+        self.assertIn("分词", self.source.read_text(encoding="utf8"))
+
+    def test_codex_config_and_argv(self):
+        config = {"profiles": {"cli-codex-astra": {"command": ["codex.exe"], "model": "configured"}}}
+        with patch.dict(os.environ, IDEAFLOW_AGENTIC_MODEL="", IDEAFLOW_AGENTIC_CLI_CMD=""), \
+                patch.object(Path, "is_file", return_value=True), \
+                patch.object(Path, "read_text", return_value=json.dumps(config)), \
+                patch("agentic_executor.shutil.which", return_value="codex.exe"), \
+                patch.object(executor, "_process") as process:
+            self.assertEqual(executor.resolve_agentic_cli(self.root)["model"], "configured")
+            os.environ["IDEAFLOW_AGENTIC_MODEL"] = "override"
+            child = process.return_value.__enter__.return_value
+            child.communicate.return_value = (b"ok", b"")
+            child.returncode = 0
+            executor._run_cli(self.root, "测试", 30)
+            self.assertEqual(process.call_args.args[0], [
+                "codex.exe", "exec", "--skip-git-repo-check", "-m", "override",
+                "-s", "workspace-write", "-C", str(self.root), "-"])
+            child.communicate.assert_called_once_with("测试".encode(), timeout=30)
+
+    def test_cli_timeout_and_rollback(self):
+        command = [sys.executable, "-c", "import pathlib,time; "
+                   "pathlib.Path('plan.json').write_bytes(b'bad'); time.sleep(30)"]
+        with patch.dict(os.environ, IDEAFLOW_AGENTIC_CLI_CMD=json.dumps(command)):
+            with self.assertRaisesRegex(executor.AgenticExecutionError, "FROZEN_FILE_TAMPERED") as err:
+                executor.execute_code_task(self.root, self.spec, self.build, self.task, timeout=2)
+        self.assertIsInstance(err.exception.__context__, subprocess.TimeoutExpired)
+        self.assertFalse((self.root / "plan.json").exists())
+
+    def test_repair_cannot_replace_tests(self):
+        path = self.root / self.module["test_file"]
+        self.source.write_bytes(b"pass")
+        path.write_bytes(b"original")
+        def corrupt(**kwargs):
+            (kwargs["out_dir"] / self.module["test_file"]).write_bytes(b"changed")
+            return {"exit_code": 0}
+        with self.assertRaisesRegex(executor.AgenticExecutionError, "FROZEN_FILE_TAMPERED"):
+            executor.repair_task(self.root, self.spec, self.build, self.task, {}, runner=corrupt)
+        self.assertEqual(path.read_bytes(), b"original")
+
+    def test_mapping_discovers_only_real_unittest_methods(self):
+        self.source.write_text("def split_words(text): return text.split()")
+        path = self.root / self.module["test_file"]
+        path.write_text("""from unittest import TestCase as Base
+import textstats.tokenizer as m
+
+class Decoy:
+    def test_ignore(self): raise AssertionError
+
+class TokenChecks(Base):
+    def test_words(self):
+        self.assertEqual(m.split_words('a b'), ['a', 'b'])
+    def helper(self): raise AssertionError
+""")
+        doc = executor.build_agentic_case_mapping(
+            self.root, self.spec, self.build["scaffold"], self.build["profile"])
+        units = [case for case in doc["cases"] if case["level"] == "unit"]
+        self.assertEqual([case["test_ref"] for case in units],
+                         ["tests.test_tokenizer.TokenChecks.test_words"])
+        self.assertEqual(units[0]["acceptance_ids"], ["ACC-01"])
+        self.assertEqual(units[0]["category"], "normal")
+        self.assertEqual(units[0]["source_hash"], hashlib.sha256(json.dumps(
+            self.spec["acceptance"], ensure_ascii=False, sort_keys=True).encode()).hexdigest())
+        from scripts.tacc.runner import run_case
+        result = run_case(units[0], self.root, env=executor._env(self.root))
+        self.assertEqual(result["status"], "passed", result)
+
+    def test_many_to_many_unittest_scenario_coverage(self):
+        from scripts.tacc import coverage
+        from scripts.tacc.runner import run_case
+
+        groups = [
+            ("store", [1], ["reset"]),
+            ("auth", [2], ["login", "login_denied"]),
+            ("catalog", [3, 4], ["create_course", "course_conflict", "window_updates"]),
+            ("selection", [4, 5, 6, 7], ["closed_window", "drop", "capacity_last_seat",
+                                        "capacity_rejected", "history"]),
+            ("marks", [4, 5, 8, 9, 10], ["roster", "roster_forbidden", "score_saved",
+                                          "score_limits", "transcript"]),
+            ("api", list(range(1, 11)), ["score_submission", "transcript_lower"]),
+        ]
+        topics = ["reset", "login", "course", "window", "drop", "capacity", "history",
+                  "roster", "score", "transcript"]
+        rows, modules = [], []
+        for n, (topic, kinds) in enumerate(zip(topics, ["n", "ne", "ne", "ne", "n", "be",
+                                                       "n", "ne", "nbe", "nb"]), 1):
+            cats = [c for c in coverage.CATEGORIES if c[0] in kinds]
+            rows.append(dict(id=f"ACC-{n:02}", criterion=topic, categories=cats,
+                             module_ids=[f"M-{i:02}" for i, (_, ids, _) in enumerate(groups, 1)
+                                         if n in ids],
+                             category_reasons={c: "outside scope" for c in coverage.CATEGORIES
+                                               if c not in cats}))
+        (self.root / "tests/school.py").write_text("""
+class School:
+    def __init__(self):
+        self.courses = set()
+        self.students = {'amy'}
+        self.open = True
+        self.scores = [90]
+
+    def login(self, user):
+        return {'amy': 'student', 'tom': 'teacher'}[user]
+
+    def create(self, name):
+        if name in self.courses:
+            raise ValueError(name)
+        self.courses.add(name)
+        return name
+
+    def enroll(self, name):
+        if not self.open or len(self.students) >= 2:
+            raise ValueError(name)
+        self.students.add(name)
+        return 2 - len(self.students)
+
+    def roster(self, actor):
+        if self.login(actor) != 'teacher':
+            raise PermissionError(actor)
+        return sorted(self.students)
+
+    def grade(self, score):
+        if not 0 <= score <= 100:
+            raise ValueError(score)
+        self.scores.append(score)
+        return self.scores[-1]
+""")
+        checks = {
+            "reset": "s.create('art')\ns.__init__()\nself.assertFalse(s.courses)",
+            "login": "self.assertEqual(s.login('amy'), 'student')",
+            "login_denied": "with self.assertRaises(KeyError): s.login('unknown')",
+            "create_course": "self.assertEqual(s.create('art'), 'art')",
+            "course_conflict": "s.create('art')\nwith self.assertRaises(ValueError): s.create('art')",
+            "window_updates": "s.open = False\ns.open = True\nself.assertEqual(s.enroll('bob'), 0)",
+            "closed_window": "s.open = False\nwith self.assertRaises(ValueError): s.enroll('bob')",
+            "drop": "s.students.remove('amy')\nself.assertFalse(s.roster('tom'))",
+            "capacity_last_seat": "self.assertEqual(s.enroll('bob'), 0)",
+            "capacity_rejected": "s.enroll('bob')\nwith self.assertRaises(ValueError): s.enroll('eve')",
+            "history": "s.grade(80)\nself.assertEqual(s.scores[0], 90)",
+            "roster": "self.assertEqual(s.roster('tom'), ['amy'])",
+            "roster_forbidden": "with self.assertRaises(PermissionError): s.roster('amy')",
+            "score_saved": "self.assertEqual(s.grade(92), 92)",
+            "score_limits": "self.assertEqual(s.grade(100), 100)",
+            "score_submission": "with self.assertRaises(ValueError): s.grade(101)",
+            "transcript": "s.grade(80)\nself.assertEqual(s.scores, [90, 80])",
+            "transcript_lower": "s.grade(60)\nself.assertEqual(s.scores[-1], 60)",
+        }
+        for i, (name, _, methods) in enumerate(groups, 1):
+            path = f"tests/test_{name}.py"
+            modules.append(dict(module_id=f"MOD-M-{i:02}", test_file=path))
+            source = "import unittest\nfrom tests.school import School\nclass Checks(unittest.TestCase):\n"
+            for method in methods:
+                check = checks[method].replace("\n", "\n        ")
+                source += f"    def test_{method}(self):\n        s = School()\n        {check}\n"
+            (self.root / path).write_text(source)
+        doc = executor.build_agentic_case_mapping(
+            self.root, dict(self.spec, acceptance=rows, modules=[]), {"modules": modules},
+            dict(self.build["profile"], capability="static_web", web={}))
+        saved = json.loads((self.root / "tests/t_acc_cases.json").read_bytes())
+        self.assertEqual(doc, saved)
+        executor.scaffold_contract.require_valid(saved, "test-case.schema.json", "cases")
+        cases = saved["cases"]
+        self.assertEqual(len({c["test_ref"] for c in cases}), 18)
+        for case in cases:
+            acc, = case["acceptance_ids"]
+            self.assertIn(topics[int(acc.split("-")[1]) - 1], case["test_ref"].split(".")[-1])
+        results = [run_case(c, self.root, env=executor._env(self.root)) for c in cases]
+        cats = {r["id"]: r["categories"] for r in rows}
+        report = coverage.evaluate(cases, results, required=list(cats), core=list(cats),
+                                   categories_by_acceptance=cats)
+        self.assertEqual(report["missing_acceptance_ids"], [])
+        self.assertEqual(report["missing_scenarios"], [])
+        self.assertTrue(coverage.is_complete(report), report)
+
+    def test_refresh_only_before_freeze_and_pass(self):
+        app = agent.RealtimeAgent(self.root, auto_exec=True, upload_path=self.root / "input")
+        app._build, app.spec = self.build, self.spec
+        self.install_test()
+        path = self.root / "tests/t_acc_cases.json"
+        path.write_text("{}")
+        executor.refresh_agentic_g1(self.root)
+        app.delivery_checks = {"t_acc": {"status": "failed"}}
+        app._refresh_agentic_cases()
+        self.assertEqual(json.loads(path.read_bytes()), self.build["cases"])
+        self.assertTrue(self.build["cases"]["cases"])
+        self.assertEqual(assembly.verify_g1_manifest(self.root), [])
+        path.write_text("{}")
+        with self.assertRaises(ValueError):
+            app._refresh_agentic_cases()
+        app._tacc_baseline = {"status": "frozen"}
+        app._refresh_agentic_cases()
+        app._tacc_baseline = None
+        app.delivery_checks = {"t_acc": {"status": "passed"}}
+        app._refresh_agentic_cases()
+        self.assertEqual(path.read_text(), "{}")
+
+    def test_frozen_category_and_module_ownership(self):
+        self.install_test()
+        row = dict(self.spec["acceptance"][0], module_ids=["M-01"], categories=["normal"],
+                   category_reasons={"boundary": "no range", "error": "no invalid input"})
+        spec = dict(self.spec, acceptance=[row])
+        profile = dict(self.build["profile"], external_cases=[])
+        path = self.root / self.module["test_file"]
+        doc = executor.build_agentic_case_mapping(self.root, spec, self.build["scaffold"], profile)
+        case, = doc["cases"]
+        self.assertEqual(case["module_ids"], ["MOD-M-01"])
+        self.assertEqual(case["category"], "normal")
+        path.write_text(path.read_text().replace("test_split", "test_error_split"))
+        saved = (self.root / "tests/t_acc_cases.json").read_bytes()
+        with self.assertRaisesRegex(executor.AgenticExecutionError, "INVALID_CASE_MAPPING"):
+            executor.build_agentic_case_mapping(self.root, spec, self.build["scaffold"], profile)
+        self.assertEqual((self.root / "tests/t_acc_cases.json").read_bytes(), saved)
+        row["module_ids"] = ["M-02"]
+        with self.assertRaisesRegex(executor.AgenticExecutionError, "NO_TESTS"):
+            executor.build_agentic_case_mapping(self.root, spec, self.build["scaffold"], profile)
+
+    def test_failed_cli_logged_once(self):
+        app = agent.RealtimeAgent(self.root, upload_path=self.root / "input")
+        self.addCleanup(app.close)
+        with patch.object(executor, "_run_cli", side_effect=subprocess.TimeoutExpired("cli", 1)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                app._agentic_runner("repair", "T1")(self.root, "private prompt", 1)
+        self.assertEqual(app.model_calls, 1)
+        call, = app.model_call_log
+        self.assertEqual((call["provider"], call["task_id"], call["status"]),
+                         ("agentic_cli", "T1", "error"))
+        self.assertNotIn("private prompt", str(call))
+
+    def test_g1_uses_runtime_port_for_start_and_restart(self):
+        import release_gate
+        from scripts.tacc import g1_adapter
+        runtime = ["python", "main.py", "--host", "127.0.0.1", "--port", "{port}"]
+        manifest = {"app_type": "web", "entrypoint": {"start_command": runtime[:-1] + ["8000"]},
+                    "web_runtime": {"start_command": runtime, "health_path": "/api/health"}}
+        (self.root / "main.py").write_text(SERVER)
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "src/sample.py").write_text("value = 1")
+        legacy = g1_adapter.adapt(manifest, self.root, actual_python="3.11")
+        self.assertEqual(legacy["run_cmd"], runtime)
+        checks = release_gate._runtime_body(self.root, legacy, self.root, 4, None, None,
+                                            False, sys.executable, os.environ.copy())
+        for name in ("start", "restart"):
+            argv = json.loads((self.root / f"g1-{name}.txt").read_text().splitlines()[0][2:])
+            probe = json.loads((self.root / "g1-probe.json").read_bytes())
+            self.assertEqual(probe["url"], f"http://127.0.0.1:{int(argv[-1])}/api/health")
+            self.assertEqual(next(c["status"] for c in checks if c["id"] == name), "passed")
+
+    def test_web_delivery(self):
+        spec = json.loads((ROOT / "cases/specs/jiaowu.spec.json").read_bytes())
+        (self.root / "spec.json").write_text(json.dumps(spec))
+        build = executor.prepare_agentic(self.root, spec)
+        def assemble(out_dir, prompt, timeout):
+            self.assertIn("/api/health", prompt)
+            (out_dir / "main.py").write_text(SERVER)
+            (out_dir / "README.md").write_text("python main.py")
+            return {"exit_code": 0}
+        manifest = executor.assemble_agentic(self.root, spec, build, runner=assemble)
+        self.assertEqual(manifest["web_runtime"]["stage"], "assembled")
+        self.assertEqual(manifest["delivery_contract"], spec["delivery_contract"])
+        from scripts.tacc.runner import run_cases
+        from project_adapters import WebAdapter
+        cases = build["cases"]["cases"]
+        self.assertEqual([c["executor"] for c in cases], ["http", "page"])
+        adapter = WebAdapter()
+        session = adapter.start(self.root, contract=manifest["web_runtime"], timeout=1)
+        try:
+            results = run_cases(cases, self.root, web={"adapter": adapter, "session": session})
+            # The fixture returns HTTP 200 with an empty page. Smoke alone must not certify it.
+            self.assertEqual([r["status"] for r in results], ["passed", "failed"], results)
+        finally:
+            adapter.stop(session)
+            self.assertIsNotNone(session.process.poll())
+        result = executor.verify_agentic_delivery(self.root, spec, build, timeout=8)
+        self.assertEqual(result["status"], "passed", result)
+        check = result["checks"][-1]
+        self.assertEqual(check["responses"], {"/api/health": 200, "/": 200})
+        with socket.socket() as client:
+            client.settimeout(1)
+            self.assertNotEqual(client.connect_ex(("127.0.0.1", check["port"])), 0)
+        self.assertEqual(json.loads(Path(result["report_path"]).read_bytes())["status"], "passed")
+
+    def test_failed_checks_open_human_gate(self):
+        app = agent.RealtimeAgent(self.root, auto_exec=True, upload_path=self.root / "input")
+        app._build = self.build
+        app.spec = self.spec
+        (self.root / "main.py").write_text("print(1)")
+        (self.root / "tests/test_empty.py").write_text("import unittest")
+        with app.lock:
+            app._run_delivery_checks()
+        self.assertEqual(app.status, "waiting_human")
+        self.assertTrue(app.pending_gates)
+        self.assertEqual(app.delivery_checks["agentic"]["status"], "failed")
+        self.assertFalse(app.delivery_gate()["can_confirm"])
+
+    def test_workbench(self):
+        out = self.root / "project"
+        app = agent.RealtimeAgent(out, auto_exec=True, upload_path=self.root / "input")
+        app.auto_deps = False
+        repairs = []
+        self.addCleanup(app.close)
+
+        def reviewer(system, user, request_id):
+            self.assertTrue(request_id.startswith("final_review"))
+            return {"schema_version": "1.0", "verdict": "passed", "summary": "逐条复核",
+                    "stack": {"languages": ["python"], "project_type": "cli"}, "findings": [],
+                    "checked_acceptance": [{"acceptance_id": row["id"], "status": "covered",
+                                            "evidence": row["verify"]} for row in self.spec["acceptance"]]}
+        app.provider = reviewer
+
+        def run(out_dir, prompt, timeout):
+            paths = json.loads(prompt.splitlines()[0].split("=", 1)[1])
+            target = next((p for p in app._build["scaffold"]["modules"] if p["file_path"] in paths), None)
+            if target:
+                source = out_dir / target["file_path"]
+                source.write_bytes((ROOT / "cases/specs/replies/wordcount" / source.name).read_bytes())
+                if len(paths) == 1:
+                    repairs.append(prompt)
+                    return {"exit_code": 0}
+                if source.stem == "tokenizer":
+                    source.write_text("def split_words(text):\n    return []\n")
+                acc, normal, boundary, invalid, error = {
+                    "tokenizer": ("acc_01", "m.split_words('Hello!'), ['hello']",
+                                  "m.split_words(' '), []", "m.split_words(None)", "TypeError"),
+                    "stats": ("acc_02", "m.summarize('A')['words'], 1",
+                              "m.summarize('')['chars'], 0", "m.summarize(None)", "TypeError"),
+                    "formatting": ("acc_03", "m.format_summary(dict(words=1, chars=2)), 'words=1 chars=2'",
+                                   "m.format_summary(dict(words=0, chars=0)), 'words=0 chars=0'",
+                                   "m.format_summary({})", "ValueError"),
+                }[source.stem]
+                (out_dir / target["test_file"]).write_text(
+                    f"""import unittest
+import {target['import_path']} as m
+
+
+class Check(unittest.TestCase):
+    def test_{acc}_normal(self):
+        self.assertEqual({normal})
+
+    def test_{acc}_boundary(self):
+        self.assertEqual({boundary})
+
+    def test_{acc}_error(self):
+        with self.assertRaises({error}):
+            {invalid}
+""")
+            else:
+                entry = assembly.generate_entry_source(app._build["scaffold"], app._build["profile"])
+                (out_dir / "main.py").write_text(entry, encoding="utf8")
+            return {"exit_code": 0}
+
+        with patch.dict(os.environ, IDEAFLOW_EXECUTION_MODE=" Agentic "), \
+                patch.object(executor, "_run_cli", side_effect=run), \
+                patch.object(app, "_start_auto_executor"), \
+                patch("agent.workbench_tacc.prepare", side_effect=AssertionError):
+            app.start(self.spec, self.raw)
+            with app.lock:
+                app.process({"type": "human_op", "action": "approve"})
+                for _ in range(20):
+                    task = next((t for t in app.tasks.values() if t["status"] == "running"), None)
+                    if not task:
+                        break
+                    app.process({"type": "ai_report", "result": "done", "task_id": task["task_id"]})
+            self.assertEqual(app.status, "delivery_pending", (app.pending_gates, app.delivery_checks))
+            self.assertEqual(app.delivery_checks["agentic"]["status"], "passed")
+            self.assertEqual(app.delivery["status"], "draft")
+            self.assertEqual(len(repairs), 1)
+            self.assertIn("AssertionError", repairs[0])
+            self.assertIn("unittest", app._latest_evidence(app.tasks["T1T"])["command"])
+            gate = app.delivery_gate()
+            self.assertIs(gate["can_confirm"], True, gate)
+            tacc = app.delivery_checks["t_acc"]
+            self.assertEqual((tacc["status"], tacc["exit_code"]), ("passed", 0))
+            self.assertEqual(app.delivery_checks["final_review"]["status"], "passed")
+            report = Path(tacc["report_path"])
+            self.assertEqual(gate["evidence_hash"], hashlib.sha256(report.read_bytes()).hexdigest())
+            self.assertEqual(assembly.verify_g1_manifest(out), [])
+            self.assertTrue(all((out / name).is_file() for name in ("requirements.lock", "README.md")))
+            cases = (out / "tests/t_acc_cases.json").read_bytes()
+            self.assertNotIn(b"\r", cases)
+            self.assertEqual(json.loads(cases), app._build["cases"])
+            calls = [c for c in app.model_call_log if c["provider"] == "agentic_cli"]
+            self.assertEqual(len(calls), 5)
+            self.assertTrue(all(c["task_id"] and c["duration_ms"] >= 0 for c in calls))
+            self.assertEqual(app.model_calls, len(calls) + 1)
+            entry = out / "main.py"
+            original = entry.read_bytes()
+            entry.write_bytes(original + b"\n")
+            self.assertFalse(app.delivery_gate()["can_confirm"])
+            self.assertTrue(assembly.verify_g1_manifest(out))
+            entry.write_bytes(original)
+            self.assertTrue(app.delivery_gate()["can_confirm"])
+            report.write_bytes(report.read_bytes() + b" ")
+            self.assertFalse(app.delivery_gate()["can_confirm"])
+            self.assertTrue(all(t["status"] == "done" for t in app.tasks.values()))
+
+    def test_default_legacy(self):
+        app = agent.RealtimeAgent(self.root / "legacy", auto_exec=True, upload_path=self.root / "input")
+        app.auto_deps = False
+        app.provider = object()
+        with patch.dict(os.environ, IDEAFLOW_EXECUTION_MODE=""), \
+                patch("agent.workbench_tacc.prepare", side_effect=ValueError("legacy")) as legacy, \
+                patch.object(executor, "prepare_agentic") as agentic:
+            self.assertFalse(executor.is_agentic_mode())
+            app.start(self.spec, self.raw)
+            app.process({"type": "human_op", "action": "approve"})
+            legacy.assert_called_once()
+            agentic.assert_not_called()
+            self.assertEqual(app.pending_gates[0]["gate_type"], "scaffold_failed")

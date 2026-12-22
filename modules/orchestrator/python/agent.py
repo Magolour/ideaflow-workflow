@@ -40,6 +40,9 @@ from urllib.parse import urlsplit, parse_qs, unquote
 import change_control
 import delivery_packet
 import execution_contract as execution
+import execution_loop
+import agentic_executor
+import assembly
 import file_scope
 import review_gate
 import project_review
@@ -60,10 +63,11 @@ from manifest_probe import probe_manifest
 from plan_adapter import (configure_models, default_test_command, plan_from_spec,
                           plan_from_spec_llm, resolve_connection, role_config)
 from plan_review import review_plan
+import scaffold_contract
 from scaffold_check import (check_scaffold, load_contract, test_fingerprint,
                             test_mutations)
 from spec_gate import SpecGateError
-from t_acc_pipeline import MAX_T_ACC_REPAIR_ROUNDS, ensure_baseline, run_t_acc
+from t_acc_pipeline import MAX_T_ACC_REPAIR_ROUNDS, control_root, ensure_baseline, run_t_acc
 from win_process import hidden_process_kwargs
 
 PYTHON_DIR = Path(__file__).resolve().parent
@@ -747,6 +751,7 @@ class RealtimeAgent:
         self.backend = "mock" if mock else backend_name(backend)
         self._cli = json_provider() if self.backend == "cli" else None
         self._build = None
+        self._execution_mode = None
         self.lock = threading.RLock()
         self.out_dir = out_dir
         self.upload_path = upload_path
@@ -799,6 +804,7 @@ class RealtimeAgent:
         self._verification_pin = None
         self._change_previews = {}
         self._prepare_revision = False
+        self._model_lock = threading.Lock()
         self.model_calls = 0
         self.model_call_log: list[dict] = []
         self.model_budget = max(1, int(os.getenv('IDEAFLOW_MODEL_CALL_BUDGET', '256')))
@@ -920,6 +926,8 @@ class RealtimeAgent:
                         _input_pin=None, _verification_pin=None, _change_previews={},
                         _prepare_revision=False, model_calls=0, model_budget=self.model_budget,
                         model_call_log=[], run_id="", _run_seq=0, _final_review_round=0)
+        build = data.get("_build") or {}
+        defaults["_execution_mode"] = build.get("mode") or ("legacy" if build.get("scaffold") else None)
         values = {**defaults, **data}
         return {key: values[key] for key in self._SAVE_FIELDS}
 
@@ -973,7 +981,13 @@ class RealtimeAgent:
         if current != self._input_pin:
             raise ValueError('INPUT_VERSION_STALE: 请重新确认规格、计划或骨架')
 
+    @staticmethod
+    def _require_known_process(task):
+        if (task.get("execution") or {}).get("process_state") == "unknown":
+            raise ValueError("PROCESS_STATE_UNKNOWN: 请先核实旧执行已经退出，不能直接重新派发")
+
     def _begin_attempt(self, task):
+        self._require_known_process(task)
         previous = task.get('execution') or {}
         row = {'dispatch_id': 'DSP-' + uuid4().hex, 'task_id': task['task_id'],
                'retry_of': previous.get('dispatch_id'), 'status': 'queued',
@@ -1404,6 +1418,79 @@ class RealtimeAgent:
             url = f"http://127.0.0.1:{port}{page}"
             self._preview_url = url
             return {"ok": True, "kind": "web", "url": url, "command": serve_cmd, "message": "已启动本地页面预览"}
+        web_runtime = manifest.get("web_runtime") if isinstance(manifest, dict) else None
+        web_runtime = web_runtime if isinstance(web_runtime, dict) else {}
+        if is_web and (web_runtime.get("start_command") or cmd or (root / "main.py").is_file()):
+            self.stop_project_preview()
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            sock.close()
+            raw_web_cmd = web_runtime.get("start_command") or cmd or [sys.executable, "main.py", "--host", "127.0.0.1", "--port", "{port}"]
+            if isinstance(raw_web_cmd, str):
+                base_cmd = shlex.split(raw_web_cmd, posix=(os.name != "nt"))
+            else:
+                base_cmd = [str(item) for item in raw_web_cmd if str(item)]
+            serve_cmd: list[str] = []
+            port_replaced = False
+            idx = 0
+            while idx < len(base_cmd):
+                tok = base_cmd[idx]
+                if idx == 0 and tok.lower() in {"python", "python3", "py"}:
+                    serve_cmd.append(sys.executable)
+                elif "{port}" in tok:
+                    serve_cmd.append(tok.replace("{port}", str(port)))
+                    port_replaced = True
+                elif tok in {"--port", "-p"} and idx + 1 < len(base_cmd):
+                    serve_cmd.extend([tok, str(port)])
+                    port_replaced = True
+                    idx += 1
+                elif tok.startswith("--port="):
+                    serve_cmd.append(f"--port={port}")
+                    port_replaced = True
+                else:
+                    serve_cmd.append(tok)
+                idx += 1
+            if not port_replaced:
+                serve_cmd.extend(["--port", str(port)])
+            env = dict(os.environ)
+            env.update({"PORT": str(port), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
+            options = dict(cwd=str(root), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if os.name == "nt":
+                modules = str(Path(__file__).resolve().parents[2])
+                if modules not in sys.path:
+                    sys.path.insert(0, modules)
+                from requirements.ideaflow.cli_process import start_windows_tree
+                proc, self._preview_tree = start_windows_tree(serve_cmd, **options)
+            else:
+                proc = subprocess.Popen(serve_cmd, **options, **hidden_process_kwargs(new_group=True))
+            self._preview_process = proc
+            health_path = str(web_runtime.get("health_path") or "/api/health")
+            if not health_path.startswith("/"):
+                health_path = "/" + health_path
+            deadline = time.time() + 10.0
+            ready = False
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    self.stop_project_preview()
+                    raise ValueError(f"Web 成品服务启动失败（退出码 {proc.returncode}）")
+                for probe_path in (health_path, "/"):
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}{probe_path}", timeout=1.0) as resp:
+                            if 200 <= resp.status < 400:
+                                ready = True
+                                break
+                    except Exception:
+                        continue
+                if ready:
+                    break
+                time.sleep(0.15)
+            if not ready:
+                self.stop_project_preview()
+                raise ValueError("Web 成品服务启动超时未就绪")
+            url = f"http://127.0.0.1:{port}/"
+            self._preview_url = url
+            return {"ok": True, "kind": "web", "url": url, "command": serve_cmd, "message": "已启动本地 Web 成品预览"}
         if not cmd:
             if (root / "main.py").is_file():
                 cmd = [sys.executable, "main.py"]
@@ -1741,6 +1828,7 @@ class RealtimeAgent:
         task = self.tasks.get(task_id)
         if not task:
             raise ValueError(f"AI 回报引用了不存在的任务：{task_id}")
+        self._require_known_process(task)
         attempt = task.get('execution') or {}
         supplied = packet.get('dispatch_id')
         if supplied and supplied != attempt.get('dispatch_id'):
@@ -1918,8 +2006,16 @@ class RealtimeAgent:
                       f"恢复 {task['name']}")
             self._dispatch_ready()
 
-    def _provider(self, system, user, request_id=None):
-        with self.lock:
+    def _agentic_runner(self, stage, task_id):
+        # CLI runs under the workspace lock. Never acquire the scheduler lock here.
+        def run(out_dir, prompt, timeout):
+            return self._provider("", prompt, request_id=f"{stage}:{task_id}",
+                                  agentic_call=lambda: agentic_executor._run_cli(
+                                      out_dir=out_dir, prompt=prompt, timeout=timeout))
+        return run
+
+    def _provider(self, system, user, request_id=None, *, agentic_call=None):
+        with self._model_lock:
             if self.model_calls >= self.model_budget:
                 raise ProviderUnavailable('budget', 'MODEL_BUDGET_EXHAUSTED: 本轮模型调用额度已耗尽')
             self.model_calls += 1
@@ -1944,7 +2040,7 @@ class RealtimeAgent:
                 'run_id': self.run_id or self.instance_id, 'plan_id': self.plan_id or '',
                 'request_id': request_id, 'stage': stage, 'role': role,
                 'task_id': request.split(':', 1)[1] if ':' in request else '',
-                'provider': ('cli' if self._cli is not None else
+                'provider': ('agentic_cli' if agentic_call else 'cli' if self._cli is not None else
                              getattr(self.provider, 'name', type(self.provider).__name__)
                              if self.provider is not None else 'api'),
                 'model': ((config or {}).get('model') if isinstance(config, dict)
@@ -1957,18 +2053,24 @@ class RealtimeAgent:
                 'started_at': started_at,
                 'duration_ms': max(0, int((time.perf_counter() - started) * 1000)),
             }
-            with self.lock:
+            with self._model_lock:
                 self.model_call_log.append(entry)
                 if len(self.model_call_log) > 500:
                     del self.model_call_log[:-500]
 
         call_id = f'CALL-{sequence:04d}'
         task_id = request.split(':', 1)[1] if ':' in request else ''
-        if self.started:
+        if self.started and not agentic_call:
             self.emit('system', 'model_call', call_id, 'model_call_started',
                       f'调用模型：{role}（{task_id or stage}）')
         try:
-            if self._cli is not None:
+            if agentic_call:
+                reply = agentic_call()
+                config_box['value'] = {"model": reply.get("model", "")}
+                if reply.get("exit_code") != 0:
+                    record("error", reply=reply, error=f"exit_code={reply.get('exit_code')}")
+                    return reply
+            elif self._cli is not None:
                 reply = self._cli(system, user, request_id=request_id)
             elif self.provider is not None:
                 reply = self.provider(system, user, request_id=request_id)
@@ -1977,23 +2079,26 @@ class RealtimeAgent:
                 reply = chat_json(system, user, config_box['value'])
         except (Exception, SystemExit) as exc:
             record('error', error=f'{type(exc).__name__}: {exc}')
-            if self.started:
+            if self.started and not agentic_call:
                 self.emit('system', 'model_call', call_id, 'model_call_failed',
                           f'模型调用失败：{role}（{type(exc).__name__}）')
             raise
         record('ok', reply=reply)
-        if self.started:
+        if self.started and not agentic_call:
             self.emit('system', 'model_call', call_id, 'model_call_finished',
                       f'模型返回：{role}（{task_id or stage}）')
         return reply
 
     def _prepare_project(self):
         spec = self.spec or {}
+        mode = self._execution_mode or ("agentic" if agentic_executor.is_agentic_mode() else "legacy")
+        agentic = mode == "agentic"
         if (self.mock or not self.codegen or spec.get("status") != "confirmed"
                 or not spec.get("modules") or not spec.get("acceptance")
-                or ((self.out_dir / "scaffold_contract.json").exists() and not self._prepare_revision)
-                or not (self._cli or self.provider or _codegen_enabled())):
+                or (not agentic and (self.out_dir / "scaffold_contract.json").exists() and not self._prepare_revision)
+                or not (agentic or self._cli or self.provider or _codegen_enabled())):
             return
+        self._execution_mode = mode
         out_dir = self.out_dir
         use_paired = True
         provider = self._provider
@@ -2007,9 +2112,12 @@ class RealtimeAgent:
                     self.emit("system", "scaffold", self.plan_id,
                               "profile_validation_failed", detail)
 
-            build = workbench_tacc.prepare(out_dir, spec, provider,
-                                           use_paired=use_paired,
-                                           on_retry=_emit_profile_retry)
+            if agentic:
+                build = agentic_executor.prepare_agentic(out_dir, spec)
+            else:
+                build = workbench_tacc.prepare(out_dir, spec, provider,
+                                               use_paired=use_paired,
+                                               on_retry=_emit_profile_retry)
             build["baseline_scope"] = (self._build or {}).get("baseline_scope") or uuid4().hex
             if self._prepare_revision:
                 for task in self.tasks.values():
@@ -2017,7 +2125,7 @@ class RealtimeAgent:
                         continue
                     module = match_module(build['scaffold'], task)
                     if module:
-                        if str(module.get('language') or 'python') != 'python':
+                        if agentic or str(module.get('language') or 'python') != 'python':
                             build['done'].append(module['module_id'])
                             continue
                         source = workbench_tacc.testgen.build_unit_test_source(
@@ -2026,7 +2134,10 @@ class RealtimeAgent:
                         test_path.parent.mkdir(parents=True, exist_ok=True)
                         test_path.write_text(source, encoding='utf-8', newline='\n')
                         build['done'].append(module['module_id'])
-                if len(build['done']) == len(build['scaffold']['modules']):
+                if agentic:
+                    with self.lock:
+                        self._assemble_if_ready(build)
+                elif len(build['done']) == len(build['scaffold']['modules']):
                     workbench_tacc.assemble_project(
                         out_dir, spec, build['scaffold'], build['profile'],
                         case_mapping=build['cases'])
@@ -2509,6 +2620,7 @@ class RealtimeAgent:
                     self._open_gate("task_execution", task_id,
                                     f"人工节点 {task_id}：{task['name']}，等待人工操作")
                     continue
+                self._require_known_process(task)
                 task["status"] = "running"
                 self._begin_attempt(task)
                 self.emit("system", "task", task_id, "task_dispatched",
@@ -2690,6 +2802,8 @@ class RealtimeAgent:
             "check_kind": execution.command_kind(evidence.get('command'), task),
             "input_pin": self._input_pin,
         }
+        if "candidate_repair" in evidence:
+            payload["candidate_repair"] = evidence["candidate_repair"]
         task['evidence_current'] = True
         (folder / "evidence.json").write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2867,7 +2981,8 @@ class RealtimeAgent:
 
     def _execute_codegen(self, task: dict) -> dict:
         """T-19：调用模型生成单文件代码；生成成功也只记 unverified。"""
-        config = None if self._cli or (self._assembled and self.provider) else resolve_connection(
+        agentic = (self._build or {}).get("mode") == "agentic"
+        config = None if agentic or self._cli or (self._assembled and self.provider) else resolve_connection(
             "codegen", DEFAULT_BASE_URL, _model_candidates())
         model = config["model"] if config else getattr(self._cli or self.provider, "name", "injected")
         started = time.perf_counter()
@@ -2877,7 +2992,21 @@ class RealtimeAgent:
         released = self._release_lock_if_owned(self.lock)
         try:
             try:
-                if self._assembled:
+                if agentic:
+                    model = "agentic"
+                    build = self._build
+                    if task.get("repair_round") and task.get("last_error"):
+                        result = agentic_executor.repair_task(
+                            self.out_dir, self.spec, build, task, self._latest_evidence(task) or {},
+                            runner=self._agentic_runner("repair", task["task_id"]))
+                    else:
+                        result = agentic_executor.execute_code_task(
+                            self.out_dir, self.spec, build, task,
+                            runner=self._agentic_runner("codegen", task["task_id"]))
+                    if result.get("status") in {"failed", "rejected"}:
+                        raise ValueError(result["detail"])
+                    generated = result
+                elif self._assembled:
                     generated = workbench_tacc.generate(
                         self.out_dir, self.spec, self._build, task, self._provider)
                 else:
@@ -2892,6 +3021,8 @@ class RealtimeAgent:
             except Exception as exc:  # 网络或解析异常也要留证据
                 output = f"CODEGEN_ERROR: {exc}"
                 failure_kind = 'provider' if permanent(exc) else 'generation'
+                if getattr(exc, "code", "") in {"FROZEN_FILE_TAMPERED", "PATH_VIOLATION"}:
+                    failure_kind = "integrity"
                 if failure_kind == 'provider':
                     failure_category = str(getattr(exc, 'category', '') or type(exc).__name__)
         finally:
@@ -2978,6 +3109,42 @@ class RealtimeAgent:
                 return module, owner
         return module, task
 
+    def _can_edit_test(self):
+        directory = control_root(self.out_dir) / "baseline"
+        scope = self._build.get("baseline_scope")
+        if scope:
+            directory /= scope
+        return ((self._tacc_baseline or {}).get("status") != "frozen"
+                and not any(directory.glob("baseline-v*.json")))
+
+    def _repair_review_test(self, module, issues, rounds, agentic):
+        name = module["test_file"]
+        scaffold = self._build["scaffold"]
+
+        def edit(work):
+            path = file_scope.resolve_inside(work, name)
+            prompt = ("仅修复测试格式或顶层导入，保持全部用例、断言和执行逻辑。"
+                      + json.dumps(issues, ensure_ascii=False))
+            if agentic:
+                prompt = f"仅允许写入 write_paths={json.dumps([name])}\n" + prompt
+                reply = self._agentic_runner("review_test", module["task_id"])(work, prompt, 360)
+                if reply["exit_code"]:
+                    raise RuntimeError(str(reply))
+            else:
+                reply = self._provider(prompt + " 返回 JSON 的 code 字段。", path.read_text(encoding="utf8"),
+                                       request_id=f"repair:review-test:{module['module_id']}:{rounds}")
+                path.write_text(reply["code"], encoding="utf8", newline="\n")
+            return {}
+
+        with agentic_executor._workspace_lock(self.out_dir):
+            result = execution_loop.verify_candidate_repair(
+                self.out_dir, module, edit, round_no=rounds, timeout=EXEC_TIMEOUT,
+                can_edit_test=self._can_edit_test,
+                test_review=lambda old, new: review_gate.validate_test_edit(old, new, module, scaffold))
+            if agentic and result.get("changed") and self._build.get("assembled"):
+                agentic_executor.refresh_agentic_g1(self.out_dir)
+            return result
+
     def _execute_review(self, task: dict) -> dict:
         started = time.perf_counter()
         targets = self._review_targets(task)
@@ -3003,8 +3170,9 @@ class RealtimeAgent:
         rounds = 0
         repair_error = ""
         provider_failure = ""
+        agentic = self._build.get("mode") == "agentic"
         while (report["status"] == "failed" and rounds < 2 and self.auto_execute
-               and self.codegen and (self._cli or self.provider or _codegen_enabled())
+               and self.codegen and (agentic or self._cli or self.provider or _codegen_enabled())
                and not provider_failure):
             rounds += 1
             changed_any = False
@@ -3015,10 +3183,31 @@ class RealtimeAgent:
                 related_files = {str(module.get("file_path") or ""), str(module.get("test_file") or "")}
                 module_issues = [row for row in report.get("issues") or []
                                  if row.get("file") in related_files or not row.get("file")]
-                if not module_issues and report["status"] != "failed":
+                if not module_issues:
                     continue
+                test_issues = [row for row in module_issues if row.get("severity") == "blocking"
+                               and row.get("file") == module.get("test_file")
+                               and (row.get("rule", "").startswith("STYLE-")
+                                    or row.get("rule") == "TEST-QUALITY")]
                 try:
-                    if language != "python":
+                    if test_issues:
+                        if not self._can_edit_test():
+                            repair_error = "TEST_EDIT_FORBIDDEN"
+                            continue
+                        result = self._repair_review_test(module, test_issues, rounds, agentic)
+                        if not result.get("changed"):
+                            repair_error = result["detail"][:300]
+                        changed_any |= result["changed"]
+                        continue
+                    if agentic:
+                        result = agentic_executor.repair_task(
+                            self.out_dir, self.spec, self._build,
+                            {"task_id": module["task_id"], "name": module["responsibility"],
+                             "write_paths": [module["file_path"]], "repair_round": rounds},
+                            {"command": "review:deterministic",
+                             "stdout_tail": json.dumps(module_issues, ensure_ascii=False)},
+                            runner=self._agentic_runner("review_repair", task_id))
+                    elif language != "python":
                         import web_project
                         owner_profile = profile if isinstance(profile.get("web"), dict) else {}
                         if not owner_profile:
@@ -3048,6 +3237,9 @@ class RealtimeAgent:
                     if permanent(exc):
                         provider_failure = str(getattr(exc, "category", "") or type(exc).__name__)
                         break
+                    if agentic or test_issues:
+                        repair_error = str(exc)[:300]
+                        break
                     if language == "python":
                         try:
                             import repair as module_repair
@@ -3068,6 +3260,8 @@ class RealtimeAgent:
                     else:
                         repair_error = f"{type(exc).__name__}: {exc}"[:300]
                         continue
+                if result.get("status") in {"rejected", "failed"}:
+                    repair_error = result["detail"][:300]
                 if result.get("changed"):
                     self._record_module_repair(result)
                     changed_any = True
@@ -3118,28 +3312,45 @@ class RealtimeAgent:
                 and not (self.out_dir / path).is_file())
 
     def _execute_task(self, task: dict, *, manual_failure: bool = False,
-                      detail: str = "") -> dict:
+                      detail: str = "", candidate_repair: dict | None = None) -> dict:
         with self.lock if not self.lock._is_owned() else nullcontext():
             self._active_tasks += 1
             try:
-                if (task.get('execution') or {}).get('process_state') == 'unknown':
-                    raise ValueError('PROCESS_STATE_UNKNOWN: 请先核实旧执行已经退出，不能直接重新派发')
+                self._require_known_process(task)
                 if (task.get('execution') or {}).get('status') != 'running':
                     self._begin_attempt(task)
                 try:
                     self._check_inputs()
                 except (ValueError, OSError) as exc:
                     evidence = {'command': 'input-check', 'exit_code': -1, 'stdout_tail': str(exc)}
+                    if candidate_repair:
+                        evidence["candidate_repair"] = candidate_repair
                     self._record_evidence(task, evidence)
                     return evidence
                 command = self._effective_command(task)
-                if (not manual_failure and task.get("kind") == "test"
+                if (not manual_failure and (self._build or {}).get("mode") == "agentic"
+                        and task.get("kind") == "code" and self.codegen):
+                    evidence = self._execute_codegen(task)
+                elif (not manual_failure and task.get("kind") == "test"
                         and self._static_web_contract() is not None):
                     evidence = self._execute_static_asset_check(task)
                 elif command and not manual_failure:
                     if self._mock_skips_syntax_check(task, command):
                         evidence = self._manual_evidence(
                             task, detail="离线演示未生成源码，语法检查未执行")
+                    elif (self._build or {}).get("mode") == "agentic":
+                        # Release the workspace before reacquiring the scheduler lock.
+                        released = self._release_lock_if_owned(self.lock)
+                        try:
+                            with agentic_executor._workspace_lock(self.out_dir), \
+                                    agentic_executor.protect_files(self.out_dir, tests=True):
+                                evidence = self._execute_command(task, command)
+                        except agentic_executor.AgenticExecutionError as exc:
+                            evidence = {"command": command, "exit_code": -1,
+                                        "failure_kind": "integrity", "stdout_tail": str(exc)}
+                        finally:
+                            if released:
+                                self.lock.acquire()
                     else:
                         evidence = self._execute_command(task, command)
                 elif (not manual_failure and task.get("kind") == "review"
@@ -3153,13 +3364,44 @@ class RealtimeAgent:
                     evidence = self._execute_codegen(task)
                 else:
                     evidence = self._manual_evidence(task, failed=manual_failure, detail=detail)
+                if candidate_repair:
+                    evidence["candidate_repair"] = candidate_repair
                 self._record_evidence(task, evidence)
                 return evidence
             finally:
                 self._active_tasks -= 1
                 self._idle.notify_all()
 
+    def _assemble_if_ready(self, build):
+        codes = [t for t in self.tasks.values() if t.get("kind") == "code"]
+        if codes and not build.get("assembled") and all(t["status"] == "done" for t in codes):
+            agentic_executor.assemble_agentic(
+                self.out_dir, self.spec, build, self._agentic_runner("assembly", "ASSEMBLE"))
+            build["assembled"] = True
+
     def _finish_task(self, task: dict, evidence: dict, *,
+                     failure_detail: str = "", manual_failure: bool = False) -> None:
+        with self.lock:
+            build = self._build or {}
+            if (build.get("mode") == "agentic" and task.get("kind") == "code"
+                    and (evidence["exit_code"] == 0 or
+                         (evidence.get("command") == "manual" and not manual_failure))):
+                task["status"] = "done"
+                module = match_module(build["scaffold"], task)
+                if module and module["module_id"] not in build["done"]:
+                    build["done"].append(module["module_id"])
+                try:
+                    self._assemble_if_ready(build)
+                except Exception as exc:
+                    failure_detail = f"Agentic 装配失败：{exc}"
+                    evidence = dict(command="assemble:agentic", exit_code=-1, stdout_tail=failure_detail,
+                                    failure_kind="provider" if permanent(exc) else "assembly")
+                    task["status"] = "failed"
+                    manual_failure = True
+                    self._record_evidence(task, evidence)
+            self._finish_locked(task, evidence, failure_detail=failure_detail, manual_failure=manual_failure)
+
+    def _finish_locked(self, task: dict, evidence: dict, *,
                      failure_detail: str = "", manual_failure: bool = False) -> None:
         """按证据结果收口任务状态并写事件；失败任务开门等待人工接管。"""
         task_id = task["task_id"]
@@ -3201,7 +3443,7 @@ class RealtimeAgent:
                             f"任务 {task_id} 失败，等待人工接管：{detail_text}", reason=detail_text)
             return
         # 自动执行模式下，命令类失败先做定向自修（重新派发），超限再转人工门。
-        if (not manual_failure and evidence.get('failure_kind') != 'provider'
+        if (not manual_failure and evidence.get('failure_kind') not in {'provider', 'integrity'}
                 and self.auto_execute and self._effective_command(task)
                 and task.get("kind") in {"code", "test"}
                 and task["attempts"] < LEVEL1_HEAL_ROUNDS):
@@ -3271,27 +3513,68 @@ class RealtimeAgent:
                 return
 
     def _run_task_with_command(self, task: dict) -> None:
+        self._require_known_process(task)
+        candidate = None
+        agentic = (self._build or {}).get("mode") == "agentic"
         if (not self.mock and self._assembled and task.get("kind") == "test"
                 and task.get("repair_round") and task.get("last_error")):
             latest = self._latest_evidence(task) or {}
+            if agentic or os.getenv("IDEAFLOW_CANDIDATE_REPAIR") == "1":
+                module = match_module(self._build["scaffold"], task)
+                if agentic or (module and (module.get("language") or "python") == "python"):
+                    candidate = module
             released = self._release_lock_if_owned(self.lock)
             try:
-                result = workbench_tacc.repair_module(
-                    self.out_dir, self._build, task, self._provider, latest)
-            except Exception as exc:
+                if agentic:
+                    self._check_inputs()
+                    result = agentic_executor.repair_task(
+                        self.out_dir, self.spec, self._build, task, latest,
+                        runner=self._agentic_runner("repair", task["task_id"]))
+                elif candidate:
+                    self._check_inputs()
+                    result = execution_loop.verify_candidate_repair(
+                        self.out_dir, candidate,
+                        lambda work: workbench_tacc.repair_candidate(
+                            work, self._build, task, self._provider, latest),
+                        round_no=task["repair_round"], timeout=EXEC_TIMEOUT,
+                        test_files=[m["test_file"] for m in self._build["scaffold"]["modules"]
+                                    if m.get("test_file")])
+                else:
+                    result = workbench_tacc.repair_module(
+                        self.out_dir, self._build, task, self._provider, latest)
+            except (Exception, SystemExit) as exc:
+                if isinstance(exc, SystemExit) and not candidate:
+                    raise
                 if released:
                     self.lock.acquire()
                     released = False
                 reason = f"单模块返修失败：{exc}"[:400]
                 evidence = {"command": "repair", "exit_code": 1, "stdout_tail": reason}
+                if (agentic or candidate) and permanent(exc):
+                    evidence.update(failure_kind="provider", failure_category=(
+                        getattr(exc, "category", None) or getattr(exc, "code", type(exc).__name__)))
                 self._record_evidence(task, evidence)
                 self._finish_task(task, evidence, manual_failure=True, failure_detail=reason)
                 return
             finally:
                 if released:
                     self.lock.acquire()
+            if candidate and result["status"] not in {"passed", "unchanged"}:
+                previous = latest.get("candidate_repair") or {}
+                fingerprint = result["failure_fingerprint"]
+                repeated = bool(fingerprint and fingerprint == previous.get("failure_fingerprint"))
+                if result["proposal"] is not None:
+                    task["_repair_proposal"] = {"proposal": result["proposal"],
+                                                "failure": latest.get("stdout_tail", "")}
+                detail = ("连续两轮候选返修无进展：" if repeated else "候选返修未通过：") + result["detail"]
+                evidence = {"command": "repair", "exit_code": result["unit_test_exit_code"] or 1,
+                            "stdout_tail": detail, "candidate_repair": result}
+                self._record_evidence(task, evidence)
+                self._finish_task(task, evidence, manual_failure=repeated or result["status"] != "failed",
+                                  failure_detail=detail)
+                return
             self._record_module_repair(result)
-        evidence = self._execute_task(task)
+        evidence = self._execute_task(task, candidate_repair=result) if candidate else self._execute_task(task)
         self._finish_task(task, evidence)
 
     def enrich_progress(self, payload: dict) -> dict:
@@ -3393,7 +3676,7 @@ class RealtimeAgent:
         """第一次自修前把可信基线冻结到工程外的控制区，整个 run 只冻一次。"""
         if not self._tacc_baseline or self._tacc_baseline.get("status") != "frozen":
             spec = self.out_dir / "spec.json"
-            options = {"scope": self._build["baseline_scope"]} if self._build else {}
+            options = {"scope": (self._build or {}).get("baseline_scope")}
             state = ensure_baseline(self.out_dir, spec if spec.is_file() else None, **options)
             self._tacc_baseline = state
             if state.get("status") == "frozen":
@@ -3436,8 +3719,46 @@ class RealtimeAgent:
                   f"最终语义评审：{status}（blocking {blocking}）")
         return summary
 
+    def _refresh_agentic_cases(self) -> None:
+        previous = (self.delivery_checks or {}).get("t_acc") or {}
+        if previous.get("status") == "passed" or not self._can_edit_test():
+            return
+        build = self._build
+        doc = agentic_executor.build_agentic_case_mapping(
+            self.out_dir, self.spec, build["scaffold"], build["profile"], write=False)
+        path = file_scope.resolve_inside(self.out_dir, "tests/t_acc_cases.json")
+        if not path.exists() or json.loads(path.read_bytes()) != doc:
+            # Never sign unrelated workspace changes while refreshing the mapping.
+            problems = assembly.verify_g1_manifest(self.out_dir)
+            if problems:
+                raise ValueError("；".join(problems[:5]))
+            scaffold_contract.write_json(path, doc)
+            agentic_executor.refresh_agentic_g1(self.out_dir)
+        build["cases"] = doc
+
     def _run_delivery_checks(self) -> None:
-        """交付前做关系级核验与成品探活；缺契约/清单时降级为 missing，不阻断交付。"""
+        """Agentic 冒烟通过后，两条路线共用独立验收、证据绑定和最终评审。"""
+        checks = {}
+        if (self._build or {}).get("mode") == "agentic":
+            self._verification_pin = None
+            try:
+                self._check_inputs()
+                with agentic_executor._workspace_lock(self.out_dir):
+                    self._refresh_agentic_cases()
+                tested = execution.workspace_files(self.out_dir)
+                report = agentic_executor.verify_agentic_delivery(self.out_dir, self.spec, self._build)
+                if tested != execution.workspace_files(self.out_dir):
+                    raise ValueError("工程在验收期间变化，需重新验收")
+            except (OSError, RuntimeError, ValueError) as exc:
+                report = {"status": "failed", "detail": str(exc)}
+            checks["agentic"] = report
+            self.delivery_checks = checks
+            status = report["status"]
+            detail = str(report.get("detail") or report.get("report_path") or status)
+            self.emit("system", "delivery", self.plan_id, f"agentic_checks_{status}", detail)
+            if status != "passed":
+                self._open_gate("t_acc_failed", "T-ACC", detail, reason=detail)
+                return
         scaffold = check_scaffold(self.out_dir)
         manifest = probe_manifest(self.out_dir)
         for kind, report, prefix in (
@@ -3455,6 +3776,20 @@ class RealtimeAgent:
                     detail += f"｜stderr: {report['stderr_tail'].splitlines()[-1][:160]}"
             self.emit("system", kind, kind, f"{prefix}_{status}", detail)
 
+        if "agentic" in checks:
+            checks.update(scaffold=scaffold, manifest=manifest)
+            problems = assembly.verify_g1_manifest(self.out_dir)
+            for item in (scaffold, manifest):
+                if item["status"] not in {"passed", "skipped"}:
+                    problems.extend(item.get("issues") or [item["status"]])
+            for name in ("tests/t_acc_cases.json", "README.md", "requirements.lock",
+                         *self._build["profile"]["delivery_contract"].get("required_artifacts", [])):
+                if not file_scope.resolve_inside(self.out_dir, name).is_file():
+                    problems.append(f"缺少 {name}")
+            if problems:
+                detail = "；".join(problems[:5])
+                self._open_gate("t_acc_input_error", "T-ACC", detail, reason=detail)
+                return
         baseline = self._ensure_tacc_baseline()
         if self._assembled and manifest.get("status") in {"passed", "skipped", "failed"}:
             workbench_tacc.refresh_delivery_manifest(self.out_dir)
@@ -3471,7 +3806,7 @@ class RealtimeAgent:
             t_acc = {**t_acc, 'status': 'input_error', 'exit_code': 2,
                      'detail': '工程在验收期间变化，本次报告不能绑定当前工程'}
         self._verification_pin = None
-        self.delivery_checks = {"scaffold": scaffold, "manifest": manifest, "t_acc": t_acc}
+        self.delivery_checks = {**checks, "scaffold": scaffold, "manifest": manifest, "t_acc": t_acc}
         status = str(t_acc.get("status") or "skipped")
         failures = t_acc.get("failures") or []
         brief = "；".join(
@@ -4456,6 +4791,7 @@ class RealtimeAgent:
         with self.lock:
             if self._active_tasks or self._checkpointing:
                 raise RuntimeError("正在执行任务或处理存档，请稍后重置")
+            self._execution_mode = None
             if not self.started:
                 if self._has_stale_outputs():
                     archived = self._archive_outputs("stale")
@@ -4607,7 +4943,7 @@ class RealtimeAgent:
         "pending_gates", "_build", "delivery_checks", "_tacc_baseline", "_t_acc_round", "_final_review_round",
         "codegen", "auto_deps", "run_files_from", "request_context",
         "_input_pin", "_verification_pin", "_change_previews",
-        "_prepare_revision",
+        "_prepare_revision", "_execution_mode",
         "model_calls", "model_budget", "model_call_log", "run_id", "_run_seq",
     )
     _SAVE_EXCLUDE = {"archive", "saves", ".env", "cli-config.local.json", ".llm_config.json", ".git", "__pycache__"}

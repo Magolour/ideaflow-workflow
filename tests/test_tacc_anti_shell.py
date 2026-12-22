@@ -30,6 +30,31 @@ class AntiShellTest(unittest.TestCase):
         entry.write_text(source, encoding="utf-8")
         return entry.parent.parent.parent
 
+    def test_http_handler_reaches_only_called_api_functions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = self.write(Path(folder), """from http.server import ThreadingHTTPServer
+from calc import api
+class Handler:
+    def route(self):
+        api.dispatch()
+    do_GET = do_POST = route
+with ThreadingHTTPServer(('localhost', 0), Handler) as server:
+    server.serve_forever()
+""")
+            package = root / "src/calc"
+            (package / "api.py").write_text("from . import core, orphan\n"
+                "def dispatch(): core.run()\ndef unused(): orphan.run()\n")
+            (package / "core.py").write_text("def run(): pass")
+            scaffold = make_scaffold(["MOD-CORE"])
+            scaffold["modules"].append({"module_id": "API", "import_path": "calc.api"})
+            result = anti_shell.check(root, scaffold, "src/calc/cli.py")
+            self.assertEqual(result["status"], "passed", result)
+            scaffold["modules"].append({"module_id": "OTHER", "import_path": "calc.orphan"})
+            scaffold["assembly"]["must_import_modules"].append("OTHER")
+            result = anti_shell.check(root, scaffold, "src/calc/cli.py")
+            self.assertEqual([(i["module_id"], i["code"]) for i in result["issues"]],
+                             [("OTHER", "MODULE_NOT_CALLED")])
+
     def test_import_and_call_passes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             project = self.write(Path(folder),

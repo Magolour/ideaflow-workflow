@@ -3,6 +3,7 @@
 import ast
 import hashlib
 import json
+from collections import deque
 from pathlib import Path
 
 
@@ -89,7 +90,7 @@ def _module_tokens(item: dict) -> set[str]:
     return {token for token in tokens if token}
 
 
-def _imported_names(path: Path) -> set[str]:
+def _imported_names(path: Path, *, imports_only: bool = False) -> set[str]:
     tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
     names = set()
     for node in ast.walk(tree):
@@ -101,15 +102,29 @@ def _imported_names(path: Path) -> set[str]:
             if node.module:
                 names.add(node.module)
                 names.add(node.module.split(".")[0])
+                if imports_only:
+                    names.update(f"{node.module}.{alias.name}" for alias in node.names)
             elif node.level:
                 for alias in node.names:
                     names.add(alias.name)
-        elif isinstance(node, ast.Call):
+        elif not imports_only and isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name):
                 names.add(func.id)
             elif isinstance(func, ast.Attribute):
                 names.add(func.attr)
+    return names
+
+
+def _reachable_imports(entry_path: Path, imports_by_token: dict[str, set[str]]) -> set[str]:
+    names = _imported_names(entry_path, imports_only=True)
+    pending = deque(names)
+    while pending:
+        token = pending.popleft()
+        for imported in imports_by_token.get(token, ()):
+            if imported not in names:
+                names.add(imported)
+                pending.append(imported)
     return names
 
 
@@ -218,6 +233,8 @@ def check_scaffold(out_dir) -> dict:
 
     checked = 0
     python_files: set[int] = set()
+    imports_by_token: dict[str, set[str]] = {}
+    project_root = out_dir.resolve()
     for name, relative, item in files:
         target = out_dir / relative
         if not target.is_file():
@@ -235,7 +252,10 @@ def check_scaffold(out_dir) -> dict:
             checked += 1
             python_files.add(id(item))
             try:
-                _imported_names(target)
+                imports = _imported_names(target, imports_only=True)
+                if suffix == ".py" and target.resolve().is_relative_to(project_root):
+                    for token in _module_tokens(item):
+                        imports_by_token[token] = imports
             except SyntaxError as exc:
                 issues.append(f"模块 {name} 语法错误：{relative}:{exc.lineno} {exc.msg}")
         else:
@@ -298,7 +318,7 @@ def check_scaffold(out_dir) -> dict:
             issues.append(f"入口文件不存在：{entry}")
         elif must_import and entry_path.suffix.lower() == ".py":
             try:
-                names = _imported_names(entry_path)
+                names = _reachable_imports(entry_path, imports_by_token)
             except SyntaxError as exc:
                 issues.append(f"入口文件语法错误：{entry}:{exc.lineno} {exc.msg}")
                 names = set()

@@ -82,6 +82,11 @@ def adapt(manifest: dict[str, Any], project: str | Path,
         "files": _files(root),
         "lock_sha256": _sha256(lock) if lock.is_file() else "",
     }
+    if app_type == "web" and not static_web:
+        runtime = manifest.get("web_runtime") or {}
+        legacy["run_cmd"] = runtime.get("start_command") or legacy["run_cmd"]
+        if runtime.get("health_path"):
+            legacy["health_path"] = runtime["health_path"]
     if static_web:
         legacy["delivery_mode"] = str(contract.get("delivery") or "")
         legacy["required_artifacts"] = list(contract.get("required_artifacts") or [])
@@ -90,6 +95,6 @@ def adapt(manifest: dict[str, Any], project: str | Path,
         if health.get("expected_stdout_contains"):
             legacy["smoke_expect_stdout"] = health["expected_stdout_contains"]
     path = _health_path(health)
-    if path:
+    if path and "health_path" not in legacy:
         legacy["health_path"] = path
     return legacy

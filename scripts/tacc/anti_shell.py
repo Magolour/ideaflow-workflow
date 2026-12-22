@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +39,7 @@ def _aliases(tree: ast.AST, package: str, dynamic: list[str]) -> dict[str, str]:
                     aliases[item.asname] = item.name
                 else:
                     top = item.name.split(".")[0]
-                    aliases[top] = item.name
+                    aliases[top] = top
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 base = package.split(".") if package else []
@@ -140,6 +141,11 @@ class _CallCollector(ast.NodeVisitor):
             path = _call_path(node.func, self.aliases)
             if path:
                 self.paths.append(path)
+                if path in {"http.server.HTTPServer", "http.server.ThreadingHTTPServer"}:
+                    handler = (node.args[1] if len(node.args) > 1 else next(
+                        (kw.value for kw in node.keywords if kw.arg == "RequestHandlerClass"), None))
+                    if isinstance(handler, ast.Name):
+                        self.paths.append(f"{handler.id}.do_*")
         self.generic_visit(node)
 
 
@@ -152,14 +158,19 @@ def _module_defs(tree: ast.Module) -> dict[str, ast.AST]:
             for child in node.body:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     defs[f"{node.name}.{child.name}"] = child
+                elif isinstance(child, ast.Assign) and isinstance(child.value, ast.Name):
+                    for target in child.targets:
+                        method = defs.get(f"{node.name}.{child.value.id}")
+                        if isinstance(target, ast.Name) and method:
+                            defs[f"{node.name}.{target.id}"] = method
     return defs
 
 
-def _reachable_calls(tree: ast.Module, aliases: dict[str, str]) -> list[str]:
+def _reachable_calls(tree: ast.Module, aliases: dict[str, str], entry: str = "") -> list[str]:
     """Only calls reachable from module level or entry functions count."""
     defs = _module_defs(tree)
     paths: list[str] = []
-    pending: list[str] = []
+    pending: list[str] = [entry] if entry else []
     for statement in tree.body:
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
@@ -167,7 +178,7 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str]) -> list[str]:
         collector.visit(statement)
         paths.extend(collector.paths)
         for path in collector.paths:
-            if path in defs:
+            if path in defs or path.endswith(".do_*"):
                 pending.append(path)
             head = path.split(".", 1)[0]
             if head in defs:
@@ -175,6 +186,9 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str]) -> list[str]:
     seen: set[str] = set()
     while pending:
         name = pending.pop()
+        if name.endswith(".do_*"):
+            pending.extend(key for key in defs if key.startswith(name[:-1]))
+            continue
         if name in seen or name not in defs:
             continue
         seen.add(name)
@@ -188,12 +202,54 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str]) -> list[str]:
             collector.visit(statement)
         paths.extend(collector.paths)
         for path in collector.paths:
-            if path in defs and path not in seen:
+            if (path in defs or path.endswith(".do_*")) and path not in seen:
                 pending.append(path)
             head = path.split(".", 1)[0]
             if head in defs and head not in seen:
                 pending.append(head)
     return paths
+
+
+def _project_calls(root, scaffold, tree, aliases, dynamic):
+    files = {}
+    for module in scaffold.get("modules") or []:
+        if not isinstance(module, dict):
+            continue
+        name = module.get("import_path")
+        if not isinstance(name, str) or not all(p.isidentifier() for p in name.split(".")):
+            continue
+        rel = name.replace(".", "/") + ".py"
+        declared = module.get("file_path")
+        candidates = [declared] if declared else ["src/" + rel, rel]
+        for candidate in candidates:
+            source = (root / candidate).resolve()
+            if source.is_relative_to(root.resolve()) and source.is_file():
+                files[name] = source
+                break
+
+    imported = set(aliases.values())
+    calls = set()
+    queue = deque(_reachable_calls(tree, aliases))
+    parsed = {}
+    while queue:
+        call = queue.popleft()
+        if call in calls:
+            continue
+        calls.add(call)
+        name, _, member = call.rpartition(".")
+        if name not in files:
+            continue
+        if name not in parsed:
+            try:
+                child = ast.parse(files[name].read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError, SyntaxError):
+                continue
+            bindings = _aliases(child, name.rpartition(".")[0], dynamic)
+            imported.update(bindings.values())
+            parsed[name] = child, bindings
+        child, bindings = parsed[name]
+        queue.extend(_reachable_calls(child, bindings, member))
+    return imported, calls
 
 
 def check(project_root: str | Path, scaffold: dict[str, Any],
@@ -219,7 +275,7 @@ def check(project_root: str | Path, scaffold: dict[str, Any],
     package = _package_of(entry_rel, scaffold.get("root_package"))
     dynamic: list[str] = []
     aliases = _aliases(tree, package, dynamic)
-    call_paths = _reachable_calls(tree, aliases)
+    imports, call_paths = _project_calls(root, scaffold, tree, aliases, dynamic)
 
     module_rows = []
     for module_id in required_ids:
@@ -233,7 +289,7 @@ def check(project_root: str | Path, scaffold: dict[str, Any],
             value == imported_path
             or value.startswith(imported_path + ".")
             or imported_path.startswith(value + ".")
-            for value in aliases.values()
+            for value in imports
         )
         called = any(
             path == imported_path or path.startswith(imported_path + ".")

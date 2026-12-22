@@ -123,6 +123,34 @@ class StyleGateTest(unittest.TestCase):
 
 
 class ReviewGateTest(unittest.TestCase):
+    def test_package_imports_respect_direct_scaffold_dependencies(self):
+        module, scaffold, _ = greeter_setup()
+        module["allowed_imports"] = ["MOD-B"]
+        scaffold["modules"].extend([
+            {"module_id": "MOD-B", "import_path": "app.store", "allowed_imports": ["MOD-C"]},
+            {"module_id": "MOD-C", "import_path": "app.grading"},
+        ])
+        self.module = module
+        for statement, forbidden in [
+            ("from app import greeter as g, store", ""),
+            ("from app.store import load", ""),
+            ("import app.greeter as g\nimport app.store", ""),
+            ("from app import greeter, store, grading as other", "app.grading"),
+            ("from app.grading import score", "app.grading"),
+            ("import app.grading as other", "app.grading"),
+            ("import app.store.extra", "app.store.extra"),
+        ]:
+            with self.subTest(statement=statement):
+                self.test_source = statement + "\n" + CLEAN_TEST
+                self.write_files(CLEAN_MODULE)
+                report = review_gate.review_module(self.root, module, scaffold, run_tests=False)
+                if forbidden:
+                    self.assertEqual(report["status"], "failed")
+                    self.assertTrue(any(row["rule"] == "TEST-QUALITY"
+                                        and forbidden in row["message"] for row in report["issues"]))
+                else:
+                    self.assertEqual(report["status"], "passed", report["issues"])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -165,6 +193,57 @@ class ReviewGateTest(unittest.TestCase):
         }
         runtime.order = ["T1", "T1T", "T1R"]
         return runtime
+
+    def test_empty_and_skipped_discovery(self):
+        for body in ("pass", "@unittest.skip('skip')\nclass T(unittest.TestCase):\n"
+                     "    def test_one(self): self.assertTrue(True)"):
+            (self.root / self.module["test_file"]).write_text("import unittest\n" + body)
+            result = review_gate._run_module_tests(self.root, self.module)
+            self.assertEqual(result["status"], "failed", result)
+
+    def test_agentic_review_rejects_weakened_assertion_then_corrects_import(self):
+        from unittest.mock import patch
+
+        self.build["mode"] = "agentic"
+        runtime = self.make_agent()
+        self.addCleanup(runtime.close)
+        runtime.auto_execute = runtime.codegen = True
+        path = self.root / self.module["test_file"]
+        (self.root / "spec.json").write_text("{}")
+        original = "import forbidden_dependency\n" + self.test_source
+        path.write_text(original, encoding="utf8")
+
+        def edit(out_dir, **kwargs):
+            self.assertNotEqual(out_dir, self.root)
+            (out_dir / self.module["test_file"]).write_text(candidate, encoding="utf8")
+            return {"exit_code": 0}
+
+        with patch("agent.agentic_executor._run_cli", side_effect=edit):
+            candidate = ("import unittest\nclass Check(unittest.TestCase):\n"
+                         "    def test_less(self): self.assertEqual(1, 1)\n")
+            evidence = runtime._execute_task(runtime.tasks["T1R"])
+            self.assertNotEqual(evidence["exit_code"], 0)
+            self.assertIn("TEST_BODY_CHANGED", evidence["stdout_tail"])
+            self.assertEqual(path.read_text(encoding="utf8"), original)
+            candidate = self.test_source
+            evidence = runtime._execute_task(runtime.tasks["T1R"])
+            self.assertEqual(evidence["exit_code"], 0, evidence)
+            self.assertEqual(path.read_text(encoding="utf8"), candidate)
+
+    def test_review_test_only_before_freeze(self):
+        path = self.root / self.module["test_file"]
+        runtime = self.make_agent(provider=lambda *a, **kw: {"code": self.test_source})
+        self.addCleanup(runtime.close)
+        runtime.auto_execute = runtime.codegen = True
+        (self.root / "spec.json").write_text("{}")
+        for frozen in (False, True):
+            runtime._tacc_baseline = {"status": "frozen"} if frozen else None
+            path.write_text(self.test_source + "\n# comment  \n", encoding="utf8")
+            before = path.read_bytes()
+            evidence = runtime._execute_task(runtime.tasks["T1R"])
+            self.assertEqual(evidence["exit_code"] == 0, not frozen, evidence)
+            self.assertEqual(path.read_bytes() == before, frozen)
+            self.assertEqual((self.root / self.module["file_path"]).read_text(encoding="utf8"), self.clean)
 
     def test_review_report_is_structured_and_has_rule_file_line(self):
         self.write_files(self.clean + "\nVALUE = 1  \n")
@@ -221,6 +300,47 @@ class ReviewGateTest(unittest.TestCase):
         self.assertEqual(payload["repair_rounds"], 1)
         report = json.loads((self.root / "reviews/T1R.json").read_text(encoding="utf-8"))
         self.assertEqual(report["status"], "passed")
+
+    def test_validate_test_source_quality_tracks_testcase_helper_assertions(self):
+        import codegen
+
+        imp = self.module["import_path"]
+        good_helper = (
+            "import unittest\n"
+            f"from {imp} import add\n"
+            "class T(unittest.TestCase):\n"
+            "    def check_eq(self, a, b, exp):\n"
+            "        self.assertEqual(add(a, b), exp)\n"
+            "    def post(self, a, b, exp):\n"
+            "        self.check_eq(a, b, exp)\n"
+            "    def test_via_nested_helper(self):\n"
+            "        self.post(1, 2, 3)\n"
+        )
+        self.assertEqual(codegen.validate_test_source_quality(good_helper, self.module), [])
+
+        empty_helper = (
+            "import unittest\n"
+            f"from {imp} import add\n"
+            "class T(unittest.TestCase):\n"
+            "    def noop(self):\n"
+            "        add(1, 2)\n"
+            "    def test_empty(self):\n"
+            "        self.noop()\n"
+        )
+        self.assertIn("test_empty 没有任何断言",
+                      codegen.validate_test_source_quality(empty_helper, self.module))
+
+        tautology_helper = (
+            "import unittest\n"
+            f"from {imp} import add\n"
+            "class T(unittest.TestCase):\n"
+            "    def fake(self):\n"
+            "        self.assertTrue(True)\n"
+            "    def test_fake(self):\n"
+            "        self.fake()\n"
+        )
+        self.assertIn("test_fake 只有 assertTrue(True)",
+                      codegen.validate_test_source_quality(tautology_helper, self.module))
 
 
 if __name__ == "__main__":

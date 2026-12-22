@@ -96,6 +96,12 @@
 - 每个核心 ACC 至少 normal、boundary、error 各一条；生成器遇到模糊验收项时必须报“验收定义缺口”，不能自己编一个预期结果。
 - Web 项目复用同一映射文件，通过 `executor` 区分 `cli`（默认）/`http`/`page`/`browser`：HTTP 用例断言状态码与 JSON 字段，页面用例断言 HTML 内容，浏览器用例在 `execution.steps` 里执行真实页面动作并包含观察性断言；浏览器驱动不可用时判 `blocked`（报告为 error 类别，不计通过、不退回 HTTP 代替）。所有 case 统一记录 `source_ref` 与 `source_hash` 绑定冻结验收来源。
 
+### Agentic 路线
+
+装配按骨架的 Python 测试文件发现真实的 `unittest.TestCase` 方法。例如 `test_acc_01_boundary_empty` 对应 ACC-01 的 boundary 场景。模块只有一个明确的验收归属时可以省略编号。未标分类的测试按唯一适用类别或 normal 处理。归属不明确的测试仅参与冒烟，不能复制同一方法补齐多类覆盖。
+
+`artifacts/agentic_delivery.json` 只记录前置冒烟。正式验收沿用冻结基线与 `run_t_acc.py`。硬门 3 复核工作区、政策、基线、独立验收报告和最终评审报告的哈希，全部通过才允许人工确认。HTTP 和首页检查只证明相应的服务行为，不能替代浏览器交互证据。
+
 ## 7. 报告与失败分类
 
 唯一报告：`acceptance_report.json`，字段见 `contracts/v2/acceptance-report.schema.json`。

@@ -54,6 +54,35 @@ class ScaffoldCheckTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["modules"], 1)
 
+    def test_entry_reaches_store_through_api(self):
+        self.contract({
+            "modules": [
+                {"id": "M-01", "file_path": "store.py"},
+                {"id": "M-02", "file_path": "api.py", "allowed_imports": ["M-01"]},
+            ],
+            "assembly": {"entry_file": "main.py", "must_import_modules": ["M-01", "M-02"]},
+        })
+        self.write("main.py", "import api\n")
+        self.write("api.py", "import store\n")
+        self.write("store.py", "records = {}\n")
+        report = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(report["status"], "passed", report["issues"])
+
+    def test_package_import_leaves_orphan_unreachable(self):
+        self.contract({
+            "modules": [
+                {"id": "M-01", "file_path": "app/api.py", "import_path": "app.api"},
+                {"id": "M-02", "file_path": "app/orphan.py", "import_path": "app.orphan"},
+            ],
+            "assembly": {"entry_file": "main.py", "must_import_modules": ["M-01", "M-02"]},
+        })
+        self.write("main.py", "from app import api\n")
+        self.write("app/api.py", "records = {}\n")
+        self.write("app/orphan.py", "import app.orphan\n")
+        report = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["issues"], ["入口 main.py 未真实引用模块：M-02"])
+
     def test_syntax_error_in_module_is_reported(self):
         self.contract({"modules": [{"id": "M-01", "file": "parser.py"}]})
         self.write("parser.py", "def broken(:\n")

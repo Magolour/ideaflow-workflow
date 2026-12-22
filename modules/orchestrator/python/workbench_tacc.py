@@ -1264,6 +1264,14 @@ def mark_manifest_verified(root):
 
 
 def repair_module(root, build, task, provider, evidence, *, failure=None):
+    result = repair_candidate(root, build, task, provider, evidence, failure=failure)
+    if result.get("proposal") is not None:
+        task["_repair_proposal"] = {"proposal": result["proposal"], "failure": evidence.get("stdout_tail", "")}
+        raise ValueError(f"需人工批准重新对齐骨架契约：{result['proposal'].get('reason', '')}")
+    return result
+
+
+def repair_candidate(root, build, task, provider, evidence, *, failure=None):
     scaffold = build["scaffold"]
     module = codegen.match_module(scaffold, task)
     if not module:
@@ -1290,11 +1298,8 @@ def repair_module(root, build, task, provider, evidence, *, failure=None):
         root, module, scaffold, failure_data,
         lambda system, user: provider(system, user, request_id=rid), round_no=round_no,
         approved_retry=approval, spec=spec, profile=build.get("profile"))
-    if result.get("proposal") is not None:
-        if approval:
-            raise ValueError("重新对齐失败：未返回实现，请人工核对规格与骨架差异")
-        task["_repair_proposal"] = {"proposal": result["proposal"], "failure": evidence.get("stdout_tail", "")}
-        raise ValueError(f"需人工批准重新对齐骨架契约：{result['proposal'].get('reason', '')}")
+    if result.get("proposal") is not None and approval:
+        raise ValueError("重新对齐失败：未返回实现，请人工核对规格与骨架差异")
     return result
 
 

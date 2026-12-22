@@ -27,6 +27,29 @@ class WebFixtureTest(unittest.TestCase):
         self.adapter = project_adapters.WebAdapter()
         self.workspace = self.adapter.prepare_workspace(FIXTURE, self.root / "attempt-01")
 
+    def test_service_without_ready_banner_or_json_contract(self):
+        (self.root / "server.py").write_text("""
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == '/api/health' else 404)
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok"}')
+HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+""")
+        runtime = {"delivery": "web_service", "url": "http://127.0.0.1:{port}/",
+                   "start_command": ["python", "server.py", "{port}"], "health_path": "/api/health"}
+        session = self.adapter.start(self.root, contract=runtime, timeout=2)
+        try:
+            health = self.adapter.health_check(session)
+            self.assertEqual(health["status"], "passed")
+            self.assertEqual(health["payload"], {"status": "ok"})
+            session.contract["health_expect"] = {"status": 200, "json": {"ok": True}}
+            self.assertEqual(self.adapter.health_check(session)["status"], "failed")
+        finally:
+            self.adapter.stop(session)
+
     def test_start_health_api_page_and_cleanup(self):
         checks = [
             {"id": "page-home", "type": "page", "path": "/",

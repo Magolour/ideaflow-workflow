@@ -693,10 +693,34 @@ def validate_test_source_quality(test_code: str, module: dict) -> list[str]:
             )
             if not (node.module == target or node.module.startswith(f"{target}.") or imports_target):
                 problems.append(f"单测越权 import 业务模块：{node.module}")
+    owner_methods: dict[int, dict[str, ast.AST]] = {}
+    for cls in ast.walk(tree):
+        if isinstance(cls, ast.ClassDef):
+            cls_methods = {
+                item.name: item for item in cls.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            for item in cls_methods.values():
+                owner_methods[id(item)] = cls_methods
+
+    def collect_asserts(func_node: ast.AST, cls_methods: dict[str, ast.AST],
+                        visited: set[int]) -> list[ast.Call]:
+        if id(func_node) in visited:
+            return []
+        visited.add(id(func_node))
+        found: list[ast.Call] = []
+        for node in ast.walk(func_node):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if node.func.attr.startswith("assert"):
+                found.append(node)
+            elif (isinstance(node.func.value, ast.Name) and node.func.value.id == "self"
+                  and node.func.attr in cls_methods):
+                found.extend(collect_asserts(cls_methods[node.func.attr], cls_methods, visited))
+        return found
+
     for method in methods:
-        asserts = [node for node in ast.walk(method)
-                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                   and node.func.attr.startswith("assert")]
+        asserts = collect_asserts(method, owner_methods.get(id(method), {}), set())
         if not asserts:
             problems.append(f"{method.name} 没有任何断言")
         elif all(isinstance(node, ast.Call) and node.func.attr == "assertTrue"

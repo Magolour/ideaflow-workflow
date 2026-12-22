@@ -520,6 +520,13 @@ def _runtime_body(project, manifest, evidence, timeout, port, probe_path, releas
             return checks
         launches.extend([("readme_execute", readme_argv), ("launcher", script_argv)])
     for index, (name, command) in enumerate(launches):
+        # CLI arguments override PORT on services using argparse.
+        command = [part.replace("{port}", str(port)) for part in command]
+        for i, part in enumerate(command):
+            if part == "--port" and i + 1 < len(command) and command[i + 1].isdigit():
+                command[i + 1] = str(port)
+            elif re.fullmatch(r"--port=\d+", part):
+                command[i] = f"--port={port}"
         proc = None
         success = False
         detail = "启动未执行"

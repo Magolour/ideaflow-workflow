@@ -8,6 +8,7 @@ semantically wrong implementation cannot be reported as a passed review.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import subprocess
@@ -16,8 +17,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import codegen
+from execution_loop import _decode, unittest_passed
 import style_gate
-from win_process import hidden_process_kwargs
+from process_capture import run_command
 
 REVIEW_VERSION = "deterministic-review-v2"
 
@@ -84,7 +86,7 @@ def _run_module_tests(root: Path, module: dict) -> dict:
     if not test_path.is_file():
         return {"status": "not_verified", "detail": f"测试文件不存在：{test_relative}"}
     test_dir = test_path.parent.relative_to(root).as_posix()
-    command = [sys.executable, "-m", "unittest", "discover", "-s", test_dir,
+    command = [sys.executable, "-B", "-m", "unittest", "discover", "-s", test_dir,
                "-p", test_path.name, "-v"]
     import os as _os
     python_paths = [str(root)]
@@ -99,18 +101,18 @@ def _run_module_tests(root: Path, module: dict) -> dict:
     existing = run_env.get("PYTHONPATH", "")
     run_env["PYTHONPATH"] = _os.pathsep.join(python_paths + ([existing] if existing else []))
     try:
-        completed = subprocess.run(
-            command, cwd=str(root), capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=60, env=run_env, **hidden_process_kwargs())
+        completed = run_command(command, cwd=root, timeout=60, env=run_env)
     except subprocess.TimeoutExpired:
         return {"status": "failed", "command": command, "exit_code": 124,
                 "detail": "模块行为测试超时"}
-    output = (completed.stdout or "") + "\n" + (completed.stderr or "")
+    stderr = _decode(completed.stderr)
+    output = _decode(completed.stdout) + "\n" + stderr
+    passed = unittest_passed(completed.returncode, stderr)
     return {
-        "status": "verified" if completed.returncode == 0 else "failed",
+        "status": "verified" if passed else "failed",
         "command": command,
         "exit_code": completed.returncode,
-        "detail": "模块行为测试通过" if completed.returncode == 0 else output[-2000:],
+        "detail": "模块行为测试通过" if passed else output[-2000:],
     }
 
 
@@ -154,6 +156,76 @@ def _behavior_findings(root: Path, module: dict, spec: dict | None,
             "message": "模块行为测试未通过：" + str(result.get("detail") or "")[-600:],
         })
     return issues, result
+
+
+def validate_test_edit(original, candidate, module, scaffold):
+    def body(data):
+        tree = ast.parse(data)
+        imports = {}
+        for node in tree.body:
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            base = "." * node.level + (node.module or "") if isinstance(node, ast.ImportFrom) else ""
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound == "*" or bound in imports:
+                    raise ValueError("AMBIGUOUS_TEST_IMPORT")
+                imports[bound] = (base, alias.name)
+        tree.body = [node for node in tree.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
+        return ast.dump(tree), imports
+
+    old, before = body(original)
+    new, after = body(candidate)
+    if old != new:
+        raise ValueError("TEST_BODY_CHANGED")
+    # Never let an import rebind an assertion helper or shadow a builtin.
+    for name, binding in after.items():
+        if before.get(name) != binding:
+            base, symbol = binding
+            if (base or symbol) != module["import_path"] or name not in before:
+                raise ValueError("TEST_IMPORT_REBOUND")
+    source = candidate.decode("utf-8")
+    if style_gate.check_source(source, module["test_file"]) or _test_quality(source, module, scaffold):
+        raise ValueError("TEST_QUALITY_FAILED")
+
+
+def _test_quality(source: str, module: dict, scaffold: dict) -> list[str]:
+    problems = codegen.validate_test_source_quality(source, module)
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return problems
+
+    paths = {item["module_id"]: item["import_path"] for item in scaffold.get("modules", [])}
+    allowed = {module["import_path"]}
+    allowed.update(paths[mid] for mid in module.get("allowed_imports") or [] if mid in paths)
+    packages = {path.rpartition(".")[0] for path in paths.values() if "." in path}
+    business_roots = {path.split(".")[0] for path in paths.values()}
+
+    # The generator lacks the scaffold. Replace only its import diagnostics at review time.
+    prefix = "单测越权 import 业务模块："
+    problems = [problem for problem in problems if not problem.startswith(prefix)]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                problems.append(prefix + "." * node.level + base)
+                continue
+            if base in packages and base not in paths.values():
+                names = [f"{base}.{alias.name}" for alias in node.names]
+            else:
+                names = [base]
+        else:
+            continue
+        for name in names:
+            if name in allowed:
+                continue
+            if name.split(".")[0] not in business_roots and codegen._stdlib_root(name):
+                continue
+            problems.append(prefix + name)
+    return problems
 
 
 def _review_single(root: Path, module: dict, scaffold: dict, *, task_id: str,
@@ -200,7 +272,7 @@ def _review_single(root: Path, module: dict, scaffold: dict, *, task_id: str,
                     issues.append(_issue("CONTRACT", "blocking", relative, None, None,
                                          problem, module=module, spec=spec))
             if relative == test_path:
-                for problem in codegen.validate_test_source_quality(source, module):
+                for problem in _test_quality(source, module, scaffold):
                     issues.append(_issue("TEST-QUALITY", "blocking", relative, None, None,
                                          problem, module=module, spec=spec))
         else:

@@ -383,6 +383,10 @@ def normalize_web_contract(profile_or_contract: dict) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("Web 画像必须声明 web 运行契约")
     contract = dict(FIXTURE_WEB_CONTRACT)
+    if raw.get("delivery") == "web_service":
+        contract["health_expect"] = {"status": 200}
+        if raw.get("url") and raw.get("health_path"):
+            contract["ready_pattern"] = ""
     contract.update({k: v for k, v in raw.items() if v is not None})
     if not contract.get("start_command"):
         raise ValueError("Web 运行契约缺少 start_command")
@@ -721,8 +725,8 @@ class WebAdapter(ProjectAdapter):
         for stream, channel in ((process.stdout, "stdout"), (process.stderr, "stderr")):
             threading.Thread(target=pump, args=(stream, channel), daemon=True).start()
         self._write_log(session)
-        ready_url = ""
         pattern = contract.get("ready_pattern") or ""
+        ready_url = base_url if not pattern and session.health_path else ""
         compiled = re.compile(pattern) if pattern else None
         deadline = time.monotonic() + ready_timeout
         try:
@@ -1154,7 +1158,10 @@ class WebAdapter(ProjectAdapter):
             try:
                 process.kill()
             except OSError:
-                pass
+                if process.poll() is None:
+                    raise
+            # TerminateProcess is asynchronous on Windows. Reap before reporting stopped.
+            process.wait(timeout=4)
 
     def stop(self, session: WebSession | None) -> None:
         if session is None or session.stopped:
