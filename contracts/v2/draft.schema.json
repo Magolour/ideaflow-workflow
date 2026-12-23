@@ -21,7 +21,8 @@
     "constraints_checked",
     "packages",
     "estimate",
-    "declined_requirements"
+    "declined_requirements",
+    "design"
   ],
   "properties": {
     "draft_id": {
@@ -270,6 +271,19 @@
       "items": {
         "type": "string"
       }
+    },
+    "design": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "本次新草案必须提供的工程设计边界：模块职责与调用、接口契约、共享资源维护方与访问方式、依赖、交付入口与实际路径、设计缺口"
+    },
+    "features_fingerprint": {
+      "type": "string",
+      "description": "生成草案时绑定的功能清单内容指纹；旧草案可为空"
+    },
+    "protocol_version": {
+      "type": "string",
+      "description": "草案工程设计与补齐协议版本"
     }
   }
 }

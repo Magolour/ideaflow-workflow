@@ -240,6 +240,13 @@
             "items": {
               "type": "string"
             }
+          },
+          "acceptance_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "稳定验收 ID 列表；与 acceptance 顺序一致"
           }
         }
       }

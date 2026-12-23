@@ -312,6 +312,16 @@
             "items": {
               "type": "string"
             }
+          },
+          "additional_files": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.)[^\\x00]+$"
+            },
+            "description": "同一模块的附加 Web 资源文件（如多页面 HTML）；首个主文件仍在 file_path"
           }
         },
         "allOf": [

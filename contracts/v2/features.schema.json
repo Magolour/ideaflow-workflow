@@ -30,8 +30,7 @@
     },
     "features": {
       "type": "array",
-      "minItems": 3,
-      "maxItems": 12,
+      "minItems": 1,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -39,9 +38,10 @@
           "id",
           "name",
           "description",
-          "source_refs",
           "inferred",
-          "priority"
+          "priority",
+          "requirement_refs",
+          "source_refs"
         ],
         "properties": {
           "id": {
@@ -61,7 +61,7 @@
           "source_refs": {
             "type": "array",
             "minItems": 1,
-            "description": "来源：主张编号、方案编号或需求编号，至少一条",
+            "description": "兼容旧版字段：等价于 requirement_refs，仅允许冻结需求 R 编号；新输出同时保留 requirement_refs",
             "items": {
               "type": "string"
             }
@@ -72,6 +72,84 @@
           },
           "priority": {
             "$ref": "enums.schema.json#/$defs/priority"
+          },
+          "module_key": {
+            "type": "string",
+            "minLength": 1,
+            "description": "可选模块分组键；职责、接口或数据归属相关的功能使用相同值"
+          },
+          "module_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "可选模块名称"
+          },
+          "shared_resources": {
+            "type": "array",
+            "description": "可选：该功能所在模块维护或消费的共享资源声明",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "name": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "owner",
+                    "consumer"
+                  ]
+                },
+                "owner_module": {
+                  "type": "string"
+                },
+                "maintainer": {
+                  "type": "string"
+                },
+                "contract": {},
+                "contract_version": {
+                  "type": "string"
+                },
+                "contract_hash": {
+                  "type": "string"
+                },
+                "access_interface": {
+                  "type": "string"
+                },
+                "interfaces": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "requirement_refs": {
+            "type": "array",
+            "minItems": 1,
+            "description": "功能依据：冻结需求 R 编号（只能来自当前快照/引用目录的 requirement 类型），至少一条",
+            "items": {
+              "type": "string",
+              "pattern": "^R-[0-9]+$"
+            }
+          },
+          "evidence_refs": {
+            "type": "array",
+            "description": "辅助证据：BDEC、主张 CLM、方案 OPT、约束等编号；不能代替 requirement_refs 的需求覆盖",
+            "items": {
+              "type": "string"
+            }
           }
         }
       }

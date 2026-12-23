@@ -97,12 +97,16 @@
     },
     "fact_checks": {
       "type": "array",
-      "items": {"type": "object"},
+      "items": {
+        "type": "object"
+      },
       "description": "技术事实核验记录及证据位置，随需求来源链传入规格与验收"
     },
     "engineering_tasks": {
       "type": "array",
-      "items": {"type": "object"},
+      "items": {
+        "type": "object"
+      },
       "description": "实现风险转入的工程任务，保留需求/验收引用和关闭证据要求"
     },
     "review": {
@@ -267,6 +271,42 @@
             }
           },
           "state_changes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "shared_resources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "deliverables": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "module_key": {
+            "type": "string",
+            "description": "设计模块稳定键（来源 Draft.design.modules.module_key）"
+          },
+          "module_kind": {
+            "type": "string",
+            "description": "模块类型：business 或 support"
+          },
+          "support_necessity": {
+            "type": "string",
+            "description": "技术支撑模块必要性说明"
+          },
+          "design_source": {
+            "type": "string",
+            "description": "技术支撑模块来源说明"
+          },
+          "shared_resource_ids": {
             "type": "array",
             "items": {
               "type": "string"
@@ -504,6 +544,16 @@
       "items": {
         "type": "string"
       }
+    },
+    "design_contract": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "规格生成时冻结的工程设计契约：模块边界、接口语义、共享资源、交付路径与设计缺口"
+    },
+    "source_binding": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "规格来源绑定：快照、评审、草案内容哈希、功能指纹与设计协议版本"
     }
   }
 }
