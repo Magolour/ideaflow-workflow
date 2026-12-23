@@ -707,15 +707,50 @@ class Handler(BaseHTTPRequestHandler):
         if codegen in ("0", "off", "false", "no"):
             headers["X-IdeFlow-Codegen"] = "off"
             headers["X-IdeFlow-Deps"] = "off"  # 离线模式整轮不调模型
-        request = urllib.request.Request(
-            Config.upstream("orchestrator") + "/api/start", data=body, method="POST",
-            headers=headers)
+        def _post_start(req_headers: dict[str, str]):
+            req = urllib.request.Request(
+                Config.upstream("orchestrator") + "/api/start", data=body, method="POST",
+                headers=req_headers)
+            return _NO_PROXY_OPENER.open(req, timeout=180.0)
+
         try:
-            with _NO_PROXY_OPENER.open(request, timeout=180.0) as response:
+            with _post_start(headers) as response:
                 self._send(response.status, response.read(),
                            response.headers.get("Content-Type") or "application/json")
         except urllib.error.HTTPError as error:
-            self._send(error.code, error.read() or b"", "application/json")
+            raw_err = error.read() or b""
+            # 服务重启后尚未启动编排任务的工程默认处于 paused=True，用户主动发起 /api/start-from-run 时自动恢复并重试一次。
+            if error.code == 409 and "请先恢复工程" in raw_err.decode("utf-8", "replace"):
+                proj_headers = _project_headers(self.headers)
+                prog_status, prog = _http_json(
+                    "GET", Config.upstream("orchestrator") + "/api/progress", headers=proj_headers)
+                if prog_status == 200 and isinstance(prog, dict) and prog.get("paused") and not prog.get("started"):
+                    pid = (proj_headers.get("X-IdeaFlow-Project")
+                           or prog.get("project_id") or prog.get("active_project_id") or "")
+                    if pid:
+                        res_status, res_body = _http_json(
+                            "POST",
+                            Config.upstream("orchestrator") + f"/api/projects/{urllib.parse.quote(str(pid), safe='')}/resume",
+                            {},
+                            headers=proj_headers,
+                        )
+                        if res_status == 200:
+                            retry_headers = dict(headers)
+                            if isinstance(res_body, dict) and res_body.get("active_epoch") is not None:
+                                retry_headers["X-IdeaFlow-Epoch"] = str(res_body["active_epoch"])
+                            try:
+                                with _post_start(retry_headers) as response:
+                                    self._send(response.status, response.read(),
+                                               response.headers.get("Content-Type") or "application/json")
+                                return
+                            except urllib.error.HTTPError as retry_err:
+                                self._send(retry_err.code, retry_err.read() or b"", "application/json")
+                                return
+                            except (urllib.error.URLError, socket.timeout, ConnectionError) as retry_err:
+                                self._error(502, "UPSTREAM_UNAVAILABLE", "编排器不可用",
+                                            reason=str(getattr(retry_err, "reason", retry_err)))
+                                return
+            self._send(error.code, raw_err, "application/json")
         except (urllib.error.URLError, socket.timeout, ConnectionError) as error:
             self._error(502, "UPSTREAM_UNAVAILABLE", "编排器不可用",
                         reason=str(getattr(error, "reason", error)))

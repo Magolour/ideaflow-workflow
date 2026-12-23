@@ -511,6 +511,11 @@ def build_pair_prompt(task: dict, module: dict, scaffold: dict, *,
             payload[key] = context[key]
     if isinstance((context.get("web_contract") or module.get("web_contract")), dict):
         payload["web_contract"] = context.get("web_contract") or module["web_contract"]
+    import scaffold_contract as _sc
+    schema_owner = _sc.identify_shared_schema_owner(spec, scaffold)
+    schema_rule = _sc.shared_schema_prompt_rule(spec, scaffold, module)
+    if schema_owner:
+        payload["shared_schema_owner"] = schema_owner
     user = (
         "工程骨架契约（JSON）：\n"
         f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
@@ -518,7 +523,8 @@ def build_pair_prompt(task: dict, module: dict, scaffold: dict, *,
         "必须实现 requirements/acceptance/design_decisions 描述的业务行为，"
         "接口、参数、返回、错误语义和交付方式不得偏离冻结上下文；"
         "若存在 web_contract，后端实现必须严格匹配其中 checks 的 API 路径、JSON 字段、状态码与错误文案。"
-        "单测文件路径固定为 module.test_file，class 名自拟，方法名以 test_ 开头。"
+        + (f"\n{schema_rule}\n" if schema_rule else "")
+        + "单测文件路径固定为 module.test_file，class 名自拟，方法名以 test_ 开头。"
         "只返回 JSON：{\"code\":\"模块源码\",\"test_code\":\"单测源码\",\"notes\":\"说明\"}。"
     )
     return PAIR_SYSTEM_PROMPT + SIGNATURE_RULE, user

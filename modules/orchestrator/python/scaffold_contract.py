@@ -459,6 +459,111 @@ def _test_file_path(test_dir: str, file_path: str, used: set[str]) -> str:
     return candidate
 
 
+_DB_SPEC_HINTS = (
+    "sqlite", "sqlite3", "sql", "database", "数据库", "建表", "表结构", "schema", "ddl", "持久化",
+)
+_DATA_LAYER_HINTS = (
+    "sqlite", "sql", "db", "database", "schema", "storage", "store", "repo",
+    "repository", "model", "models", "init_db", "get_conn", "connect",
+    "数据层", "数据库", "存储", "建表", "表结构", "持久化", "数据访问", "初始化",
+)
+
+
+def identify_shared_schema_owner(spec: dict | None, scaffold: dict | None) -> dict | None:
+    """识别多模块共享数据库/SQLite 时的唯一 Schema 负责模块（如数据层 M-01）。"""
+    modules = [m for m in ((scaffold or {}).get("modules") or [])
+               if isinstance(m, dict) and m.get("language", "python") == "python"]
+    if len(modules) < 2:
+        return None
+    spec_text_parts = [str((spec or {}).get("architecture") or "")]
+    for dec in (spec or {}).get("decisions") or []:
+        if isinstance(dec, dict):
+            spec_text_parts.extend(str(dec.get(k) or "") for k in ("scope", "choice", "reason"))
+    for mod in (spec or {}).get("modules") or []:
+        if isinstance(mod, dict):
+            spec_text_parts.extend(str(mod.get(k) or "") for k in ("name", "responsibility"))
+    for mod in modules:
+        spec_text_parts.append(str(mod.get("responsibility") or ""))
+        spec_text_parts.append(str(mod.get("file_path") or ""))
+    joined = " ".join(spec_text_parts).lower()
+    if not any(hint in joined for hint in _DB_SPEC_HINTS):
+        return None
+    storage = "sqlite" if "sqlite" in joined else "database"
+    in_degree: dict[str, int] = {str(m.get("module_id") or ""): 0 for m in modules}
+    for mod in modules:
+        for dep in mod.get("allowed_imports") or []:
+            if dep in in_degree:
+                in_degree[dep] += 1
+    best_mod = None
+    best_score = -1
+    for idx, mod in enumerate(modules):
+        mid = str(mod.get("module_id") or "")
+        exports = [str(e.get("name") or "") for e in (mod.get("exports") or []) if isinstance(e, dict)]
+        blob = " ".join([
+            mid, str(mod.get("file_path") or ""), str(mod.get("import_path") or ""),
+            str(mod.get("responsibility") or ""), " ".join(exports),
+        ]).lower()
+        score = 0
+        if not (mod.get("allowed_imports") or []):
+            score += 10
+        if any(hint in blob for hint in _DATA_LAYER_HINTS):
+            score += 8
+        score += 2 * in_degree.get(mid, 0)
+        if idx == 0 or mid.endswith("M-01"):
+            score += 1
+        if score > best_score:
+            best_score = score
+            best_mod = mod
+    if best_mod is None or best_score < 11:
+        return None
+    return {
+        "module_id": str(best_mod["module_id"]),
+        "file_path": str(best_mod["file_path"]),
+        "import_path": str(best_mod["import_path"]),
+        "exports": [str(e.get("name") or "") for e in (best_mod.get("exports") or []) if isinstance(e, dict)],
+        "storage": storage,
+    }
+
+
+def shared_schema_prompt_rule(spec: dict | None, scaffold: dict | None, module: dict | None) -> str:
+    """生成防多模块 SQLite/数据库表结构漂移的统一 Schema 约束提示。"""
+    if not isinstance(module, dict) or module.get("language", "python") != "python":
+        return ""
+    owner = identify_shared_schema_owner(spec, scaffold)
+    if not owner:
+        return ""
+    if str(module.get("module_id") or "") == owner["module_id"]:
+        return (
+            f"【共享 Schema 唯一来源】本模块（{owner['module_id']} / {owner['file_path']}）是全工程 "
+            f"{owner['storage']} 表结构的唯一权威定义层：请集中定义并导出统一的建表 DDL（CREATE TABLE IF NOT EXISTS ...）、"
+            "完整列类型与约束（NOT NULL/UNIQUE/CHECK/FOREIGN KEY）以及数据库连接/初始化接口，供其他业务模块直接复用。"
+        )
+    exports_hint = f"（可用导出：{', '.join(owner['exports'][:10])}）" if owner["exports"] else ""
+    return (
+        f"【禁止重复建表】全工程 {owner['storage']} 表结构唯一来源为 {owner['module_id']}"
+        f"（{owner['file_path']}，导入路径 {owner['import_path']}）{exports_hint}。"
+        f"严禁在本模块独立编写 CREATE TABLE / DDL 建表语句或另起一套列约束定义；"
+        f"必须直接 import 并复用 {owner['import_path']} 提供的统一 Schema、表初始化与数据库连接接口，避免多模块表结构漂移。"
+    )
+
+
+def _bind_shared_schema_imports(spec: dict, modules: list[dict]) -> None:
+    """当工程存在无上游依赖的共享数据层（如 M-01）时，授权其余业务 Python 模块导入该数据层。"""
+    owner = identify_shared_schema_owner(spec, {"modules": modules})
+    if not owner:
+        return
+    owner_mod = next((m for m in modules if m.get("module_id") == owner["module_id"]), None)
+    if not owner_mod or owner_mod.get("allowed_imports"):
+        return
+    for mod in modules:
+        if mod.get("language", "python") != "python":
+            continue
+        if mod["module_id"] == owner["module_id"]:
+            continue
+        if owner["module_id"] not in mod["allowed_imports"]:
+            mod["allowed_imports"].append(owner["module_id"])
+
+
 def _check_import_graph(modules: list[dict]) -> None:
     known = {module["module_id"] for module in modules}
     for module in modules:
@@ -714,6 +819,7 @@ def build_scaffold_contract(
             module_row["state_changes"] = list(module["state_changes"])
         modules.append(module_row)
 
+    _bind_shared_schema_imports(spec, modules)
     _check_import_graph(modules)
 
     file_paths = [module["file_path"] for module in modules]

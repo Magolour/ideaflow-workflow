@@ -433,3 +433,96 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(self.manager.progress_fields()["lifecycle"], "interrupted")
         self.assertTrue(self.manager.agent.interrupted)
         self.assertTrue(self.manager.agent.global_paused)
+
+    def test_start_from_run_auto_resumes_paused_unstarted_project_after_restart(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import urllib.request
+        import urllib.error
+
+        calls = []
+        state = {"paused": True, "started": False, "epoch": 2}
+
+        class FakeReq(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                body = json.dumps({
+                    "spec_id": "SPEC-DEMO-001", "version": 1, "hash": "a" * 64,
+                    "status": "confirmed", "modules": [], "acceptance": [],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class FakeOrch(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _reply(self, code, payload):
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                calls.append(("GET", self.path))
+                if self.path == "/api/progress":
+                    self._reply(200, {
+                        "paused": state["paused"], "started": state["started"],
+                        "project_id": "prj_restart_1", "active_epoch": state["epoch"],
+                    })
+                    return
+                self._reply(200, {})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                calls.append(("POST", self.path))
+                if self.path == "/api/start":
+                    if state["paused"]:
+                        self._reply(409, {"error": "请先恢复工程"})
+                        return
+                    self._reply(200, {"ok": True, "plan_id": "PLAN-SPEC-DEMO-001"})
+                    return
+                if self.path == "/api/projects/prj_restart_1/resume":
+                    state["paused"] = False
+                    state["epoch"] += 1
+                    self._reply(200, {"paused": False, "active_epoch": state["epoch"]})
+                    return
+                self._reply(404, {"error": "not found"})
+
+        req_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeReq)
+        orch_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeOrch)
+        gw_srv = ThreadingHTTPServer(("127.0.0.1", 0), gateway.Handler)
+        for srv in (req_srv, orch_srv, gw_srv):
+            threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+        old_req, old_orch = gateway.Config.requirements, gateway.Config.orchestrator
+        gateway.Config.requirements = f"http://127.0.0.1:{req_srv.server_address[1]}"
+        gateway.Config.orchestrator = f"http://127.0.0.1:{orch_srv.server_address[1]}"
+        self.addCleanup(setattr, gateway.Config, "requirements", old_req)
+        self.addCleanup(setattr, gateway.Config, "orchestrator", old_orch)
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        url = f"http://127.0.0.1:{gw_srv.server_address[1]}/api/start-from-run?run_id=run-1&codegen=off"
+        with opener.open(url, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            payload = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertIn(("POST", "/api/projects/prj_restart_1/resume"), calls)
+        self.assertEqual(calls.count(("POST", "/api/start")), 2)
+
+        # 安全边界：若工程已启动（started=True）且暂停中，绝不静默自动恢复，仍返回 409
+        calls.clear()
+        state.update(paused=True, started=True)
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            opener.open(url, timeout=10)
+        self.assertEqual(err.exception.code, 409)
+        self.assertNotIn(("POST", "/api/projects/prj_restart_1/resume"), calls)
