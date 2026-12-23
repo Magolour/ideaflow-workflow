@@ -77,7 +77,7 @@ class CandidateTest(unittest.TestCase):
         replace.assert_called_once()
         src, dst = map(Path, replace.call_args.args)
         self.assertEqual(src.parent, dst.parent)
-        self.assertEqual(dst, self.source)
+        self.assertEqual(dst, self.source.resolve())
 
     def test_failure_preserves_source(self):
         result = self.verify(b"VALUE = 2\n")
@@ -221,7 +221,6 @@ class AgentTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             real_dir = Path(tmp).resolve()
             # 模拟 Windows 8.3 短路径（如 RUNNER~1 vs runneradmin）：无符号链接且 samefile 为真时允许通过
-            alias = real_dir / "." / ""
             canonical = execution_loop._canonical_safe_root(str(real_dir).lower() if os.name == "nt" else real_dir)
             self.assertEqual(canonical, real_dir)
             # 若任意祖先存在 reparse point / symlink，仍必须拒绝
