@@ -124,6 +124,8 @@ const ACTION_STAGE = {
   task_done: "execution", task_failed: "execution", task_retried: "execution",
   task_paused: "execution", task_resumed: "execution",
   delivery_created: "delivery", delivery_confirmed: "delivery", delivery_rejected: "delivery",
+  t_acc_started: "delivery", t_acc_passed: "delivery", t_acc_failed: "delivery",
+  final_review_started: "delivery", final_review_passed: "delivery", final_review_failed: "delivery",
 };
 const STAGE_DONE_ACTION = {
   discussion: "snapshot_created", snapshot: "snapshot_confirmed", draft: "draft_created",
@@ -142,10 +144,14 @@ const ACTION_LABEL = {
   profile_validation_failed: "画像校验未通过",
   scaffold_failed: "装配检查失败",
   scaffold_ready: "装配工作区就绪",
+  t_acc_started: "T-ACC 验收开始",
   t_acc_failed: "T-ACC 验收失败",
   t_acc_input_error: "T-ACC 输入错误",
   t_acc_internal_error: "T-ACC 内部错误",
   t_acc_passed: "T-ACC 验收通过",
+  final_review_started: "最终评审开始",
+  final_review_passed: "最终评审通过",
+  final_review_failed: "最终评审未通过",
   task_failed: "任务执行失败",
   human_gate_entered: "进入人工门",
   human_gate_exited: "人工门放行",
@@ -849,15 +855,49 @@ function advanceReqPhaseWatch(job, view, stage) {
   }
   return "";
 }
+function isExplicitEntry2Import(progress = null, proj = null) {
+  const p = progress || (typeof viewState === "function" ? viewState() : null) || {};
+  const project = proj || (typeof activeProject === "function" ? activeProject() : null);
+  const prov = p.import_provenance || project?.import_provenance || null;
+  if (!prov || typeof prov !== "object") return false;
+  const src = String(prov.source || prov.entry || prov.mode || prov.kind || "").trim().toLowerCase();
+  return prov.direct_import === true || ["entry2_import", "entry2", "direct_import"].includes(src);
+}
+
+function projectReqRunId(progress = null, proj = null) {
+  const p = progress || (typeof viewState === "function" ? viewState() : null) || {};
+  const project = proj || (typeof activeProject === "function" ? activeProject() : null);
+  const direct = String(project?.req_run_id || "").trim();
+  if (direct) return direct;
+  const list = Array.isArray(project?.req_run_ids)
+    ? project.req_run_ids.map((v) => String(v || "").trim()).filter(Boolean)
+    : [];
+  if (list.length) return list[list.length - 1];
+  const fromProgress = String(p.req_run_id || "").trim();
+  if (fromProgress) return fromProgress;
+  return "";
+}
+
+function isDeliveryWaitingOn(waiting) {
+  if (!waiting || typeof waiting !== "object") return false;
+  const gt = String(waiting.gate_type || "").trim();
+  const obj = String(waiting.object_id || "").trim();
+  if (gt === "delivery_confirm" || gt.startsWith("t_acc_") || gt.startsWith("final_review")) return true;
+  if (/^(T-ACC(?:$|-R)|FR-R)/i.test(obj)) return true;
+  return false;
+}
+
 async function loadJob(force = true) {
   if (S.mode === "replay" || switchingSave || (jobLoading && !force)) return;
   const generation = workspaceGeneration;
   const paint = force ? () => render() : renderAuto;
   const urlRunId = runIdFromUrl();
+  const proj = typeof activeProject === "function" ? activeProject() : null;
+  const projRunId = isExplicitEntry2Import(S.progress, proj) ? "" : projectReqRunId(S.progress, proj);
   const jobId = jobIdFromUrl();
-  const runId = S.jobId ? "" : urlRunId;
+  const runId = S.jobId ? "" : (urlRunId || (!jobId ? projRunId : ""));
   if (runId) {
-    if (!force && S.runDetail && S.runDetail.id === runId) return;
+    if (!force && ((S.runDetail && S.runDetail.id === runId) || S.missingRunId === runId)) return;
     /* 历史运行：/api/run 返回 {id, flow, board, consensus_matrix, spec, audit, snapshot, features, events} */
     jobLoading = true;
     try {
@@ -865,15 +905,19 @@ async function loadJob(force = true) {
       if (generation !== workspaceGeneration || S.mode === "replay") return;
       restoredFromStorage = false;
       S.runDetail = detail;
+      S.missingRunId = "";
       setError("job", null);
     } catch (error) {
       if (generation === workspaceGeneration) {
+        if (error.status === 404) S.missingRunId = runId;
         if (error.status === 404 && restoredFromStorage) {
           restoredFromStorage = false;
           clearRunContext({ clearUrl: true, clearJob: false, clearRun: true });
           S.runDetail = null;
           setError("job", null);
         } else if (error.status === 404 && S.runDetail && S.runDetail.id === runId) {
+          setError("job", null);
+        } else if (error.status === 404 && !urlRunId && runId === projRunId) {
           setError("job", null);
         } else {
           setError("job", error);
@@ -937,6 +981,26 @@ async function loadJob(force = true) {
         S.job.detached = true;
         toast("当前需求任务已不在服务中，已显示存档时的需求进度", "warn");
         setError("job", error);
+      } else if (error.status === 404 && (urlRunId || projRunId)) {
+        const fallbackRunId = urlRunId || projRunId;
+        restoredFromStorage = false;
+        clearRunContext({ clearUrl: true, clearJob: true, clearRun: false });
+        S.jobId = "";
+        S.job = null;
+        S.jobResult = null;
+        if (!S.runDetail || S.runDetail.id !== fallbackRunId) {
+          try {
+            const detail = await getJson(`/api/run?id=${encodeURIComponent(fallbackRunId)}`);
+            if (generation !== workspaceGeneration || S.mode === "replay") return;
+            S.runDetail = detail;
+            S.missingRunId = "";
+          } catch (runErr) {
+            if (generation === workspaceGeneration && runErr.status === 404) {
+              S.missingRunId = fallbackRunId;
+            }
+          }
+        }
+        setError("job", null);
       } else if (error.status === 404 && restoredFromStorage) {
         restoredFromStorage = false;
         clearRunContext({ clearUrl: true, clearJob: true, clearRun: false });
@@ -1862,6 +1926,12 @@ function computeStages() {
   }));
   const by = (key) => stages[STAGE_INDEX[key]];
 
+  const hasOrchProgress = Boolean(progress.total || progress.spec || progress.plan_id
+    || (Array.isArray(progress.tasks) && progress.tasks.length));
+  const proj = typeof activeProject === "function" ? activeProject() : null;
+  const explicitEntry2 = isExplicitEntry2Import(progress, proj);
+  const persistedReqRun = !explicitEntry2 && Boolean(projectReqRunId(progress, proj));
+
   /* ---- 前五阶段：需求模块 ---- */
   if (!jobMissing) {
     const lp = (viewJob() && viewJob().live_progress) || null;
@@ -1869,13 +1939,14 @@ function computeStages() {
     const lpStep = (lp && lp.spec_step) || "";
     const lpActiveRoles = (lp && Array.isArray(lp.active_roles)) ? lp.active_roles : [];
     const lpRunning = jobState === "running";
+    const runCompletedUpstream = !viewJob() && Boolean(spec || (hasOrchProgress && (snapshotResult || result.discussion || result.board || viewRunDetail()?.id)));
     const errStage = jobState === "error"
       ? (["snapshot", "features"].includes(lpStep) ? "snapshot"
         : (lpStep === "drafts" ? "draft"
           : (lpStep === "review" ? "review"
             : (["spec", "audit"].includes(lpStep) ? "spec" : "discussion"))))
       : "";
-    const snapshotDone = !!snapshotResult;
+    const snapshotDone = !!snapshotResult || runCompletedUpstream;
     const snapConfirmed = seeAction("snapshot_confirmed") || (spec && spec.snapshot_confirmed);
     /* v2.4 返修：需求侧等待人工时，左栏不能显示「未开始」，要带待答/阻断数量 */
     const reqPending = (viewJob() && Array.isArray(viewJob().pending_questions))
@@ -1885,7 +1956,7 @@ function computeStages() {
     const discDone = snapshotDone || lpDoneSteps.has("discussion");
     const discRunning = !discDone && lpRunning && (lpStep === "discussion" || !lpStep || (lp && lp.phase === "discussion"));
     const discMeta = discDone
-      ? "已生成快照"
+      ? (snapshotResult ? "已生成快照" : "已完成")
       : (errStage === "discussion" ? "失败"
         : (awaitingAnswer
           ? `待答 ${reqPending.length} 项（阻断 ${reqBlocking} 项）`
@@ -1906,22 +1977,22 @@ function computeStages() {
           || (!lp && jobState === "running"));
     Object.assign(by("snapshot"), {
       state: snapStepDone ? "done" : (errStage === "snapshot" ? "failed" : (snapStepRunning ? "running" : "pending")),
-      meta: snapshotDone ? `${items.length} 条目` : (errStage === "snapshot" ? "失败" : (snapStepRunning ? "解析中" : "未开始")),
+      meta: snapshotResult ? `${items.length} 条目` : (snapStepDone ? "已完成" : (errStage === "snapshot" ? "失败" : (snapStepRunning ? "解析中" : "未开始"))),
       count: items.length, at: firstAt("snapshot_created"),
     });
-    const draftDone = drafts.length >= 2 || (snapshotDone && lpDoneSteps.has("drafts"));
+    const draftDone = drafts.length >= 2 || (snapshotDone && lpDoneSteps.has("drafts")) || runCompletedUpstream;
     const draftRunning = !draftDone && snapshotDone && lpRunning
       && (lpStep === "drafts" || drafts.length > 0 || lpDoneSteps.has("drafts"));
     Object.assign(by("draft"), {
       state: draftDone ? "done" : (errStage === "draft" ? "failed" : (draftRunning ? "running" : "pending")),
-      meta: drafts.length ? `${drafts.length} 组 · ${drafts.reduce((n, d) => n + (d.attempts || 0), 0)} 次重试` : (errStage === "draft" ? "失败" : (draftRunning ? "出案中" : "未开始")),
+      meta: drafts.length ? `${drafts.length} 组 · ${drafts.reduce((n, d) => n + (d.attempts || 0), 0)} 次重试` : (draftDone ? "已完成" : (errStage === "draft" ? "失败" : (draftRunning ? "出案中" : "未开始"))),
       at: null,
     });
-    const reviewDone = !!result.reviews || (snapshotDone && lpDoneSteps.has("review"));
+    const reviewDone = !!result.reviews || !!result.review || (snapshotDone && lpDoneSteps.has("review")) || runCompletedUpstream;
     const reviewRunning = !reviewDone && snapshotDone && (lpStep === "review" || (drafts.length >= 2 && lpRunning));
     Object.assign(by("review"), {
       state: reviewDone ? "done" : (errStage === "review" ? "failed" : (reviewRunning ? "running" : "pending")),
-      meta: result.reviews ? "已评审" : (errStage === "review" ? "失败" : (reviewRunning ? "评审中" : "未开始")),
+      meta: (result.reviews || result.review || reviewDone) ? "已评审" : (errStage === "review" ? "失败" : (reviewRunning ? "评审中" : "未开始")),
     });
     /* 规格状态以 Progress.spec 为准（编排器按当前 spec.json 装配），缺失时才回落到需求模块 */
     const liveSpec = progress.spec || null;
@@ -1941,11 +2012,14 @@ function computeStages() {
     });
   }
 
-  const hasOrchProgress = Boolean(progress.total || progress.spec || progress.plan_id
-    || (Array.isArray(progress.tasks) && progress.tasks.length));
-  if (jobMissing && !fullReplay() && hasOrchProgress) {
+  const entry2Skipped = jobMissing && !fullReplay() && hasOrchProgress && !persistedReqRun;
+  if (entry2Skipped) {
     ["discussion", "snapshot", "draft", "review"].forEach((key) => {
       Object.assign(by(key), { state: "skipped", meta: "入口 2 跳过", blocked: null });
+    });
+  } else if (jobMissing && !fullReplay() && hasOrchProgress && persistedReqRun) {
+    ["discussion", "snapshot", "draft", "review"].forEach((key) => {
+      Object.assign(by(key), { state: "done", meta: "已完成", blocked: null });
     });
   }
 
@@ -1955,7 +2029,7 @@ function computeStages() {
     const state = {confirmed: "done", awaiting_human: "waiting", blocked: "failed"}[status] || "running";
     const label = {done: "已确认", waiting: "待确认", failed: "阻塞"}[state] || "处理中";
     const verText = version == null ? "" : `v${version}`;
-    const meta = jobMissing
+    const meta = entry2Skipped
       ? ["入口 2 已导入", verText, label].filter(Boolean).join(" · ")
       : (verText ? `${verText} · ${label}` : label);
     Object.assign(by("spec"), {state, meta});
@@ -2015,18 +2089,59 @@ function computeStages() {
   });
   const dlv = delivery();
   const dlvRejected = Boolean(dlv && dlv.status === "rejected");
-  const deliveryStarted = !!dlv || seeAction("delivery_created")
-    || ["delivery_pending", "completed"].includes(status);
+  const deliveryDone = status === "completed" || Boolean(dlv && dlv.status === "confirmed");
+  const hasTaccEvent = events.some((e) => [
+    "t_acc_started", "t_acc_passed", "t_acc_failed",
+    "t_acc_input_error", "t_acc_internal_error",
+    "t_acc_baseline_frozen", "t_acc_repair_dispatched",
+  ].includes(e.action));
+  const hasFinalReviewEvent = events.some((e) => [
+    "final_review_started", "final_review_passed", "final_review_failed",
+  ].includes(e.action));
+  const hasDeliveryEvidence = Boolean(progress.delivery_gate && progress.delivery_gate.evidence_ref);
+  const deliveryWaiting = status === "delivery_pending" || isDeliveryWaitingOn(waiting);
+  const deliveryPhase = ["acceptance", "final_review", "delivery"].includes(String(progress.phase || ""));
+  const hasFinalReviewObj = Boolean(finalReviewOf());
+  const deliveryStarted = Boolean(
+    dlv
+    || seeAction("delivery_created")
+    || ["delivery_pending", "completed"].includes(status)
+    || hasTaccEvent
+    || hasFinalReviewEvent
+    || deliveryWaiting
+    || hasDeliveryEvidence
+    || deliveryPhase
+    || hasFinalReviewObj
+  );
+  const deliveryState = deliveryDone ? "done"
+    : (dlvRejected ? "blocked"
+      : (deliveryWaiting ? "waiting"
+        : (deliveryStarted ? "running" : "pending")));
+  const deliveryMeta = dlv
+    ? `${dlv.delivery_id} · ${dlv.status === "confirmed" ? "已确认" : (dlvRejected ? "已退回 · 待返修" : "待确认")}`
+    : (deliveryDone
+      ? "已确认交付"
+      : (deliveryWaiting
+        ? (status === "delivery_pending" || waiting?.gate_type === "delivery_confirm"
+          ? "等待人工确认交付"
+          : (waiting?.object_id ? `等待人工处理 · ${waiting.object_id}` : "等待人工处理"))
+        : (deliveryStarted
+          ? ((hasFinalReviewEvent || hasFinalReviewObj || progress.phase === "final_review")
+            ? "最终评审中"
+            : ((hasTaccEvent || hasDeliveryEvidence || progress.phase === "acceptance") ? "T-ACC 验收中" : "等待生成交付记录"))
+          : "未开始")));
+  const deliveryBlocked = (status === "delivery_pending" || waiting?.gate_type === "delivery_confirm")
+    ? "等待人工确认交付"
+    : (dlvRejected
+      ? "交付已退回，待发起返修"
+      : (isDeliveryWaitingOn(waiting)
+        ? `${GATE_LABEL[waiting.gate_type] || waiting.gate_type || "交付验收人工门"}：${waiting.object_id || "待处理"}`
+        : null));
   Object.assign(by("delivery"), {
-    state: dlv && dlv.status === "confirmed" ? "done"
-      : (dlvRejected ? "blocked"
-        : (deliveryStarted ? (status === "delivery_pending" ? "waiting" : "running") : "pending")),
-    meta: dlv
-      ? `${dlv.delivery_id} · ${dlv.status === "confirmed" ? "已确认" : (dlvRejected ? "已退回 · 待返修" : "待确认")}`
-      : (deliveryStarted ? "等待生成交付记录" : "未开始"),
-    at: lastAt("delivery_created"),
-    blocked: status === "delivery_pending" ? "等待人工确认交付"
-      : (dlvRejected ? "交付已退回，待发起返修" : null),
+    state: deliveryState,
+    meta: deliveryMeta,
+    at: lastAt("delivery_created") || lastAt("final_review_started") || lastAt("t_acc_passed") || lastAt("t_acc_started"),
+    blocked: deliveryBlocked,
   });
 
   /* Progress.phase 优先（契约 6.1 / 文档 3.4）：取值 discussion…delivery，与九阶段 key 一一对应。
@@ -2675,11 +2790,19 @@ function forcePlanIdleUntilSpec(stages) {
 function displayStages() {
   const stages = computeStages();
   const p = viewState();
-  if (!fullReplay() && !viewJob() && !viewRunDetail() && !p.spec && !p.total && !p.plan_id) stages.forEach((stage) => {
-    stage.state = "pending";
-    stage.meta = "未开始";
-    stage.blocked = null;
-  });
+  const hasDeliveryProgress = Boolean(
+    p.delivery_gate?.evidence_ref
+    || isDeliveryWaitingOn(p.waiting_on)
+    || ["delivery_pending", "completed"].includes(p.status)
+    || stages.some((row) => row.key === "delivery" && row.state !== "pending")
+  );
+  if (!fullReplay() && !viewJob() && !viewRunDetail() && !p.spec && !p.total && !p.plan_id) {
+    if (!hasDeliveryProgress) stages.forEach((stage) => {
+      stage.state = "pending";
+      stage.meta = "未开始";
+      stage.blocked = null;
+    });
+  }
   forcePlanIdleUntilSpec(stages);
   return stages;
 }
@@ -10720,7 +10843,18 @@ function panContext() {
   const lp = viewJob()?.live_progress || null;
   const visibleEvents = viewEvents();
   const hasOrch = Boolean(p.total || p.spec || p.plan_id || (p.tasks && p.tasks.length));
-  const entry1Active = Boolean(viewJob() || viewRunDetail());
+  const proj = typeof activeProject === "function" ? activeProject() : null;
+  const prov = p.import_provenance || proj?.import_provenance || null;
+  const explicitEntry2 = Boolean(prov && typeof prov === "object" && (
+    prov.direct_import === true
+    || ["entry2_import", "entry2", "direct_import"].includes(String(prov.source || prov.entry || prov.mode || prov.kind || "").trim().toLowerCase())
+  ));
+  const persistedReqRun = !explicitEntry2 && Boolean(
+    String(proj?.req_run_id || "").trim()
+    || (Array.isArray(proj?.req_run_ids) && proj.req_run_ids.some((v) => String(v || "").trim()))
+    || String(p.req_run_id || "").trim()
+  );
+  const entry1Active = Boolean(viewJob() || viewRunDetail() || persistedReqRun);
   const entry2Active = !entry1Active && hasOrch;
   if (entry2Active) {
     ["discussion", "snapshot", "draft", "review"].forEach((k) => {
@@ -11181,13 +11315,14 @@ function buildSubgraph(stageKey, ctx, {showGraphGate = true} = {}) {
 
     const taccWaiting = Boolean(ctx.waiting && String(ctx.waiting.gate_type || "").startsWith("t_acc_"));
     const taccPassed = evs.some((e) => e.action === "t_acc_passed")
+      || Boolean(ctx.p.delivery_gate && ctx.p.delivery_gate.evidence_ref)
       || S.beta?.report?.status === "passed"
       || ["delivery_pending", "completed"].includes(ctx.p.status);
     const taccFailed = taccWaiting
-      || evs.some((e) => ["t_acc_failed", "t_acc_input_error", "t_acc_internal_error"].includes(e.action))
-      || S.beta?.report?.status === "failed";
+      || (!taccPassed && evs.some((e) => ["t_acc_failed", "t_acc_input_error", "t_acc_internal_error"].includes(e.action)))
+      || (!taccPassed && S.beta?.report?.status === "failed");
     const taccRunning = !taccPassed && !taccFailed && (ctx.p.phase === "acceptance"
-      || evs.some((e) => ["t_acc_baseline_frozen", "t_acc_repair_dispatched"].includes(e.action)));
+      || evs.some((e) => ["t_acc_started", "t_acc_baseline_frozen", "t_acc_repair_dispatched"].includes(e.action)));
     const taccState = taccFailed ? "failed" : (taccPassed ? "done" : (taccRunning ? "running" : "pending"));
     const taccSub = taccWaiting
       ? "验收失败 · 待接管"
@@ -11461,8 +11596,24 @@ function buildSubgraph(stageKey, ctx, {showGraphGate = true} = {}) {
     const stP = triState(passedN, "passed");
     const stU = triState(unverN, "waiting");
     const stF = triState(failedN, "failed");
-    const gateSt = ctx.p.status === "delivery_pending" ? "waiting" : (dlv && dlv.status === "confirmed" ? "done" : (dlv && dlv.status === "rejected" ? "failed" : "pending"));
-    const sumSt = ctx.p.status === "completed" || S.summary ? "done" : (gateSt === "waiting" ? "pending" : "pending");
+    const dlvWait = ctx.p.status === "delivery_pending"
+      || Boolean(ctx.waiting && (
+        ctx.waiting.gate_type === "delivery_confirm"
+        || String(ctx.waiting.gate_type || "").startsWith("t_acc_")
+        || String(ctx.waiting.gate_type || "").startsWith("final_review")
+        || /^(T-ACC(?:$|-R)|FR-R)/i.test(String(ctx.waiting.object_id || ""))
+      ));
+    const gateSt = (ctx.p.status === "completed" || (dlv && dlv.status === "confirmed"))
+      ? "done"
+      : (dlv && dlv.status === "rejected"
+        ? "failed"
+        : (dlvWait ? "waiting" : (baseState === "running" ? "running" : "pending")));
+    const gateSub = gateSt === "waiting"
+      ? (ctx.p.status === "delivery_pending" || ctx.waiting?.gate_type === "delivery_confirm"
+        ? "待人工确认"
+        : `待人工处理 · ${ctx.waiting?.object_id || "验收门"}`)
+      : (gateSt === "done" ? "已确认交付" : (gateSt === "running" ? "验收评审中" : (gateSt === "failed" ? "已退回" : "未进入")));
+    const sumSt = ctx.p.status === "completed" || S.summary ? "done" : "pending";
     const rows = [
       { id: "dlv-passed", title: `passed 通过 (${passedN})`, sub: "命令验证 exit=0", state: stP, y: 18 },
       { id: "dlv-unver", title: `unverified 未验证 (${unverN})`, sub: "无命令/生成证据", state: stU, y: 92 },
@@ -11473,7 +11624,7 @@ function buildSubgraph(stageKey, ctx, {showGraphGate = true} = {}) {
       parts.push(panNode({ x: 20, y: r.y, w: 186, h: 56, shape: "doc", state: r.state, title: r.title, sub: r.sub, nodeId: r.id, inspect: ["delivery_bucket", {"dlv-passed":"passed", "dlv-unver":"unverified", "dlv-failed":"failed"}[r.id]] }));
     });
     parts.push(panEdge(454, 120, 520, 120, panEdgeState(gateSt, sumSt)));
-    parts.push(panNode({ x: 276, y: 78, w: 178, h: 84, shape: "diamond", state: gateSt, title: "硬门 3 · 交付确认", sub: gateSt === "waiting" ? "待人工确认" : (gateSt === "done" ? "已确认交付" : "未进入"), jump: "delivery", nodeId: "gate-delivery" }));
+    parts.push(panNode({ x: 276, y: 78, w: 178, h: 84, shape: "diamond", state: gateSt, title: "硬门 3 · 交付确认", sub: gateSub, jump: "delivery", nodeId: "gate-delivery" }));
     parts.push(panNode({ x: 520, y: 84, w: 190, h: 72, shape: "doc", state: sumSt, title: "完成归档", sub: S.summary ? "终态总结已生成" : (sumSt === "done" ? "已归档" : "待终态生成"), nodeId: "terminal-archive", jump: "delivery" }));
   }
 
@@ -11536,8 +11687,23 @@ function buildCompactOverview(ctx) {
   const planGateState = planGate.state;
   const failGateInfo = panHumanGateInfo(ctx);
   const failGateState = failGateInfo.state;
-  const dlvGateWait = ctx.p.status === "delivery_pending" || (ctx.waiting && ctx.waiting.gate_type === "delivery_confirm");
-  const dlvGateState = dlvGateWait ? "waiting" : (ctx.dlv && ctx.dlv.status === "confirmed" ? "done" : (ctx.dlv && ctx.dlv.status === "rejected" ? "failed" : "pending"));
+  const dlvGateWait = ctx.p.status === "delivery_pending"
+    || Boolean(ctx.waiting && (
+      ctx.waiting.gate_type === "delivery_confirm"
+      || String(ctx.waiting.gate_type || "").startsWith("t_acc_")
+      || String(ctx.waiting.gate_type || "").startsWith("final_review")
+      || /^(T-ACC(?:$|-R)|FR-R)/i.test(String(ctx.waiting.object_id || ""))
+    ));
+  const dlvGateState = (ctx.p.status === "completed" || (ctx.dlv && ctx.dlv.status === "confirmed"))
+    ? "done"
+    : (ctx.dlv && ctx.dlv.status === "rejected"
+      ? "failed"
+      : (dlvGateWait ? "waiting" : (st.delivery.state === "running" ? "running" : "pending")));
+  const dlvGateSub = dlvGateWait
+    ? (ctx.p.status === "delivery_pending" || ctx.waiting?.gate_type === "delivery_confirm"
+      ? "等待确认"
+      : `待处理 · ${ctx.waiting?.object_id || "验收门"}`)
+    : (dlvGateState === "done" ? "已确认" : (dlvGateState === "running" ? "验收中" : (dlvGateState === "failed" ? "已退回" : "人工门")));
   const doneArchState = ctx.p.status === "completed" ? "done" : "pending";
 
   // 节点坐标（更舒展的卡片宽度与高度，确保两行真实摘要与右下角「详情↗」完全分离、零压字）
@@ -11666,7 +11832,7 @@ function buildCompactOverview(ctx) {
   parts.push(panNode({ ...N.execution, shape: "role", state: st.execution.state, accent: "#4F46E5", title: "⑧ 执行", sub: total ? `${done}/${total} 完成` : st.execution.meta, model: ctx.modelFor("execution"), drill: "execution", openStage: "execution", nodeId: "stage-execution" }));
   parts.push(panNode({ ...N.failGate, shape: "diamond", state: failGateState, title: failGateInfo.title, sub: failGateInfo.sub, jump: "execution", nodeId: "gate-fail" }));
   parts.push(panNode({ ...N.delivery, shape: "doc", state: st.delivery.state, title: "⑨ 交付确认", sub: st.delivery.meta, drill: "delivery", openStage: "delivery", nodeId: "stage-delivery" }));
-  parts.push(panNode({ ...N.dlvGate, shape: "diamond", state: dlvGateState, title: "硬门 3 · 交付确认", sub: dlvGateWait ? "等待确认" : (dlvGateState === "done" ? "已确认" : "人工门"), jump: "delivery", nodeId: "gate-delivery" }));
+  parts.push(panNode({ ...N.dlvGate, shape: "diamond", state: dlvGateState, title: "硬门 3 · 交付确认", sub: dlvGateSub, jump: "delivery", nodeId: "gate-delivery" }));
   parts.push(panNode({ ...N.archive, shape: "capsule", state: doneArchState, title: "完成归档", sub: doneArchState === "done" ? "completed" : "终态", jump: "delivery", nodeId: "terminal-archive" }));
 
   return { width: w, height: h, svg: parts.join("") };
@@ -12152,6 +12318,7 @@ async function applyProjectSnapshot(payload, { toastMsg = "", keepUrl = false } 
     job: null,
     jobResult: null,
     runDetail: payload?.req_rollback?.run || null,
+    missingRunId: "",
     events: [],
     cursor: 0,
     cursorForReplay: 0,

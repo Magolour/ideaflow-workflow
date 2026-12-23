@@ -4164,6 +4164,296 @@ render = () => {};
                                 capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证服务重启后入口 1 落盘运行状态与入口 2 区分")
+    def test_restart_persisted_req_run_does_not_mark_entry2_skipped(self):
+        js = (ROOT / "modules" / "visualization" / "web" / "app.js").read_text(encoding="utf-8").rsplit("init();", 1)[0]
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {
+  body: { dataset: {} },
+  querySelector: key => nodes[key] ||= {
+    dataset: {}, options: [], innerHTML: "", textContent: "", hidden: false,
+    classList: { toggle() {}, add() {}, remove() {} }, addEventListener() {},
+  },
+  querySelectorAll: () => [],
+};
+const location = { href: "http://127.0.0.1:8765/", search: "", hash: "" };
+const history = {
+  replaceState(_s, _t, nextUrl) {
+    const u = new URL(String(nextUrl), "http://127.0.0.1:8765/");
+    location.href = u.href;
+    location.search = u.search;
+    location.hash = u.hash;
+  },
+};
+const window = { location, history };
+const store = new Map();
+const localStorage = {
+  getItem: key => (store.has(key) ? store.get(key) : null),
+  setItem: (key, val) => store.set(key, String(val)),
+  removeItem: key => store.delete(key),
+};
+let fetchCalls = [];
+let fetchImpl = async () => ({ ok: true, status: 200, text: async () => "{}" });
+const fetch = async (url, options) => {
+  fetchCalls.push(String(url));
+  return fetchImpl(String(url), options);
+};
+""" + js + r"""
+render = () => {};
+renderAuto = () => {};
+toast = () => {};
+
+(async () => {
+  // 1. 入口 1 工程在服务重启后内存 job 丢失，但元数据保留 req_run_id/req_run_ids：不得误标「入口 2 跳过」
+  S.mode = "live";
+  S.activeProjectId = "prj_a560df283330407da858d11b98d133ab";
+  S.projects = [{
+    project_id: "prj_a560df283330407da858d11b98d133ab",
+    name: "教务系统-全链路实测v2.0",
+    req_run_id: "run_edu_v2",
+    req_run_ids: ["run_edu_v2"],
+    req_job_id: "job_lost_after_restart",
+    lifecycle: "running",
+  }];
+  S.jobId = "";
+  S.job = null;
+  S.jobResult = null;
+  S.runDetail = null;
+  S.events = [];
+  S.progress = {
+    status: "waiting_human",
+    phase: "execution",
+    plan_id: "PLAN-EDU",
+    plan_version: 1,
+    total: 30,
+    done: 30,
+    spec: { spec_id: "SPEC-EDU", version: 2, status: "confirmed", hash: "sha256:edu" },
+    tasks: [{ task_id: "T1", name: "核心", kind: "code", status: "done", depends_on: [] }],
+    edges: [],
+    layers: [["T1"]],
+    waiting_on: null,
+  };
+
+  let byKey = Object.fromEntries(displayStages().map((s) => [s.key, s]));
+  for (const k of ["discussion", "snapshot", "draft", "review"]) {
+    assert.equal(byKey[k].state, "done", `${k} should be done instead of skipped`);
+    assert.notEqual(byKey[k].meta, "入口 2 跳过");
+  }
+  assert.equal(byKey.spec.state, "done");
+  assert.doesNotMatch(byKey.spec.meta, /入口 2 已导入/);
+
+  let ctx = panContext();
+  assert.equal(ctx.entry1Active, true);
+  assert.equal(ctx.entry2Active, false);
+  for (const k of ["discussion", "snapshot", "draft", "review"]) {
+    assert.equal(ctx.stages[k].state, "done");
+    assert.notEqual(ctx.stages[k].meta, "入口 2 跳过");
+  }
+
+  // 2. /api/job 404（重启后内存 job 丢失）时，自动回落加载落盘 /api/run?id=run_edu_v2
+  S.jobId = "job_lost_after_restart";
+  location.href = "http://127.0.0.1:8765/?job=job_lost_after_restart";
+  location.search = "?job=job_lost_after_restart";
+  fetchCalls = [];
+  fetchImpl = async (url) => {
+    if (url.startsWith("/api/job?id=job_lost_after_restart")) {
+      return { ok: false, status: 404, headers: { get: () => "application/json" }, text: async () => '{"error":"not found"}' };
+    }
+    if (url.startsWith("/api/run?id=run_edu_v2")) {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        text: async () => JSON.stringify({
+          id: "run_edu_v2",
+          snapshot: { snapshot_id: "REQSET-1", version: 1, items: [{ id: "R1", type: "requirement" }] },
+          spec: { spec_id: "SPEC-EDU", version: 2, status: "confirmed", hash: "sha256:edu" },
+        }),
+      };
+    }
+    return { ok: false, status: 404, text: async () => "{}" };
+  };
+  await loadJob(true);
+  assert.ok(fetchCalls.some((u) => u.startsWith("/api/job?id=job_lost_after_restart")));
+  assert.ok(fetchCalls.some((u) => u.startsWith("/api/run?id=run_edu_v2")));
+  assert.equal(S.jobId, "");
+  assert.equal(S.runDetail?.id, "run_edu_v2");
+  assert.equal(S.errors.job, null);
+
+  byKey = Object.fromEntries(displayStages().map((s) => [s.key, s]));
+  for (const k of ["discussion", "snapshot", "draft", "review", "spec"]) {
+    assert.equal(byKey[k].state, "done", `${k} should be done from persisted runDetail`);
+  }
+
+  // 3. 真正的入口 2（无 req_run_id/req_run_ids 或 import_provenance 明确直接导入）：仍正确标「入口 2 跳过」
+  S.runDetail = null;
+  S.projects = [{
+    project_id: "prj_e2",
+    name: "直接导入规格工程",
+    req_run_id: "",
+    req_run_ids: [],
+    lifecycle: "running",
+  }];
+  S.activeProjectId = "prj_e2";
+  byKey = Object.fromEntries(displayStages().map((s) => [s.key, s]));
+  for (const k of ["discussion", "snapshot", "draft", "review"]) {
+    assert.equal(byKey[k].state, "skipped");
+    assert.equal(byKey[k].meta, "入口 2 跳过");
+  }
+  assert.match(byKey.spec.meta, /入口 2 已导入/);
+  ctx = panContext();
+  assert.equal(ctx.entry1Active, false);
+  assert.equal(ctx.entry2Active, true);
+
+  // 3b. import_provenance 明确标记 entry2_import 时，即使存在历史 req_run_id 也按入口 2 展示
+  S.projects = [{
+    project_id: "prj_e2_prov",
+    name: "显式导入来源工程",
+    req_run_id: "run_old",
+    import_provenance: { source: "entry2_import" },
+    lifecycle: "running",
+  }];
+  S.activeProjectId = "prj_e2_prov";
+  byKey = Object.fromEntries(displayStages().map((s) => [s.key, s]));
+  for (const k of ["discussion", "snapshot", "draft", "review"]) {
+    assert.equal(byKey[k].state, "skipped");
+    assert.equal(byKey[k].meta, "入口 2 跳过");
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证 T-ACC/final_review/FR-R* 阶段的交付验收状态")
+    def test_delivery_stage_status_for_tacc_final_review_and_fr_gates(self):
+        js = (ROOT / "modules" / "visualization" / "web" / "app.js").read_text(encoding="utf-8").rsplit("init();", 1)[0]
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {
+  body: { dataset: {} },
+  querySelector: key => nodes[key] ||= {
+    dataset: {}, options: [], innerHTML: "", textContent: "", hidden: false,
+    classList: { toggle() {}, add() {}, remove() {} }, addEventListener() {},
+  },
+  querySelectorAll: () => [],
+};
+const location = { href: "http://127.0.0.1:8765/", search: "", hash: "" };
+const window = { location };
+const localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+const fetch = async () => ({ ok: true, status: 200, text: async () => "{}" });
+""" + js + r"""
+render = () => {};
+renderAuto = () => {};
+toast = () => {};
+
+(() => {
+  S.mode = "live";
+  S.activeProjectId = "prj_a560df283330407da858d11b98d133ab";
+  S.projects = [{
+    project_id: "prj_a560df283330407da858d11b98d133ab",
+    name: "教务系统-全链路实测v2.0",
+    req_run_id: "run_edu_v2",
+    lifecycle: "running",
+  }];
+  S.job = null;
+  S.runDetail = null;
+
+  const baseProgress = () => ({
+    status: "waiting_human",
+    phase: "execution",
+    plan_id: "PLAN-EDU",
+    plan_version: 1,
+    total: 30,
+    done: 30,
+    spec: { spec_id: "SPEC-EDU", version: 2, status: "confirmed", hash: "sha256:edu" },
+    tasks: [{ task_id: "T1", name: "核心实现", kind: "code", status: "done", depends_on: [] }],
+    edges: [],
+    layers: [["T1"]],
+    delivery: null,
+    delivery_gate: { can_confirm: false, evidence_ref: "ev_tacc_8_8" },
+    waiting_on: { gate_type: "task_failed", object_id: "FR-R2", reason: "最终评审发现阻断项" },
+  });
+
+  // 1. 现场复现：30/30 完成、t_acc_passed + delivery_gate.evidence_ref + waiting_on FR-R2 -> delivery 为 waiting
+  S.progress = baseProgress();
+  S.events = [
+    { seq: 1, ts: "2026-12-23T01:00:00Z", action: "t_acc_started", object_id: "T-ACC", detail: "start" },
+    { seq: 2, ts: "2026-12-23T01:05:00Z", action: "t_acc_passed", object_id: "T-ACC", detail: "8/8 passed" },
+    { seq: 3, ts: "2026-12-23T01:06:00Z", action: "final_review_started", object_id: "FR-R2", detail: "reviewing" },
+  ];
+  let byKey = Object.fromEntries(displayStages().map((s) => [s.key, s]));
+  assert.equal(byKey.delivery.state, "waiting");
+  assert.match(byKey.delivery.meta, /FR-R2/);
+
+  let ctx = panContext();
+  assert.equal(ctx.stages.delivery.state, "waiting");
+  const compactWait = buildCompactOverview(ctx);
+  assert.match(compactWait.svg, /data-state="waiting" data-node-id="stage-delivery"/);
+  assert.match(compactWait.svg, /data-state="waiting" data-node-id="gate-delivery"/);
+  assert.match(compactWait.svg, /FR-R2/);
+  const dlvSubWait = buildSubgraph("delivery", ctx);
+  assert.match(dlvSubWait.svg, /data-state="waiting" data-node-id="gate-delivery"/);
+
+  // 2. T-ACC-R1 / t_acc_failed / delivery_confirm 人工门同样标为 waiting
+  for (const wait of [
+    { gate_type: "t_acc_failed", object_id: "T-ACC" },
+    { gate_type: "task_failed", object_id: "T-ACC-R1" },
+    { gate_type: "delivery_confirm", object_id: "DLV-1" },
+  ]) {
+    S.progress = { ...baseProgress(), waiting_on: wait, delivery_gate: null };
+    S.events = [];
+    byKey = Object.fromEntries(displayStages().map((s) => [s.key, s]));
+    assert.equal(byKey.delivery.state, "waiting", `waiting_on=${JSON.stringify(wait)} should be waiting`);
+  }
+
+  // 3. T-ACC 或 final_review 正在执行中（无人工门等待）-> running
+  S.progress = { ...baseProgress(), status: "running", waiting_on: null };
+  S.events = [{ seq: 1, ts: "2026-12-23T01:00:00Z", action: "final_review_started", object_id: "FR-R1" }];
+  byKey = Object.fromEntries(displayStages().map((s) => [s.key, s]));
+  assert.equal(byKey.delivery.state, "running");
+  ctx = panContext();
+  const compactRun = buildCompactOverview(ctx);
+  assert.match(compactRun.svg, /data-state="running" data-node-id="stage-delivery"/);
+  assert.match(compactRun.svg, /data-state="running" data-node-id="gate-delivery"/);
+
+  // 4. 已确认交付（status === "completed"）-> done
+  S.progress = { ...baseProgress(), status: "completed", waiting_on: null };
+  byKey = Object.fromEntries(displayStages().map((s) => [s.key, s]));
+  assert.equal(byKey.delivery.state, "done");
+  ctx = panContext();
+  const compactDone = buildCompactOverview(ctx);
+  assert.match(compactDone.svg, /data-state="done" data-node-id="stage-delivery"/);
+  assert.match(compactDone.svg, /data-state="done" data-node-id="gate-delivery"/);
+
+  // 5. 真正未进入交付验收阶段（无 T-ACC/final_review 事件、无 evidence_ref、无交付人工门）-> pending
+  S.progress = {
+    ...baseProgress(),
+    status: "running",
+    phase: "execution",
+    done: 10,
+    tasks: [{ task_id: "T1", name: "核心实现", kind: "code", status: "running", depends_on: [] }],
+    delivery: null,
+    delivery_gate: null,
+    waiting_on: null,
+  };
+  S.events = [{ seq: 1, ts: "2026-12-23T00:10:00Z", action: "task_dispatched", object_id: "T1" }];
+  byKey = Object.fromEntries(displayStages().map((s) => [s.key, s]));
+  assert.equal(byKey.delivery.state, "pending");
+  ctx = panContext();
+  const compactPending = buildCompactOverview(ctx);
+  assert.match(compactPending.svg, /data-state="pending" data-node-id="stage-delivery"/);
+  assert.match(compactPending.svg, /data-state="pending" data-node-id="gate-delivery"/);
+})();
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()
