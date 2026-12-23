@@ -163,12 +163,14 @@ class AcceptanceAndMappingTest(unittest.TestCase):
         self.assertEqual(result["applied"], [issue["id"]], result["rejected"])
         self.assertEqual(baseline.requirement("R-03")["acceptance"], new)
 
-    def test_changed_expected_and_removed_path_are_rejected(self):
+    def test_changed_expected_requires_review_and_removed_path_is_blocked(self):
         baseline, issue = self._baseline(["按方向键时页面不滚动"])
         result = self._apply(baseline, issue, {
             "changes": {"acceptance": ["按方向键时页面可以滚动"]}})
-        self.assertEqual(result["applied"], [])
-        self.assertEqual(result["rejected"][0]["code"], "ACCEPTANCE_COVERAGE_LOST")
+        self.assertEqual(result["applied"], [issue["id"]], result["rejected"])
+        stored = baseline.issue(issue["id"])
+        self.assertEqual(stored["status"], "pending_verification")
+        self.assertTrue(stored["guidance"]["acceptance_review_required"])
         baseline2, issue2 = self._baseline([
             "驱动蛇向右撞右边界 → 立即结束、停止移动并显示结束提示",
             "按方向键时页面不滚动",

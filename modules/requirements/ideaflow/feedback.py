@@ -13,7 +13,7 @@ from .req_checkpoints import _cleanup, _copytree, _safe
 from .resolutions import _answer_lock
 from .revisions import upstream_compliance_problems
 from .snapshot import load as load_snapshot
-from .spec import build_spec, effort_for, load_spec
+from .spec import build_spec, effort_for, load_spec, spec_binding_problems
 from .storage import content_hash, now_iso, read_json, replace_with_retry, write_json
 
 
@@ -213,6 +213,11 @@ def apply_spec_feedback(target, snapshot, drafts, reviews, features, claim_refs,
     design_only = suggestion["impact"]["stage"] == "spec"
     if design_only:
         spec = deepcopy(previous)
+        binding_problems = spec_binding_problems(
+            spec, snapshot, features=features, drafts=drafts)
+        if binding_problems:
+            raise ContractError("SOURCE_BINDING_MISMATCH",
+                                "；".join(binding_problems), "spec")
         row = next(row for row in spec.modules if row["id"] == row_id)
         row[field] = suggestion["text"]
         if field == "name":
@@ -409,7 +414,8 @@ class FeedbackStore:
             names.update(path.name for path in source.glob(pattern))
         if design_only:
             _copytree(_safe(source / "drafts"), work / "drafts")
-            names.update({"snapshot.json", "features.json", "race.json", "review.json", "baseline.json", "prd.md"})
+            names.update({"snapshot.json", "features.json", "features_state.json",
+                          "race.json", "review.json", "baseline.json", "prd.md"})
         for name in sorted(names):
             path = _safe(source / name)
             if path.is_file():

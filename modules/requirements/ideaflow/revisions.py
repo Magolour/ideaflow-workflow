@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .audit import audit_spec
+from .acceptance import parse_acceptance
 from .constraints import deadline_days
 from .contracts import ContractError
 from .drafts import SATISFIES
@@ -94,7 +95,8 @@ def apply_revision(spec: Spec, snapshot: Snapshot, audit: dict[str, Any],
                 if (decision_id in (module.get("decision_ids") or [])
                         or (not module.get("decision_ids")
                             and requirement_id in module["requirement_ids"])):
-                    module["responsibility"] = choice
+                    if choice != before["choice"]:
+                        module["responsibility"] = choice
                     module["estimate_days"] = cost
             position = revised.decisions.index(decision)
             row = (revised.acceptance[position]
@@ -235,18 +237,38 @@ def scope_revision(spec: Spec, snapshot: Snapshot,
     return revised, record, operations
 
 
+DESIGN_AUDIT_TYPES = {
+    "DESIGN_CONTRACT_MISSING", "DESIGN_GAP_UNRESOLVED",
+    "INTERFACE_PLACEHOLDER", "INTERFACE_CONTRACT_INCOMPLETE",
+    "SHARED_RESOURCE_CONFLICT", "SHARED_RESOURCE_CONTRACT_CONFLICT",
+    "SHARED_RESOURCE_OWNER_MISSING", "SHARED_RESOURCE_INTERFACE_MISSING",
+    "DELIVERABLE_PATH_MISSING", "DELIVERABLE_UNMAPPED", "DELIVERABLE_OWNER_MISSING",
+    "DELIVERABLE_PATH_MISMATCH", "DELIVERABLE_ENTRY_MISMATCH",
+    "DELIVERABLE_RUNTIME_MECHANISM_MISSING", "MODULE_DEPENDENCY_MISSING",
+    "MODULE_DEPENDENCY_INVALID",
+}
+ACCEPTANCE_AUDIT_TYPES = {
+    "ACCEPTANCE_NOT_MEASURABLE", "ACCEPTANCE_SOURCE_INVALID",
+    "ACCEPTANCE_CONFLICT", "ACCEPTANCE_DUPLICATE", "MAPPING_INCONSISTENT",
+}
 REPAIR_CLASSIFICATION = {
     "CONSTRAINT_CONFLICT": "schedule_conflict",
     "CONSTRAINT_VIOLATION": "design_violation",
-    "ACCEPTANCE_NOT_MEASURABLE": "spec_gap",
+    "ACCEPTANCE_NOT_MEASURABLE": "acceptance_conversion_failed",
     "DECISION_NO_REASON": "spec_gap",
 }
 
 
 def classify_audit_issue(issue: dict[str, Any]) -> str:
     kind = issue.get("type")
+    if kind == "ACCEPTANCE_CONVERSION_FAILED":
+        return "internal_error"
     if kind in REPAIR_CLASSIFICATION:
         return REPAIR_CLASSIFICATION[kind]
+    if kind in DESIGN_AUDIT_TYPES:
+        return "design_pending"
+    if kind in ACCEPTANCE_AUDIT_TYPES:
+        return "acceptance_conversion_failed"
     if kind == "REQUIREMENT_OVERRIDDEN":
         return "user_constraint_conflict"
     if kind == "CONSTRAINT_UNCERTAIN":
@@ -321,42 +343,103 @@ def auto_repair_spec(spec: Spec, snapshot: Snapshot,
         row for row in relevant if row["id"] in target_ids))
 
 
+def _acceptance_identity(row: dict[str, Any]) -> dict[str, str]:
+    raw = str(row.get("raw") or row.get("criterion") or "").strip()
+    parsed = parse_acceptance(raw)
+    expected = str(row.get("expected") or parsed.get("expected") or "").strip()
+    action = str(row.get("action") or parsed.get("action") or "").strip()
+    preconditions = str("；".join(str(item) for item in row.get("preconditions") or [])
+                        or parsed.get("preconditions") or "").strip()
+    return {
+        "id": str(row.get("id") or parsed.get("source_id") or "").strip(),
+        "requirement_id": str(row.get("requirement_id") or "").strip(),
+        "source_acceptance_id": str(
+            row.get("source_acceptance_id") or parsed.get("source_id") or "").strip(),
+        "action": action,
+        "expected": expected,
+        "preconditions": preconditions,
+    }
+
+
 def upstream_compliance_problems(spec: Spec, snapshot: Snapshot,
                                  before: Spec | None = None) -> list[str]:
-    """规格修订后核对未丢失原有需求覆盖与验收，也未删除核心功能。"""
+    """核对修订后需求覆盖、验收稳定 ID 与业务语义没有被折叠或擅自删改。"""
     problems: list[str] = []
-    decisions = {row["requirement_ids"][0]: row for row in spec.decisions
-                 if row.get("requirement_ids")}
-    acceptances = {row["requirement_id"] for row in spec.acceptance}
+    covered_decisions = {
+        str(ref) for row in spec.decisions
+        for ref in (row.get("requirement_ids") or []) if str(ref).strip()
+    }
     if before is None:
         required_decisions = {row["id"] for row in snapshot.requirements}
-        required_acceptances = {row["id"] for row in snapshot.requirements}
-        before_acceptance_rows = {}
     else:
-        required_decisions = {row["requirement_ids"][0] for row in before.decisions
-                              if row.get("requirement_ids")}
-        required_acceptances = {row["requirement_id"] for row in before.acceptance}
-        before_acceptance_rows = {row["requirement_id"]: row for row in before.acceptance}
+        required_decisions = {
+            str(ref) for row in before.decisions
+            for ref in (row.get("requirement_ids") or []) if str(ref).strip()
+        }
     for rid in sorted(required_decisions):
-        if rid not in decisions:
+        if rid not in covered_decisions:
             problems.append(f"修订后丢失需求 {rid} 的决策")
-    for rid in sorted(required_acceptances):
-        if rid not in acceptances:
-            problems.append(f"修订后丢失需求 {rid} 的验收条件")
-    for row in spec.acceptance:
-        old = before_acceptance_rows.get(row.get("requirement_id"))
-        if not old:
-            continue
-        changed_criterion = old.get("criterion") != row.get("criterion")
-        changed_contract = any(
-            str(old.get(key) or "").strip() != str(row.get(key) or "").strip()
-            for key in ("expected", "input", "raw"))
-        if not (changed_criterion or changed_contract):
-            continue
-        from .audit import _acceptance_decidability
-        decidable = _acceptance_decidability(old)[0] if isinstance(old, dict) else False
-        if decidable:
-            problems.append(f"修订修改了 {row.get('requirement_id')} 原有可判定验收")
+
+    after_rows = [row for row in spec.acceptance if isinstance(row, dict)]
+    after_by_id: dict[str, dict[str, Any]] = {}
+    for index, row in enumerate(after_rows, 1):
+        identity = _acceptance_identity(row)
+        key = identity["id"] or f"{identity['requirement_id']}::{index}"
+        if identity["id"] and key in after_by_id:
+            problems.append(f"修订产生了重复的验收编号 {key}")
+        after_by_id[key] = row
+    if before is None:
+        required_requirements = {row["id"] for row in snapshot.requirements}
+        accepted_requirements = {
+            str(row.get("requirement_id") or "") for row in after_rows
+        }
+        for rid in sorted(required_requirements):
+            if rid not in accepted_requirements:
+                problems.append(f"修订后丢失需求 {rid} 的验收条件")
+    else:
+        before_rows = [row for row in before.acceptance if isinstance(row, dict)]
+        before_by_id: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for index, row in enumerate(before_rows, 1):
+            identity = _acceptance_identity(row)
+            key = identity["id"] or f"{identity['requirement_id']}::{index}"
+            if key not in before_by_id:
+                order.append(key)
+            before_by_id[key] = row
+        for key in order:
+            old_row = before_by_id[key]
+            old_id = _acceptance_identity(old_row)["id"] or key
+            new_row = after_by_id.get(key)
+            if new_row is None:
+                problems.append(
+                    f"修订删除了验收 {old_id}（需求 {_acceptance_identity(old_row)['requirement_id']}）")
+                continue
+            old_identity = _acceptance_identity(old_row)
+            new_identity = _acceptance_identity(new_row)
+            if old_identity["requirement_id"] != new_identity["requirement_id"]:
+                problems.append(
+                    f"修订改变了验收 {old_id} 的需求归属："
+                    f"{old_identity['requirement_id']} → {new_identity['requirement_id']}")
+            if (old_identity["source_acceptance_id"]
+                    and new_identity["source_acceptance_id"]
+                    and old_identity["source_acceptance_id"] != new_identity["source_acceptance_id"]):
+                problems.append(
+                    f"修订改变了验收 {old_id} 的来源编号："
+                    f"{old_identity['source_acceptance_id']} → {new_identity['source_acceptance_id']}")
+            changed_fields = [
+                label for field, label in
+                (("preconditions", "前提"), ("action", "动作/输入"), ("expected", "预期"))
+                if old_identity[field] != new_identity[field]
+            ]
+            if changed_fields:
+                problems.append(
+                    f"修订修改了验收 {old_id} 的业务语义（{'、'.join(changed_fields)}）")
+        for key, new_row in after_by_id.items():
+            if key not in before_by_id:
+                identity = _acceptance_identity(new_row)
+                problems.append(
+                    f"修订新增了未经授权的验收 {identity['id'] or key}"
+                    f"（需求 {identity['requirement_id']}）")
     if before is not None and before.delivery_contract != spec.delivery_contract:
         problems.append("修订改动了冻结交付契约")
     if not spec.modules:

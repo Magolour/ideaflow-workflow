@@ -18,6 +18,26 @@ _FORBIDDEN = re.compile(
     r"(?:不(?:默认)?(?:接入|引入|支持|采用|使用|实现|提供|包含|允许|做|接|把|将)|禁止|禁用|不得|排除|拒绝|拦截|非目标)"
     r"[\s:：]*([^\s，,。；;！!？?\n]{2,}(?:、[^\s，,。；;！!？?\n]{2,})*(?:\s+[^\s，,。；;！!？?\n]{2,})?)"
 )
+_LIMITED_DEPENDENCY = re.compile(
+    r"(?:(?:仅|只|只能|仅能|仅限|限定|只允许|仅允许|只使用|仅使用|只用|仅用|仅依赖|只依赖|"
+    r"只能使用|必须使用|限定使用)[^，,。；;！!？?\n]{0,30}?"
+    r"(?:标准库|零依赖|无第三方|不依赖第三方|无外部依赖|不依赖外部))"
+    r"|(?:(?:不|禁止|禁用|不得|不能|不允许|无需|不依赖|不使用|不引入)"
+    r"[^，。；;！!？?\n]{0,16}?(?:第三方(?:依赖|库|软件包|包|模块)?|外部依赖|外部库))"
+)
+_THIRD_PARTY_TECH = re.compile(
+    r"(?<![A-Za-z0-9_])(flask|django|fastapi|tornado|bottle|aiohttp|requests|httpx|"
+    r"sqlalchemy|pydantic|numpy|pandas|scipy|pytest|click|typer|rich|jinja2|celery|"
+    r"redis|pymongo|psycopg2?|mysqlclient|uvicorn|gunicorn|starlette|werkzeug|"
+    r"pyramid|sanic|quart|falcon|openai|langchain|torch|tensorflow|keras|"
+    r"flask-restful|flask_sqlalchemy)(?![A-Za-z0-9_])", re.I)
+_NEGATED_TECH_PREFIX = re.compile(
+    r"(?:不使用|不采用|不引入|不依赖|不接|不用|未使用|未采用|未引入|无|没有|无需|不需要|"
+    r"禁止|禁用|不得|排除|拒绝|拦截|非目标|移除|删除|去除|去掉|反对|避免|免于)"
+    r"[^，。；;！!？?\n]{0,16}$", re.I)
+_NEGATED_TECH_SUFFIX = re.compile(
+    r"^[^，。；;！!？?\n]{0,12}(?:被拒绝|被禁止|被排除|禁用|禁止|排除|拒绝|不适用|未采用|"
+    r"未使用|不使用|不需要|不可用|已移除|移除|删除)", re.I)
 _GENERIC_TOPIC = re.compile(
     r"未确认前|已确认|未确认|确认前|确认后|不默认|默认采用|自动过期|超期|"
     r"系统|功能|支持|使用|实现|接入|引入|采用"
@@ -95,10 +115,49 @@ def _clean_subject(subject: str) -> str:
 
 
 def forbidden_subjects(text: str) -> list[str]:
-    """抽取被明确排除的东西：不做在线支付 → 在线支付。"""
+    """抽取被明确排除的东西：不做在线支付 → 在线支付；仅用标准库 → 第三方依赖。"""
     subjects = (_clean_subject(part) for match in _FORBIDDEN.findall(text)
                 for part in match.split("、"))
-    return list(dict.fromkeys(subject for subject in subjects if len(subject) >= 2))
+    result = [subject for subject in subjects if len(subject) >= 2]
+    if _LIMITED_DEPENDENCY.search(str(text or "")):
+        result.append("第三方依赖")
+    return list(dict.fromkeys(result))
+
+
+def dependency_limited_subject(text: str) -> bool:
+    """该约束是否在结构上限定了技术依赖（例如仅标准库/不使用第三方/禁用某框架）。"""
+    return (any("第三方" in subject or "外部依赖" in subject or "依赖库" in subject
+                for subject in forbidden_subjects(text))
+            or bool(_THIRD_PARTY_TECH.search(str(text or ""))))
+
+
+def _external_imports(text: str) -> bool:
+    stdlib = getattr(__import__("sys"), "stdlib_module_names", set())
+    for match in re.finditer(r"\b(?:import|from)\s+([A-Za-z_][\w]*)", str(text or "")):
+        module = match.group(1)
+        if module in {"__future__"}:
+            continue
+        if stdlib and module not in stdlib:
+            return True
+    return bool(re.search(r"\bpip\s+install\b|requirements\.txt", str(text or ""), re.I))
+
+
+def introduces_third_party_dependency(text: str) -> bool:
+    """判断文本是否引入第三方框架/库；否定或历史说明不算。"""
+    value = str(text or "")
+    if not value:
+        return False
+    if _external_imports(value):
+        return True
+    # 按分句处理，避免“不使用 Flask，改用标准库”里的否定被其他分句吞掉。
+    for clause in _CLAUSE.split(value):
+        for match in _THIRD_PARTY_TECH.finditer(clause):
+            prefix = clause[:match.start()]
+            suffix = clause[match.end():]
+            if _NEGATED_TECH_PREFIX.search(prefix) or _NEGATED_TECH_SUFFIX.search(suffix):
+                continue
+            return True
+    return False
 
 
 _TRAILING_ACTIONS = ("删除", "修改", "编辑", "添加", "创建", "更新", "移除",
@@ -231,9 +290,13 @@ def introduces_subject(subject: str, choice: str) -> bool:
             target = relation.group(1).strip()
             if target and not shares_topic(target, choice):
                 return False
-    if subject in {"第三方依赖", "第三方库"}:
+    if (subject in {"第三方依赖", "第三方库", "外部依赖", "外部库"}
+            or "第三方" in subject or "标准库" in subject or "依赖库" in subject):
+        if introduces_third_party_dependency(choice):
+            return True
         subject = "thirdPartyDependency"
         choice = re.sub(r"第三方(?:软件包|依赖|库|包|模块)", f" {subject} ", choice)
+        choice = re.sub(r"外部依赖|依赖库", f" {subject} ", choice)
     if subject.startswith(("跨运行", "跨会话", "持久化")):
         for alternative in subject.split("或"):
             pattern = re.escape(alternative).replace("跨运行", "跨(?:运行|会话)(?:保存|保留|存储)?")
