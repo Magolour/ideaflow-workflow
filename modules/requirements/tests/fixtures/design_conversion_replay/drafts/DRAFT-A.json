@@ -1,0 +1,847 @@
+{
+  "draft_id": "DRAFT-A",
+  "group": "A",
+  "group_name": "交付优先",
+  "objective": "用最短路径跑通核心流程，先验证需求是否真实存在",
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-001",
+    "version": 4,
+    "hash": "f3a3e8c04818b7e8062bd3528bbbf6990063665e8db6fd43af16ff71d32bef72"
+  },
+  "summary": "交付优先：8 条需求决策，承诺 11.6 天",
+  "hash": "ff313bf516159d08bbac4d99456f629784387cf748daf97af3ffc4abc507573d",
+  "created_at": "2026-12-23T19:44:55+08:00",
+  "attempt": 1,
+  "decisions": [
+    {
+      "id": "A-DEC-01",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "scope": "提供本地一键启动脚本，同时拉起后端与多页面前端并固定端口和文件库路径；首次启动自动初始化当前及此前4学期示例数据与预置账号，默认开放当前学期选课；后端唯一维护课程、班级、选课、成绩与开关并写本地文件库，刷新与重启后数据留存，无需外部数据库与云服务。",
+      "choice": "Python标准库后端+静态前端+start.sh固定127.0.0.1:8000与data/",
+      "reason": "一键拉起、无外部依赖，后端唯一维护文件库",
+      "cost_days": 1.5,
+      "satisfies": "full",
+      "risk": "端口占用或data/不可写时中止提示"
+    },
+    {
+      "id": "A-DEC-02",
+      "requirement_ids": [
+        "R-02"
+      ],
+      "scope": "页面提供预置账号切换器，管理员、教师、学生可直接切换进入各自功能页，无需注册登录；后端按声明身份限定数据归属，教师仅见本人所教当前学期班级名单与可录改成绩，并可查看本人所教历史学期只读成绩与统计；学生仅见本人课表与成绩，身份间不串用数据。",
+      "choice": "声明身份切换器+后端scope校验，不做认证",
+      "reason": "符合C-01，按身份限定学生教师管理员数据",
+      "cost_days": 0.8,
+      "satisfies": "full",
+      "risk": "仅限本机演示"
+    },
+    {
+      "id": "A-DEC-03",
+      "requirement_ids": [
+        "R-03"
+      ],
+      "scope": "管理员可维护课程与当前学期排课（课程信息、授课班级与任课教师），并设置当前学期是否开放选课；课程、班级与开关由后端统一维护并写入本地文件库，历史学期课程与排课只读。",
+      "choice": "管理员维护当前学期排课与开关，历史无提交入口",
+      "reason": "后端统一写文件库并拒绝历史修改",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "无"
+    },
+    {
+      "id": "A-DEC-04",
+      "requirement_ids": [
+        "R-04"
+      ],
+      "scope": "管理员可查看当前学期选课名单与情况，并可经二次确认后一键恢复初始示例数据，以首次启动基线整体替换文件库，清除演示期新增课程、排课、选课与成绩并给出明确反馈。",
+      "choice": "名单查询+二次确认恢复data/baseline.json原子替换",
+      "reason": "取消不生效，失败回滚，无半替换",
+      "cost_days": 0.8,
+      "satisfies": "full",
+      "risk": "清除演示期新增"
+    },
+    {
+      "id": "A-DEC-05",
+      "requirement_ids": [
+        "R-05"
+      ],
+      "scope": "学生可在当前学期开放选课时浏览课程并执行选课、退课，查看当前及此前4个学期的个人课表；选退课由后端写入本地文件库，刷新或重启后保留，退课联动重算学分绩点与班级名单。",
+      "choice": "开关门控选退课并调用成绩模块重算",
+      "reason": "退课联动绩点与名单并持久化",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "无"
+    },
+    {
+      "id": "A-DEC-06",
+      "requirement_ids": [
+        "R-06"
+      ],
+      "scope": "学生可查看当前及此前4个学期的历年成绩、已修学分与绩点；成绩由教师录入后经后端按统一口径计算并写入文件库，刷新或重启后保留，退课联动重算。",
+      "choice": "五学期成绩页+统一口径加权绩点，退课重算",
+      "reason": "成绩持久化且仅本人可见",
+      "cost_days": 0.7,
+      "satisfies": "full",
+      "risk": "绩点口径见假设"
+    },
+    {
+      "id": "A-DEC-07",
+      "requirement_ids": [
+        "R-07"
+      ],
+      "scope": "教师可在教师功能页查看本人所教当前学期班级及学生名单，为该班学生录入或修改当前学期成绩并保存至本地文件库，查看班级成绩统计；历史学期成绩只读，非本人授课班级及他人成绩不可读写。",
+      "choice": "教师本人班级录改成绩与统计，历史只读",
+      "reason": "后端按授课关系拒绝越权与历史写入",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "无"
+    },
+    {
+      "id": "A-DEC-08",
+      "requirement_ids": [
+        "R-08"
+      ],
+      "scope": "界面清晰好用，页面导航明确，本地一键启动就行，不需要外部数据库、云服务和复杂的生产级权限系统",
+      "choice": "顶部导航+三角色功能页+当前位置标识",
+      "reason": "无死链，无需外部数据库与复杂权限",
+      "cost_days": 0.5,
+      "satisfies": "full",
+      "risk": "无"
+    }
+  ],
+  "claims": [
+    {
+      "id": "A-01",
+      "text": "先跑通发布与搜索，才能在期限内拿到真实反馈",
+      "evidence": "rule",
+      "requirement_ids": [
+        "R-01",
+        "R-02"
+      ]
+    },
+    {
+      "id": "A-02",
+      "text": "把体验项留到后续版本，先保证主流程可用",
+      "evidence": "value"
+    },
+    {
+      "id": "A-03",
+      "text": "当前范围承诺 11.6 天",
+      "evidence": "rule",
+      "constraint_ids": [
+        "C-01"
+      ]
+    }
+  ],
+  "assumptions": [
+    {
+      "text": "模型给出的方案可以在期限内完成",
+      "verify_by": "评审时逐条核对估算"
+    }
+  ],
+  "risks": [
+    "端口占用或data/不可写时中止提示",
+    "仅限本机演示"
+  ],
+  "constraints_checked": [
+    {
+      "constraint_id": "C-01",
+      "note": "按约束执行",
+      "complies": true
+    },
+    {
+      "constraint_id": "C-02",
+      "note": "按约束执行",
+      "complies": true
+    },
+    {
+      "constraint_id": "C-03",
+      "note": "按约束执行",
+      "complies": true
+    }
+  ],
+  "packages": [
+    {
+      "name": "实现 R-01",
+      "optimistic": 1.2,
+      "likely": 1.5,
+      "pessimistic": 2.4
+    },
+    {
+      "name": "实现 R-02",
+      "optimistic": 0.6,
+      "likely": 0.8,
+      "pessimistic": 1.3
+    },
+    {
+      "name": "实现 R-03",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "实现 R-04",
+      "optimistic": 0.6,
+      "likely": 0.8,
+      "pessimistic": 1.3
+    },
+    {
+      "name": "实现 R-05",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "实现 R-06",
+      "optimistic": 0.6,
+      "likely": 0.7,
+      "pessimistic": 1.1
+    },
+    {
+      "name": "实现 R-07",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "实现 R-08",
+      "optimistic": 0.4,
+      "likely": 0.5,
+      "pessimistic": 0.8
+    },
+    {
+      "name": "联调、验收与演示准备",
+      "optimistic": 2.0,
+      "likely": 3.0,
+      "pessimistic": 5.0
+    }
+  ],
+  "estimate": {
+    "rows": [
+      {
+        "name": "实现 R-01",
+        "optimistic": 1.2,
+        "likely": 1.5,
+        "pessimistic": 2.4,
+        "expected": 1.6,
+        "deviation": 0.2
+      },
+      {
+        "name": "实现 R-02",
+        "optimistic": 0.6,
+        "likely": 0.8,
+        "pessimistic": 1.3,
+        "expected": 0.9,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-03",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-04",
+        "optimistic": 0.6,
+        "likely": 0.8,
+        "pessimistic": 1.3,
+        "expected": 0.9,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-05",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-06",
+        "optimistic": 0.6,
+        "likely": 0.7,
+        "pessimistic": 1.1,
+        "expected": 0.8,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-07",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-08",
+        "optimistic": 0.4,
+        "likely": 0.5,
+        "pessimistic": 0.8,
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "联调、验收与演示准备",
+        "optimistic": 2.0,
+        "likely": 3.0,
+        "pessimistic": 5.0,
+        "expected": 3.2,
+        "deviation": 0.5
+      }
+    ],
+    "expected_total": 10.9,
+    "deviation_total": 0.6,
+    "commit_days": 11.6,
+    "buffer_low": 1.1,
+    "buffer_high": 2.2
+  },
+  "declined_requirements": [],
+  "features_fingerprint": "2c5d0777ec3ed8a533a6ef392fe4754f76ce07241e9f87714e34b4763e4e1674",
+  "protocol_version": "engineering-v1",
+  "design": {
+    "modules": [
+      {
+        "module_key": "运行与前端底座",
+        "name": "运行与前端底座",
+        "responsibility": "start.sh固定127.0.0.1:8000与data/，拉起后端与多页面前端；顶部导航标当前位置并提供身份切换器；页面经fetch调用后端接口",
+        "requirement_ids": [
+          "R-01",
+          "R-08"
+        ],
+        "calls": [
+          "身份与数据归属",
+          "教务配置管理",
+          "选课与课表",
+          "成绩管理与核算",
+          "HTTP后端与文件库"
+        ],
+        "depends_on": [],
+        "write_paths": [
+          "start.sh",
+          "web/index.html",
+          "web/courses.html",
+          "web/grades.html",
+          "web/teacher.html",
+          "web/admin.html",
+          "web/app.js",
+          "web/style.css"
+        ],
+        "interfaces": [
+          {
+            "name": "bootstrap",
+            "operation": "校验端口与data/可写后启动HTTP服务并输出访问地址",
+            "caller": "start.sh",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{host,port,data_dir}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{url,initialized,current_term}"
+            },
+            "errors": [
+              {
+                "condition": "端口占用或data/不可写",
+                "message": "启动中止并提示原因，无半初始化文件库"
+              }
+            ],
+            "requirement_ids": [
+              "R-01"
+            ],
+            "acceptance_ids": []
+          }
+        ]
+      },
+      {
+        "module_key": "身份与数据归属",
+        "name": "身份与数据归属",
+        "responsibility": "解析声明的预置账号角色，生成后端数据归属范围并校验每次业务请求，拒绝跨学生、跨班级与历史写入",
+        "requirement_ids": [
+          "R-02"
+        ],
+        "calls": [
+          "HTTP后端与文件库"
+        ],
+        "depends_on": [],
+        "write_paths": [],
+        "interfaces": [
+          {
+            "name": "resolve_scope",
+            "operation": "按声明身份限定教师本班与学生本人数据并返回允许范围",
+            "caller": "HTTP后端与文件库",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{actor:{account_id},target:{student_id,class_id,term},action}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{role,scope:{student_id或teacher_id},allowed}"
+            },
+            "errors": [
+              {
+                "condition": "越权或历史学期写入",
+                "message": "拒绝请求，不返回他人数据且文件库不变"
+              }
+            ],
+            "requirement_ids": [
+              "R-02"
+            ],
+            "acceptance_ids": []
+          }
+        ]
+      },
+      {
+        "module_key": "教务配置管理",
+        "name": "教务配置管理",
+        "responsibility": "管理员维护当前学期课程、班级、任课教师与选课开关，查看选课名单；历史学期只读；二次确认后委托后端原子恢复基线",
+        "requirement_ids": [
+          "R-03",
+          "R-04"
+        ],
+        "calls": [
+          "身份与数据归属",
+          "HTTP后端与文件库"
+        ],
+        "depends_on": [],
+        "write_paths": [],
+        "interfaces": [
+          {
+            "name": "manage_schedule",
+            "operation": "新增或修改当前学期课程排课并设置选课开关",
+            "caller": "运行与前端底座",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{actor,term,course:{code,name,credit,class_id,teacher_id},switch_open}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{saved,term,switch_open}"
+            },
+            "errors": [
+              {
+                "condition": "非管理员或历史学期",
+                "message": "仅管理员可改当前学期，历史学期只读"
+              }
+            ],
+            "requirement_ids": [
+              "R-03"
+            ],
+            "acceptance_ids": []
+          },
+          {
+            "name": "get_roster",
+            "operation": "查看当前学期某班级选课名单与人数",
+            "caller": "运行与前端底座",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{actor,class_id}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{class_id,count,students:[{student_id,name}]}"
+            },
+            "errors": [
+              {
+                "condition": "非管理员",
+                "message": "无权查看全量名单"
+              }
+            ],
+            "requirement_ids": [
+              "R-04"
+            ],
+            "acceptance_ids": []
+          },
+          {
+            "name": "restore_baseline",
+            "operation": "二次确认后以首次启动基线整体替换文件库",
+            "caller": "运行与前端底座",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{actor,confirm:true}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{restored,current_term}"
+            },
+            "errors": [
+              {
+                "condition": "未确认或替换失败",
+                "message": "取消无反馈或恢复失败并保留原完整数据"
+              }
+            ],
+            "requirement_ids": [
+              "R-04"
+            ],
+            "acceptance_ids": []
+          }
+        ]
+      },
+      {
+        "module_key": "选课与课表",
+        "name": "选课与课表",
+        "responsibility": "开关开放时学生浏览课程并选退课，持久化选课记录，退课联动重算绩点并同步班级名单；查询本人五学期课表",
+        "requirement_ids": [
+          "R-05"
+        ],
+        "calls": [
+          "身份与数据归属",
+          "成绩管理与核算",
+          "HTTP后端与文件库"
+        ],
+        "depends_on": [],
+        "write_paths": [],
+        "interfaces": [
+          {
+            "name": "enroll_or_drop",
+            "operation": "学生执行选课或退课并写入文件库",
+            "caller": "运行与前端底座",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{actor,class_id,action:enroll|drop}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{applied,credits,gpa}"
+            },
+            "errors": [
+              {
+                "condition": "开关关闭或越权",
+                "message": "选课未开放或无权操作"
+              }
+            ],
+            "requirement_ids": [
+              "R-05"
+            ],
+            "acceptance_ids": []
+          },
+          {
+            "name": "get_schedule",
+            "operation": "查询学生本人当前及此前4学期课表",
+            "caller": "运行与前端底座",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{actor}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{terms:[{term,items:[{class_id,course_name,credit}]}]}"
+            },
+            "errors": [
+              {
+                "condition": "查询他人",
+                "message": "仅显示本人课表"
+              }
+            ],
+            "requirement_ids": [
+              "R-05"
+            ],
+            "acceptance_ids": []
+          }
+        ]
+      },
+      {
+        "module_key": "成绩管理与核算",
+        "name": "成绩管理与核算",
+        "responsibility": "按及格计学分与统一加权口径核算绩点并持久化；学生查本人五学期成绩，教师录改本人所教当前学期成绩与统计，历史只读，退课触发重算",
+        "requirement_ids": [
+          "R-06",
+          "R-07"
+        ],
+        "calls": [
+          "身份与数据归属",
+          "HTTP后端与文件库"
+        ],
+        "depends_on": [],
+        "write_paths": [],
+        "interfaces": [
+          {
+            "name": "get_student_grades",
+            "operation": "学生查本人历年成绩、已修学分与绩点",
+            "caller": "运行与前端底座",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{actor}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{terms:[{term,records:[{class_id,score,credit}]}],credits,gpa}"
+            },
+            "errors": [
+              {
+                "condition": "查询他人",
+                "message": "仅显示本人成绩"
+              }
+            ],
+            "requirement_ids": [
+              "R-06"
+            ],
+            "acceptance_ids": []
+          },
+          {
+            "name": "record_grade",
+            "operation": "教师录改本人所教当前学期班级成绩并返回统计",
+            "caller": "运行与前端底座",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{actor,class_id,student_id,score:0-100}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{saved,stats:{average,pass_rate,bands}}"
+            },
+            "errors": [
+              {
+                "condition": "非本人班级或历史学期",
+                "message": "拒绝写入，历史学期只读"
+              }
+            ],
+            "requirement_ids": [
+              "R-07"
+            ],
+            "acceptance_ids": []
+          },
+          {
+            "name": "recalculate",
+            "operation": "退课后按统一口径重算学分与绩点",
+            "caller": "选课与课表",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{student_id,affected_class_id}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{student_id,credits,gpa}"
+            },
+            "errors": [],
+            "requirement_ids": [
+              "R-06"
+            ],
+            "acceptance_ids": []
+          }
+        ]
+      },
+      {
+        "module_key": "HTTP后端与文件库",
+        "name": "HTTP后端与文件库",
+        "responsibility": "Python标准库HTTP路由与文件库唯一维护方；首次启动生成五学期示例与预置账号基线并默认开放当前学期开关，提供原子写入与整库替换",
+        "requirement_ids": [
+          "R-01",
+          "R-04"
+        ],
+        "calls": [],
+        "depends_on": [],
+        "write_paths": [
+          "server.py",
+          "data/baseline.json",
+          "data/store.json"
+        ],
+        "interfaces": [
+          {
+            "name": "init_or_load",
+            "operation": "首次启动初始化基线或加载既有文件库",
+            "caller": "运行与前端底座",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{data_dir}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{initialized,current_term,switch_open:true}"
+            },
+            "errors": [
+              {
+                "condition": "data/不可写",
+                "message": "启动中止，不产生部分初始化文件库"
+              }
+            ],
+            "requirement_ids": [
+              "R-01"
+            ],
+            "acceptance_ids": []
+          },
+          {
+            "name": "commit",
+            "operation": "原子提交业务变更或以基线整体替换文件库",
+            "caller": "教务配置管理、选课与课表、成绩管理与核算",
+            "parameters": [
+              {
+                "name": "request",
+                "type": "dict",
+                "description": "{op:save|restore,section,payload}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{committed:true}"
+            },
+            "errors": [
+              {
+                "condition": "写入或替换失败",
+                "message": "数据保持变更前完整状态"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-04"
+            ],
+            "acceptance_ids": []
+          }
+        ]
+      }
+    ],
+    "shared_resources": [
+      {
+        "id": "store_json",
+        "owner_module": "HTTP后端与文件库",
+        "consumers": [
+          "运行与前端底座",
+          "身份与数据归属",
+          "教务配置管理",
+          "选课与课表",
+          "成绩管理与核算"
+        ],
+        "contract_version": "v1",
+        "contract": {
+          "path": "data/store.json",
+          "sections": [
+            "accounts",
+            "terms",
+            "courses",
+            "classes",
+            "enrollments",
+            "grades",
+            "switch"
+          ],
+          "terms": "当前及此前4学期",
+          "write": "临时文件写入后os.replace"
+        },
+        "access_interface": "init_or_load、commit"
+      },
+      {
+        "id": "baseline_json",
+        "owner_module": "HTTP后端与文件库",
+        "consumers": [
+          "HTTP后端与文件库",
+          "教务配置管理"
+        ],
+        "contract_version": "v1",
+        "contract": {
+          "path": "data/baseline.json",
+          "role": "首次启动只读基线",
+          "switch_open": true
+        },
+        "access_interface": "init_or_load、commit(op=restore)"
+      }
+    ],
+    "deliverables": {
+      "entry": "start.sh",
+      "required": [
+        {
+          "category": "启动脚本",
+          "kind": "entry",
+          "path": "start.sh"
+        },
+        {
+          "category": "本地后端",
+          "kind": "backend",
+          "path": "server.py"
+        },
+        {
+          "category": "多页面前端",
+          "kind": "pages",
+          "path": "web/index.html"
+        },
+        {
+          "category": "文件库与示例数据",
+          "kind": "seed_data",
+          "path": "data/baseline.json"
+        }
+      ],
+      "pages": [
+        {
+          "route": "/",
+          "path": "web/index.html"
+        },
+        {
+          "route": "/courses",
+          "path": "web/courses.html"
+        },
+        {
+          "route": "/grades",
+          "path": "web/grades.html"
+        },
+        {
+          "route": "/teacher",
+          "path": "web/teacher.html"
+        },
+        {
+          "route": "/admin",
+          "path": "web/admin.html"
+        }
+      ],
+      "static_assets": [
+        {
+          "path": "web/app.js"
+        },
+        {
+          "path": "web/style.css"
+        }
+      ],
+      "seed_data": [
+        {
+          "path": "data/baseline.json",
+          "module_id": "HTTP后端与文件库"
+        }
+      ],
+      "runtime_generated": [
+        {
+          "path": "data/store.json",
+          "module_id": "HTTP后端与文件库",
+          "mechanism": "首次启动由baseline复制初始化，业务变更经commit原子写入"
+        }
+      ],
+      "startup": {
+        "entry_module": "运行与前端底座",
+        "backend_module": "HTTP后端与文件库",
+        "connection": "start.sh检查端口与data/后以python3 server.py拉起标准库HTTP服务，托管web/静态页面并暴露/api/*路由供页面fetch调用"
+      }
+    },
+    "design_gaps": []
+  }
+}

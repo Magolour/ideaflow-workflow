@@ -21,10 +21,10 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from .baseline import (DELIVERY_ALLOWED_DECISION_FIELDS, DELIVERY_OPTIONAL_FIELDS,
-                       DELIVERY_REQUIRED_FIELDS, PRODUCT_FIELDS,
+                       DELIVERY_REQUIRED_FIELDS, POLICIES, PRODUCT_FIELDS,
                        acceptance_item_ids, is_valid_acceptance)
 from .contracts import ContractError, normalize_question, validate_stances, validate_synthesis
-from .features import normalize_features
+from .features import feature_reference_prompt, normalize_features
 from .roles import DISCUSSION_ROLES, ROLE_COMMON_RULES, Role
 
 DELIVERY_DECISION_FIELD_PATTERN = "|".join(DELIVERY_ALLOWED_DECISION_FIELDS)
@@ -95,6 +95,9 @@ class MockAgent:
                 for row in context["items"]]}
         if stage == "clarify":
             return self._clarify(role)
+        if stage == "coverage":
+            from .baseline import mock_coverage_todo_output
+            return mock_coverage_todo_output(context)
         if stage == "baseline":
             from .baseline import mock_baseline_output
             return mock_baseline_output(context.get("idea", ""),
@@ -115,6 +118,8 @@ class MockAgent:
         if stage == "diverge":
             return self._diverge(role, context)
         if stage == "critique":
+            if context.get("review_task") == "change_conflict":
+                return self._change_conflict_review(role, context)
             if context.get("review_task") == "constraint_candidates":
                 return self._constraint_review(role, context)
             if context.get("review_task") == "root_cause_diagnosis":
@@ -140,10 +145,7 @@ class MockAgent:
             names = ["需求录入", "列表与检索", "详情查看", "提交与审批", "通知提醒", "统计导出"]
         items = context.get("snapshot", {}).get("items", [])
         requirements = [item for item in items if item.get("type") == "requirement"]
-        fallback_ids = ([item["id"] for item in context.get("claims", [])]
-                        + [item["id"] for item in context.get("options", [])]
-                        + [item["id"] for item in requirements])
-        fallback = fallback_ids[0] if fallback_ids else ""
+        fallback = requirements[0]["id"] if requirements else ""
         features = []
         for name in names:
             description = f"提供{name}能力"
@@ -154,11 +156,15 @@ class MockAgent:
                        for group in FEATURE_KEYWORD_GROUPS)
             ]
             ref = matched[0] if matched else fallback
-            features.append({
-                "name": name, "description": description,
-                "source_refs": [ref] if ref else [], "inferred": True,
-                "priority": "high",
-            })
+            row = {"name": name, "description": description,
+                   "inferred": True, "priority": "high"}
+            if ref:
+                row["requirement_refs"] = [ref]
+                row["source_refs"] = [ref]
+            else:
+                row["requirement_refs"] = []
+                row["source_refs"] = []
+            features.append(row)
         return {"features": features}
 
     @staticmethod
@@ -351,6 +357,34 @@ class MockAgent:
         return output
 
     # ---------- 需求基线审查、修订与复核 ----------
+
+    def _change_conflict_review(self, role: Role, context: dict[str, Any]) -> dict[str, Any]:
+        checks = []
+        for pair in context.get("conflict_pairs") or []:
+            pair_id = str(pair.get("pair_id") or "")
+            relation = str(pair.get("relation") or "")
+            left = str(pair.get("changed_text") or "").strip()
+            right = str(pair.get("unchanged_text") or "").strip()
+            conflict = (relation == "linked_requirement_decision"
+                        and bool(left and right and left != right))
+            flags = {
+                "same_object": relation in {"linked_requirement_decision",
+                                            "linked_decision_requirement",
+                                            "same_requirement_field"},
+                "same_precondition": conflict,
+                "same_behavior": conflict,
+                "same_result": conflict,
+            }
+            checks.append({
+                "pair_id": pair_id,
+                **flags,
+                "verdict": "conflict" if conflict else "compatible",
+                "evidence": (f"{pair.get('changed_ref')} 与 {pair.get('unchanged_ref')} "
+                             + ("存在结构关联且改写的需求口径与保留的来源决定仍不一致"
+                                if conflict
+                                else "结构关联不构成同一前提、行为与结果的互斥，交由独立复核确认")),
+            })
+        return {"role": role.id, "conflict_checks": checks}
 
     def _constraint_review(self, role: Role, context: dict[str, Any]) -> dict[str, Any]:
         from .constraints import assess_constraint
@@ -636,8 +670,21 @@ class MockAgent:
                     or bool(revision.get("decision_updates"))
                     or bool(revision.get("decision_table"))
                     or (revision.get("product_before") != revision.get("product_after")))
-                verified = entity_changed
-                note = "修订已实际写入需求稿并覆盖原问题" if verified else "需求未发生实际变化"
+                control = revision.get("acceptance_control")
+                coverage_lost = False
+                if isinstance(control, dict) and control.get("pending_independent_review"):
+                    before_ids = [str(item) for item in (control.get("before_ids") or []) if item]
+                    after_ids = [str(item) for item in (control.get("after_ids") or []) if item]
+                    removed = [item for item in before_ids if item not in after_ids]
+                    after_items = [str(item) for item in (control.get("after") or [])]
+                    if removed and not control.get("human_authorized"):
+                        coverage_lost = True
+                    if any(not is_valid_acceptance(item) for item in after_items):
+                        coverage_lost = True
+                verified = entity_changed and not coverage_lost
+                note = ("修订删减或削弱了原有验收覆盖，复核不通过"
+                        if coverage_lost else
+                        ("修订已实际写入需求稿并覆盖原问题" if verified else "需求未发生实际变化"))
             else:
                 verified = False
                 note = "不是可复核的修订动作"
@@ -907,13 +954,35 @@ STAGE_HINTS: dict[str, str] = {
               '"verdict":"preserved|deferred|omitted|distorted","note":"说明"}],'
               '"claims":[],"assumptions":[],"objections":[],"questions":[]}',
     "features": '{"features":[{"name":"聊天会话","description":"一对一聊天能力",'
-                '"source_refs":["CLM-001"],"inferred":true,"priority":"high"}]}',
+                '"requirement_refs":["R-01"],"evidence_refs":["CLM-001"],'
+                '"source_refs":["R-01"],"inferred":true,"priority":"high",'
+                '"module_key":"聊天模块","module_name":"聊天模块"}]}',
     "draft": '{"decisions":[{"requirement_ids":["R-01"],"choice":"方案",'
              '"reason":"理由","cost_days":2.0,"satisfies":"full|partial|declined",'
              '"risk":"风险"}],"claims":[{"text":"主张","requirement_ids":["R-01"],'
              '"evidence":"fact|rule|value|assumption"}],'
              '"assumptions":[{"text":"假设","verify_by":"验证方式"}],'
-             '"risks":["风险"]}',
+             '"risks":["风险"],'
+             '"design":{"modules":[{"module_key":"模块键","name":"模块名",'
+             '"responsibility":"负责什么、调用谁","requirement_ids":["R-01"],'
+             '"calls":["被调用模块键"],"depends_on":[],"write_paths":["相对路径"],'
+             '"interfaces":[{"name":"操作名","operation":"业务操作",'
+             '"caller":"调用方","parameters":[{"name":"request","type":"dict",'
+             '"description":"数据结构"}],"returns":{"type":"dict","description":"返回结构"},'
+             '"errors":[{"condition":"错误条件","message":"错误语义"}],'
+             '"requirement_ids":["R-01"],"acceptance_ids":["ACC-R-01-01"]}]}],'
+             '"shared_resources":[{"id":"resource_id","owner_module":"模块键",'
+             '"consumers":["模块键"],"contract_version":"v1","contract":{},'
+             '"access_interface":"访问接口"}],'
+             '"deliverables":{"entry":"启动入口路径","required":[{"category":"用户启动入口",'
+             '"kind":"entry","path":"相对路径"}],"pages":[{"route":"/","path":"页面路径"}],'
+             '"static_assets":[{"path":"web/app.js"}],"seed_data":[],'
+             '"runtime_generated":[{"path":"data/app.db","module_id":"模块键",'
+             '"mechanism":"启动或首次写入时创建/初始化"}],'
+             '"startup":{"entry_module":"启动模块键","backend_module":"HTTP后端模块键",'
+             '"connection":"启动入口如何调用 HTTP 后端/路由"}},'
+             '"design_gaps":[{"question":"未解决的设计问题","blocking":true,'
+             '"requirement_ids":["R-01"]}]}}',
 }
 
 STAGE_RULES = {
@@ -982,8 +1051,10 @@ STAGE_RULES = {
     "baseline": "生成一份结构化需求初稿：产品目标、目标用户、场景、平台、非目标，"
                 "以及带稳定编号的需求条目和一份简短 decision_table（input_form/scope/error_handling/"
                 "output_rules/pending_facts）。每条需求必须有参与者、触发方式、正常流程、"
-                "异常与边界规则、可判定的验收条件（写清输入/操作与可观察预期结果），"
-                "禁止用“打开操作入口、没有异常”这类泛化验收。preconditions 是业务流程内的前置状态"
+                "异常与边界规则、可判定的验收条件（写清前提、用户动作与可观察结果），"
+                "禁止用“打开操作入口、没有异常”这类泛化验收；场景类别按适用性决定，"
+                "不要为凑齐固定场景类别重复生成产品行为，测试步骤/选择器/命令/多组数据由下游派生。"
+                "preconditions 是业务流程内的前置状态"
                 "（通用运行时、终端、操作系统等环境条件写这里或 platform）；"
                 "external_dependencies 只写特定外部服务、账号、密钥、第三方资质或接口契约；"
                 "launch_conditions 只在上线阶段检查。"
@@ -1021,15 +1092,16 @@ STAGE_RULES = {
                     "视为必须修复的阻塞缺陷：自行按最小可执行方案选定唯一值，把未采纳项移入历史建议或 non_goals，"
                     "不要真的去阻塞。若普通取舍被写成 external_dependencies 或 block，除非属于第三方服务/账号/密钥/资质/"
                     "接口契约确实无法取得，否则改回 preconditions、platform 或直接给出可调整默认值并 accept 修订。"
-                    "每个给定问题都要给出处理，不能静默忽略（缺少任何 issue_id 会被判定输出不合格）。"
+                    "每个给定问题都要给出处理，不能静默忽略；若一次只能完成部分问题，"
+          "只返回已完成且合法的修订项，程序会保留它们并按 issue_id 只补缺失项，不要重复提交已完成项。"
                     "若 context.issue_groups 存在，同一根因组只输出一条统一修订（issue_id 使用该组 primary_issue_id），"
                     "方案必须覆盖 group_reports 中全部报告与 group_counterexamples 的反例，不得把同一根因拆成多条重复修改同一规则；"
                     "独立问题仍单独处理。"
-                    "修改 acceptance 必须保留原有验收条目覆盖的交互/验证目的；需要替换时使用 acceptance_changes（按稳定验收 ID）"
-                    "或 acceptance_mapping。acceptance_mapping 每项统一使用字符串字段 from（旧验收原文或稳定验收 ID）、"
-                    "to（新验收文本）、reason（为何仍是同一验证目的）；只写映射没有有效复核依据不能放行语义变化。"
-                    "仅追加判定说明、不改变动作和预期时，保留原验收稳定 ID 并放在 acceptance_changes 的 update 中，"
-                    "不得整段替换删掉已有按钮/键盘/错误处理等验证。"
+                    "修改 acceptance 必须保留原有验收条目覆盖的交互/验证目的并保留稳定 ACC 编号："
+                    "改写、澄清或用人工授权变更既有条目时使用 acceptance_changes 的 update（引用已有稳定 ID）"
+                    "并附 acceptance_mapping 说明；真正删减条目必须来自人工授权来源并在复核中确认，"
+                    "否则会被结构检查拦截。只有补充/澄清保留行为或有人工授权来源的业务变更才允许进入复核；"
+                    "无依据的删减或削弱继续阻断。不得为了通过而倒改验收预期或删除原有验收覆盖。"
                     "已有 rules/decision_table 能确定结果的新反例应归为 implementation_risk 测试任务，不新增需求缺陷；只有规则缺失或矛盾才修订需求。"
                     "若旧假设已被当前决定取代，用 assumption_updates action=remove/supersede 标记 superseded，"
                     "写 replaced_by 与 reason；旧假设含独立要求时应先拆出保留，不得整条删除或只在文字里忽略。"
@@ -1068,10 +1140,37 @@ STAGE_RULES = {
     "sign": "对每个候选方案给出四态立场之一；有条件必须写条件，反对必须写理由。",
     "counterexample": "提出一个能推翻当前共识的具体反例。",
     "review": "至少复核 1 条给定主张；claim 只能用给定编号，结论四选一。",
-    "features": "归纳 5~10 条功能；名称 2~24 字，写能力不写过程约束；"
-                "human_resolutions 和快照中的人工裁决必须优先于讨论主张及候选方案；用对应需求编号追溯。"
-                "每条 source_refs 至少一条且只能用给定编号；推断项标 inferred=true。",
-    "draft": "覆盖快照里的每一条明确要求；只能引用给定编号；成本必须大于 0。",
+    "features": "按职责内聚、接口边界、数据归属和可独立实现/验证的需要归纳功能并明确模块边界；"
+                "相关功能在同一模块职责、接口或数据归属下应使用相同 module_key 与 module_name，"
+                "只有存在独立职责、接口或交付边界时才拆成不同模块；不按按钮、页面动作、测试分类或需求条数机械拆分；"
+                "名称 2~24 字，写能力不写过程约束；human_resolutions 和快照中的人工裁决必须优先于讨论主张及候选方案；"
+                "每条功能必须用 requirement_refs 关联至少一个冻结需求 R 编号；只能使用 context.reference_catalog 中类型为 requirement 的编号，"
+                "source_refs 是旧字段兼容别名，只允许同样填写冻结需求 R 编号；"
+                "BDEC、主张 CLM、方案 OPT、约束等只能作为辅助证据写入 evidence_refs，不能代替需求覆盖，"
+                "引用类型不适用时必须改填 evidence_refs 并补上真实需求编号，不得编造需求编号，也不得删除引用凑通过；推断项标 inferred=true。"
+                "若模块维护或消费共享资源，可在 shared_resources 中声明 id、role（owner/consumer）、"
+                "contract/contract_version 和 access_interface；没有共享资源时不必填写，也不强制增加数据层。",
+    "draft": "覆盖快照里的每一条明确要求；只能引用给定编号；成本必须大于 0。"
+             "同时给出 engineering design：基于冻结需求、features 业务能力与交付契约明确每个模块负责什么、调用谁；"
+             "features 的模块分组只作为设计输入，不能限制工程模块只能来自 features；"
+             "每个设计模块写稳定 module_key、职责、kind（business 或 support）与 requirement_ids；"
+             "技术支撑模块必须同时写 necessity 与 source 说明必要性和来源；"
+             "每个跨模块接口必须写稳定名称、业务操作、参数名称/类型/数据结构、返回结构、错误语义、调用方及关联需求和ACC，"
+             "每个模块只声明自己负责的接口，不要把全部需求接口复制到所有模块；"
+             "说明共享资源唯一维护方、契约与访问接口/消费者，按真实调用和资源使用给出模块依赖；"
+             "给出用户启动入口、页面/路由、静态资源、初始化数据、运行生成文件等实际相对路径或目录，"
+             "deliverables.required 的每一项必须用 category 原样保留 delivery_contract.required_artifacts 的类别名并给出 path，"
+             "交付清单中每个必需文件/页面/静态资源/初始数据路径都必须与某模块 write_paths 一致（文件精确一致，目录覆盖其下文件），"
+             "可写 module_id 绑定产出模块；runtime_generated 必须使用 {path, module_id, mechanism} 绑定创建模块和机制；"
+             "Web 服务如果启动入口与 HTTP 接口后端不是同一模块，必须在 deliverables.startup 写明 entry_module、backend_module 和 connection；"
+             "不得自动增加不需要的数据层/后端，不得写死固定目录，"
+             "不得用泛化占位接口代替业务契约。尚未解决且影响实现的关键设计缺口写入 design_gaps，"
+             "每条使用对象 {question, blocking: true|false, requirement_ids}；普通说明、澄清或优化建议不要标为阻断；"
+             "多页面等交付形态必须保持冻结契约，不得擅自更改：要求多页面时必须在 deliverables.pages 给出各自 route/path、"
+             "直接访问方式与页面导航关系，不能用单页多个视图冒充；"
+             "单文件、离线、允许后端、启动后自动打开首页、必需交付类别和禁止依赖/功能等冻结要求都必须有对应设计绑定；"
+             "已登记运行能力（如 web_service 需要后端模块导出 handle_request(method, path, payload) -> (status, body)）"
+             "必须由设计显式满足，不能满足时写入 design_gaps 并说明缺口，不得等待转换阶段另补模板。",
 }
 
 
@@ -1147,11 +1246,31 @@ DIAGNOSIS_HINT = (
 
 DIAGNOSIS_RULE = (
     "你是独立根因诊断者。同一问题已经过两次修复仍被复核拒绝，禁止再次原样重复相同修复。"
+    "必须先检查 context.target_audit 中的目标定位（target_path/target_value/target_refs）"
+    "与补丁权限（allowed_patch_targets/patch_permissions）；若此前补丁只改下游需求文字而未触达"
+    "真正承载规则的来源实体（决定 decision_updates、假设 assumption_updates、决策表 decision_table），"
+    "判断为 patch_ineffective 并在 next_action 指出应修改的来源实体和合法路径，不得继续重复改下游文字。"
     "根据失败记录、修改前后值与反例判断根因：普通默认未选定用 coordinator_default；"
     "补丁未生效用 patch_ineffective；检查器误报用 checker_false_positive；"
     "前两者都属于内部错误，必须明确报告；用户硬约束确实无法同时满足用 user_conflict；"
     "缺少外部信息用 external_info；其余内部错误用 internal_error。"
     "证据必须引用具体修改前后值或复核记录，next_action 给出不同处理路径，不得编造已解决。"
+)
+
+
+CHANGE_CONFLICT_HINT = (
+    '{"role":"skeptic","baseline_version":1,"baseline_hash":"输入中的基线哈希",'
+    '"conflict_checks":[{"pair_id":"CF-001","same_object":true,"same_precondition":true,'
+    '"same_behavior":true,"same_result":true,"verdict":"conflict|compatible|uncertain",'
+    '"evidence":"具体对象、前提、行为和结果依据"}]}'
+)
+CHANGE_CONFLICT_RULE = (
+    "你是独立冲突复核者。只逐项判断 context.conflict_pairs 中每对文本是否针对同一对象、"
+    "同一适用前提、同一行为且结果互斥：四项 same_object/same_precondition/same_behavior/same_result "
+    "必须分别给出布尔值；只有四项均为 true 才能判 verdict=conflict。"
+    "对象不同（例如两类无关需求规则的条目）必须判 compatible，不能因词语相似、反义词或数字不同"
+    "直接判冲突；信息不足判 uncertain 并说明缺口。必须覆盖全部 pair_id 且不得遗漏或自造编号，"
+    "每项给出具体 evidence；不得复述完整需求、历史或提交独立复核证明。"
 )
 
 
@@ -1219,7 +1338,8 @@ BATCH_RULE = (
     "预计超出时提前缩小批次；不得为了缩短返回删除用户要求、验收条件或独立反例。"
     "禁止返回或修改 product、delivery_contract、decision_table、"
     "assumptions、decisions、requirement_index 或其他未授权需求。共享规则只引用 outline/requirement_index "
-    "中已确定的编号，不重复展开全局决定。每条需求的 acceptance 写清输入/操作与可观察预期结果，"
+    "中已确定的编号，不重复展开全局决定。每条需求的 acceptance 写清前提、用户动作与可观察预期结果，"
+    "场景类别按适用性决定，不按固定类别机械扩写；测试步骤/选择器/命令/多组测试数据由下游派生。"
     "禁止泛化验收。不输出解释、总结或未列出的字段。"
 )
 
@@ -1406,6 +1526,39 @@ FINAL_REVIEW_RULE = (
       "允许明确通过（返回空 issues），不得重新展开产品细节设计，也不得要求扩写整份需求。"
 )
 
+COVERAGE_TODO_HINT = json.dumps({
+    "decisions": [
+        {"id": "COV-001", "disposition": "linked", "requirement_ids": ["R-01"],
+         "reason": "现有需求条目已完整承载该用户原话的行为与验收"},
+        {"id": "COV-002", "disposition": "new",
+         "requirement": {
+             "name": "简短条目名", "text": "必须原样保留待办中的用户原话",
+             "user_goal": "用户希望达到的结果", "priority": "must",
+             "actors": ["普通用户"], "preconditions": [],
+             "external_dependencies": [], "trigger": "用户执行什么操作",
+             "normal_flow": ["完整正常流程"], "exceptions": ["输入缺失或非法时给出明确提示"],
+             "rules": ["可判定规则"], "acceptance": ["操作：执行某动作 → 预期：得到可观察结果"],
+         },
+         "reason": "现有条目未承载该明确要求，需要生成完整条目"},
+    ],
+}, ensure_ascii=False)
+
+COVERAGE_TODO_RULE = (
+    "当前任务是用户明确要求的覆盖待办分析。待处理清单见 context.coverage_todos，"
+    "现有需求见 context.requirement_draft。必须逐条判断：现有需求是否已经完整承载该原话的"
+    "对象、行为与结果；已承载则 disposition=linked，并给出真实存在的 requirement_ids；"
+    "未承载则在现有条目上补全时 disposition=completed（待办带 requirement_id 时），"
+    "否则 disposition=new 并提供完整 requirement。必须覆盖全部待办编号且每条恰好一次，"
+    "不得遗漏、重复或自造编号。判断必须基于语义与原话，不得用关键词命中、相似度或"
+    "数字相同来猜测重复或遗漏。requirement 必须填写 name/text/user_goal/priority/"
+    "actors/trigger/normal_flow/exceptions/rules/acceptance 全部字段，且 text 必须原样"
+    "保留待办中的用户原话；acceptance 必须包含可观察动作与预期结果。只能关联已存在的"
+    "需求编号，不得修改无关需求、硬约束或伪造来源/编号。"
+)
+STAGE_HINTS["coverage"] = COVERAGE_TODO_HINT
+STAGE_RULES["coverage"] = COVERAGE_TODO_RULE
+
+
 STAGE_BEHAVIOR_RULES: dict[str, str] = {
     "clarify": "阶段行为：只提出必须由人回答的有限问题或可默认假设，不全面找问题。",
     "diverge": "阶段行为：独立发散，只提出有限观点和必要假设（最多 2 条主要观点），不全面找问题，不强制新增假设。",
@@ -1432,9 +1585,152 @@ _PRODUCT_LIST_FIELDS = {"target_users", "scenarios", "platform", "non_goals",
                         "launch_conditions", "delivery_contract"}
 
 
+def _change_request_revision_protocol(context: dict[str, Any]) -> tuple[str, str]:
+    draft = context.get("requirement_draft") if isinstance(context.get("requirement_draft"), dict) else {}
+    issues = [row for row in (context.get("issues") or []) if isinstance(row, dict)]
+    issue_ids = [str(row.get("id")) for row in issues if row.get("id")]
+    if not issue_ids:
+        issue_ids = [str(item) for item in (context.get("issue_ids") or [])]
+    if not issue_ids:
+        issue_ids = ["ISS-001"]
+    requirements = [row for row in (draft.get("requirements") or []) if isinstance(row, dict)]
+    decisions = [row for row in (draft.get("decisions") or []) if isinstance(row, dict) and row.get("id")]
+    assumptions = [row for row in (draft.get("assumptions") or [])
+                   if isinstance(row, dict) and row.get("id")
+                   and str(row.get("status") or "") != "superseded"]
+    table = draft.get("decision_table") if isinstance(draft.get("decision_table"), dict) else {}
+    example: dict[str, Any] = {
+        "issue_id": issue_ids[0], "action": "accept",
+        "reason": "按业务变更请求更新真正承载规则的来源实体，并保留未受影响的规则与验收",
+    }
+    targets: list[str] = []
+    change_request = context.get("change_request") if isinstance(
+        context.get("change_request"), dict) else {}
+    requested_rids = [str(item) for item in (change_request.get("requirement_ids") or [])
+                      if str(item).strip()]
+    focused_requirements = [
+        row for row in requirements if not requested_rids
+        or str(row.get("id") or "") in requested_rids]
+    if focused_requirements:
+        rid = str(focused_requirements[0].get("id") or "")
+        if rid:
+            example["requirement_changes"] = {
+                rid: {"rules": ["按变更请求更新后的完整规则文本"]}}
+            targets.append(f"{rid}.rules")
+    focused_decisions = [
+        row for row in decisions if not requested_rids
+        or str(row.get("requirement_id") or "") in requested_rids]
+    if focused_decisions:
+        decision = focused_decisions[0]
+        did = str(decision.get("id"))
+        # 已有决定的当前内容由 context.change_targets 提供；模型只提交实际修改的字段和理由。
+        example["decision_updates"] = [{
+            "action": "update", "id": did,
+            "choice": "按变更请求更新后的决定值",
+            "change_reason": "业务变更请求要求同步更新来源决定",
+        }]
+        targets.append(f"{did}.choice")
+    if assumptions:
+        assumption = assumptions[0]
+        aid = str(assumption.get("id"))
+        example["assumption_updates"] = [{
+            "action": "update", "id": aid,
+            "text": "按变更请求更新后的假设",
+            "change_reason": "业务变更请求要求同步更新来源假设",
+        }]
+        targets.append(f"{aid}.text")
+    if table:
+        key = next(iter(table))
+        example["decision_table"] = {str(key): "按变更请求更新后的值"}
+        targets.append(f"decision_table.{key}")
+    raw_catalog = context.get("acceptance_catalog")
+    if isinstance(raw_catalog, dict):
+        catalog_items = list(raw_catalog.items())
+        if requested_rids:
+            preferred = [(rid, raw_catalog[rid]) for rid in requested_rids
+                         if rid in raw_catalog]
+            catalog_items = preferred or catalog_items
+        for raw_rid, raw_items in catalog_items:
+            if not isinstance(raw_items, list):
+                continue
+            first_item = next((item for item in raw_items
+                               if isinstance(item, dict) and str(item.get("id") or "").strip()), None)
+            if first_item is None:
+                continue
+            acc_rid = str(raw_rid)
+            acc_id = str(first_item.get("id")).strip()
+            new_text = "按变更请求更新后的完整验收文本：动作 → 可观察预期"
+            example["acceptance_requirement_id"] = acc_rid
+            example["acceptance_changes"] = [{
+                "id": acc_id, "action": "update", "text": new_text,
+                "reason": "业务变更需要同步修订关联验收，保留原有行为覆盖"}]
+            example["acceptance_mapping"] = [{
+                "from": acc_id, "to": new_text,
+                "reason": "业务变更联动修订验收，说明替换依据"}]
+            targets.append(f"{acc_rid}.acceptance")
+            break
+    if targets:
+        example["target_refs"] = targets
+    example["proposed_resolution"] = "按业务变更请求更新受影响来源实体并保留既有规则"
+    example["verification"] = "核对新规则、决定、假设与验收一致，并确认保留规则未被改动"
+    preview_example = {
+        "understanding": "对人工输入的简要理解",
+        "ai_defaults": [{"detail": "由AI提出默认方案的内容", "reason": "采用该默认的依据"}],
+        "user_questions": [],
+    }
+    hint = json.dumps({"revisions": [example], "preview": preview_example}, ensure_ascii=False)
+    decision_ids = [str(row.get("id")) for row in decisions]
+    assumption_ids = [str(row.get("id")) for row in assumptions]
+    rule = (
+        "当前任务是人工业务变更请求，不是普通审查问题修复。人工明确要求优先于AI默认决定；"
+        "你只能生成修改预览与候选补丁，不能代替人工确认，不能伪造独立复核通过或发布结果。"
+        "先依据 context.change_request（含原文与补充说明）、"
+        "context.change_targets（每个合法目标的当前值）与 allowed_references 做影响分析，"
+        "再只提交限定范围的协调者补丁。可在顶层 preview 对象给出 understanding（如何理解）、"
+        "ai_defaults（由AI提出的默认方案及依据）、user_questions（真正需要用户补充的信息）；"
+        "不需要时省略，不得伪造人工确认。必须修改真正承载规则的来源实体："
+        "决定使用顶层 decision_updates（action=update/add/remove；更新已有决定时 id 必须填写已有决定编号，"
+        "只返回实际修改的字段与 change_reason，未修改的 scope/reason/policy 等由程序保留，"
+        "不得为通过校验编造空值或通用理由），合法决定编号="
+        + ("、".join(decision_ids) or "无")
+        + "；假设使用顶层 assumption_updates（add/update/remove/supersede；更新已有假设时 id 必填，"
+          "只返回实际修改的 text/verify_by 与 change_reason），合法假设编号="
+        + ("、".join(assumption_ids) or "无")
+        + "；决定表使用 decision_table；需求字段使用 requirement_id+changes 或 requirement_changes；"
+          "验收只能通过顶层 acceptance_changes/acceptance_mapping 修改（目录见 context.acceptance_catalog），"
+          "每条验收项必须用目录中的稳定 ACC ID 并显式填写所属需求（acceptance_requirement_id），"
+          "非法 ACC ID 不会被模糊映射，禁止把 acceptance 整表或整表文本写入 requirement_changes/changes；"
+          "不得只在需求正文或规则里写“忽略旧规则”“以新规则为准”等来绕过旧决定/假设而不修改来源实体；"
+          "与新规则冲突的旧决定、旧假设、决策表项必须真正更新或标记取代。"
+          "只有用户明确表达替代，或存在可追溯的具体规则替代依据时，才可提交 supersedes_input_ids 与 "
+          "supersede_reason；不得仅因修改路径重叠声明替代。"
+          "target_refs 只能使用 allowed_references 中的合法目标（例如 R-01.rules、BDEC-002.choice、"
+          "ASM-003.text、decision_table.<key>、product.goal）；不得使用未知编号或越权路径。"
+          "保留未受影响的既有规则、验收和硬约束，不得改写或删除给定硬约束。"
+          "输出 revisions 必须覆盖给定 issue_ids=" + "、".join(issue_ids)
+        + "，每个 issue_id 恰好一条；action=accept 必须产生实际字段变化并给出 reason；"
+          "无法完成时 action=refute 说明具体缺口。"
+          "若提供 baseline_version/baseline_hash，必须与输入一致；不得填写独立复核证明或自报通过。"
+    )
+    from .baseline import normalize_revision_output as _validate_revision_output
+    try:
+        _validate_revision_output(json.loads(hint), context=context)
+    except ContractError as error:
+        detail = error.payload() if hasattr(error, "payload") else {
+            "code": error.code, "message": error.message, "field_path": error.path}
+        raise ContractError(
+            "REVISION_PROTOCOL_INVALID",
+            f"程序生成的业务变更修订协议示例未通过真实校验：{error.message}",
+            "revision_protocol", detail=detail) from error
+    return hint, rule
+
+
 def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
     """按目标实体生成最小协调者协议；程序示例必须通过真实校验器自检。"""
     context = context or {}
+    if (context.get("task_view") == "change_request"
+            or isinstance(context.get("change_request"), dict)):
+        return _change_request_revision_protocol(context)
     issues = [row for row in (context.get("issues") or []) if isinstance(row, dict)]
     if not issues:
         issues = [{"id": "ISS-001", "requirement_id": "R-01"}]
@@ -1686,14 +1982,14 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
             example["decision_table"] = {key: "完整文本" for key in table_keys}
         if need_assumptions:
             example["assumption_updates"] = [{
-                "action": "update", "id": asm_id, "text": "完整假设", "verify_by": "验证方式",
-                "reason": "修改依据"} for asm_id in need_assumptions]
+                "action": "update", "id": asm_id, "text": "完整假设",
+                "change_reason": "修改依据"} for asm_id in need_assumptions]
         elif need_assumption_updates and "assumption_updates" not in containers:
             containers.append("assumption_updates")
         if need_decisions:
             example["decision_updates"] = [{
-                "action": "update", "id": decision_id, "scope": "范围",
-                "choice": "唯一选择", "reason": "理由", "policy": "default"}
+                "action": "update", "id": decision_id,
+                "choice": "唯一选择", "change_reason": "修改依据"}
                 for decision_id in need_decisions]
         elif need_decision_updates and table_keys:
             if "decision_updates" not in containers:
@@ -1744,7 +2040,8 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
         assumption_rule = (
             "如需修改已有假设，必须使用顶层 assumption_updates（必须是数组，每项形如 "
             "{\"action\":\"update\",\"id\":\"已有假设编号\",\"text\":\"完整假设正文\","
-            "\"verify_by\":\"验证方式\",\"reason\":\"修改依据\"}；id 只能取这些已有假设编号："
+            "\"change_reason\":\"修改依据\"}；只提交实际修改的 text/verify_by，"
+            "未修改字段由程序保留，不得编造空值或通用理由；id 只能取这些已有假设编号："
             + "、".join(assumption_ids)
             + "），不能写成对象，不能写进 changes，也不能只改其他字段而保留冲突假设。"
         )
@@ -1754,8 +2051,9 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
     if need_decision_updates and decision_ids:
         decision_rule = (
             "如需修改已有全局决定，必须使用顶层 decision_updates（必须是数组，每项形如 "
-            "{\"action\":\"update\",\"id\":\"已决定编号\",\"scope\":\"完整范围\","
-            "\"choice\":\"完整选择\",\"reason\":\"理由\",\"policy\":\"default\"}；"
+            "{\"action\":\"update\",\"id\":\"已有决定编号\",\"choice\":\"完整选择\","
+            "\"change_reason\":\"修改依据\"}；只提交实际修改的字段与 change_reason，"
+            "未修改的 scope/reason/policy 等由程序保留，不得为通过校验编造空值或通用理由；"
             "id 只能取这些已有决定编号：" + "、".join(decision_ids)
             + "），不能写成对象，禁止把 decisions 写进 changes 或 product_changes，"
               "也不能写进 product 的 changes。"
@@ -1772,7 +2070,7 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
             "将 acceptance_changes 写成按所属需求 ID 分组的对象（如 {\"R-04\":[...],\"R-03\":[...]}），"
             "或为每条验收项写明 requirement_id；"
             "修改已有验收时 id 必须逐字复制所属需求目录中的稳定 ID，不自行编写、不改格式、"
-            "不把验收正文放进 id，也不得拿其他需求的验收目录猜测归属；"
+            "不把验收正文放进 id，也不得拿其他需求的验收目录猜测归属；非法 ID 不会被模糊映射到其他条目；"
             "acceptance_changes.action 只能是 add/update/remove/keep，删除使用 remove，不能使用 delete；"
             "update/remove/keep 必须引用已有验收 ID，新增使用 add，编号由程序维护；"
             "修改已有验收时必须提交 acceptance_mapping（from 为旧验收 ID 或原文，to 为新验收文本，"
@@ -1821,10 +2119,108 @@ def revision_protocol(context: dict[str, Any] | None = None) -> tuple[str, str]:
     return hint, rule
 
 
+FEATURES_SOURCE_REPAIR_RULE = (
+    "当前任务是功能清单来源字段定向修复：只允许修改 requirement_refs、evidence_refs"
+    "（兼容 source_refs），原有功能名称、描述、module_key、module_name、shared_resources、"
+    "inferred、priority、功能顺序和数量都必须原样保留，禁止重新生成整份功能清单。"
+    "requirement_refs 只能从合法冻结需求目录选择真实 R 编号；BDEC、CLM、OPT、约束等"
+    "辅助证据只能放到 evidence_refs。不得猜测或编造需求编号，也不得直接删除失效引用凑通过。"
+    "输出仍为完整 features 数组，只改来源字段。"
+)
+
+
+DESIGN_REPAIR_HINT = (
+    '{"design":{"modules":[{"module_key":"模块键","name":"模块名",'
+    '"kind":"business|support","necessity":"支撑模块必要性",'
+    '"source":"支撑模块来源","responsibility":"职责与调用关系","requirement_ids":["R-01"],'
+    '"calls":["被调用模块键"],"depends_on":[],"write_paths":["相对路径"],'
+    '"interfaces":[{"name":"操作名","operation":"业务操作","caller":"调用方",'
+    '"parameters":[{"name":"request","type":"dict","description":"数据结构"}],'
+    '"returns":{"type":"dict","description":"返回结构"},'
+    '"errors":[{"condition":"错误条件","message":"错误语义"}],'
+    '"requirement_ids":["R-01"],"acceptance_ids":["ACC-R-01-01"]}]}],'
+    '"shared_resources":[{"id":"resource_id","owner_module":"模块键",'
+    '"consumers":["模块键"],"contract_version":"v1","contract":{},'
+    '"access_interface":"访问接口"}],'
+    '"deliverables":{"entry":"启动入口路径","required":[{"category":"用户启动入口",'
+    '"kind":"entry","path":"相对路径"}],"pages":[{"id":"page-id","route":"/","path":"页面路径",'
+    '"navigation":["其他页面id"],"direct_access":true}],'
+    '"static_assets":[{"path":"web/app.js"}],"seed_data":[],'
+    '"runtime_generated":[{"path":"data/app.db","module_id":"模块键",'
+    '"mechanism":"启动或首次写入时创建/初始化"}],'
+    '"startup":{"entry_module":"启动模块键","backend_module":"HTTP后端模块键",'
+    '"connection":"启动入口如何调用 HTTP 后端/路由"}},'
+    '"design_gaps":[{"question":"未解决的设计问题","blocking":true,'
+    '"requirement_ids":["R-01"]}]}}'
+)
+DESIGN_REPAIR_RULE = (
+    "本次只做草案设计的定向补齐：根据 design_repair.tasks 逐项修正接口、共享资源、"
+    "依赖或交付路径，只返回修正后的 design，不要改写已有 decisions、claims、packages "
+    "或 estimate。必须保留已有有效需求决定和其他组结果；"
+    "不得用 handleNN(str)->str 占位接口或无依据契约冒充设计。"
+    "只输出修正后的 design，不重抄 PRD 或全部 ACC；只修改任务指出的设计缺口，不改需求或伪造审查结果。"
+)
+
+
+DRAFT_PLAN_HINT = (
+    '{"decisions":[{"requirement_ids":["R-01"],"choice":"方案选择",'
+    '"reason":"选择理由","cost_days":2.0,"satisfies":"full","risk":"风险"}],'
+    '"claims":[{"text":"主张","requirement_ids":["R-01"],"evidence":"rule"}],'
+    '"assumptions":[{"text":"假设","verify_by":"验证方式"}],"risks":["风险"]}'
+)
+DRAFT_PLAN_RULE = (
+    "本次只输出草案决策、主张、假设和风险，不要输出 design 字段；"
+    "覆盖快照全部明确要求，严格输出合法 JSON，不要重复 PRD 或全部 ACC。"
+)
+DESIGN_SKELETON_HINT = (
+    '{"design":{"modules":[{"module_key":"模块键","name":"模块名",'
+    '"kind":"business|support","necessity":"支撑模块必要性","source":"支撑模块来源",'
+    '"responsibility":"职责与调用关系","requirement_ids":["R-01"],'
+    '"calls":["被调用模块键"],"depends_on":[],"write_paths":["相对路径"]}],'
+    '"shared_resources":[{"id":"resource_id","owner_module":"模块键","consumers":["模块键"],'
+    '"contract_version":"v1","contract":{},"access_interface":"访问接口"}],'
+    '"deliverables":{"entry":"启动入口路径","required":[{"category":"用户启动入口",'
+    '"kind":"entry","path":"相对路径"}],"pages":[{"id":"page-id","route":"/","path":"页面路径",'
+    '"navigation":["其他页面id"],"direct_access":true}],"static_assets":[{"path":"相对路径"}],'
+    '"seed_data":[],"runtime_generated":[{"path":"data/app.db","module_id":"模块键",'
+    '"mechanism":"启动时创建"}],"startup":{"entry_module":"启动模块键",'
+    '"backend_module":"HTTP后端模块键","connection":"启动入口如何调用后端","auto_open":false}},'
+    '"design_gaps":[]}}'
+)
+DESIGN_SKELETON_RULE = (
+    "本次只输出设计骨架：模块列表（不含 interfaces 详情）、共享资源、交付物、页面导航与启动关系、设计缺口。"
+    "模块必须覆盖全部明确需求并包含必要技术支撑模块；多页面必须给出页面 route/path 与导航关系；"
+    "严格输出合法 JSON，不要重复 PRD 或全部 ACC。"
+)
+DESIGN_MODULE_BATCH_HINT = (
+    '{"modules":[{"module_key":"模块键","interfaces":[{"name":"操作名",'
+    '"operation":"业务操作","caller":"调用方","signature":"名称(参数: 类型) -> 返回类型",'
+    '"parameters":[{"name":"参数","type":"类型","description":"说明"}],'
+    '"returns":{"type":"类型","description":"说明"},"errors":[{"condition":"条件","message":"说明"}],'
+    '"requirement_ids":["R-01"],"acceptance_ids":["ACC-R-01-01"]}]}]}'
+)
+DESIGN_MODULE_BATCH_RULE = (
+    "本次只为 design_module_targets 指定的模块补全 interfaces；返回 modules 数组，"
+    "每个元素使用相同 module_key，只包含该模块接口列表。不要把全部需求接口复制到每个模块，"
+    "HTTP 后端模块必须提供 handle_request(method: str, path: str, payload: dict) -> tuple[int, dict]；"
+    "严格输出合法 JSON，不要重复 PRD、模块职责或全部 ACC。"
+)
+
+
 def resolve_output_protocol(stage: str, context: dict[str, Any] | None = None
                             ) -> tuple[str, str, str]:
     """同一份协议定义同时驱动提示生成和 _postprocess 校验分支。"""
     context = context or {}
+    if stage == "draft" and str(context.get("draft_task") or "") == "design_repair":
+        return "draft_design_repair", DESIGN_REPAIR_HINT, DESIGN_REPAIR_RULE
+    if stage == "draft" and str(context.get("draft_task") or "") == "draft_plan":
+        return "draft_plan", DRAFT_PLAN_HINT, DRAFT_PLAN_RULE
+    if stage == "draft" and str(context.get("draft_task") or "") == "design_skeleton":
+        return "design_skeleton", DESIGN_SKELETON_HINT, DESIGN_SKELETON_RULE
+    if stage == "draft" and str(context.get("draft_task") or "") == "design_module_batch":
+        return "design_module_batch", DESIGN_MODULE_BATCH_HINT, DESIGN_MODULE_BATCH_RULE
+    if stage == "coverage":
+        return "coverage_todo", COVERAGE_TODO_HINT, COVERAGE_TODO_RULE
     if stage == "baseline":
         repair_task = str(context.get("repair_task") or "")
         draft_task = str(context.get("draft_task") or "")
@@ -1842,6 +2238,8 @@ def resolve_output_protocol(stage: str, context: dict[str, Any] | None = None
         return "baseline_full", STAGE_HINTS["baseline"], STAGE_RULES["baseline"]
     if stage == "critique":
         review_task = str(context.get("review_task") or "")
+        if review_task == "change_conflict":
+            return "change_conflict", CHANGE_CONFLICT_HINT, CHANGE_CONFLICT_RULE
         if review_task == "root_cause_diagnosis":
             return "diagnosis", DIAGNOSIS_HINT, DIAGNOSIS_RULE
         if review_task == "constraint_candidates":
@@ -1871,12 +2269,18 @@ def resolve_output_protocol(stage: str, context: dict[str, Any] | None = None
                 "提交理由和历史问题供追溯，不能作为新增条件或替换正文。"
                 "按目标条目的实际修订检查规则、硬约束和验收；如存在冲突，引用具体条目并给出依据。")
         return "verify_fix", STAGE_HINTS["verify_fix"], STAGE_RULES["verify_fix"]
+    if stage == "features":
+        rule = STAGE_RULES["features"]
+        if isinstance(context.get("features_repair"), dict):
+            rule += FEATURES_SOURCE_REPAIR_RULE
+        return "features", STAGE_HINTS["features"], rule
     if stage in {"clarify", "diverge"}:
         return stage, STAGE_HINTS[stage], STAGE_RULES[stage]
     return stage, STAGE_HINTS.get(stage, ""), STAGE_RULES.get(stage, "")
 
 
 OUTPUT_TARGETS: dict[str, tuple[int, int, int]] = {
+    "coverage_todo": (300, 1200, 1600),
     "clarify": (300, 700, 1000),
     "diverge": (600, 1000, 1500),
     "outline": (1500, 2500, 3500),
@@ -1892,6 +2296,12 @@ OUTPUT_TARGETS: dict[str, tuple[int, int, int]] = {
 
 def output_target_for(stage: str, context: dict[str, Any] | None = None) -> tuple[str, tuple[int, int, int]]:
     context = context or {}
+    if stage == "draft" and str(context.get("draft_task") or "") == "design_repair":
+        return "design_repair", (0, 0, 0)
+    if stage == "draft":
+        return "design_draft", (0, 0, 0)
+    if stage == "coverage":
+        return "coverage_todo", OUTPUT_TARGETS["coverage_todo"]
     if stage == "baseline":
         repair_task = str(context.get("repair_task") or "")
         if repair_task in {"delivery_contract_patch", "field_patch", "contract_update_patch"}:
@@ -1915,6 +2325,13 @@ def output_target_for(stage: str, context: dict[str, Any] | None = None) -> tupl
 def output_budget_prompt(stage: str, context: dict[str, Any] | None = None) -> str:
     """由统一配置生成当前任务预算提示，MD 与阶段提示不各自维护数字。"""
     kind, (lower, upper, adjust_above) = output_target_for(stage, context)
+    if upper <= 0:
+        return (
+            f"\n当前任务输出预算（统一配置 output_target_for，任务={kind}）："
+            "不设固定短字数上限；按模块完整输出本任务的设计内容，不重抄 PRD 和全部 ACC，"
+            "必要时按模块拆分后续任务。完整合法且业务有效的超长结果会校验并保存，"
+            "只记录超长，不截断、不因字数重调；截断或不完整结果不应用，缩小失败任务后有限恢复。"
+        )
     return (
         f"\n当前任务输出预算（统一配置 output_target_for，任务={kind}）：完整 JSON 目标 {lower}～{upper} 字符，"
         f"不超过 {upper} 字符；超过 {adjust_above} 字符应调整后续任务（缩小本批问题数、缩小修改范围或拆分需求）。"
@@ -1929,7 +2346,7 @@ def output_length_observation(stage: str, role_id: str, context: dict[str, Any] 
                               transport_stdout_chars: int | None = None) -> dict[str, Any]:
     kind, (lower, upper, adjust_above) = output_target_for(stage, context)
     chars = len(str(raw_text or ""))
-    overlong = chars > adjust_above
+    overlong = False if upper <= 0 else chars > adjust_above
     patch_chars: int | None = None
     merged_chars: int | None = None
     if isinstance(response, (dict, list)):
@@ -1944,8 +2361,9 @@ def output_length_observation(stage: str, role_id: str, context: dict[str, Any] 
         "patch_chars": patch_chars,
         "merged_artifact_chars": merged_chars,
         "transport_stdout_chars": transport_stdout_chars,
-        "target_min": lower, "target_max": upper, "adjust_above": adjust_above,
-        "within_target": lower <= chars <= upper,
+        "target_min": lower or None, "target_max": upper or None,
+        "adjust_above": adjust_above or None,
+        "within_target": True if upper <= 0 else lower <= chars <= upper,
         "overlong": overlong,
         "overlong_reason": (
             f"任务 {kind} 完整 JSON 为 {chars} 字符，超过应调整任务的 {adjust_above} 字符；"
@@ -2058,7 +2476,8 @@ class LLMAgent:
                 {"stage": stage, "role": role.id, "context": model_context},
                 ensure_ascii=False, sort_keys=True, separators=(",", ":"))},
         ]
-        temperature = 0.2 if stage in ("synthesize", "draft", "baseline", "revise_draft") else role.temperature
+        temperature = 0.2 if stage in ("synthesize", "draft", "baseline",
+                                       "revise_draft", "coverage") else role.temperature
         last_error = ""
         last_error_obj: ContractError | None = None
         last_raw = ""
@@ -2185,6 +2604,7 @@ class LLMAgent:
             f"{role_header}"
             f"当前阶段：{stage}。{rule}{behavior}{output_budget_prompt(stage, context)}"
             f"{allowed_reference_prompt(context)}"
+            f"{feature_reference_prompt(context) if stage == 'features' else ''}"
             f"{OUTPUT_BREVITY_RULE}{doc_section}"
             "通用规则：本流程无人工逐题裁决门，普通细节由协调者按统一政策选定唯一生效值并写入正文与 "
             "decision_table，不得留作待人工裁决或 questions；未采纳项写入 history_suggestions 或 non_goals。"
@@ -2270,6 +2690,25 @@ class LLMAgent:
             # 行级校验和有限重试由人工门负责，保留同批合法结果。
             return data
         protocol_key, _hint, _rule = resolve_output_protocol(stage, context)
+        if protocol_key in {"draft_design_repair", "design_skeleton"}:
+            from .drafts import normalize_design
+            design = normalize_design(data)
+            if not isinstance(design, dict) or not design:
+                raise ContractError("INVALID_FIELD",
+                                    "设计补齐输出必须包含 design 对象", "design")
+            return {"design": design}
+        if protocol_key == "design_module_batch":
+            rows = data.get("modules")
+            if not isinstance(rows, list) or not rows:
+                raise ContractError("INVALID_FIELD",
+                                    "模块接口补齐输出必须包含 modules 数组", "modules")
+            return {"modules": [row for row in rows if isinstance(row, dict)]}
+        if protocol_key == "coverage_todo":
+            from .baseline import normalize_coverage_todo_output
+            return normalize_coverage_todo_output(data, context=context)
+        if protocol_key == "change_conflict":
+            from .change_requests import normalize_change_conflict_output
+            return normalize_change_conflict_output(data, context=context)
         if protocol_key == "critique_candidates":
             from .baseline import normalize_constraint_review_output
             return normalize_constraint_review_output(data, role_id=role.id, context=context)
@@ -2352,9 +2791,17 @@ class LLMAgent:
             if stage == "critique":
                 return normalize_review_output(data, role_id=role.id, context=context)
             if stage == "revise_draft":
-                return normalize_revision_output(data, context=context)
+                normalized = normalize_revision_output(data, context=context)
+                for key in ("preview", "understanding", "interpretation",
+                            "ai_defaults", "defaults", "user_questions",
+                            "questions", "clarification_question"):
+                    if key in data:
+                        normalized[key] = deepcopy(data[key])
+                return normalized
             return normalize_verify_output(data, role_id=role.id, context=context)
         if stage == "features":
+            if context.get("_features_stage_managed"):
+                return data
             return self._normalize_features(data, context)
         if stage == "synthesize":
             known = {row["id"] for row in context.get("claims", [])}
@@ -2630,6 +3077,10 @@ class LLMAgent:
         if missing:
             raise ContractError("DRAFT_COVERAGE",
                                 f"草案遗漏需求：{', '.join(missing)}", "decisions")
+        from .drafts import normalize_design
+        design = normalize_design(data)
+        if design:
+            data["design"] = design
         return data
 
     # ---------- 审计 ----------

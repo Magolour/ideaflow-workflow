@@ -105,12 +105,11 @@ class FeatureSynthesisTest(unittest.TestCase):
                         self.result.audits[-1]["issues"])
         self.assertEqual(self.result.spec.status, "confirmed")
 
-    def test_invalid_feature_count_is_rejected(self):
+    def test_single_complete_feature_is_accepted(self):
         from ideaflow.agents import MockAgent
-        from ideaflow.contracts import ContractError
         from ideaflow.specflow import run
 
-        class TooFewAgent(MockAgent):
+        class OneFeatureAgent(MockAgent):
             def respond(self, stage, role, context):
                 if stage == "features":
                     return {"features": [
@@ -120,23 +119,50 @@ class FeatureSynthesisTest(unittest.TestCase):
                 return super().respond(stage, role, context)
 
         with tempfile.TemporaryDirectory() as folder:
+            result = run(IDEA, out_dir=folder, agent=OneFeatureAgent(), discuss=True,
+                         confirm="测试确认人")
+            spec = result.spec.to_json()
+        self.assertGreaterEqual(len(spec["modules"]), 1)
+        self.assertEqual(result.spec.status, "confirmed")
+
+    def test_empty_feature_list_is_rejected(self):
+        from ideaflow.agents import MockAgent
+        from ideaflow.contracts import ContractError
+        from ideaflow.specflow import run
+
+        class EmptyAgent(MockAgent):
+            def respond(self, stage, role, context):
+                if stage == "features":
+                    return {"features": []}
+                return super().respond(stage, role, context)
+
+        with tempfile.TemporaryDirectory() as folder:
             with self.assertRaises(ContractError) as caught:
-                run(IDEA, out_dir=folder, agent=TooFewAgent(), discuss=True, confirm="测试确认人")
+                run(IDEA, out_dir=folder, agent=EmptyAgent(), discuss=True,
+                    confirm="测试确认人")
         self.assertEqual(caught.exception.code, "FEATURE_COUNT")
 
-    def test_more_than_twelve_modules_is_rejected(self):
-        from ideaflow.contracts import ContractError
+    def test_more_than_twelve_modules_are_preserved(self):
+        import copy
         from ideaflow.spec import build_spec
 
-        features = {"features": [
-            {"id": f"F-{index:02d}", "name": f"功能{index}", "description": "x",
-             "source_refs": ["R-01"], "inferred": True, "priority": "high"}
-            for index in range(1, 14)
-        ]}
-        with self.assertRaises(ContractError) as caught:
-            build_spec(self.result.snapshot, self.result.race.drafts,
-                       self.result.reviews, features=features)
-        self.assertEqual(caught.exception.code, "TOO_MANY_MODULES")
+        drafts = {group: copy.deepcopy(draft)
+                  for group, draft in self.result.race.drafts.items()}
+        template = drafts["A"].design["modules"][0]
+        design = copy.deepcopy(drafts["A"].design)
+        design["modules"] = [{
+            **copy.deepcopy(template),
+            "module_key": f"mod_{index:02d}",
+            "name": f"设计模块{index}",
+            "requirement_ids": ["R-01"],
+        } for index in range(1, 14)]
+        for draft in drafts.values():
+            draft.design = copy.deepcopy(design)
+        spec = build_spec(self.result.snapshot, drafts,
+                          self.result.reviews,
+                          features=self.features()).to_json()
+        self.assertEqual(len(spec["modules"]), 13)
+        self.assertEqual(len({module["id"] for module in spec["modules"]}), 13)
 
     def test_duplicate_module_names_are_disambiguated(self):
         from ideaflow.spec import _unique_module_name
@@ -192,8 +218,10 @@ class FeatureSynthesisTest(unittest.TestCase):
         if any(ref.startswith("F-") for ref in refs):
             self.assertIn("未对应到明确需求", questions, "未匹配到需求的功能应进 open_items")
 
-        self.assertTrue(any(module["depends_on"] for module in modules),
-                        "功能之间应推断出最小依赖，避免计划退化成串行链")
+        # 依赖只来自设计声明；设计未声明时允许为空，但不得引用不存在的模块。
+        module_ids = {module["id"] for module in modules}
+        self.assertTrue(all(str(dep) in module_ids
+                            for module in modules for dep in module["depends_on"]))
 
         by_file = {path.name: load_schema(path.name) for path in V2.glob("*.json")}
         validator = Draft202012Validator(inline(load_schema("spec.schema.json"), by_file))

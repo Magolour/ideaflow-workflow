@@ -23,6 +23,7 @@ CRITERIA = (
     {"key": "cost", "label": "成本", "reviewer": "交付评审", "weight": 0.25},
 )
 SEVERITY_LABEL = {"blocking": "阻断", "major": "重要", "minor": "一般"}
+REVIEW_PROTOCOL_VERSION = "review-v2"
 
 
 def _deadline(snapshot: Snapshot) -> int | None:
@@ -119,7 +120,33 @@ def _criteria_rows(draft: Draft, scores: dict[str, Any]) -> list[dict[str, Any]]
     return rows
 
 
-def _disagreements(draft: Draft) -> list[dict[str, Any]]:
+def _design_disagreements(draft: Draft, snapshot: Snapshot,
+                          start: int = 0) -> list[dict[str, Any]]:
+    """草案工程设计的统一检查入口；与最终规格审计共用同一转换与规则。"""
+    from .drafts import design_contract_problems
+
+    rows: list[dict[str, Any]] = []
+    for index, item in enumerate(design_contract_problems(draft, snapshot), 1):
+        row = {
+            "id": f"DIS-{draft.group}-{start + index:02d}",
+            "draft": draft.draft_id,
+            "requirement_ids": list(item.get("requirement_ids") or []),
+            "claim_id": "",
+            "reviewer": "技术评审",
+            "severity": item.get("severity") or "blocking",
+            "issue": str(item.get("issue") or ""),
+            "design_issue": True,
+            "scope": item.get("scope") or "design",
+        }
+        if item.get("module_ids"):
+            row["module_ids"] = list(item.get("module_ids") or [])
+        if item.get("type"):
+            row["type"] = item.get("type")
+        rows.append(row)
+    return rows
+
+
+def _disagreements(draft: Draft, snapshot: Snapshot | None = None) -> list[dict[str, Any]]:
     rows = []
     for decision in draft.decisions:
         if decision["satisfies"] == "full":
@@ -149,6 +176,8 @@ def _disagreements(draft: Draft) -> list[dict[str, Any]]:
             "severity": "blocking",
             "issue": check["note"],
         })
+    if snapshot is not None:
+        rows.extend(_design_disagreements(draft, snapshot, start=len(rows)))
     return rows
 
 
@@ -156,15 +185,21 @@ def review_draft(snapshot: Snapshot, draft: Draft) -> dict[str, Any]:
     """评审一份草案；函数只接触这一份草案。"""
     context = review_context(snapshot, draft)
     scores = _score(draft, snapshot)
+    disagreements = _disagreements(draft, snapshot)
+    design_blocking = sum(1 for row in disagreements
+                          if row.get("design_issue") and row.get("severity") == "blocking")
+    if design_blocking:
+        scores["feasibility"] = max(1.0, round(scores["feasibility"] - 2.0 * design_blocking, 1))
     criteria = _criteria_rows(draft, scores)
     weighted = round(sum(row["score"] * row["weight"] for row in criteria), 2)
-    disagreements = _disagreements(draft)
 
     open_items = []
     for row in disagreements:
         if row["severity"] != "blocking":
             continue
-        if row["requirement_ids"]:
+        if row.get("design_issue"):
+            question = f"设计方案缺口待补齐：{row['issue']}"
+        elif row["requirement_ids"]:
             item = next(item for item in snapshot.items
                         if item["id"] == row["requirement_ids"][0])
             question = f"首版是否必须支持「{item['text']}」？如果不支持，需要谁确认范围？"
@@ -178,11 +213,24 @@ def review_draft(snapshot: Snapshot, draft: Draft) -> dict[str, Any]:
             "question": question,
             "impact": row["requirement_ids"] or row.get("constraint_ids", []),
             "blocking": True,
+            "origin": "design" if row.get("design_issue") else "review",
             "candidates": [{"draft": draft.draft_id, "choice": row["issue"],
                             "cost_days": draft.commit_days}],
             "resolution": None,
         })
 
+    # 新流程所有草案都必须具备可交接工程设计；不得因没有 design 而绕过资格门禁。
+    eligibility_blockers = [
+        row for row in disagreements
+        if row.get("design_issue") and row.get("severity") == "blocking"
+    ]
+    design_tasks = [{
+        "draft_id": draft.draft_id, "group": draft.group,
+        "type": row.get("type") or "",
+        "scope": row.get("scope") or "design",
+        "issue": row.get("issue") or "",
+        "requirement_ids": list(row.get("requirement_ids") or []),
+    } for row in eligibility_blockers]
     return {
         "draft_id": draft.draft_id,
         "group": draft.group,
@@ -190,6 +238,9 @@ def review_draft(snapshot: Snapshot, draft: Draft) -> dict[str, Any]:
         "scores": scores,
         "criteria": criteria,
         "weighted": weighted,
+        "eligible": not eligibility_blockers,
+        "eligibility_blockers": eligibility_blockers,
+        "design_repair_tasks": design_tasks,
         "disagreements": disagreements,
         "open_items": open_items,
         "summary": (f"{draft.group_name}：价值 {scores['value']} ｜ "
@@ -199,16 +250,46 @@ def review_draft(snapshot: Snapshot, draft: Draft) -> dict[str, Any]:
 
 
 def review_all(snapshot: Snapshot, drafts: dict[str, Draft]) -> dict[str, Any]:
-    """分别评审每一份草案，再给出排序；评审阶段不横向比较。"""
+    """分别评审草案；先排除有阻断性设计缺陷的方案，再在合格方案中比较分数。"""
     reviews = {draft.draft_id: review_draft(snapshot, drafts[group])
                for group, draft in sorted(drafts.items())}
-    ranking = sorted(reviews.values(),
+    eligible = [row for row in reviews.values() if row.get("eligible", True)]
+    ineligible = [row for row in reviews.values() if not row.get("eligible", True)]
+    design_repair_tasks = [
+        task for review in reviews.values()
+        for task in review.get("design_repair_tasks") or []
+    ]
+    ranking = sorted(eligible,
                      key=lambda row: (-row["weighted"], row["scores"]["conflicts"]))
-    base = ranking[0]
+    base = ranking[0] if ranking else None
     other = ranking[1] if len(ranking) > 1 else None
-    reason = f"{base['draft_id']} 加权 {base['weighted']}"
-    if other:
-        reason += f"，高于 {other['draft_id']} 的 {other['weighted']}"
+    if base is not None:
+        reason = f"{base['draft_id']} 加权 {base['weighted']}"
+        if other:
+            reason += f"，高于 {other['draft_id']} 的 {other['weighted']}"
+        if ineligible:
+            reason += "；已排除存在阻断性设计缺陷的方案：" + "、".join(
+                row["draft_id"] for row in ineligible)
+        verdict = {
+            "base_draft": base["draft_id"], "weighted": base["weighted"],
+            "reason": reason, "eligible": True,
+            "eligible_drafts": [row["draft_id"] for row in ranking],
+            "ineligible_drafts": [row["draft_id"] for row in ineligible],
+        }
+    else:
+        details = []
+        for row in ineligible:
+            blockers = "; ".join(str(item.get("issue") or "")
+                                 for item in row.get("eligibility_blockers") or [])[:300]
+            details.append(f"{row['draft_id']}：{blockers or '存在阻断性设计缺陷'}")
+        verdict = {
+            "base_draft": None, "weighted": None, "eligible": False,
+            "reason": "全部方案存在阻断性设计缺陷，不能选择基线；需要定向修订："
+                      + "；".join(details),
+            "eligible_drafts": [],
+            "ineligible_drafts": [row["draft_id"] for row in ineligible],
+            "design_repair_tasks": design_repair_tasks,
+        }
 
     open_items = []
     seen: set[str] = set()
@@ -221,14 +302,59 @@ def review_all(snapshot: Snapshot, drafts: dict[str, Draft]) -> dict[str, Any]:
             open_items.append({**item, "id": f"OPEN-{len(open_items) + 1:02d}",
                                "origin": "review"})
 
+    draft_bindings = {
+        draft.draft_id: {
+            "hash": draft.hash,
+            "snapshot_ref": {"snapshot_id": draft.snapshot_id,
+                             "version": draft.snapshot_version,
+                             "hash": draft.snapshot_hash},
+            "features_fingerprint": draft.features_fingerprint,
+            "protocol_version": draft.protocol_version,
+        } for draft in drafts.values()
+    }
     return {
         "snapshot_ref": {"snapshot_id": snapshot.snapshot_id,
                          "version": snapshot.version, "hash": snapshot.hash},
+        "protocol_version": REVIEW_PROTOCOL_VERSION,
+        "draft_bindings": draft_bindings,
         "criteria": [dict(row) for row in CRITERIA],
         "drafts": reviews,
+        "design_repair_tasks": design_repair_tasks,
         "ranking": [{"draft_id": row["draft_id"], "weighted": row["weighted"]}
                     for row in ranking],
-        "verdict": {"base_draft": base["draft_id"], "weighted": base["weighted"],
-                    "reason": reason},
+        "verdict": verdict,
         "open_items": open_items,
     }
+
+
+
+def reviews_binding_problems(reviews: Any, race: Any, snapshot: Snapshot) -> list[str]:
+    """核对评审确实绑定当前快照、协议、功能指纹和实际草案内容。"""
+    if not isinstance(reviews, dict):
+        return ["评审记录不是对象"]
+    problems: list[str] = []
+    ref = reviews.get("snapshot_ref") if isinstance(reviews.get("snapshot_ref"), dict) else {}
+    if (str(ref.get("snapshot_id") or "") != str(snapshot.snapshot_id)
+            or int(ref.get("version") or 0) != int(snapshot.version)
+            or str(ref.get("hash") or "") != snapshot.hash):
+        problems.append("评审绑定的需求快照与当前快照不一致")
+    if str(reviews.get("protocol_version") or "") != REVIEW_PROTOCOL_VERSION:
+        problems.append("评审协议版本与当前规则不一致，需要重新评审")
+    bindings = reviews.get("draft_bindings") if isinstance(reviews.get("draft_bindings"), dict) else {}
+    for group, draft in sorted(getattr(race, "drafts", {}).items()):
+        binding = bindings.get(draft.draft_id)
+        if not isinstance(binding, dict):
+            problems.append(f"评审缺少 {draft.draft_id} 的内容绑定")
+            continue
+        if str(binding.get("hash") or "") != draft.hash:
+            problems.append(f"评审绑定的 {draft.draft_id} 内容哈希已变化")
+        if str(binding.get("features_fingerprint") or "") != draft.features_fingerprint:
+            problems.append(f"评审绑定的 {draft.draft_id} 功能清单指纹已变化")
+        if str(binding.get("protocol_version") or "") != draft.protocol_version:
+            problems.append(f"评审绑定的 {draft.draft_id} 协议版本已变化")
+        dref = binding.get("snapshot_ref") if isinstance(binding.get("snapshot_ref"), dict) else {}
+        if (str(dref.get("snapshot_id") or "") != str(snapshot.snapshot_id)
+                or int(dref.get("version") or 0) != int(snapshot.version)
+                or str(dref.get("hash") or "") != snapshot.hash):
+            problems.append(f"评审绑定的 {draft.draft_id} 快照已失效")
+    return problems

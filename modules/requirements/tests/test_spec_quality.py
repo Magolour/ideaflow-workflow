@@ -32,7 +32,15 @@ class VolunteerBoard:
 
 def make_spec():
     snapshot = build(IDEA).confirm("测试负责人")
-    drafts = run_groups(snapshot)
+    claim_refs = claim_requirements(snapshot, VolunteerBoard())
+    features = {"features": [{
+        "id": f"F-{index:02d}", "name": name, "description": f"{name}能力",
+        "source_refs": [f"CLM-{index:03d}"], "inferred": index % 3 == 0,
+        "priority": "high",
+        "requirement_refs": [ref for clm in [f"CLM-{index:03d}"]
+                             for ref in claim_refs.get(clm, [])],
+    } for index, name in enumerate(NAMES, 1)]}
+    drafts = run_groups(snapshot, features=features)
     for draft in drafts.values():
         for index, decision in enumerate(draft.decisions, 1):
             decision["cost_days"] = round(1.0 + index * 0.5, 1)
@@ -44,12 +52,6 @@ def make_spec():
         } for decision in draft.decisions]
         draft.packages.append({"name": "联调、验收与演示准备",
                                "optimistic": 2.0, "likely": 3.0, "pessimistic": 5.0})
-    features = {"features": [{
-        "id": f"F-{index:02d}", "name": name, "description": f"{name}能力",
-        "source_refs": [f"CLM-{index:03d}"], "inferred": index % 3 == 0,
-        "priority": "high",
-    } for index, name in enumerate(NAMES, 1)]}
-    claim_refs = claim_requirements(snapshot, VolunteerBoard())
     spec = build_spec(snapshot, drafts, review_all(snapshot, drafts),
                       features=features, claim_refs=claim_refs)
     return snapshot, spec
@@ -67,22 +69,28 @@ class FeatureSpecQualityTest(unittest.TestCase):
         self.assertEqual(_interfaces("提供 old(x)", 1, choice="拒绝 old(x)")[0]["name"], "handle01")
 
     def test_feature_interfaces_use_explicit_signatures_only(self):
-        drafts = run_groups(self.snapshot)
         features = {"features": [
-            {"name": "转换", "description": "公开接口 transform(x, y) -> Record"},
-            {"name": "校验", "description": "CLI 命令：`verify --file <path>` 输出报告"},
-            {"name": "归档", "description": "不提供 archive(x)"},
+            {"name": "转换", "description": "公开接口 transform(x, y) -> Record",
+             "source_refs": ["R-02"]},
+            {"name": "校验", "description": "CLI 命令：`verify --file <path>` 输出报告",
+             "source_refs": ["R-03"]},
+            {"name": "归档", "description": "不提供 archive(x)",
+             "source_refs": ["R-04"]},
         ]}
+        drafts = run_groups(self.snapshot, features=features)
         spec = build_spec(self.snapshot, drafts, review_all(self.snapshot, drafts), features=features)
-        api, cli, fallback = [module["interfaces"][0] for module in spec.modules]
+        api, cli = [module["interfaces"][0] for module in spec.modules[:2]]
         self.assertEqual((api["name"], api["signature"], api["caller"]),
                          ("transform", "transform(x: str, y: str) -> Record", "应用层"))
         self.assertEqual((cli["name"], cli["signature"], cli["caller"]),
                          ("verify", "verify(argv: str) -> str", "命令行"))
-        self.assertEqual((fallback["name"], fallback["signature"]),
-                         ("handle03", "handle03(payload: str) -> str"))
         self.assertTrue(api["input_contract"] and api["output_contract"])
         self.assertEqual(api["errors"], [])
+        # 新规格不再为缺少显式签名的功能自动生成 handleNN(str)->str 占位契约。
+        self.assertFalse(any("handle" in str(row.get("name") or "")
+                             for module in spec.modules
+                             for row in (module.get("interfaces") or [])
+                             if isinstance(row, dict)))
 
     def test_modules_resolve_claims_to_requirements(self) -> None:
         for module in self.spec.modules:
@@ -132,18 +140,22 @@ class FeatureSpecQualityTest(unittest.TestCase):
 
     def test_unmapped_feature_falls_back_to_feature_id(self) -> None:
         snapshot = build("做一个志愿平台。活动发布。扫码签到。").confirm("测试负责人")
-        drafts = run_groups(snapshot)
         features = {"features": [
             {"id": f"F-{index:02d}", "name": f"功能{index}", "description": "无",
              "source_refs": ["CLM-999"], "inferred": True, "priority": "high"}
             for index in range(1, 4)
         ]}
+        drafts = run_groups(snapshot, features=features)
         spec = build_spec(snapshot, drafts, review_all(snapshot, drafts), features=features)
-        self.assertTrue(all(module["requirement_ids"][0] == f"F-{index:02d}"
-                            for index, module in enumerate(spec.modules, 1)))
+        self.assertTrue(all(ref.startswith("R-")
+                            for module in spec.modules
+                            for ref in module["requirement_ids"]))
+        self.assertEqual(len(spec.modules), len(snapshot.requirements))
         audit = audit_spec(spec, snapshot)
-        self.assertEqual(audit["checks"]["coverage"]["requirements"], 3)
-        self.assertEqual(audit["checks"]["coverage"]["with_module"], 3)
+        self.assertEqual(audit["checks"]["coverage"]["requirements"],
+                         len(snapshot.requirements))
+        self.assertEqual(audit["checks"]["coverage"]["with_module"],
+                         len(snapshot.requirements))
 
     def test_missing_module_or_acceptance_blocks(self) -> None:
         import copy

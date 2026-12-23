@@ -18,15 +18,17 @@ from .artifacts import deliver
 from .audit import audit_spec, save_audit
 from .contracts import CONSENSUS_LABEL, ContractError
 from .convergence import key_opinions
-from .features import claim_requirements, synthesize
+from .features import (claim_requirements, features_fingerprint,
+                       load_existing_features, read_features_state, synthesize)
 from .blackboard import Blackboard, EventLog
 from .pipeline import RunResult, run as run_discussion
 from .proposal import render_proposal
 from .prd import prd_ref, render_prd, save_prd, validate_prd
 from .pipeline import slugify
-from .race import load_drafts, load_race, run_race, save_race
+from .race import (load_drafts, load_race, race_binding_problems, retry_failed,
+                   run_race, save_race)
 from .resume import resume_final_gate
-from .reviews import review_all
+from .reviews import review_all, reviews_binding_problems
 from .replay import append as append_replay, record_spec
 from .roles import DISCUSSION_ROLES
 from .baseline import normalize_constraint_review_output
@@ -35,7 +37,7 @@ from .revisions import (auto_repair_spec, classify_audit_issue, save_revisions,
 from .roles import role_card
 from .triage import is_blocking
 from .snapshot import build, covered_discussion_ids, load, save
-from .spec import build_spec, save_spec
+from .spec import build_spec, load_spec, save_spec
 from .spec_doc import export_spec
 from .spec_review import finalize_review, save_reviewed_spec
 from .render_html import render_markdown
@@ -62,6 +64,188 @@ class SpecFlowResult:
     payload: dict[str, Any] = field(default_factory=dict)
 
 
+DESIGN_AUDIT_TYPES = {
+    "DESIGN_CONTRACT_MISSING", "DESIGN_GAP_UNRESOLVED",
+    "INTERFACE_PLACEHOLDER", "INTERFACE_CONTRACT_INCOMPLETE",
+    "SHARED_RESOURCE_CONFLICT", "SHARED_RESOURCE_CONTRACT_CONFLICT",
+    "SHARED_RESOURCE_OWNER_MISSING", "SHARED_RESOURCE_INTERFACE_MISSING",
+    "DELIVERABLE_PATH_MISSING", "DELIVERABLE_UNMAPPED", "DELIVERABLE_OWNER_MISSING",
+    "DELIVERABLE_PATH_MISMATCH", "DELIVERABLE_ENTRY_MISMATCH",
+    "DELIVERABLE_RUNTIME_MECHANISM_MISSING", "MODULE_DEPENDENCY_MISSING",
+    "MODULE_DEPENDENCY_INVALID", "DESIGN_CONVERSION_ERROR",
+    "DESIGN_REFERENCE_INVALID", "DESIGN_MODULE_INCOMPLETE",
+    "MULTIPAGE_NOT_DESIGNED", "DESIGN_CAPABILITY_GAP",
+    "REQUIREMENT_DESIGN_UNBOUND", "STARTUP_AUTO_OPEN_MISSING",
+}
+ACCEPTANCE_AUDIT_TYPES = {
+    "ACCEPTANCE_NOT_MEASURABLE", "ACCEPTANCE_SOURCE_INVALID",
+    "ACCEPTANCE_CONFLICT", "ACCEPTANCE_DUPLICATE", "MAPPING_INCONSISTENT",
+}
+
+NEXT_ACTIONS = {
+    "draft_output_invalid": "定向修复草案输出协议或缺失字段后，只重试失败组，不重新运行需求讨论。",
+    "design_pending": "按 design_repair_tasks 定向补齐接口、共享资源、依赖或交付路径后重试失败组。",
+    "acceptance_conversion_failed": "补齐或核对冻结验收原文与结构化字段，保留已发布快照和上游产物。",
+    "source_invalid": "重新确认来源版本、哈希与内容绑定后再继续，不能沿用失效下游产物。",
+    "export_corrupt": "重新从同版规格导出交接文件并核对正文指纹。",
+    "awaiting_confirmation": "等待人工确认当前需求快照后再继续生成方案与规格。",
+    "features_invalid": "按合法需求目录修复功能来源字段后恢复 features 阶段，不重跑需求讨论。",
+    "provider_error": "检查模型/CLI 配置或余额后从已保存检查点恢复。",
+    "verification_failed": "查看具体审查问题后定向修订或人工确认。",
+    "internal_error": "检查内部堆栈与运行环境后重试。",
+}
+
+
+def classify_stop(code: str, detail: dict[str, Any] | None = None) -> dict[str, str]:
+    """把异常映射为可恢复状态；不同停止点不再统一显示 verification_failed。"""
+    detail = detail if isinstance(detail, dict) else {}
+    stage = str(detail.get("stage") or "")
+    tasks = detail.get("design_repair_tasks")
+    failed_codes = [str(row.get("code") or "")
+                    for row in (detail.get("failed_groups") or [])
+                    if isinstance(row, dict)]
+    provider_failed = any(
+        value.startswith(("CLI_", "LLM_", "MODEL_"))
+        or value in {"CLI_AUTH_REQUIRED", "MODEL_QUOTA", "LLM_NOT_CONFIGURED"}
+        for value in failed_codes)
+    if provider_failed:
+        status = "provider_error"
+    elif stage == "design_pending" or code in {"DRAFT_DESIGN_MISSING", "DRAFT_DESIGN_INCOMPLETE"}:
+        status = "design_pending"
+    elif code == "GROUP_FAILED" and tasks:
+        status = "design_pending"
+    elif code == "GROUP_FAILED":
+        status = "draft_output_invalid"
+    elif code in {"DRAFT_COVERAGE", "EMPTY_DRAFT", "INVALID_DRAFT", "DRAFT_FIELD_MISSING",
+                  "UNKNOWN_GROUP", "NO_REQUIREMENT", "EMPTY_REF", "INVALID_FIELD",
+                  "INVALID_ENUM"}:
+        status = "draft_output_invalid"
+    elif code in {"FROZEN_ACCEPTANCE_MISSING", "ACCEPTANCE_NOT_MEASURABLE",
+                  "ACCEPTANCE_CONFLICT", "ACCEPTANCE_SOURCE_INVALID"}:
+        status = "acceptance_conversion_failed"
+    elif code in {"SOURCE_BINDING_MISMATCH", "STALE_SNAPSHOT", "SNAPSHOT_MISMATCH",
+                  "STALE_VERSION", "STALE_STATE", "STALE_CHECKPOINT", "HASH_MISMATCH"}:
+        status = "source_invalid"
+    elif code in {"EXPORT_NOT_FOUND", "EXPORT_CORRUPT", "EXPORT_HASH_MISMATCH"}:
+        status = "export_corrupt"
+    elif code in {"AWAITING_CONFIRMATION", "AWAITING_SNAPSHOT_CONFIRMATION"}:
+        status = "awaiting_confirmation"
+    elif code.startswith("FEATURE_"):
+        status = "features_invalid"
+    elif code in {"CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "CLI_TIMEOUT",
+                  "CLI_START_FAILED", "CLI_EXIT_FAILED", "MODEL_AUTH_REQUIRED",
+                  "MODEL_AUTH_FAILED", "MODEL_QUOTA", "LLM_NOT_CONFIGURED",
+                  "LLM_UNAVAILABLE", "LLM_REQUEST_FAILED"}:
+        status = "provider_error"
+    elif code in {"INTERNAL_ERROR", "RESULT_ERROR"}:
+        status = "internal_error"
+    else:
+        status = "verification_failed"
+    return {
+        "failure_class": status,
+        "stop_reason": status,
+        "stop_status": status,
+        "next_action": NEXT_ACTIONS.get(status, ""),
+    }
+
+
+def audit_stop_status(audit: dict[str, Any]) -> str:
+    types = {
+        str(row.get("type") or "") for row in (audit.get("issues") or [])
+        if row.get("severity") == "blocking"
+        or row.get("type") == "CONSTRAINT_UNCERTAIN"
+    }
+    if "ACCEPTANCE_CONVERSION_FAILED" in types:
+        return "internal_error"
+    if types & DESIGN_AUDIT_TYPES:
+        return "design_pending"
+    if types & ACCEPTANCE_AUDIT_TYPES:
+        return "acceptance_conversion_failed"
+    return "verification_failed"
+
+
+def design_tasks_from_audit(audit: dict[str, Any]) -> list[dict[str, Any]]:
+    return [{
+        "issue_id": row.get("id"),
+        "type": row.get("type"),
+        "message": row.get("message"),
+        "requirement_ids": list(row.get("requirement_ids") or []),
+        "fix_hint": row.get("fix_hint") or "",
+    } for row in (audit.get("issues") or [])
+        if row.get("type") in DESIGN_AUDIT_TYPES
+        and (row.get("severity") == "blocking" or row.get("blocking"))]
+
+
+def _record_flow_stop(target: Path, run_id: str, *, stop_status: str,
+                      failed_stage: str, code: str, message: str,
+                      valid_upstream: list[str] | None = None,
+                      details: dict[str, Any] | None = None,
+                      status: str = "error") -> None:
+    payload = {
+        "run_id": run_id, "flow": "spec", "status": status,
+        "stop_reason": stop_status, "stop_status": stop_status,
+        "failure_class": stop_status, "failed_stage": failed_stage,
+        "error": {"code": code, "message": message},
+        "next_action": NEXT_ACTIONS.get(stop_status, ""),
+        "valid_upstream": list(valid_upstream or []),
+        "recoverable": True,
+        "details": deepcopy(details or {}),
+        "created_at": now_iso(),
+    }
+    for key in ("failed_groups", "design_repair_tasks"):
+        if isinstance(details, dict) and details.get(key):
+            payload[key] = deepcopy(details[key])
+    write_json(target / "flow.json", payload)
+
+
+def _failed_group_summary(race: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    failed: list[dict[str, Any]] = []
+    tasks: list[dict[str, Any]] = []
+    for group in race.failed_groups:
+        error = race.groups[group].error or {}
+        failed.append({"group": group, "code": error.get("code"),
+                       "message": error.get("message"),
+                       "path": error.get("path")})
+        detail = error.get("detail") if isinstance(error.get("detail"), dict) else {}
+        for task in detail.get("design_repair_tasks") or []:
+            if isinstance(task, dict):
+                tasks.append({**deepcopy(task), "group": group})
+    return failed, tasks
+
+
+def _record_group_failure(target: Path, run_id: str, race: Any) -> ContractError | None:
+    if not race.failed_groups:
+        return None
+    failed, design_tasks = _failed_group_summary(race)
+    messages = [f"{row['group']} {row['code'] or ''} {row['message'] or ''}".strip()
+                for row in failed]
+    provider_failed = any(
+        str(row.get("code") or "").startswith(("CLI_", "LLM_", "MODEL_"))
+        or str(row.get("code") or "") in {"CLI_AUTH_REQUIRED", "MODEL_QUOTA"}
+        for row in failed)
+    if provider_failed:
+        stop_status, stage = "provider_error", "provider"
+    elif design_tasks:
+        stop_status, stage = "design_pending", "design_pending"
+    else:
+        stop_status, stage = "draft_output_invalid", "draft"
+    detail = {
+        "failed_groups": failed,
+        "design_repair_tasks": design_tasks,
+        "recoverable": True,
+        "stage": stage,
+    }
+    if design_tasks:
+        write_json(target / "design_repair_tasks.json", design_tasks)
+    _record_flow_stop(
+        target, run_id, stop_status=stop_status, failed_stage="draft",
+        code="GROUP_FAILED", message="；".join(messages),
+        valid_upstream=["discussion", "snapshot", "features"], details=detail)
+    return ContractError(
+        "GROUP_FAILED", "方案组未能完成：" + "；".join(messages), "groups",
+        detail=detail)
+
+
 def _merge_ai_calls(source: Path, destination: Path) -> None:
     log = source / "ai_calls.jsonl"
     if not log.exists():
@@ -78,6 +262,88 @@ def load_case(name: str) -> str:
     if not path.exists():
         raise ContractError("CASE_NOT_FOUND", f"找不到案例 {name}", "case")
     return path.read_text(encoding="utf-8")
+
+
+SNAPSHOT_CONFIRM_FILENAME = "snapshot_confirmation.json"
+
+
+def snapshot_confirmation(target: str | Path, snapshot: Any | None = None) -> dict[str, Any] | None:
+    """Return the persisted human confirmation when it still matches the snapshot version/hash."""
+    path = Path(target) / SNAPSHOT_CONFIRM_FILENAME
+    if not path.is_file():
+        return None
+    try:
+        data = read_json(path)
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("confirmed") is not True:
+        return None
+    if snapshot is not None:
+        version = int(getattr(snapshot, "version", 0) or 0)
+        digest = str(getattr(snapshot, "hash", "") or "")
+        if int(data.get("snapshot_version") or 0) != version:
+            return None
+        if str(data.get("snapshot_hash") or "") != digest:
+            return None
+    return data
+
+
+def confirm_snapshot(target: str | Path, *, actor: str, reason: str = "",
+                     version: Any = None, hash_value: Any = None) -> dict[str, Any]:
+    directory = Path(target)
+    snapshot_path = directory / "snapshot.json"
+    if not snapshot_path.is_file():
+        raise ContractError("NO_SNAPSHOT", "需求快照尚未生成，不能确认", "snapshot")
+    raw = read_json(snapshot_path)
+    current_version = int((raw or {}).get("version") or 0)
+    current_hash = str((raw or {}).get("hash") or "")
+    if version is not None and str(version).strip() != "" and int(version) != current_version:
+        raise ContractError("STALE_SNAPSHOT", "需求快照版本已变化，请刷新后重新确认", "version")
+    if hash_value and str(hash_value) != current_hash:
+        raise ContractError("STALE_SNAPSHOT", "需求快照内容已变化，请刷新后重新确认", "hash")
+    clean_actor = str(actor or "").strip()
+    if not clean_actor:
+        raise ContractError("INVALID_FIELD", "请填写确认人", "actor")
+    snapshot_obj = load(directory)
+    if snapshot_obj.status != "confirmed":
+        snapshot_obj = snapshot_obj.confirm(clean_actor)
+        baseline = read_json(directory / "baseline.json") or {}
+        if isinstance(baseline, dict) and baseline:
+            snapshot_obj.publication = {
+                "source": "human_confirmation",
+                "baseline_id": baseline.get("baseline_id"),
+                "baseline_version": baseline.get("version"),
+                "baseline_hash": baseline.get("hash"),
+                "gate": baseline.get("gate") or {},
+                "reviews": [
+                    {"role": row.get("role"),
+                     "baseline_version": row.get("baseline_version"),
+                     "baseline_hash": row.get("baseline_hash")}
+                    for row in baseline.get("reviews") or []
+                ],
+            }
+        else:
+            snapshot_obj.publication = {"source": "human_confirmation"}
+        prd_candidate = render_prd(snapshot_obj)
+        validate_prd(snapshot_obj, prd_candidate)
+        save_prd(snapshot_obj, directory)
+        save(snapshot_obj, directory)
+    current_version = int(snapshot_obj.version or current_version)
+    current_hash = str(snapshot_obj.hash or current_hash)
+    record = {
+        "confirmed": True,
+        "actor": clean_actor,
+        "reason": str(reason or "").strip(),
+        "snapshot_id": (raw or {}).get("snapshot_id") or "",
+        "snapshot_version": current_version,
+        "snapshot_hash": current_hash,
+        "confirmed_at": snapshot_obj.confirmed_at or now_iso(),
+    }
+    write_json(directory / SNAPSHOT_CONFIRM_FILENAME, record)
+    append_replay(directory, "snapshot", "snapshot_confirmed", "人工确认需求快照",
+                  actor=clean_actor, snapshot_version=current_version,
+                  snapshot_hash=current_hash)
+    return record
 
 
 def _completed_discussion(target):
@@ -103,7 +369,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         out_dir: str | Path = "runs", confirm: str | None = None,
         case_name: str | None = None, progress: Progress | None = None,
         agent: Any | None = None, discuss: bool = False,
-        discuss_rounds: int = 2, answers: dict[str, str] | None = None,
+        discuss_rounds: int = 6, answers: dict[str, str] | None = None,
         on_progress_event: Callable[[dict[str, Any]], None] | None = None,
         wait_if_paused: Callable[[], None] | None = None,
         await_answers: bool = False,
@@ -116,6 +382,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         resume_artifacts: bool = False,
         checkpoint: Path | None = None,
         gate_ledger_path: str | Path | None = None,
+        require_snapshot_confirmation: bool = False,
         feedback: dict[str, Any] | None = None) -> SpecFlowResult:
     say = progress or (lambda message: None)
     def emit_progress(event):
@@ -163,6 +430,17 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     if agent is not None and hasattr(agent, "bind_run"):
         agent.bind_run(target)
 
+    existing_feature_state = read_features_state(target)
+    features_recovery = bool(
+        existing_feature_state
+        and str(existing_feature_state.get("stage") or "") == "features"
+        and str(existing_feature_state.get("status") or "") in {
+            "failed", "generating", "repairing", "raw_saved"}
+        and (target / "snapshot.json").is_file()
+        and (target / "discussion").is_dir())
+    if features_recovery:
+        resume_artifacts = True
+
     board = None
     discussion = None
     proposal_markdown: str | None = None
@@ -186,7 +464,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                                            on_progress_event=on_progress_event,
                                            answers=answers, await_answers=needs_resolution,
                                            answer_gate=human_gate,
-                                           gate_ledger_path=gate_ledger_path, handoff_to_spec=True)
+                                           gate_ledger_path=gate_ledger_path,
+                                           handoff_to_spec=True, change_request_root=target)
         else:
             say("先跑需求讨论：澄清 → 独立发散 → 需求初稿 → 多角色审查 → 自动修订与复核 → 发布门禁")
             discussion = run_discussion(raw_text, constraints=constraints,
@@ -199,9 +478,28 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                                         confirm_inputs=confirm_inputs and await_answers,
                                         answer_gate=human_gate,
                                         replay_root=target, cache_path=cache_path,
-                                        gate_ledger_path=gate_ledger_path, handoff_to_spec=True)
+                                        gate_ledger_path=gate_ledger_path, handoff_to_spec=True,
+                                        change_request_root=target)
         board = discussion.board
-        gate_result = (discussion.report or {}).get("gate") or {}
+        report = discussion.report or {}
+        baseline_obj = board.baseline if isinstance(getattr(board, "baseline", None), dict) else {}
+        discussion_stop = str(report.get("stop_reason") or baseline_obj.get("stop_reason") or "")
+        if (report.get("awaiting_human_input")
+                or discussion_stop == "awaiting_human_input"):
+            if not reused:
+                _merge_ai_calls(discussion.out_dir, target / "ai_calls.jsonl")
+            if on_checkpoint:
+                on_checkpoint("req_change_preview", "修改预览已生成，请确认、补充或撤回。")
+            emit_progress({"type": "spec_waiting", "phase": "discussion",
+                           "reason": "change_preview",
+                           "message": "修改预览已生成，请确认、补充或撤回。"})
+            payload = _waiting_payload(
+                run_id, target, board, discussion, case_name, raw_text, constraints)
+            return SpecFlowResult(
+                run_id=run_id, out_dir=target, snapshot=None, race=None,
+                reviews={}, spec=None, audits=[], question=None, files={},
+                payload=payload)
+        gate_result = report.get("gate") or {}
         if not gate_result.get("passed"):
             if on_checkpoint and human_gate and not reused:
                 on_checkpoint("req_discussion_gate", "需求发布门禁未通过")
@@ -233,12 +531,35 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         if not gate_result.get("passed") or baseline_data.get("status") != "published":
             raise ContractError("REQUIREMENT_GATE_FAILED",
                                 "需求基线未发布，不能生成需求快照", "discussion")
-    reuse_snapshot = (resume_artifacts and (target / "snapshot.json").is_file()
-                      and (not discuss or (target / "features.json").is_file()))
+    all_change_traces = list(((baseline_data or {}).get("budget") or {}).get("applied_change_requests") or [])
+    baseline_changes = [row for row in all_change_traces
+                        if row.get("applied_version") == (baseline_data or {}).get("version")]
+    existing_snapshot = (load(target / "snapshot.json")
+                         if (target / "snapshot.json").is_file() else None)
+    change_rederive = False
+    if existing_snapshot is not None and baseline_data and all_change_traces:
+        publication = existing_snapshot.publication or {}
+        old_version = int(publication.get("baseline_version") or 0)
+        if (publication.get("baseline_hash") != baseline_data.get("hash")
+                and int(baseline_data.get("version") or 0) > old_version):
+            change_rederive = True
+            all_change_traces = [row for row in all_change_traces
+                                 if int(row.get("applied_version") or 0) > old_version]
+            baseline_changes = [row for row in all_change_traces
+                                if row.get("applied_version") == baseline_data.get("version")]
+    # 复用快照与复用 features 分开判断：features 缺失/失效时只重做 features。
+    reuse_snapshot = (resume_artifacts and existing_snapshot is not None
+                      and not change_rederive)
     if reuse_snapshot:
         snapshot = load(target / "snapshot.json")
-        if baseline_data and (snapshot.status != "confirmed" or not baseline_data.get("hash")
-                              or (snapshot.publication or {}).get("baseline_hash") != baseline_data["hash"]):
+        if baseline_data and snapshot.status == "draft" and require_snapshot_confirmation:
+            fresh = build(raw_text, constraints=constraints, board=board)
+            if fresh.hash != snapshot.hash:
+                raise ContractError("SOURCE_BINDING_MISMATCH",
+                                    "待确认快照与当前需求基线不一致，不能复用", "snapshot")
+        elif baseline_data and (
+                snapshot.status != "confirmed" or not baseline_data.get("hash")
+                or (snapshot.publication or {}).get("baseline_hash") != baseline_data["hash"]):
             raise ContractError("SOURCE_BINDING_MISMATCH", "快照与已发布需求基线不一致，不能复用", "snapshot")
         counts = snapshot.counts()
     else:
@@ -247,7 +568,19 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
 
             validate_baseline_feedback(target, baseline_data, feedback)
         snapshot = build(raw_text, constraints=constraints, board=board)
-        if feedback:
+        if change_rederive and existing_snapshot is not None:
+            from .feedback import next_version
+
+            snapshot.version = next_version(target, "snapshot", existing_snapshot.version)
+            snapshot.parent_version = existing_snapshot.version
+            snapshot.history = [*existing_snapshot.history, *[{
+                "version": snapshot.version, "hash": snapshot.hash,
+                "change_request_id": row.get("id"), "reason": row.get("reason"),
+                "actor": row.get("actor"), "at": now_iso(),
+            } for row in all_change_traces]]
+        elif feedback:
+            from .feedback import next_version
+
             previous = load(target / f"snapshot.v{feedback['snapshot']['version']}.json")
             snapshot.version = next_version(target, "snapshot", previous.version)
             snapshot.parent_version = previous.version
@@ -255,10 +588,18 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                 "version": snapshot.version, "hash": snapshot.hash, "feedback_id": feedback["id"],
                 "reason": feedback["reason"], "actor": feedback["actor"], "at": now_iso(),
             }]
-        human_confirmed = bool(confirm and confirm.strip())
+        elif baseline_changes:
+            snapshot.history = [*snapshot.history, *[{
+                "version": snapshot.version, "hash": snapshot.hash,
+                "change_request_id": row.get("id"), "reason": row.get("reason"),
+                "actor": row.get("actor"), "at": now_iso(),
+            } for row in baseline_changes]]
+        pending_snapshot_review = bool(
+            require_snapshot_confirmation and snapshot_confirmation(target, snapshot) is None)
+        human_confirmed = bool(confirm and confirm.strip()) and not pending_snapshot_review
         if human_confirmed:
             snapshot = snapshot.confirm(confirm.strip())
-        elif discuss and baseline_data:
+        elif discuss and baseline_data and not pending_snapshot_review:
             snapshot = snapshot.confirm("agent_consensus")
         if snapshot.status == "confirmed":
             if baseline_data:
@@ -302,11 +643,34 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
 
     feature_payload = None
     claim_refs: dict[str, list[str]] = {}
+    features_reused = False
     if discuss:
         emit_progress({"type": "spec_step_start", "phase": "snapshot", "spec_step": "features"})
         feature_agent = agent or MockAgent()
-        feature_payload = (read_json(target / "features.json") if reuse_snapshot else
-                           synthesize(raw_text, snapshot, board, pausable(feature_agent), target))
+        feature_payload = (load_existing_features(target, snapshot, board)
+                           if reuse_snapshot else None)
+        if feature_payload is not None:
+            features_reused = True
+            say("复用已生成的功能清单")
+        else:
+            try:
+                feature_payload = synthesize(raw_text, snapshot, board,
+                                             pausable(feature_agent), target)
+            except ContractError as error:
+                state = read_features_state(target) or {}
+                details = {"raw_output": state.get("last_raw_output") or state.get("raw_output"),
+                           "phase_state": state}
+                _record_flow_stop(
+                    target, run_id, stop_status="features_invalid",
+                    failed_stage="features", code=error.code, message=error.message,
+                    valid_upstream=(["discussion"] + (["snapshot"]
+                                                      if (target / "snapshot.json").is_file()
+                                                      else [])),
+                    details=details)
+                original_detail = dict(error.detail) if isinstance(error.detail, dict) else {}
+                error.with_context(detail={**original_detail, "stage": "features",
+                                           "recoverable": True})
+                raise
         claim_refs = claim_requirements(snapshot, board)
         say(f"功能清单：{len(feature_payload['features'])} 条功能")
         emit_progress({"type": "spec_step_end", "phase": "snapshot", "spec_step": "features"})
@@ -314,33 +678,116 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     if on_checkpoint and not reuse_snapshot:
         on_checkpoint("req_snapshot_ready", "需求快照已生成")
 
-    reuse_drafts = reuse_snapshot and all((target / name).is_file() for name in
-                                          ("race.json", "review.json", "drafts/DRAFT-A.json", "drafts/DRAFT-B.json"))
-    if reuse_drafts:
-        race = load_race(target)
-        load_drafts(race, target)
-        reviews = read_json(target / "review.json")
-    else:
-        emit_progress({"type": "spec_step_start", "phase": "draft", "spec_step": "drafts"})
-        draft_agent = None if isinstance(agent, MockAgent) else agent
-        race = run_race(snapshot, max_attempts=2, agent=pausable(draft_agent))
-        if race.failed_groups:
-            details = []
-            for group in race.failed_groups:
-                error = race.groups[group].error or {}
-                details.append(f"{group} {error.get('code', '')} {error.get('message', '')}".strip())
-            raise ContractError("GROUP_FAILED",
-                                "方案组未能完成：" + "；".join(details), "groups")
+    if require_snapshot_confirmation and snapshot_confirmation(target, snapshot) is None:
+        message = "需求快照已生成，请确认后继续生成方案与规格。"
+        if on_checkpoint:
+            on_checkpoint("req_snapshot_confirm", "等待人工确认需求快照")
+        emit_progress({"type": "spec_waiting", "phase": "snapshot",
+                       "reason": "snapshot_confirmation", "message": message})
+        _record_flow_stop(
+            target, run_id, stop_status="awaiting_confirmation",
+            failed_stage="snapshot_confirmation", code="AWAITING_CONFIRMATION",
+            message=message, valid_upstream=["discussion", "snapshot", "features"],
+            details={"snapshot_ref": {"snapshot_id": snapshot.snapshot_id,
+                                      "version": snapshot.version, "hash": snapshot.hash}},
+            status="awaiting_human")
+        files = {"snapshot": "snapshot.json"}
+        if (target / "prd.md").is_file():
+            files["prd"] = "prd.md"
+        if (target / "proposal.md").is_file():
+            files["proposal"] = "proposal.md"
+        ai_calls = 0
+        log = target / "ai_calls.jsonl"
+        if log.exists():
+            ai_calls = len([line for line in log.read_text(encoding="utf-8").splitlines()
+                            if line.strip()])
+        prd_preview_markdown = (
+            render_prd(snapshot, draft=True) if not (target / "prd.md").is_file()
+            else (target / "prd.md").read_text(encoding="utf-8"))
+        payload = _snapshot_waiting_payload(
+            run_id, target, snapshot, feature_payload, board, discussion,
+            case_name, raw_text, constraints, ai_calls=ai_calls, files=files,
+            prd_preview_markdown=prd_preview_markdown)
+        return SpecFlowResult(run_id=run_id, out_dir=target, snapshot=snapshot, race=None,
+                              reviews={}, spec=None, audits=[], question=None,
+                              files=files, payload=payload)
+
+    draft_agent = pausable(None if isinstance(agent, MockAgent) else agent)
+
+    def draft_notify(message: str) -> None:
+        say(message)
+        emit_progress({"type": "stage_progress", "phase": "draft",
+                       "spec_step": "drafts", "message": message})
+
+    race = None
+    reviews = None
+    reuse_drafts = False
+    if reuse_snapshot and features_reused and (target / "race.json").is_file():
+        try:
+            existing_race = load_race(target)
+            load_drafts(existing_race, target)
+        except (ContractError, OSError, ValueError, TypeError):
+            existing_race = None
+        if existing_race is not None:
+            race_level = race_binding_problems(
+                existing_race, snapshot, feature_payload, include_drafts=False)
+            if not race_level:
+                emit_progress({"type": "spec_step_start", "phase": "draft",
+                               "spec_step": "drafts",
+                               "message": "从检查点续跑失败草案组：只重跑未完成的 A/B 组"})
+                say("从检查点续跑失败草案组：只重跑未完成的 A/B 组")
+                try:
+                    race = retry_failed(
+                        target, max_attempts=2, agent=draft_agent,
+                        features=feature_payload, notify=draft_notify)
+                except ContractError as error:
+                    if error.code != "SOURCE_BINDING_MISMATCH":
+                        raise
+                    race = None
+                if race is not None:
+                    reuse_drafts = True
+                    if not race.failed_groups:
+                        emit_progress({"type": "spec_step_end", "phase": "draft",
+                                       "spec_step": "drafts"})
+                        append_replay(target, "draft", "draft_recovered",
+                                      "从检查点续跑并补齐失败草案组")
+    if race is None:
+        emit_progress({"type": "spec_step_start", "phase": "draft", "spec_step": "drafts",
+                       "message": "生成 A/B 两组方案草案"})
+        say("生成 A/B 两组方案草案")
+        race = run_race(snapshot, max_attempts=2, agent=draft_agent,
+                        features=feature_payload, directory=target, notify=draft_notify)
         save_race(race, target)
-        append_replay(target, "draft", "draft_created", f"{len(race.drafts)} 组草案已生成",
-                      drafts=[{**draft.to_json(), "attempts": race.groups[group].attempts}
-                              for group, draft in sorted(race.drafts.items())],
-                      tradeoffs=build_tradeoffs(snapshot, race.drafts), features=feature_payload)
-        say("两组草案：" + " ｜ ".join(
-            f"{group} {draft.commit_days} 天" for group, draft in sorted(race.drafts.items())))
+        failure = _record_group_failure(target, run_id, race)
+        if failure is not None:
+            raise failure
+        if not reuse_drafts:
+            append_replay(target, "draft", "draft_created", f"{len(race.drafts)} 组草案已生成",
+                          drafts=[{**draft.to_json(), "attempts": race.groups[group].attempts}
+                                  for group, draft in sorted(race.drafts.items())],
+                          tradeoffs=build_tradeoffs(snapshot, race.drafts),
+                          features=feature_payload)
+            say("两组草案：" + " ｜ ".join(
+                f"{group} {draft.commit_days} 天"
+                for group, draft in sorted(race.drafts.items())))
         emit_progress({"type": "spec_step_end", "phase": "draft", "spec_step": "drafts"})
 
-        emit_progress({"type": "spec_step_start", "phase": "review", "spec_step": "review"})
+    failure = _record_group_failure(target, run_id, race) if race is not None else None
+    if failure is not None:
+        raise failure
+
+    if reuse_drafts and (target / "review.json").is_file():
+        try:
+            candidate = read_json(target / "review.json")
+        except (OSError, ValueError, TypeError):
+            candidate = None
+        if isinstance(candidate, dict) and not reviews_binding_problems(
+                candidate, race, snapshot):
+            reviews = candidate
+    if reviews is None:
+        emit_progress({"type": "spec_step_start", "phase": "review", "spec_step": "review",
+                       "message": "评审 A/B 草案并整合推荐基线"})
+        say("评审 A/B 草案并整合推荐基线")
         reviews = review_all(snapshot, race.drafts)
         append_replay(target, "review", "review_completed", "多角色评审已完成", reviews=reviews)
         emit_progress({"type": "spec_step_end", "phase": "review", "spec_step": "review"})
@@ -348,7 +795,9 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         if on_checkpoint:
             on_checkpoint("req_drafts_ready", "草案评审完成")
 
-    emit_progress({"type": "spec_step_start", "phase": "spec", "spec_step": "spec"})
+    emit_progress({"type": "spec_step_start", "phase": "spec", "spec_step": "spec",
+                   "message": "转换并生成设计规格"})
+    say("转换并生成设计规格")
     if feedback:
         from .feedback import apply_spec_feedback
         spec = apply_spec_feedback(target, snapshot, race.drafts, reviews, feature_payload,
@@ -356,6 +805,29 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     else:
         spec = build_spec(snapshot, race.drafts, reviews, features=feature_payload,
                           claim_refs=claim_refs)
+        if all_change_traces and (target / "spec.json").is_file():
+            from .feedback import next_version
+
+            previous_spec = load_spec(target)
+            spec.version = next_version(target, "spec", previous_spec.version)
+            spec.created_at = now_iso()
+            spec.status, spec.review, spec.escalation = "draft", None, None
+            spec.revisions = [*(previous_spec.revisions or []), *[{
+                "id": row.get("id"), "version": spec.version, "action": "change_request",
+                "actor": row.get("actor"), "reason": row.get("reason"), "at": now_iso(),
+                "changed_fields": row.get("changed_fields") or [],
+                "source_run_id": run_id,
+                "before": {"version": previous_spec.version, "hash": previous_spec.hash},
+                "after": {"version": spec.version, "hash": spec.hash},
+            } for row in all_change_traces]]
+        elif all_change_traces:
+            spec.revisions = [*(spec.revisions or []), *[{
+                "id": row.get("id"), "version": spec.version, "action": "change_request",
+                "actor": row.get("actor"), "reason": row.get("reason"), "at": now_iso(),
+                "changed_fields": row.get("changed_fields") or [],
+                "source_run_id": run_id,
+                "after": {"version": spec.version, "hash": spec.hash},
+            } for row in all_change_traces]]
     if discussion is not None and discussion.report.get("direct_spec_handoff"):
         covered = covered_discussion_ids(board)
         for row in board.open_questions + board.unresolved_blocking():
@@ -371,13 +843,15 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         if spec.blocking_open_items:
             spec.status = "blocked"
     save_spec(spec, target)
-    if feedback:
+    if feedback or all_change_traces:
         save_revisions(spec, target)
     say(f"评审整合：以 {spec.base_draft} 为基线，{len(spec.decisions)} 条决策、"
         f"{len(spec.modules)} 个模块")
     emit_progress({"type": "spec_step_end", "phase": "spec", "spec_step": "spec"})
 
-    emit_progress({"type": "spec_step_start", "phase": "spec", "spec_step": "audit"})
+    emit_progress({"type": "spec_step_start", "phase": "spec", "spec_step": "audit",
+                   "message": "执行规格自审查与门禁检查"})
+    say("执行规格自审查与门禁检查")
     audit = audit_spec(spec, snapshot)
     audit["spec_version"] = spec.version
     save_audit(audit, target, spec.version)
@@ -511,6 +985,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         "selected_design_decisions": list(spec.decisions),
         "frozen_acceptance": list(spec.acceptance),
         "delivery_contract": spec.delivery_contract,
+        "design_contract": spec.design_contract,
     }
     repair_log: list[dict[str, Any]] = []
     semantic = semantic_review_candidates(spec, snapshot, audit, agent)
@@ -547,10 +1022,21 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                     raise
                 repaired = None
             if repaired is None:
+                design_tasks = design_tasks_from_audit(audit)
+                acceptance_issues = [
+                    row.get("id") for row in audit.get("issues") or []
+                    if row.get("type") in ACCEPTANCE_AUDIT_TYPES
+                    and (row.get("severity") == "blocking" or row.get("blocking"))
+                ]
+                if design_tasks:
+                    write_json(target / "design_repair_tasks.json", design_tasks)
                 repair_log.append({
                     "round": repair_round, "status": "stopped",
                     "classification": classification,
-                    "reason": "存在无法安全自动修复的阻断问题，转人工确认或停止",
+                    "reason": "存在无法安全自动修复的阻断问题，保留有效上游并记录定向恢复任务",
+                    "design_repair_tasks": design_tasks,
+                    "acceptance_issues": acceptance_issues,
+                    "valid_upstream": ["discussion", "snapshot", "features", "drafts", "review"],
                 })
                 break
             revised, record, kind = repaired
@@ -614,12 +1100,27 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                        discussion=discussion, prd_markdown=prd_markdown)
     payload["repair_log"] = repair_log
     write_json(target / "repair_log.json", {"rounds": repair_log})
+    audit_status = ("" if spec.status == "confirmed" else
+                    ("awaiting_confirmation" if spec.status == "awaiting_human"
+                     else audit_stop_status(audit)))
+    design_tasks = design_tasks_from_audit(audit)
+    if design_tasks:
+        write_json(target / "design_repair_tasks.json", design_tasks)
     write_json(target / "flow.json", {
         "run_id": run_id, "flow": "spec", "case": case_name,
         "status": spec.status,
         "stop_reason": ("" if spec.status == "confirmed" else
                         ("awaiting_approval" if spec.status == "awaiting_human"
-                         else "verification_failed")),
+                         else audit_status)),
+        "stop_status": audit_status,
+        "failure_class": audit_status,
+        "failed_stage": "" if spec.status == "confirmed" else (
+            "human_confirmation" if spec.status == "awaiting_human" else "audit"),
+        "next_action": ("" if spec.status == "confirmed"
+                        else NEXT_ACTIONS.get(audit_status, "")),
+        "valid_upstream": (["discussion", "snapshot", "features", "drafts", "review"]
+                           if snapshot.status == "confirmed" else []),
+        "design_repair_tasks": design_tasks,
         "ai_calls": ai_calls, "spec": {"id": spec.spec_id, "version": spec.version,
                                         "hash": spec.hash},
         "question": question["id"] if question else None,
@@ -635,6 +1136,16 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     extras: dict[str, Any] = {"race.json": race.to_json(), "review.json": reviews,
                               "flow.json": read_json(target / "flow.json"),
                               "repair_log.json": read_json(target / "repair_log.json")}
+    for handoff_name in ("handoff.global.json", "handoff.modules.json"):
+        if (target / handoff_name).is_file():
+            extras[handoff_name] = read_json(target / handoff_name)
+    acceptance_merges = ((snapshot.product or {}).get("acceptance_merges")
+                         if isinstance(snapshot.product, dict) else None) or []
+    extras["acceptance_merges.json"] = {
+        "snapshot_ref": {"snapshot_id": snapshot.snapshot_id,
+                         "version": snapshot.version, "hash": snapshot.hash},
+        "merges": acceptance_merges,
+    }
     for row in audits:
         name = f"audit.v{row['spec_version']}.json"
         if (target / name).exists():
@@ -735,6 +1246,121 @@ def _discussion_payload(board: Any, discussion: Any) -> dict[str, Any] | None:
                       "reason": board.consensus_reason()},
         "events": events,
     }
+
+def _waiting_payload(run_id: str, target: Path, board: Any, discussion: Any,
+                     case_name: str | None, raw_text: str,
+                     constraints: list[str] | None = None) -> dict[str, Any]:
+    report = getattr(discussion, "report", None) or {}
+    disc = _discussion_payload(board, discussion) or {}
+    human_inputs: list[dict[str, Any]] = []
+    queue_path = target / "change_requests.json"
+    if queue_path.is_file():
+        try:
+            data = read_json(queue_path)
+            rows = data.get("requests") if isinstance(data, dict) else data
+            if isinstance(rows, list):
+                human_inputs = sorted(
+                    [row for row in rows if isinstance(row, dict)],
+                    key=lambda row: (int(row.get("sequence") or 0),
+                                     str(row.get("created_at") or "")))
+        except (OSError, ValueError, TypeError):
+            human_inputs = []
+    disc["human_inputs"] = human_inputs
+    baseline = board.baseline if isinstance(getattr(board, "baseline", None), dict) else {}
+    proposal = target / "proposal.md"
+    message = "修改预览已生成，请确认、补充或撤回。"
+    return {
+        "flow": "spec",
+        "run_id": run_id,
+        "case": case_name,
+        "title": (raw_text or "")[:60],
+        "status": "awaiting_human",
+        "status_label": "等待人工确认",
+        "awaiting_human_input": True,
+        "waiting_type": "change_preview",
+        "waiting_message": message,
+        "stop_reason": "awaiting_human_input",
+        "snapshot": None,
+        "spec": None,
+        "drafts": [],
+        "reviews": {},
+        "audits": [],
+        "question": None,
+        "files": {},
+        "ai_calls": 0,
+        "board": board.snapshot() if hasattr(board, "snapshot") else {},
+        "discussion": disc,
+        "baseline": baseline,
+        "gate": report.get("gate") or baseline.get("gate") or {},
+        "counts": report.get("counts") or {},
+        "support": report.get("support") or [],
+        "termination": report.get("termination") or {},
+        "consensus": (board.snapshot().get("consensus") if hasattr(board, "snapshot") else {}),
+        "warnings": report.get("warnings") or [],
+        "constraints": list(constraints or getattr(board, "constraints", []) or []),
+        "idea": getattr(board, "idea", raw_text),
+        "human_inputs": human_inputs,
+        "proposal_path": str(proposal),
+    }
+
+
+def _snapshot_waiting_payload(run_id: str, target: Path, snapshot: Any,
+                              feature_payload: Any, board: Any, discussion: Any,
+                              case_name: str | None, raw_text: str,
+                              constraints: list[str] | None = None, *,
+                              ai_calls: int = 0,
+                              files: dict[str, str] | None = None,
+                              prd_preview_markdown: str = "") -> dict[str, Any]:
+    items = [{
+        "id": item["id"], "type": item["type"],
+        "label": {"requirement": "明确要求", "constraint": "约束", "open": "待澄清"}[item["type"]],
+        "text": item["text"], "priority": item["priority"],
+        "source": item["source"],
+    } for item in snapshot.items]
+    prd_path = target / "prd.md"
+    prd_markdown = prd_path.read_text(encoding="utf-8") if prd_path.is_file() else ""
+    baseline_obj = getattr(board, "baseline", None) if board is not None else None
+    return {
+        "flow": "spec",
+        "run_id": run_id,
+        "case": case_name,
+        "title": _title(snapshot),
+        "status": "awaiting_human",
+        "status_label": "待确认需求快照",
+        "awaiting_human_input": True,
+        "waiting_type": "snapshot_confirmation",
+        "waiting_message": "需求快照已生成，请确认后继续生成方案与规格。",
+        "stop_reason": "awaiting_snapshot_confirmation",
+        "snapshot": {"id": snapshot.snapshot_id, "version": snapshot.version,
+                     "hash": snapshot.hash, "status": snapshot.status,
+                     "confirmed_by": snapshot.confirmed_by,
+                     "confirmed_at": snapshot.confirmed_at,
+                     "counts": snapshot.counts(), "items": items},
+        "features": feature_payload,
+        "drafts": [],
+        "tradeoffs": None,
+        "reviews": {},
+        "spec": None,
+        "audits": [],
+        "revisions": [],
+        "question": None,
+        "discussion": _discussion_payload(board, discussion),
+        "baseline": baseline_obj,
+        "gate": (baseline_obj or {}).get("gate") if isinstance(baseline_obj, dict) else None,
+        "files": files or {},
+        "markdown": "",
+        "html": "",
+        "prd": ({"markdown": prd_markdown, "html": render_markdown(prd_markdown)}
+                if prd_markdown else None),
+        "prd_preview": ({"markdown": prd_preview_markdown,
+                         "html": render_markdown(prd_preview_markdown)}
+                        if prd_preview_markdown else None),
+        "prd_preview_markdown": prd_preview_markdown,
+        "ai_calls": ai_calls,
+        "constraints": list(constraints or getattr(board, "constraints", []) or []),
+        "idea": getattr(board, "idea", raw_text),
+    }
+
 
 def _payload(run_id: str, snapshot: Any, race: Any, reviews: dict[str, Any], spec: Any,
              audits: list[dict[str, Any]], question: dict[str, Any] | None,

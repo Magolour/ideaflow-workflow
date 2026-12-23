@@ -7,6 +7,7 @@ Markdown 给人读，JSON 给下游消费；两者都带 `spec_id + version + ha
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -14,8 +15,8 @@ from typing import Any
 
 from .contracts import ContractError
 from .drafts import SATISFIES_LABEL
-from .snapshot import Snapshot
-from .spec import Spec
+from .snapshot import Snapshot, load as load_snapshot
+from .spec import Spec, collect_shared_resources
 from .storage import content_hash, read_json, write_json, write_text
 
 
@@ -128,6 +129,18 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
 
     parts += ["## 6 总体系统架构", ""]
     parts += [spec.architecture, ""]
+    shared_resources = collect_shared_resources(spec)
+    if shared_resources:
+        parts += ["### 共享资源责任边界", "",
+                  _table(["资源", "类型", "维护方", "访问接口", "契约版本", "消费模块"],
+                         [[row.get("id"), row.get("kind") or "—",
+                           row.get("owner_module") or "—",
+                           row.get("access_interface") or "—",
+                           row.get("contract_version") or "—",
+                           "、".join(row.get("consumer_modules") or []) or "—"]
+                          for row in shared_resources]),
+                  "共享数据库、Schema 与公共数据模型只能由上述维护方提供同一有效契约，"
+                  "消费模块引用该契约，不得各自定义不兼容版本。", ""]
 
     parts += ["## 7 功能模块及职责", ""]
     parts += [_table(["模块", "职责", "需求", "写路径", "估算"],
@@ -285,25 +298,202 @@ def render_spec_markdown(spec: Spec, snapshot: Snapshot) -> str:
     return portable_markdown("\n".join(parts).rstrip() + "\n", spec.to_json())
 
 
+def build_handoff_views(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
+    """从同一规格派生全局/模块交接视图，不改写验收或引入第二份真相源。"""
+    source = {
+        "spec_id": spec.spec_id,
+        "version": spec.version,
+        "hash": spec.hash,
+        "snapshot_id": spec.snapshot_id,
+        "snapshot_version": spec.snapshot_version,
+        "snapshot_hash": spec.snapshot_hash,
+    }
+    product = snapshot.product if isinstance(getattr(snapshot, "product", None), dict) else {}
+    constraints = [{
+        "id": item.get("id"), "text": item.get("text"),
+        "priority": item.get("priority"),
+        "source": copy.deepcopy(item.get("source") or {}),
+    } for item in snapshot.constraints]
+    constraint_texts = {str(item.get("text") or "") for item in constraints}
+    for text in spec.constraints or []:
+        if text and text not in constraint_texts:
+            constraints.append({"id": "", "text": text, "priority": "must", "source": {}})
+            constraint_texts.add(text)
+    non_goals = copy.deepcopy(spec.non_goals)
+    shared_resources = collect_shared_resources(spec)
+    shared_interfaces = []
+    for module in spec.modules:
+        for interface in module.get("interfaces") or []:
+            if isinstance(interface, dict):
+                shared_interfaces.append({
+                    "module_id": module.get("id"),
+                    "name": interface.get("name"),
+                    "operation": interface.get("operation"),
+                    "caller": interface.get("caller"),
+                    "input": interface.get("input"),
+                    "output": interface.get("output"),
+                    "signature": interface.get("signature"),
+                    "parameters": copy.deepcopy(interface.get("parameters") or []),
+                    "returns": copy.deepcopy(interface.get("returns")),
+                    "errors": copy.deepcopy(interface.get("errors") or []),
+                    "requirement_ids": list(interface.get("requirement_ids") or []),
+                    "acceptance_ids": list(interface.get("acceptance_ids") or []),
+                })
+            elif interface is not None:
+                shared_interfaces.append({"module_id": module.get("id"),
+                                          "name": str(interface)})
+    global_view = {
+        "schema_version": "handoff-v1",
+        "kind": "global",
+        "source": source,
+        "product": {
+            "goal": copy.deepcopy(product.get("goal", "")),
+            "target_users": copy.deepcopy(product.get("target_users", [])),
+            "scenarios": copy.deepcopy(product.get("scenarios", [])),
+            "platform": copy.deepcopy(product.get("platform", [])),
+            "non_goals": copy.deepcopy(product.get("non_goals", [])),
+            "launch_conditions": copy.deepcopy(product.get("launch_conditions", [])),
+        },
+        "delivery": {
+            "architecture": spec.architecture,
+            "delivery_contract": copy.deepcopy(spec.delivery_contract or {}),
+        },
+        "constraints": copy.deepcopy(constraints),
+        "non_goals": copy.deepcopy(non_goals),
+        "shared_resources": copy.deepcopy(shared_resources),
+        "shared_interfaces": shared_interfaces,
+        "deliverables": copy.deepcopy((spec.delivery_contract or {}).get("deliverables") or {}),
+        "design_gaps": [{
+            key: copy.deepcopy(row.get(key)) for key in
+            ("id", "question", "impact", "blocking", "origin", "resolution")
+            if row.get(key) not in (None, [], "")
+        } for row in spec.open_items if row.get("origin") == "design"],
+        "modules": [{
+            "id": module.get("id"), "name": module.get("name"),
+            "responsibility": module.get("responsibility"),
+            "requirement_ids": list(module.get("requirement_ids") or []),
+            "depends_on": list(module.get("depends_on") or []),
+            "write_paths": list(module.get("write_paths") or []),
+        } for module in spec.modules],
+        "acceptance_index": [{
+            "id": row.get("id"), "requirement_id": row.get("requirement_id"),
+            "criterion": row.get("criterion"),
+        } for row in spec.acceptance],
+    }
+    acceptance_by_id = {str(row.get("id") or ""): row for row in spec.acceptance}
+    compact_constraints = [
+        {key: copy.deepcopy(item.get(key)) for key in ("id", "text", "priority")}
+        for item in constraints
+    ]
+    module_views = []
+    for module in spec.modules:
+        module_id = str(module.get("id") or "")
+        acc_ids: list[str] = []
+        for item in module.get("acceptance_items") or []:
+            text = str(item).strip()
+            if text in acceptance_by_id and text not in acc_ids:
+                acc_ids.append(text)
+        for row in spec.acceptance:
+            row_id = str(row.get("id") or "")
+            if row_id and row_id not in acc_ids and module_id in (row.get("module_ids") or []):
+                acc_ids.append(row_id)
+        acc_rows = []
+        for acc_id in acc_ids:
+            source_row = acceptance_by_id.get(acc_id)
+            if not source_row:
+                continue
+            acc_rows.append({
+                key: copy.deepcopy(source_row.get(key))
+                for key in ("id", "requirement_id", "criterion", "input", "expected",
+                            "verify", "origin", "module_ids")
+                if key in source_row
+            })
+        module_resources = [
+            copy.deepcopy(resource) for resource in shared_resources
+            if str(resource.get("owner_module") or "") == module_id
+            or module_id in (resource.get("consumer_modules") or [])
+        ]
+        module_views.append({
+            "schema_version": "handoff-v1",
+            "kind": "module",
+            "source": source,
+            "module": {
+                "id": module_id, "name": module.get("name"),
+                "responsibility": module.get("responsibility"),
+                "interfaces": copy.deepcopy(module.get("interfaces") or []),
+                "depends_on": list(module.get("depends_on") or []),
+                "downstream": [str(other.get("id") or "") for other in spec.modules
+                               if module_id in (other.get("depends_on") or [])],
+                "requirement_ids": list(module.get("requirement_ids") or []),
+                "decision_ids": list(module.get("decision_ids") or []),
+                "write_paths": list(module.get("write_paths") or []),
+                "deliverable": module.get("deliverable"),
+                "deliverables": copy.deepcopy(module.get("deliverables") or []),
+                "estimate_days": module.get("estimate_days"),
+            },
+            "requirements": [{
+                key: copy.deepcopy(row.get(key))
+                for key in ("id", "name", "text", "priority", "actors", "trigger",
+                            "rules", "exceptions")
+                if key in row and row.get(key) not in (None, [], "")
+            } for row in spec.requirements
+                if str(row.get("id") or "") in (module.get("requirement_ids") or [])],
+            "constraints": copy.deepcopy(compact_constraints),
+            "non_goals": copy.deepcopy(non_goals),
+            "shared_resources": module_resources,
+            "design_gaps": [{
+                key: copy.deepcopy(row.get(key)) for key in
+                ("id", "question", "impact", "blocking", "origin", "resolution")
+                if row.get(key) not in (None, [], "")
+            } for row in spec.open_items if row.get("origin") == "design"
+                and (module_id in (row.get("impact") or [])
+                     or not row.get("impact"))],
+            "acceptance_ids": acc_ids,
+            "acceptance": acc_rows,
+        })
+    return {
+        "schema_version": "handoff-v1",
+        "source": source,
+        "global": global_view,
+        "modules": module_views,
+        "views": {
+            "global": "handoff.global.json",
+            "modules": "handoff.modules.json",
+        },
+    }
+
+
 def export_spec(spec: Spec, snapshot: Snapshot, directory: str | Path,
                 *, publish: bool = True) -> dict[str, Any]:
     """写出同版 JSON 与 Markdown，并返回可核对的摘要。
 
     `spec.v{n}.json` / `spec.json` 只保留 spec 契约内的字段；导出元数据
     （artifacts）单独写到 `spec.bundle.json`，避免污染下游消费的规格文件。
+    全局/模块交接视图写到独立派生文件，携带同版版本和哈希。
     """
     root = Path(directory)
     json_name = f"spec.v{spec.version}.json"
     md_name = f"spec.v{spec.version}.md"
     bundle_name = "spec.bundle.json"
+    handoff = build_handoff_views(spec, snapshot)
     markdown = render_spec_markdown(spec, snapshot)
 
     pure = spec.to_json()
+    module_doc = {
+        "schema_version": handoff["schema_version"], "source": handoff["source"],
+        "modules": handoff["modules"],
+    }
     bundle = {**pure,
               "artifacts": {"json": json_name, "markdown": md_name,
-                            "bundle": bundle_name, "content_hash": spec.hash}}
+                            "bundle": bundle_name, "content_hash": spec.hash,
+                            "handoff_global": "handoff.global.json",
+                            "handoff_modules": "handoff.modules.json",
+                            "handoff_global_sha256": content_hash(handoff["global"]),
+                            "handoff_modules_sha256": content_hash(module_doc)}}
     write_json(root / json_name, pure)
     write_text(root / md_name, markdown)
+    write_json(root / "handoff.global.json", handoff["global"])
+    write_json(root / "handoff.modules.json", module_doc)
     if publish:
         write_text(root / "spec.md", markdown)
         write_json(root / bundle_name, bundle)
@@ -315,6 +505,8 @@ def export_spec(spec: Spec, snapshot: Snapshot, directory: str | Path,
         "json": json_name,
         "markdown": md_name,
         "bundle": bundle_name,
+        "handoff_global": "handoff.global.json",
+        "handoff_modules": "handoff.modules.json",
         "json_sha256": content_hash(pure),
         "markdown_sha256": content_hash(markdown),
         "markdown_text": markdown,
@@ -350,6 +542,74 @@ def verify_export(directory: str | Path, version: int) -> dict[str, Any]:
                                 and (bundle_path.exists() or bool(artifacts)))
     checks["hash_in_markdown"] = bool(digest) and f"`{digest}`" in markdown
     checks["markdown_links_json"] = f"`spec.v{version}.json`" in markdown
+    checks["handoff_source_matches"] = True
+    checks["handoff_body_matches"] = True
+    handoff_global_path = root / "handoff.global.json"
+    module_path = root / "handoff.modules.json"
+    if handoff_global_path.exists() or module_path.exists():
+        expected_source = {
+            "spec_id": payload.get("spec_id"), "version": version, "hash": digest,
+            "snapshot_id": ((payload.get("snapshot_ref") or {}).get("snapshot_id")),
+            "snapshot_version": ((payload.get("snapshot_ref") or {}).get("version")),
+            "snapshot_hash": ((payload.get("snapshot_ref") or {}).get("hash")),
+        }
+        views: dict[str, Any] = {}
+        for path in (handoff_global_path, module_path):
+            if not path.exists():
+                checks["handoff_source_matches"] = False
+                continue
+            try:
+                view = read_json(path)
+            except (OSError, ValueError, TypeError):
+                checks["handoff_source_matches"] = False
+                continue
+            views[path.name] = view
+            source = view.get("source") if isinstance(view, dict) else None
+            if not isinstance(source, dict) or any(
+                    source.get(key) != value for key, value in expected_source.items()
+                    if value is not None):
+                checks["handoff_source_matches"] = False
+        # 可信导出流程保存的正文指纹；只改正文而保留 source 头也必须失败。
+        fingerprint_keys = {
+            "handoff.global.json": "handoff_global_sha256",
+            "handoff.modules.json": "handoff_modules_sha256",
+        }
+        for name, key in fingerprint_keys.items():
+            view = views.get(name)
+            recorded = artifacts.get(key) if isinstance(artifacts, dict) else ""
+            if view is None:
+                continue
+            if recorded:
+                if content_hash(view) != recorded:
+                    checks["handoff_body_matches"] = False
+        # 有同版快照时再做确定性重派生比较，避免同时篡改正文与指纹绕过校验。
+        if spec is not None:
+            snapshot_file = root / f"snapshot.v{spec.snapshot_version}.json"
+            if not snapshot_file.is_file():
+                snapshot_file = root / "snapshot.json"
+            if snapshot_file.is_file():
+                try:
+                    snapshot = load_snapshot(snapshot_file)
+                except (ContractError, OSError, ValueError, TypeError):
+                    snapshot = None
+                if snapshot is not None and (
+                        snapshot.snapshot_id == spec.snapshot_id
+                        and snapshot.version == spec.snapshot_version
+                        and snapshot.hash == spec.snapshot_hash):
+                    derived = build_handoff_views(spec, snapshot)
+                    derived_module = {
+                        "schema_version": derived["schema_version"],
+                        "source": derived["source"],
+                        "modules": derived["modules"],
+                    }
+                    if (views.get("handoff.global.json") is not None
+                            and content_hash(views["handoff.global.json"])
+                            != content_hash(derived["global"])):
+                        checks["handoff_body_matches"] = False
+                    if (views.get("handoff.modules.json") is not None
+                            and content_hash(views["handoff.modules.json"])
+                            != content_hash(derived_module)):
+                        checks["handoff_body_matches"] = False
     return {
         "ok": all(checks.values()),
         "checks": checks,
