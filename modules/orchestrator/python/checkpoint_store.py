@@ -84,14 +84,22 @@ class CheckpointStore:
             raise ValueError("检查点与工程不匹配")
         return meta
 
-    def create(self, pid, state, stage, name=None, *, req_checkpoint_id=None, scope=None):
+    def find_by_txn(self, pid, txn_id) -> dict | None:
+        if txn_id:
+            for row in self.listing(pid)['checkpoints']:
+                if row.get('txn_id') == txn_id:
+                    return self.find(pid, row['checkpoint_id'])
+        return None
+
+    def create(self, pid, state, stage, name=None, *, req_checkpoint_id=None, scope=None,
+               txn_id: str | None = None):
         root = self.root(pid)
         root.mkdir(exist_ok=True)
         cid = "cp_" + uuid4().hex
         folder = _child(root, cid)
         folder.mkdir()
         meta = dict(project_id=pid, checkpoint_id=cid, name=name or stage,
-                    stage=stage, kind=KINDS[stage], req_checkpoint_id=req_checkpoint_id,
+                    stage=stage, kind=KINDS[stage], txn_id=txn_id, req_checkpoint_id=req_checkpoint_id,
                     scope=scope or "orchestrator", source="orchestrator",
                     created_at=datetime.now(timezone.utc).isoformat(),
                     req_run_id=state["request_context"].get("req_run_id"))

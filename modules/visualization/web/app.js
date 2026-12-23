@@ -59,6 +59,7 @@ const ENUM_BADGE_META = {
   ok: { text: "通过", cls: "tone-green" },
   passed: { text: "已通过", cls: "tone-green" },
   unverified: { text: "待验证", cls: "tone-slate" },
+  manual_pending: { text: "待人工体验核对", cls: "tone-amber" },
   verified: { text: "已验证", cls: "tone-green" },
   answered: { text: "已回答", cls: "tone-green" },
   full: { text: "完全满足", cls: "tone-green" },
@@ -317,6 +318,24 @@ const S = {
   recordsLoading: false,
   recordsError: "",
   runPreview: null,
+  feedbackForm: {
+    open: false,
+    mode: "natural",
+    projectId: "",
+    items: [{ kind: "bug_fix", title: "", description: "", page_or_route: "", expected_behavior: "", error_log: "" }],
+    manualReason: "",
+    manualSelectedIds: [],
+    activeFeedbackId: "",
+    listData: null,
+    detailData: null,
+    iterationData: null,
+    submitting: false,
+    confirming: false,
+    discarding: false,
+    error: "",
+    idempotencyKey: "",
+    idempotencyChangeId: "",
+  },
 };
 
 /* 第 15 条「规格确认后的状态滞后」：确认到计划就绪之间要有分步可见的进度，
@@ -2087,15 +2106,24 @@ function computeStages() {
     blocked: waiting && (["task_execution", "task_failed"].includes(waiting.gate_type) || isRecheckGateType(waiting.gate_type))
       ? `${GATE_LABEL[waiting.gate_type] || waiting.gate_type}：${waiting.object_id}` : null,
   });
+  const iterStartSeq = Number(progress.iteration_start_seq || 0);
+  const iterEvents = iterStartSeq > 1
+    ? events.filter((e) => Number(e && e.seq || 0) >= iterStartSeq)
+    : events;
+  const iterSeen = (action) => iterEvents.some((e) => e.action === action);
+  const iterLastAt = (action) => {
+    const list = iterEvents.filter((x) => x.action === action);
+    return list.length ? list[list.length - 1].ts : null;
+  };
   const dlv = delivery();
   const dlvRejected = Boolean(dlv && dlv.status === "rejected");
   const deliveryDone = status === "completed" || Boolean(dlv && dlv.status === "confirmed");
-  const hasTaccEvent = events.some((e) => [
+  const hasTaccEvent = iterEvents.some((e) => [
     "t_acc_started", "t_acc_passed", "t_acc_failed",
     "t_acc_input_error", "t_acc_internal_error",
     "t_acc_baseline_frozen", "t_acc_repair_dispatched",
   ].includes(e.action));
-  const hasFinalReviewEvent = events.some((e) => [
+  const hasFinalReviewEvent = iterEvents.some((e) => [
     "final_review_started", "final_review_passed", "final_review_failed",
   ].includes(e.action));
   const hasDeliveryEvidence = Boolean(progress.delivery_gate && progress.delivery_gate.evidence_ref);
@@ -2104,7 +2132,7 @@ function computeStages() {
   const hasFinalReviewObj = Boolean(finalReviewOf());
   const deliveryStarted = Boolean(
     dlv
-    || seeAction("delivery_created")
+    || iterSeen("delivery_created")
     || ["delivery_pending", "completed"].includes(status)
     || hasTaccEvent
     || hasFinalReviewEvent
@@ -2140,7 +2168,7 @@ function computeStages() {
   Object.assign(by("delivery"), {
     state: deliveryState,
     meta: deliveryMeta,
-    at: lastAt("delivery_created") || lastAt("final_review_started") || lastAt("t_acc_passed") || lastAt("t_acc_started"),
+    at: iterLastAt("delivery_created") || iterLastAt("final_review_started") || iterLastAt("t_acc_passed") || iterLastAt("t_acc_started"),
     blocked: deliveryBlocked,
   });
 
@@ -2947,7 +2975,11 @@ function renderSignature() {
     handoffTrack ? `${handoffTrack.stage}:${handoffTrack.done}:${handoffTrack.error || ""}` : "",
     JSON.stringify(models), S.mode, S.replay ? S.replay.seq : "",
     p.status, p.waiting_on ? p.waiting_on.object_id : "",
-    p.delivery ? p.delivery.status : "", rows,
+    p.delivery ? `${p.delivery.delivery_id || ""}:${p.delivery.status || ""}` : "",
+    p.delivery_gate ? (p.delivery_gate.evidence_hash || "") : "",
+    p.feedback_revision ?? "", p.active_feedback_id || "", p.feedback_status || "",
+    p.iteration_id || "", p.iteration_phase || "",
+    rows,
     S.editing ? S.editing.mode : "", S.onlyCritical, S.statusFilter, S.zoom,
     S.selected ? `${S.selected.type}:${S.selected.id}` : "", S.events.length,
     jobSig, resSig, wsSig, errSig, healthSig, stallSig, S.summary ? "1" : "0",
@@ -3478,6 +3510,550 @@ function requestSpecRevision() {
   });
 }
 
+/* ---------------------------------------------------------------- A1 局部返修反馈抽屉 */
+const FEEDBACK_STATUS_LABEL = {
+  planning: "AI 规划中",
+  ready: "变更计划待批准",
+  executing: "局部返修执行中",
+  verifying: "独立验收复核中",
+  awaiting_user: "待确认新交付",
+  completed: "迭代已完成",
+  failed: "规划失败",
+  discarded: "已放弃",
+  superseded_by_next_feedback: "已被新反馈替代",
+};
+const TXN_STATUS_LABEL = {
+  preparing: "准备中",
+  prepared: "事务已准备",
+  checkpoint_created: "已建快照",
+  applying: "应用变更中",
+  applied: "变更已应用",
+  execution_started: "已启动执行",
+  aborted: "已中止",
+};
+const FEEDBACK_ERROR_LABEL = {
+  PREVIEW_STOP_FAILED: "停止旧预览进程失败（原交付未被修改，请关闭占用端口后重试）",
+  CHANGE_VERSION_STALE: "工程或草案版本已变化，请刷新后重新规划",
+  CHANGE_WRITER_ACTIVE: "当前工程正在执行或锁定中，暂不能提交或确认反馈",
+  FROZEN_FILE_TAMPERED: "规划或修改触及冻结保护路径，已拦截",
+  SPEC_APPROVAL_REQUIRED: "当前阶段（A1 局部返修）不支持规格升版",
+  UNSUPPORTED_CHANGE_SCOPE: "受影响范围没有可安全修改的产品文件路径",
+  PROVIDER_UNAVAILABLE: "模型服务不可用或调用预算已耗尽",
+  INVALID_FEEDBACK: "反馈内容不完整，请补充标题与描述",
+};
+let fbPollTimer = null;
+
+function newBlankFeedbackItem() {
+  return { kind: "bug_fix", title: "", description: "", page_or_route: "", expected_behavior: "", error_log: "" };
+}
+
+function canOpenFeedbackDrawer(p, dlv) {
+  if (!p || S.mode !== "live") return false;
+  const d = dlv || p.delivery || null;
+  return p.status === "delivery_pending"
+    || p.status === "completed"
+    || (p.status === "blocked" && Boolean(d && d.status === "rejected"))
+    || Boolean(p.active_feedback_id);
+}
+
+function feedbackErrorText(code, fallback) {
+  const c = String(code || "").trim();
+  if (c && FEEDBACK_ERROR_LABEL[c]) {
+    return fallback && fallback !== c ? `${FEEDBACK_ERROR_LABEL[c]}（${c}：${fallback}）` : `${FEEDBACK_ERROR_LABEL[c]}（${c}）`;
+  }
+  return c && fallback && fallback !== c ? `${c}：${fallback}` : (fallback || c || "操作失败");
+}
+
+function stopFeedbackPoll() {
+  if (fbPollTimer) {
+    clearTimeout(fbPollTimer);
+    fbPollTimer = null;
+  }
+}
+
+function setFeedbackDrawerError(msg) {
+  S.feedbackForm.error = msg || "";
+  const el = $("#fbError");
+  if (!el) return;
+  el.textContent = S.feedbackForm.error;
+  el.hidden = !S.feedbackForm.error;
+}
+
+function switchFeedbackMode(mode) {
+  S.feedbackForm.mode = mode === "manual" ? "manual" : "natural";
+  const isNatural = S.feedbackForm.mode === "natural";
+  const tabN = $("#fbTabNatural");
+  const tabM = $("#fbTabManual");
+  const paneN = $("#fbPaneNatural");
+  const paneM = $("#fbPaneManual");
+  if (tabN) { tabN.classList.toggle("on", isNatural); tabN.setAttribute("aria-selected", isNatural ? "true" : "false"); }
+  if (tabM) { tabM.classList.toggle("on", !isNatural); tabM.setAttribute("aria-selected", !isNatural ? "true" : "false"); }
+  if (paneN) paneN.hidden = !isNatural;
+  if (paneM) paneM.hidden = isNatural;
+}
+
+function renderFeedbackFormItems() {
+  const host = $("#fbItemsList");
+  if (!host) return;
+  if (!Array.isArray(S.feedbackForm.items) || !S.feedbackForm.items.length) {
+    S.feedbackForm.items = [newBlankFeedbackItem()];
+  }
+  const items = S.feedbackForm.items;
+  host.innerHTML = items.map((item, idx) => `
+    <div class="fb-item-card" data-fb-item-idx="${idx}">
+      <div class="fb-item-head">
+        <strong>意见 #${idx + 1}</strong>
+        ${items.length > 1 ? `<button class="btn ghost small" type="button" data-fb-remove-item="${idx}">移除</button>` : ""}
+      </div>
+      <div class="fb-item-grid">
+        <label class="field">
+          <span>类型</span>
+          <select data-fb-field="kind" data-fb-idx="${idx}">
+            <option value="bug_fix"${item.kind !== "enhancement" ? " selected" : ""}>缺陷修复 (bug_fix)</option>
+            <option value="enhancement"${item.kind === "enhancement" ? " selected" : ""}>功能优化 (enhancement)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>标题（必填）</span>
+          <input type="text" data-fb-field="title" data-fb-idx="${idx}" maxlength="160" value="${esc(item.title || "")}" placeholder="例如：选课页面筛选按钮无响应" />
+        </label>
+      </div>
+      <label class="field" style="margin-top:8px">
+        <span>问题描述 / 预期改进（必填）</span>
+        <textarea rows="3" data-fb-field="description" data-fb-idx="${idx}" placeholder="描述现象、复现步骤或期望的页面/接口行为">${esc(item.description || "")}</textarea>
+      </label>
+      <div class="fb-item-opt">
+        <label class="field">
+          <span>页面 / 路由（可选）</span>
+          <input type="text" data-fb-field="page_or_route" data-fb-idx="${idx}" value="${esc(item.page_or_route || "")}" placeholder="例如：/courses 或 登录页" />
+        </label>
+        <label class="field">
+          <span>期望行为（可选）</span>
+          <input type="text" data-fb-field="expected_behavior" data-fb-idx="${idx}" value="${esc(item.expected_behavior || "")}" placeholder="例如：点击后按院系过滤课程列表" />
+        </label>
+      </div>
+      <label class="field" style="margin-top:8px">
+        <span>报错信息 / 日志（可选）</span>
+        <textarea rows="2" data-fb-field="error_log" data-fb-idx="${idx}" placeholder="如有控制台报错或接口响应，可粘贴于此">${esc(item.error_log || "")}</textarea>
+      </label>
+    </div>`).join("");
+}
+
+function renderFeedbackManualTasks() {
+  const host = $("#fbManualTasks");
+  if (!host) return;
+  const reopenable = tasks().filter((t) => t && ["done", "failed", "blocked", "skipped"].includes(t.status));
+  const selectedSet = new Set(S.feedbackForm.manualSelectedIds || []);
+  if (!reopenable.length) {
+    host.innerHTML = `<p class="muted">当前没有可重新打开的任务。</p>`;
+  } else {
+    host.innerHTML = `<div class="change-reopen-list">${reopenable.map((t) => {
+      const checked = selectedSet.has(t.task_id) ? " checked" : "";
+      return `<label class="change-reopen-item">
+        <input type="checkbox" data-fb-manual-task value="${esc(t.task_id)}"${checked} />
+        <span class="mono">${esc(t.task_id)}</span>
+        <span class="change-reopen-name">${esc(t.name || "")}</span>
+        ${badge(t.status)}
+      </label>`;
+    }).join("")}</div>`;
+  }
+  const reasonEl = $("#fbManualReason");
+  if (reasonEl && reasonEl.value !== (S.feedbackForm.manualReason || "")) {
+    reasonEl.value = S.feedbackForm.manualReason || "";
+  }
+}
+
+function renderFeedbackDetailAndHistory() {
+  const detailHost = $("#fbActiveDetail");
+  const bannerHost = $("#fbStatusBanner");
+  const historyHost = $("#fbHistoryWrap");
+  const submitBtn = $("#fbSubmitPlan");
+  if (!detailHost || !bannerHost || !historyHost) return;
+
+  const listData = S.feedbackForm.listData;
+  const detail = S.feedbackForm.detailData;
+  const iterPayload = S.feedbackForm.iterationData;
+  const fb = detail && detail.feedback ? detail.feedback : null;
+  const draft = detail && detail.draft ? detail.draft : null;
+  const txn = (detail && detail.transaction) || (iterPayload && iterPayload.transaction) || null;
+  const iteration = iterPayload && iterPayload.iteration ? iterPayload.iteration : null;
+  const p = viewState() || {};
+
+  const canStart = listData ? Boolean(listData.can_start_feedback) : canOpenFeedbackDrawer(p);
+  if (submitBtn) {
+    submitBtn.disabled = Boolean(S.feedbackForm.submitting || !canStart || (fb && fb.status === "planning"));
+    submitBtn.textContent = S.feedbackForm.submitting ? "提交中…" : "提交意见并生成变更计划";
+  }
+
+  const bannerParts = [];
+  if (p.iteration_id) bannerParts.push(`当前迭代：<span class="mono">${esc(p.iteration_id)}</span>${p.iteration_phase ? `（${esc(p.iteration_phase)}）` : ""}`);
+  if (p.rollback_required) bannerParts.push(`<span class="pill blocked">检测到未完成返修状态，建议回滚到迭代前快照</span>`);
+  if (listData && listData.model_usage) {
+    bannerParts.push(`模型预算：${esc(listData.model_usage.calls)} / ${esc(listData.model_usage.budget)}`);
+  }
+  if (!canStart && listData) {
+    bannerParts.push(`<span class="muted">当前状态暂不可发起新反馈（需处于待确认交付 / 已完成 / 已退回阻塞且无进行中任务）</span>`);
+  }
+  bannerHost.hidden = !bannerParts.length;
+  bannerHost.innerHTML = bannerParts.length
+    ? `<div class="gate-banner" style="margin-bottom:10px"><span>${bannerParts.join(" · ")}</span></div>`
+    : "";
+
+  const preCpId = (txn && txn.pre_checkpoint_id)
+    || (fb && fb.pre_checkpoint_id)
+    || (iteration && iteration.pre_checkpoint_id)
+    || "";
+
+  if (!fb) {
+    detailHost.hidden = true;
+    detailHost.innerHTML = "";
+  } else {
+    detailHost.hidden = false;
+    const statusLabel = FEEDBACK_STATUS_LABEL[fb.status] || fb.status || "未知";
+    const tier = draft && draft.classification ? (draft.classification.tier || "repair") : "";
+    const tierReason = draft && draft.classification ? (draft.classification.reason || "") : "";
+    const reopened = (draft && draft.impact && Array.isArray(draft.impact.reopened_task_ids)) ? draft.impact.reopened_task_ids : [];
+    const retained = (draft && draft.impact && Array.isArray(draft.impact.retained_task_ids)) ? draft.impact.retained_task_ids : [];
+    const allowedPaths = (draft && Array.isArray(draft.allowed_write_paths)) ? draft.allowed_write_paths : [];
+    const protectedPaths = (draft && Array.isArray(draft.protected_paths)) ? draft.protected_paths : [];
+    const risks = (draft && Array.isArray(draft.risks)) ? draft.risks : [];
+    const instructions = (draft && Array.isArray(draft.repair_instructions)) ? draft.repair_instructions : [];
+    const checks = (iteration && iteration.verification && Array.isArray(iteration.verification.feedback_checks))
+      ? iteration.verification.feedback_checks : [];
+
+    const txnHtml = txn ? `
+      <div class="fb-meta-box" style="margin-top:8px">
+        <div><strong>变更事务：</strong><span class="mono">${esc(txn.txn_id || "")}</span> · <span class="badge ${txn.status === "aborted" ? "failed" : (["execution_started", "committed"].includes(txn.status) ? "done" : "running")}">${esc(TXN_STATUS_LABEL[txn.status] || txn.status)}</span>
+        ${txn.iteration_id ? ` · 迭代 <span class="mono">${esc(txn.iteration_id)}</span>` : ""}</div>
+        ${txn.error_code ? `<div class="fb-txn-err"><strong>事务错误（${esc(txn.error_code)}）：</strong>${esc(feedbackErrorText(txn.error_code, txn.detail))}</div>` : ""}
+      </div>` : "";
+
+    const draftHtml = draft ? `
+      <div style="margin-top:8px">
+        <p style="margin:0 0 6px"><strong>变更摘要：</strong>${esc(draft.summary || "—")}</p>
+        <div class="fb-meta-grid">
+          <div class="fb-meta-box"><strong>风险分级 / 模式</strong><div>${esc(tier || "—")} · ${esc(draft.mode || "repair")}</div>${tierReason ? `<div class="muted">${esc(tierReason)}</div>` : ""}</div>
+          <div class="fb-meta-box"><strong>受影响重开任务 (${reopened.length})</strong><div class="mono">${reopened.length ? reopened.map((id) => esc(id)).join(", ") : "无"}</div></div>
+          <div class="fb-meta-box"><strong>保留任务 (${retained.length})</strong><div class="mono">${retained.length ? retained.map((id) => esc(id)).join(", ") : "无"}</div></div>
+        </div>
+        <div class="fb-meta-grid">
+          <div class="fb-meta-box"><strong>允许修改路径 (${allowedPaths.length})</strong>
+            <ul class="fb-path-list">${allowedPaths.length ? allowedPaths.map((pth) => `<li>${esc(pth)}</li>`).join("") : "<li>—</li>"}</ul>
+          </div>
+          <div class="fb-meta-box"><strong>冻结保护路径 (${protectedPaths.length})</strong>
+            <ul class="fb-path-list">${protectedPaths.length ? protectedPaths.map((pth) => `<li>${esc(pth)}</li>`).join("") : "<li>—</li>"}</ul>
+          </div>
+        </div>
+        ${instructions.length ? `<div class="fb-meta-box" style="margin-top:8px"><strong>修复指令</strong><ul class="fb-path-list">${instructions.map((ins) => {
+          const text = typeof ins === "string"
+            ? ins
+            : (Array.isArray(ins && ins.instructions) ? ins.instructions.join("；") : ((ins && (ins.instruction || ins.summary)) || ""));
+          const prefix = ins && typeof ins === "object" && ins.task_id ? `[${ins.task_id}] ` : "";
+          return `<li>${esc((prefix + text) || "—")}</li>`;
+        }).join("")}</ul></div>` : ""}
+        ${risks.length ? `<div class="fb-meta-box" style="margin-top:8px"><strong>风险提示</strong><ul class="fb-path-list">${risks.map((r) => `<li>${esc(typeof r === "string" ? r : JSON.stringify(r))}</li>`).join("")}</ul></div>` : ""}
+      </div>` : (fb.status === "planning"
+        ? `<p class="muted" style="margin:8px 0 0">AI 正在分析工作区与任务依赖，生成局部返修计划，请稍候（自动轮询中）…</p>`
+        : "");
+
+    const fbErrorHtml = fb.status === "failed"
+      ? `<div class="fb-txn-err"><strong>规划失败${fb.error_code ? `（${esc(fb.error_code)}）` : ""}：</strong>${esc(feedbackErrorText(fb.error_code, fb.error_message))}</div>`
+      : "";
+
+    const checklistRows = checks.length
+      ? checks.map((c, i) => {
+          const label = c.title || c.feedback_item_id || c.item_id || "反馈项";
+          const detailText = c.evidence || c.note || c.reason || "";
+          const exitText = (c.exit_code !== undefined && c.exit_code !== null) ? `（exit_code=${c.exit_code}）` : "";
+          return `
+          <li class="fb-check-item">
+            <div><strong>#${i + 1} ${esc(label)}</strong>${detailText || exitText ? `<div class="muted">${esc(detailText)}${esc(exitText)}</div>` : ""}</div>
+            ${enumBadge(c.status || c.verdict || "unverified")}
+          </li>`;
+        }).join("")
+      : (Array.isArray(fb.items) && fb.items.length
+        ? fb.items.map((it, i) => `
+            <li class="fb-check-item">
+              <div><strong>#${i + 1} ${esc(it.title || "")}</strong> <span class="badge tone-slate">${esc(it.kind === "enhancement" ? "优化" : "缺陷")}</span>
+              ${it.page_or_route ? `<span class="mono muted"> ${esc(it.page_or_route)}</span>` : ""}
+              <div class="muted">${esc(it.description || "")}</div></div>
+              <span class="badge unverified">${fb.status === "completed" ? "已交付" : "待验收核对"}</span>
+            </li>`).join("")
+        : "");
+
+    const actionBtns = [];
+    if (fb.status === "ready" && draft) {
+      actionBtns.push(
+        `<button class="btn primary" type="button" data-fb-confirm="1" ${S.feedbackForm.confirming ? "disabled" : ""}>${S.feedbackForm.confirming ? "正在启动迭代…" : "批准并开始迭代（自动创建快照）"}</button>`,
+        `<button class="btn ghost" type="button" data-fb-discard="1" ${S.feedbackForm.discarding ? "disabled" : ""}>放弃草案</button>`,
+      );
+    } else if (fb.status === "planning") {
+      actionBtns.push(`<button class="btn ghost small" type="button" data-fb-discard="1" ${S.feedbackForm.discarding ? "disabled" : ""}>取消本次规划</button>`);
+    }
+    if (preCpId && S.activeProjectId) {
+      actionBtns.push(`<button class="btn danger" type="button" data-fb-rollback="${esc(preCpId)}">一键回滚到迭代前快照</button>`);
+    }
+
+    detailHost.innerHTML = `
+      <section class="fb-plan-card" data-fb-plan-card>
+        <div class="fb-plan-head">
+          <div>
+            <strong>反馈单 <span class="mono">${esc(fb.feedback_id)}</span></strong>
+            <span class="badge ${fb.status === "failed" ? "failed" : (fb.status === "ready" ? "review" : (fb.status === "completed" ? "done" : "running"))}">${esc(statusLabel)}</span>
+            ${fb.revision != null ? `<span class="muted">rev ${esc(fb.revision)}</span>` : ""}
+          </div>
+          <span class="muted">${fb.updated_at ? fmtClock(fb.updated_at) : ""}</span>
+        </div>
+        ${fbErrorHtml}
+        ${draftHtml}
+        ${txnHtml}
+        ${checklistRows ? `<div style="margin-top:10px"><strong>意见核对清单</strong><ul class="fb-check-list">${checklistRows}</ul></div>` : ""}
+        ${actionBtns.length ? `<div class="fb-plan-actions">${actionBtns.join("")}</div>` : ""}
+      </section>`;
+  }
+
+  const historyItems = (listData && Array.isArray(listData.items)) ? listData.items : [];
+  if (!historyItems.length) {
+    historyHost.hidden = true;
+    historyHost.innerHTML = "";
+  } else {
+    historyHost.hidden = false;
+    historyHost.innerHTML = `
+      <details style="margin-top:12px"${!fb ? " open" : ""}>
+        <summary class="muted" style="cursor:pointer">历史反馈记录（${historyItems.length}）</summary>
+        ${historyItems.slice(0, 10).map((row) => {
+          const title = (Array.isArray(row.items) && row.items[0] && row.items[0].title) || row.feedback_id;
+          const activeMark = fb && fb.feedback_id === row.feedback_id ? ' <span class="pill done">当前查看</span>' : "";
+          return `<div class="fb-history-row">
+            <div><span class="mono">${esc(row.feedback_id)}</span> · <strong>${esc(title)}</strong>${activeMark}
+              <span class="badge tone-slate">${esc(FEEDBACK_STATUS_LABEL[row.status] || row.status)}</span></div>
+            <button class="btn ghost small" type="button" data-fb-select="${esc(row.feedback_id)}">查看详情</button>
+          </div>`;
+        }).join("")}
+      </details>`;
+  }
+}
+
+async function refreshFeedbackDrawer() {
+  stopFeedbackPoll();
+  if (!S.feedbackForm.open) return;
+  try {
+    const listData = await getJson("/api/feedback");
+    S.feedbackForm.listData = listData;
+    const p = viewState() || {};
+    let targetId = S.feedbackForm.activeFeedbackId
+      || (listData && listData.active_feedback && listData.active_feedback.feedback_id)
+      || p.active_feedback_id
+      || "";
+    if (targetId) {
+      S.feedbackForm.activeFeedbackId = targetId;
+      try {
+        S.feedbackForm.detailData = await getJson(`/api/feedback/${encodeURIComponent(targetId)}`);
+      } catch {
+        S.feedbackForm.detailData = null;
+      }
+    } else {
+      S.feedbackForm.detailData = null;
+    }
+    const detail = S.feedbackForm.detailData;
+    const iterId = (detail && detail.transaction && detail.transaction.iteration_id)
+      || (detail && detail.feedback && detail.feedback.iteration_id)
+      || p.iteration_id
+      || "";
+    if (iterId) {
+      try {
+        S.feedbackForm.iterationData = await getJson(`/api/iterations/${encodeURIComponent(iterId)}`);
+      } catch {
+        S.feedbackForm.iterationData = null;
+      }
+    } else {
+      S.feedbackForm.iterationData = null;
+    }
+    renderFeedbackDetailAndHistory();
+    const fbStatus = detail && detail.feedback ? detail.feedback.status : "";
+    const txnStatus = (detail && detail.transaction ? detail.transaction.status : "")
+      || (S.feedbackForm.iterationData && S.feedbackForm.iterationData.transaction ? S.feedbackForm.iterationData.transaction.status : "");
+    if (
+      S.feedbackForm.open
+      && (["planning", "executing", "verifying"].includes(fbStatus)
+        || ["preparing", "prepared", "checkpoint_created", "applying", "applied"].includes(txnStatus))
+    ) {
+      fbPollTimer = setTimeout(() => { void refreshFeedbackDrawer(); }, 1500);
+    }
+  } catch (error) {
+    setFeedbackDrawerError(feedbackErrorText(errorCode(error), errorMessage(error)));
+    renderFeedbackDetailAndHistory();
+  }
+}
+
+function openFeedbackDrawer(initialMode) {
+  if (S.mode === "replay") { toast("回放只读", "error"); return; }
+  if (S.feedbackForm.projectId && S.activeProjectId && S.feedbackForm.projectId !== S.activeProjectId) {
+    S.feedbackForm.activeFeedbackId = "";
+    S.feedbackForm.listData = null;
+    S.feedbackForm.detailData = null;
+    S.feedbackForm.iterationData = null;
+    S.feedbackForm.idempotencyKey = "";
+    S.feedbackForm.idempotencyChangeId = "";
+  }
+  S.feedbackForm.projectId = S.activeProjectId || "";
+  S.feedbackForm.open = true;
+  setFeedbackDrawerError("");
+  switchFeedbackMode(initialMode || S.feedbackForm.mode || "natural");
+  renderFeedbackFormItems();
+  renderFeedbackManualTasks();
+  renderFeedbackDetailAndHistory();
+  const modal = $("#feedbackModal");
+  if (modal) modal.hidden = false;
+  void refreshFeedbackDrawer();
+}
+
+function closeFeedbackDrawer() {
+  S.feedbackForm.open = false;
+  stopFeedbackPoll();
+  const modal = $("#feedbackModal");
+  if (modal) modal.hidden = true;
+}
+
+async function submitFeedbackPlan() {
+  if (S.feedbackForm.submitting) return;
+  setFeedbackDrawerError("");
+  const cleaned = (S.feedbackForm.items || []).map((it) => {
+    const row = {
+      kind: it.kind === "enhancement" ? "enhancement" : "bug_fix",
+      title: String(it.title || "").trim(),
+      description: String(it.description || "").trim(),
+    };
+    if (String(it.page_or_route || "").trim()) row.page_or_route = String(it.page_or_route).trim();
+    if (String(it.expected_behavior || "").trim()) row.expected_behavior = String(it.expected_behavior).trim();
+    if (String(it.error_log || "").trim()) row.error_log = String(it.error_log).trim();
+    return row;
+  }).filter((it) => it.title || it.description);
+
+  if (!cleaned.length || cleaned.some((it) => !it.title || !it.description)) {
+    setFeedbackDrawerError("请至少填写 1 条完整意见（标题和描述均为必填）。");
+    return;
+  }
+  S.feedbackForm.submitting = true;
+  renderFeedbackDetailAndHistory();
+  try {
+    const res = await postJson("/api/feedback/plan", { items: cleaned });
+    S.feedbackForm.activeFeedbackId = res.feedback_id || "";
+    S.feedbackForm.idempotencyKey = "";
+    S.feedbackForm.idempotencyChangeId = "";
+    S.feedbackForm.items = [newBlankFeedbackItem()];
+    renderFeedbackFormItems();
+    toast("意见已提交，AI 正在规划变更方案…", "ok");
+    await refreshFeedbackDrawer();
+    void pollProgress();
+  } catch (error) {
+    setFeedbackDrawerError(feedbackErrorText(errorCode(error), errorMessage(error)));
+  } finally {
+    S.feedbackForm.submitting = false;
+    renderFeedbackDetailAndHistory();
+  }
+}
+
+async function confirmActiveFeedback() {
+  if (S.feedbackForm.confirming) return;
+  const detail = S.feedbackForm.detailData;
+  const fb = detail && detail.feedback;
+  const draft = detail && detail.draft;
+  if (!fb || !draft) return;
+  setFeedbackDrawerError("");
+  if (S.feedbackForm.idempotencyChangeId !== draft.change_id || !S.feedbackForm.idempotencyKey) {
+    S.feedbackForm.idempotencyChangeId = draft.change_id;
+    S.feedbackForm.idempotencyKey = `idem_${draft.change_id}_${Date.now()}`;
+  }
+  const payload = {
+    change_id: draft.change_id,
+    expected_feedback_revision: fb.revision,
+    expected_draft_hash: draft.draft_hash,
+    expected_workspace_hash: (draft.base_revision && draft.base_revision.workspace_hash) || "",
+    expected_delivery_id: (draft.base_revision && draft.base_revision.delivery_id) || "",
+    idempotency_key: S.feedbackForm.idempotencyKey,
+  };
+  S.feedbackForm.confirming = true;
+  renderFeedbackDetailAndHistory();
+  try {
+    await postJson(`/api/feedback/${encodeURIComponent(fb.feedback_id)}/confirm`, payload);
+    toast("已批准变更计划，正在自动创建保护快照并启动迭代…", "ok");
+    await refreshFeedbackDrawer();
+    void pollProgress();
+  } catch (error) {
+    setFeedbackDrawerError(feedbackErrorText(errorCode(error), errorMessage(error)));
+  } finally {
+    S.feedbackForm.confirming = false;
+    renderFeedbackDetailAndHistory();
+  }
+}
+
+async function discardActiveFeedback() {
+  if (S.feedbackForm.discarding) return;
+  const fb = S.feedbackForm.detailData && S.feedbackForm.detailData.feedback;
+  if (!fb) return;
+  setFeedbackDrawerError("");
+  S.feedbackForm.discarding = true;
+  renderFeedbackDetailAndHistory();
+  try {
+    await postJson(`/api/feedback/${encodeURIComponent(fb.feedback_id)}/discard`, {});
+    toast("已放弃变更草案", "ok");
+    S.feedbackForm.activeFeedbackId = "";
+    S.feedbackForm.detailData = null;
+    S.feedbackForm.idempotencyKey = "";
+    S.feedbackForm.idempotencyChangeId = "";
+    await refreshFeedbackDrawer();
+    void pollProgress();
+  } catch (error) {
+    setFeedbackDrawerError(feedbackErrorText(errorCode(error), errorMessage(error)));
+  } finally {
+    S.feedbackForm.discarding = false;
+    renderFeedbackDetailAndHistory();
+  }
+}
+
+async function rollbackFromFeedback(checkpointId) {
+  if (!checkpointId || !S.activeProjectId) return;
+  setFeedbackDrawerError("");
+  try {
+    await rollbackToCheckpoint(S.activeProjectId, checkpointId);
+    await refreshFeedbackDrawer();
+  } catch (error) {
+    setFeedbackDrawerError(feedbackErrorText(errorCode(error), errorMessage(error)));
+  }
+}
+
+async function submitManualFeedbackRepair() {
+  setFeedbackDrawerError("");
+  const reason = String(S.feedbackForm.manualReason || "").trim();
+  if (!reason) {
+    setFeedbackDrawerError("请填写返修 / 变更说明。");
+    return;
+  }
+  const reopenIds = Array.isArray(S.feedbackForm.manualSelectedIds)
+    ? S.feedbackForm.manualSelectedIds.filter(Boolean)
+    : [];
+  const payload = {
+    type: "change",
+    change_id: `CR-${Date.now()}`,
+    change_type: "task",
+    summary: reason,
+  };
+  if (reopenIds.length) payload.reopen = reopenIds;
+  try {
+    await postJson("/api/events", payload);
+    S.feedbackForm.manualReason = "";
+    S.feedbackForm.manualSelectedIds = [];
+    toast(reopenIds.length
+      ? `手动返修已提交，已重新打开 ${reopenIds.length} 个任务进入调度`
+      : "手动返修已提交，相关任务重新进入调度", "ok");
+    closeFeedbackDrawer();
+    await pollProgress();
+  } catch (error) {
+    setFeedbackDrawerError(feedbackErrorText(errorCode(error), errorMessage(error)));
+  }
+}
+
 function deliveryGateCard() {
   const p = viewState() || {}, gate = p.delivery_gate;
   if (!gate) return `<div class="card"><p>当前服务未提供版本验收状态，请刷新或更新服务。</p></div>`;
@@ -3517,6 +4093,9 @@ function stageActions(key) {
     } else if (dlv && dlv.status === "rejected" && S.mode !== "replay") {
       buttons.push(`<span class="pill blocked">交付已退回 · 待返修</span>`,
         `<button type="button" class="btn primary" data-change="1">发起返修 / 变更</button>`);
+    }
+    if (canOpenFeedbackDrawer(p, dlv)) {
+      buttons.push(`<button type="button" class="btn ${p.status === "delivery_pending" ? "subtle" : "primary"}" data-open-feedback="1">提意见 / 迭代优化</button>`);
     }
   }
   if (key === "execution" && waiting && waiting.gate_type === "task_failed") {
@@ -6779,12 +7358,21 @@ function pageDelivery() {
       || (dlv.decision_id && (decisions() || []).find((d) => d && d.decision_id === dlv.decision_id)?.reason)
       || "")
     : "";
+  const pState = viewState() || {};
+  const feedbackBanner = canOpenFeedbackDrawer(pState, dlv)
+    ? `<div class="gate-banner" data-feedback-entry-banner>${icon("edit")}
+        <span><strong>需要修改或优化成品？</strong>提交自然语言意见后，AI 会先规划局部返修范围与保护路径，批准后自动创建迭代前快照并执行返修。${pState.active_feedback_id ? ` <span class="badge tone-slate">当前反馈：${esc(pState.active_feedback_id)}（${esc(FEEDBACK_STATUS_LABEL[pState.feedback_status] || pState.feedback_status || "")}）</span>` : ""}${pState.rollback_required ? ` <span class="pill blocked">建议回滚检查点</span>` : ""}</span>
+        <div class="gate-banner-actions">
+          <button type="button" class="btn primary small" data-open-feedback="1">提意见 / 迭代优化</button>
+        </div></div>`
+    : "";
   const rejectedBanner = dlv.status === "rejected" && S.mode !== "replay"
     ? `<div class="gate-banner delivery-rejected-banner" data-delivery-rejected-banner>${icon("alert")}
         <span><span class="pill blocked">交付已退回 · 待返修</span>
           本次交付已被退回，实例已进入「阻塞（待返修）」状态，不会自动重跑任务。请点击「发起返修 / 变更」重新打开目标任务进行返修（后端会自动保存返修前检查点并重跑以生成新交付）。${rejectReason ? `<span class="fail-reason">退回理由：${esc(rejectReason)}</span>` : ""}</span>
         <div class="gate-banner-actions">
-          <button type="button" class="btn primary small" data-change="1">发起返修 / 变更</button>
+          <button type="button" class="btn primary small" data-open-feedback="1">提意见 / 迭代优化</button>
+          <button type="button" class="btn ghost small" data-change="1">发起返修 / 变更</button>
         </div></div>`
     : "";
   const itemCount = (dlv.items || []).length;
@@ -6807,6 +7395,7 @@ function pageDelivery() {
       ["passed", "unverified", "failed"].map(value => detailButton("delivery_bucket", value,
         {passed: "通过", unverified: "未验证", failed: "失败"}[value])).join(""))}
     ${deliveryStatStrip(dlv, files, S.beta)}
+    ${feedbackBanner}
     ${rejectedBanner}
     ${tabs}
     ${pane("files", filesPane)}${pane("result", resultPane)}${pane("evidence", evidencePane)}
@@ -7574,15 +8163,19 @@ function deliveryBlock() {
   const isPending = p.status === "delivery_pending";
   const dlvStatus = dlv ? dlv.status : (p.status === "completed" ? "confirmed" : "未提供");
   const isRejectedLive = Boolean(dlv && dlv.status === "rejected" && S.mode !== "replay");
+  const fbBoardBtn = canOpenFeedbackDrawer(p, dlv)
+    ? `<button type="button" class="btn primary small" data-open-feedback="1">提意见 / 迭代优化</button>`
+    : "";
   const actions = isRejectedLive
     ? `<span class="pill blocked">交付已退回 · 待返修</span>
-       <button type="button" class="btn primary small" data-change="1">发起返修 / 变更</button>`
+       ${fbBoardBtn}
+       <button type="button" class="btn ghost small" data-change="1">发起返修 / 变更</button>`
     : (S.mode === "replay" || !isPending
       ? `<span class="muted">${S.mode === "replay" ? "回放只读"
         : (dlv && dlv.status === "confirmed" ? "交付已确认"
-        : (dlv && dlv.status === "rejected" ? "交付已退回" : "未进入交付确认"))}</span>`
+        : (dlv && dlv.status === "rejected" ? "交付已退回" : "未进入交付确认"))}</span>${fbBoardBtn}`
       : `<button class="btn primary" id="btnDeliveryOk" ${canConfirm ? "" : "disabled title=\"清单未齐\""}>确认交付</button>
-         <button class="btn danger" id="btnDeliveryReturn">退回</button>`);
+         <button class="btn danger" id="btnDeliveryReturn">退回</button>${fbBoardBtn}`);
   const rejectedNotice = isRejectedLive
     ? `<div class="gate-banner delivery-rejected-banner delivery-board-rejected-hint" data-delivery-rejected-banner>${icon("alert")}
         <span>当前交付已退回，实例处于「阻塞（待返修）」状态，不会自动重跑任务。请点击「发起返修 / 变更」重新打开目标任务（后端会保存返修前检查点并重跑生成新交付）。</span>
@@ -9638,6 +10231,8 @@ function bindStaticEvents() {
     if (continueBtn) { continueDiscussion(); return; }
     const reopenBtn = ev.target.closest("[data-reopen]");
     if (reopenBtn) { reopenTask(reopenBtn.dataset.reopen); return; }
+    const openFbBtn = ev.target.closest("[data-open-feedback]");
+    if (openFbBtn) { openFeedbackDrawer(); return; }
     const changeBtn = ev.target.closest("[data-change]");
     if (changeBtn) { requestChange(); return; }
     const submitBtn = ev.target.closest("[data-confirm-spec-handoff]");
@@ -9658,6 +10253,65 @@ function bindStaticEvents() {
   $("#fileModal").addEventListener("click", (ev) => {
     if (ev.target.id === "fileModal") closeFileView();
   });
+  const fbModal = $("#feedbackModal");
+  if (fbModal) {
+    fbModal.addEventListener("click", (ev) => {
+      if (ev.target.id === "feedbackModal") { closeFeedbackDrawer(); return; }
+      const modeTab = ev.target.closest("[data-fb-mode]");
+      if (modeTab) { switchFeedbackMode(modeTab.dataset.fbMode); return; }
+      const rmBtn = ev.target.closest("[data-fb-remove-item]");
+      if (rmBtn) {
+        const idx = Number(rmBtn.dataset.fbRemoveItem);
+        if (S.feedbackForm.items.length > 1 && idx >= 0 && idx < S.feedbackForm.items.length) {
+          S.feedbackForm.items.splice(idx, 1);
+          renderFeedbackFormItems();
+        }
+        return;
+      }
+      if (ev.target.closest("[data-fb-confirm]")) { void confirmActiveFeedback(); return; }
+      if (ev.target.closest("[data-fb-discard]")) { void discardActiveFeedback(); return; }
+      const rbBtn = ev.target.closest("[data-fb-rollback]");
+      if (rbBtn) { void rollbackFromFeedback(rbBtn.dataset.fbRollback); return; }
+      const selBtn = ev.target.closest("[data-fb-select]");
+      if (selBtn) {
+        S.feedbackForm.activeFeedbackId = selBtn.dataset.fbSelect;
+        void refreshFeedbackDrawer();
+        return;
+      }
+    });
+    fbModal.addEventListener("input", (ev) => {
+      const target = ev.target;
+      if (target && target.dataset && target.dataset.fbField != null) {
+        const idx = Number(target.dataset.fbIdx);
+        if (S.feedbackForm.items[idx]) S.feedbackForm.items[idx][target.dataset.fbField] = target.value;
+      } else if (target && target.id === "fbManualReason") {
+        S.feedbackForm.manualReason = target.value;
+      }
+    });
+    fbModal.addEventListener("change", (ev) => {
+      const target = ev.target;
+      if (target && target.dataset && target.dataset.fbField != null) {
+        const idx = Number(target.dataset.fbIdx);
+        if (S.feedbackForm.items[idx]) S.feedbackForm.items[idx][target.dataset.fbField] = target.value;
+      } else if (target && target.matches && target.matches("[data-fb-manual-task]")) {
+        const checked = Array.from(fbModal.querySelectorAll("[data-fb-manual-task]:checked")).map((el) => el.value);
+        S.feedbackForm.manualSelectedIds = checked;
+      }
+    });
+  }
+  const fbAddItem = $("#fbAddItem");
+  if (fbAddItem) fbAddItem.addEventListener("click", () => {
+    S.feedbackForm.items.push(newBlankFeedbackItem());
+    renderFeedbackFormItems();
+  });
+  const fbSubmitPlan = $("#fbSubmitPlan");
+  if (fbSubmitPlan) fbSubmitPlan.addEventListener("click", () => { void submitFeedbackPlan(); });
+  const fbManualSubmit = $("#fbManualSubmit");
+  if (fbManualSubmit) fbManualSubmit.addEventListener("click", () => { void submitManualFeedbackRepair(); });
+  const fbRefresh = $("#fbRefresh");
+  if (fbRefresh) fbRefresh.addEventListener("click", () => { void refreshFeedbackDrawer(); });
+  const fbClose = $("#fbClose");
+  if (fbClose) fbClose.addEventListener("click", closeFeedbackDrawer);
   $("#view-process").addEventListener("click", (ev) => {
     const phaseBtn = ev.target.closest("[data-nav-phase]");
     if (phaseBtn) {
@@ -11313,16 +11967,20 @@ function buildSubgraph(stageKey, ctx, {showGraphGate = true} = {}) {
       ? "装配失败 · 待接管"
       : (scaffoldState === "done" ? "工作区已就绪" : (scaffoldState === "failed" ? "装配检查失败" : (hasProfileRetry ? "画像校验重试中…" : (scaffoldState === "running" ? "初始化工作区…" : "待开始"))));
 
+    const iterStartSeq = Number(ctx.p?.iteration_start_seq || 0);
+    const taccEvs = iterStartSeq > 1
+      ? evs.filter((e) => Number(e && e.seq || 0) >= iterStartSeq)
+      : evs;
     const taccWaiting = Boolean(ctx.waiting && String(ctx.waiting.gate_type || "").startsWith("t_acc_"));
-    const taccPassed = evs.some((e) => e.action === "t_acc_passed")
+    const taccPassed = taccEvs.some((e) => e.action === "t_acc_passed")
       || Boolean(ctx.p.delivery_gate && ctx.p.delivery_gate.evidence_ref)
-      || S.beta?.report?.status === "passed"
+      || (iterStartSeq <= 1 && S.beta?.report?.status === "passed")
       || ["delivery_pending", "completed"].includes(ctx.p.status);
     const taccFailed = taccWaiting
-      || (!taccPassed && evs.some((e) => ["t_acc_failed", "t_acc_input_error", "t_acc_internal_error"].includes(e.action)))
-      || (!taccPassed && S.beta?.report?.status === "failed");
+      || (!taccPassed && taccEvs.some((e) => ["t_acc_failed", "t_acc_input_error", "t_acc_internal_error"].includes(e.action)))
+      || (!taccPassed && iterStartSeq <= 1 && S.beta?.report?.status === "failed");
     const taccRunning = !taccPassed && !taccFailed && (ctx.p.phase === "acceptance"
-      || evs.some((e) => ["t_acc_started", "t_acc_baseline_frozen", "t_acc_repair_dispatched"].includes(e.action)));
+      || taccEvs.some((e) => ["t_acc_started", "t_acc_baseline_frozen", "t_acc_repair_dispatched"].includes(e.action)));
     const taccState = taccFailed ? "failed" : (taccPassed ? "done" : (taccRunning ? "running" : "pending"));
     const taccSub = taccWaiting
       ? "验收失败 · 待接管"

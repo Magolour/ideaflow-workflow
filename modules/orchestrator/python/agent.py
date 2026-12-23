@@ -38,6 +38,7 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit, parse_qs, unquote
 
 import change_control
+import feedback_planner
 import delivery_packet
 import execution_contract as execution
 import execution_loop
@@ -52,8 +53,10 @@ from model_failure import (MAX_RETRY_ATTEMPTS, ProviderUnavailable, backoff,
                            parse_chat_json_response, permanent, retryable,
                            should_disable_thinking, supports_temperature)
 import workbench_tacc
-from project_manager import ProjectManager
+from project_manager import ProjectConflict, ProjectManager
 from project_store import atomic_write
+from checkpoint_store import CheckpointStore
+from iteration_store import IterationStore
 from cli_provider import CLIError, backend_name, json_provider
 from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
 from codegen import match_module, target_path as codegen_target_path
@@ -832,6 +835,19 @@ class RealtimeAgent:
         self._idle = threading.Condition(self.lock)
         self._project = None
         self.checkpoint_store = None
+        self.iteration_store = IterationStore(self.out_dir)
+        self.iteration_id = 'IT-0001'
+        self.iteration_phase = 'initial'
+        self.iteration_start_seq = self.seq + 1
+        self.tacc_attempt_number = self.feedback_revision = 0
+        self.assembly_dirty = False
+        self._active_feedback_scope: dict | None = None
+        self._planning_lock = threading.Lock()
+        self._planning_idle = threading.Condition(self._planning_lock)
+        self._active_planning_jobs: dict[str, dict] = {}
+        self._boot_id = uuid4().hex
+        self._restored_paused = False
+        self._rollback_required = self._resume_txn = None
         self._delivery_checkpointed = False
         self._execution_held = False
         self._closed = False
@@ -849,18 +865,126 @@ class RealtimeAgent:
         agent = cls(store.workspace(pid), upload_path=store.upload(pid), **options)
         try:
             agent._project = (store, pid)
+            agent.checkpoint_store = CheckpointStore(store)
             if state:
                 agent.restore_state(state)
             else:
                 agent.request_context = {k: meta[k] for k in ("idea", "req_run_id")}
+                agent._recover_iterations()
             return agent
         except Exception:
             agent.close()
             raise
 
-    def _auto_checkpoint(self, stage):
+    def _auto_checkpoint(self, stage, name=None, *, txn_id=None) -> dict | None:
         if self.checkpoint_store:
-            self.checkpoint_store.create(self._project[1], self.export_state(), stage)
+            return self.checkpoint_store.create(self._project[1], self.export_state(), stage,
+                                                name=name, txn_id=txn_id)
+        return None
+
+    @property
+    def tacc_repair_round(self):
+        return self._t_acc_round
+
+    @tacc_repair_round.setter
+    def tacc_repair_round(self, value):
+        self._t_acc_round = value
+
+    @property
+    def final_review_repair_round(self):
+        return self._final_review_round
+
+    @final_review_repair_round.setter
+    def final_review_repair_round(self, value):
+        self._final_review_round = value
+
+    def _archive_terminal_repair_tasks(self, prev_iteration_id):
+        with self.lock:
+            protected = {gate.get('object_id') for gate in self.pending_gates}
+            repairs = {key: task for key, task in self.tasks.items()
+                       if key.startswith(('FR-R', 'T-ACC-R')) and task['status'] in TERMINAL
+                       and key not in protected}
+            if not repairs:
+                return
+            removed = [edge for edge in self.edges if edge['from'] in repairs or edge['to'] in repairs]
+            self.iteration_store.archive_repairs(prev_iteration_id, repairs, removed)
+            self.edges = [edge for edge in self.edges if edge not in removed]
+            self.order = [key for key in self.order if key not in repairs]
+            self.layers = [[key for key in layer if key not in repairs] for layer in self.layers]
+            self.layers = [layer for layer in self.layers if layer]
+            self.paused.difference_update(repairs)
+            for key in repairs:
+                del self.tasks[key]
+
+    def begin_iteration(self, phase='executing'):
+        with self.lock:
+            self._archive_terminal_repair_tasks(self.iteration_id)
+            self.iteration_id = self.iteration_store.next_iteration_id()
+            self.iteration_phase = phase
+            self.iteration_start_seq = self.seq + 1
+            self.tacc_attempt_number = self.tacc_repair_round = self.final_review_repair_round = 0
+            self.assembly_dirty = False
+            self.feedback_revision += 1
+            return self.iteration_id
+
+    def _feedback_ready(self):
+        expected = {'delivery_pending': 'draft', 'completed': 'confirmed', 'blocked': 'rejected'}
+        paused_blocked = self.global_paused and not self._restored_paused
+        return (self.started and self.status in expected and bool(self.delivery)
+                and self.delivery.get('status') == expected[self.status]
+                and not (self._closed or self._starting or paused_blocked or self.interrupted
+                         or self._draining or self._checkpointing or self._execution_held
+                         or self._active_tasks or self.pending_gates or self.waiting_on
+                         or self.queue.unfinished_tasks or self._rollback_required)
+                and all(task['status'] in TERMINAL for task in self.tasks.values())
+                and not any(row['status'] in {'prepared', 'checkpoint_created', 'applying', 'applied'}
+                            for row in self.iteration_store.list_incomplete_transactions()))
+
+    def can_start_feedback(self):
+        with self.lock:
+            active = self.iteration_store.active_feedback()
+            return self._feedback_ready() and (not active or active['status'] == 'awaiting_user')
+
+    def can_confirm_change(self):
+        with self.lock:
+            active = self.iteration_store.active_feedback()
+            return self._feedback_ready() and (not active or active['status'] in {'ready', 'draft', 'awaiting_approval', 'planned'})
+
+    def _recover_iterations(self):
+        store = self.iteration_store
+        self._rollback_required = None
+        self._resume_txn = None
+        active = store.active_feedback()
+        if active and active['status'] == 'planning':
+            store.update_feedback(active['feedback_id'], status='interrupted')
+            self.feedback_revision += 1
+        for row in store.list_incomplete_transactions():
+            status, txn_id = row['status'], row['txn_id']
+            if status in {'prepared', 'checkpoint_created'}:
+                fields = {}
+                if status == 'prepared' and self._project:
+                    checkpoint = self.checkpoint_store.find_by_txn(self._project[1], txn_id)
+                    if checkpoint:
+                        fields['pre_checkpoint_id'] = checkpoint['checkpoint_id']
+                store.update_transaction(txn_id, 'aborted', reason='restart_before_apply', **fields)
+            elif status == 'applying':
+                self._rollback_required = row.get('pre_checkpoint_id') or txn_id
+                self.global_paused = self.interrupted = True
+                self.last_error = 'CHANGE_ROLLBACK_REQUIRED: ' + self._rollback_required
+            elif row.get('iteration_id') == self.iteration_id and self.status == 'running':
+                self.global_paused = True
+                self._resume_txn = row
+
+    def _guard_recovery(self):
+        if self._rollback_required:
+            raise RuntimeError('CHANGE_ROLLBACK_REQUIRED: ' + self._rollback_required)
+
+    def _resume_iteration(self):
+        self._guard_recovery()
+        if self._resume_txn and self._resume_txn['status'] == 'applied':
+            self._resume_txn = self.iteration_store.update_transaction(
+                self._resume_txn['txn_id'], 'execution_started', iteration_id=self.iteration_id,
+                dispatch_id=uuid4().hex)
 
     @property
     def _assembled(self):
@@ -869,6 +993,7 @@ class RealtimeAgent:
 
     def resume_project(self):
         with self.lock:
+            self._guard_recovery()
             self._draining = False
             self.interrupted = False
             if self.global_paused and self.started and self.status == "running":
@@ -877,7 +1002,13 @@ class RealtimeAgent:
             self.global_paused = False
             self.persist_session()
 
+    def _cancel_planning_jobs(self) -> None:
+        with self._planning_lock:
+            for job in self._active_planning_jobs.values():
+                job["cancelled"].set()
+
     def request_pause(self, *, draining=False, include_idle=False):
+        self._cancel_planning_jobs()
         with self.lock:
             self._draining = draining
             if draining:
@@ -889,7 +1020,14 @@ class RealtimeAgent:
 
     def wait_quiescent(self, timeout=45):
         deadline = time.monotonic() + timeout
-        if not self.lock.acquire(timeout=timeout):
+        with self._planning_lock:
+            ok_plan = self._planning_idle.wait_for(
+                lambda: not self._active_planning_jobs,
+                timeout=max(0, deadline - time.monotonic()),
+            )
+        if not ok_plan:
+            return False
+        if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
             return False
         try:
             return self._idle.wait_for(
@@ -928,6 +1066,10 @@ class RealtimeAgent:
                         model_call_log=[], run_id="", _run_seq=0, _final_review_round=0)
         build = data.get("_build") or {}
         defaults["_execution_mode"] = build.get("mode") or ("legacy" if build.get("scaffold") else None)
+        defaults.update(iteration_id='IT-0001', iteration_phase='initial', iteration_start_seq=1,
+                        tacc_attempt_number=0, tacc_repair_round=data.get('_t_acc_round', 0),
+                        final_review_repair_round=data.get('_final_review_round', 0),
+                        assembly_dirty=False, feedback_revision=0)
         values = {**defaults, **data}
         return {key: values[key] for key in self._SAVE_FIELDS}
 
@@ -950,19 +1092,30 @@ class RealtimeAgent:
             self.interrupted = bool(self.started and self.status == "running"
                                     and not self.global_paused)
             self.global_paused = self.started or self.global_paused
+            self._restored_paused = bool(
+                self.started
+                and self.status in {"delivery_pending", "completed", "blocked"}
+            )
             self._delivery_checkpointed = state.get("delivery_checkpointed", False)
             self.delivery_seq = int(state.get("delivery_seq") or self._infer_delivery_seq())
+            self._recover_iterations()
 
     def close(self):
+        self._cancel_planning_jobs()
         with self.lock:
             if self._closed:
                 return
             self._closed = True
-            self.stop_project_preview()
+            try:
+                self.stop_project_preview()
+            except Exception:
+                pass
             self._generation += 1
             self._auto_wakeup.set()
             self.queue.put((99, next(self._tick), self._generation, None))
             self._idle.notify_all()
+        with self._planning_lock:
+            self._planning_idle.wait_for(lambda: not self._active_planning_jobs, timeout=5)
         self._worker_thread.join()
         if self._auto_thread:
             self._auto_thread.join()
@@ -1090,13 +1243,19 @@ class RealtimeAgent:
             execution.atomic_json(self.out_dir / 'changes' / (preview['change_id'] + '.json'), preview)
             return preview
 
-    def confirm_change(self, packet):
+    def confirm_change(self, packet, *, feedback=False):
         with self.lock:
+            self._guard_recovery()
             if not isinstance(packet, dict):
                 raise ValueError('变更确认需要 JSON 对象')
             change = self._change_previews.get(packet.get('change_id'))
             if not change or packet.get('expected_baseline') != change['baseline_hash']:
                 raise ValueError('CHANGE_VERSION_STALE: 需要匹配的变更预览')
+            if packet.get('proposed_spec') or change.get('proposed_spec'):
+                if os.getenv('IDEAFLOW_ENABLE_SPEC_UPGRADE') != '1' and (
+                        feedback or packet.get('feedback_id') or packet.get('proposed_spec') or self._project):
+                    raise ValueError('SPEC_UPGRADE_DISABLED')
+                reviewed_replacement(self.spec, change['proposed_spec'])
             if (execution.digest(execution.workspace_files(self.out_dir)) != change['baseline_hash']
                     or execution.digest(self.plan) != change['plan_hash']):
                 raise ValueError('CHANGE_VERSION_STALE: 工程或计划已变化，请重新预览')
@@ -1325,18 +1484,25 @@ class RealtimeAgent:
     def stop_project_preview(self) -> dict:
         proc = getattr(self, "_preview_process", None)
         tree = getattr(self, "_preview_tree", None)
-        self._preview_tree = None
-        self._preview_process = None
-        self._preview_url = ""
         if tree is not None:
             try:
                 if not tree.stop():
                     raise OSError("PROCESS_CLEANUP_FAILED: 无法确认预览进程树退出")
+            except Exception:
+                raise
             finally:
-                tree.close()
+                try:
+                    tree.close()
+                except Exception:
+                    pass
             proc.wait(timeout=5)
+            self._preview_tree = None
+            self._preview_process = None
+            self._preview_url = ""
             return {"ok": True, "stopped": True}
         if proc is None or proc.poll() is not None:
+            self._preview_process = None
+            self._preview_url = ""
             return {"ok": True, "stopped": False}
         try:
             proc.terminate()
@@ -1344,6 +1510,8 @@ class RealtimeAgent:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+        self._preview_process = None
+        self._preview_url = ""
         return {"ok": True, "stopped": True}
 
     @staticmethod
@@ -1877,6 +2045,8 @@ class RealtimeAgent:
             paused = action == "pause_all"
             if not paused and self._draining:
                 raise RuntimeError("工程切换中，不能恢复执行")
+            if not paused:
+                self._resume_iteration()
             if self.global_paused != paused or (not paused and self._execution_held):
                 self._execution_held = False
                 self.global_paused = paused
@@ -2574,7 +2744,7 @@ class RealtimeAgent:
         self.emit("system", "task_list", f"TL-{self.list_version}", action, detail)
 
     def _dispatch_ready(self) -> None:
-        if not self.started or self._waiting_for_plan():
+        if not self.started or self._waiting_for_plan() or self._rollback_required:
             return
         if self.global_paused or self._checkpointing:
             return
@@ -3374,10 +3544,529 @@ class RealtimeAgent:
 
     def _assemble_if_ready(self, build):
         codes = [t for t in self.tasks.values() if t.get("kind") == "code"]
-        if codes and not build.get("assembled") and all(t["status"] == "done" for t in codes):
+        if not codes or not all(t["status"] == "done" for t in codes):
+            return
+        if self.assembly_dirty:
+            scope = self._active_feedback_scope or {}
+            allowed = scope.get("allowed_write_paths") or []
+            baseline = scope.get("baseline_files")
+            with agentic_executor._workspace_lock(self.out_dir):
+                if allowed and isinstance(baseline, dict):
+                    agentic_executor.refresh_agentic_g1_controlled(
+                        self.out_dir, allowed, baseline)
+                else:
+                    agentic_executor.refresh_agentic_g1(self.out_dir)
+            self.assembly_dirty = False
+            build["assembled"] = True
+            return
+        if not build.get("assembled"):
             agentic_executor.assemble_agentic(
                 self.out_dir, self.spec, build, self._agentic_runner("assembly", "ASSEMBLE"))
             build["assembled"] = True
+
+    def build_feedback_checks(self, items: list[dict], *, auto_results: dict | None = None) -> list[dict]:
+        """为每条用户意见 FI-xx 生成独立验证记录，无自动脚本时显式标为 manual_pending(exit_code=-1)。"""
+        results = auto_results or {}
+        checks = []
+        for idx, item in enumerate(items or [], start=1):
+            fid = str(item.get("id") or f"FI-{idx:02d}")
+            auto = results.get(fid)
+            if isinstance(auto, dict):
+                checks.append({
+                    "feedback_item_id": fid,
+                    "title": str(item.get("title") or ""),
+                    "status": str(auto.get("status") or "failed"),
+                    "exit_code": int(auto.get("exit_code", 1)),
+                    "command": str(auto.get("command") or ""),
+                    "evidence": str(auto.get("evidence") or ""),
+                })
+            else:
+                checks.append({
+                    "feedback_item_id": fid,
+                    "title": str(item.get("title") or ""),
+                    "status": "manual_pending",
+                    "exit_code": -1,
+                    "command": "",
+                    "evidence": "需用户在预览体验中人工核对确认",
+                })
+        return checks
+
+    def is_iteration_technically_verified(self) -> bool:
+        """P0-12 硬门禁：delivery_pending 不等于技术验收通过，必须五项全满足。"""
+        gate = self.delivery_gate()
+        checks = self.delivery_checks or {}
+        t_acc = checks.get("t_acc") or {}
+        final_review = checks.get("final_review") or {}
+        return bool(
+            gate.get("technical_verified") is True
+            and gate.get("can_confirm") is True
+            and t_acc.get("status") == "passed"
+            and t_acc.get("exit_code") == 0
+            and final_review.get("status") == "passed"
+        )
+
+    def base_revision_snapshot(self, *, active_epoch: int | None = None) -> dict:
+        with self.lock:
+            ws_hash = execution.digest(execution.workspace_files(self.out_dir))
+            plan_hash = execution.digest(self.plan)
+            graph_hash = execution.digest(self.edges)
+            delivery = self.delivery or {}
+            spec = self.spec or {}
+            tacc_base = self._tacc_baseline or {}
+            gate = self.delivery_gate() if self.started else {}
+            return {
+                "project_id": self._project[1] if self._project else None,
+                "active_epoch": active_epoch,
+                "agent_generation": self._generation,
+                "process_boot_id": self._boot_id,
+                "run_id": self.run_id,
+                "iteration_id": self.iteration_id,
+                "revision": self.feedback_revision,
+                "delivery_id": delivery.get("delivery_id"),
+                "delivery_status": delivery.get("status"),
+                "workspace_hash": ws_hash,
+                "baseline_hash": ws_hash,
+                "spec_ref": {
+                    "spec_id": spec.get("spec_id"),
+                    "version": spec.get("version"),
+                    "hash": spec.get("hash"),
+                },
+                "plan_hash": plan_hash,
+                "graph_hash": graph_hash,
+                "tacc_baseline_hash": tacc_base.get("hash") or tacc_base.get("baseline_hash"),
+                "evidence_hash": gate.get("evidence_hash"),
+            }
+
+    def _planner_budget_hook(self, role: str) -> None:
+        with self.lock:
+            if self.model_budget and self.model_calls >= self.model_budget:
+                raise feedback_planner.PlannerError(
+                    "PROVIDER_UNAVAILABLE", "模型调用预算已耗尽，请调整预算后重试", status=503
+                )
+            self.model_calls += 1
+
+    def list_feedback(self) -> dict:
+        store = self.iteration_store
+        active = store.active_feedback()
+        items = store._rows("feedback")
+        iterations = store._rows("iterations")
+        return {
+            "active_feedback": active,
+            "items": list(reversed(items)),
+            "iterations": list(reversed(iterations)),
+            "can_start_feedback": self.can_start_feedback(),
+            "model_usage": {"calls": self.model_calls, "budget": self.model_budget},
+        }
+
+    def get_feedback_detail(self, feedback_id: str) -> dict:
+        store = self.iteration_store
+        fb = store.get_feedback(feedback_id)
+        draft = None
+        if fb.get("active_change_id"):
+            try:
+                draft = store.get_draft(fb["active_change_id"])
+            except OSError:
+                draft = None
+        txn = None
+        if fb.get("active_txn_id"):
+            try:
+                txn = json.loads((store.root / "transactions" / f"{fb['active_txn_id']}.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                txn = None
+        return {"feedback": fb, "draft": draft, "transaction": txn}
+
+    def get_iteration_detail(self, iteration_id: str) -> dict:
+        store = self.iteration_store
+        path = store._path("iterations", iteration_id)
+        if not path.is_file():
+            raise FileNotFoundError(iteration_id)
+        row = json.loads(path.read_text(encoding="utf-8"))
+        txn = None
+        if row.get("txn_id"):
+            try:
+                txn = json.loads((store.root / "transactions" / f"{row['txn_id']}.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                txn = None
+        return {"iteration": row, "transaction": txn}
+
+    def discard_feedback(self, feedback_id: str) -> dict:
+        self._cancel_planning_jobs()
+        store = self.iteration_store
+        fb = store.get_feedback(feedback_id)
+        if fb.get("status") in {"executing", "verifying", "applying"}:
+            raise feedback_planner.PlannerError("CHANGE_WRITER_ACTIVE", "当前迭代正在执行中，请使用回滚而非放弃草案", status=409)
+        if fb.get("active_change_id"):
+            try:
+                store.update_draft(fb["active_change_id"], status="discarded")
+            except OSError:
+                pass
+        updated = store.update_feedback(feedback_id, status="discarded", updated_at=now_iso())
+        store.append_audit("feedback_discarded", {"feedback_id": feedback_id})
+        with self.lock:
+            self.feedback_revision += 1
+        return {"feedback": updated}
+
+    def start_feedback_plan(self, packet: dict, *, active_epoch: int | None = None,
+                            planner_provider=None) -> dict:
+        if not isinstance(packet, dict):
+            raise feedback_planner.PlannerError("INVALID_FEEDBACK", "请求体必须是 JSON 对象", status=400)
+        items = feedback_planner.sanitize_feedback_items(packet.get("items"))
+        with self.lock:
+            if not self.can_start_feedback():
+                raise feedback_planner.PlannerError(
+                    "CHANGE_WRITER_ACTIVE",
+                    "当前工程状态不允许发起新反馈（需处于待确认交付/已完成/已驳回且无暂停或阻塞）",
+                    status=409,
+                )
+            active = self.iteration_store.active_feedback()
+            if active and active.get("status") == "awaiting_user":
+                self.iteration_store.update_feedback(
+                    active["feedback_id"],
+                    status="superseded_by_next_feedback",
+                    updated_at=now_iso(),
+                )
+            base_rev = self.base_revision_snapshot(active_epoch=active_epoch)
+            job_id = "JOB-" + uuid4().hex[:12]
+            fb = self.iteration_store.create_feedback(
+                status="planning",
+                project_id=base_rev["project_id"],
+                run_id=self.run_id,
+                revision=1,
+                source_delivery_id=base_rev["delivery_id"],
+                items=items,
+                active_job_id=job_id,
+                active_change_id=None,
+                active_txn_id=None,
+                iteration_id=None,
+                pre_checkpoint_id=None,
+                result_delivery_id=None,
+                created_at=now_iso(),
+                updated_at=now_iso(),
+            )
+            self.feedback_revision += 1
+            out_dir = self.out_dir
+            spec_copy = deepcopy(self.spec)
+            tasks_copy = deepcopy(self.tasks)
+            token = {
+                "project_id": base_rev["project_id"],
+                "active_epoch": active_epoch,
+                "agent_generation": self._generation,
+                "process_boot_id": self._boot_id,
+                "run_id": self.run_id,
+                "iteration_id": self.iteration_id,
+                "job_id": job_id,
+            }
+            cancel_event = threading.Event()
+            with self._planning_lock:
+                self._active_planning_jobs[job_id] = {"cancelled": cancel_event, "token": token}
+            effective_provider = planner_provider
+            if effective_provider is None and not self.mock and (self._cli or self.provider):
+                raw_chat = self._cli or self.provider
+                req_id = f"impact:{fb['feedback_id']}"
+
+                def _readonly_provider(sys_prompt: str, usr_prompt: str):
+                    try:
+                        return raw_chat(sys_prompt, usr_prompt, request_id=req_id)
+                    except TypeError:
+                        return raw_chat(sys_prompt, usr_prompt)
+
+                effective_provider = _readonly_provider
+
+        def _worker():
+            try:
+                if cancel_event.is_set():
+                    return
+                draft = feedback_planner.plan_feedback(
+                    out_dir, spec_copy, tasks_copy, items,
+                    feedback_id=fb["feedback_id"],
+                    feedback_revision=fb["revision"],
+                    base_revision=base_rev,
+                    provider=effective_provider,
+                    budget_hook=self._planner_budget_hook if effective_provider is not None else None,
+                    audit_hook=lambda ev, pl: self.iteration_store.append_audit(ev, pl),
+                )
+                if cancel_event.is_set() or self._closed:
+                    return
+                with self.lock:
+                    if (cancel_event.is_set() or self._closed
+                            or self._generation != token["agent_generation"]
+                            or self.run_id != token["run_id"]
+                            or self.iteration_id != token["iteration_id"]):
+                        return
+                    cur_fb = self.iteration_store.get_feedback(fb["feedback_id"])
+                    if cur_fb.get("status") != "planning" or cur_fb.get("active_job_id") != job_id:
+                        return
+                    self.iteration_store.save_draft(draft)
+                    self.iteration_store.update_feedback(
+                        fb["feedback_id"],
+                        status="ready",
+                        active_change_id=draft["change_id"],
+                        updated_at=now_iso(),
+                    )
+                    self.feedback_revision += 1
+            except feedback_planner.PlannerError as exc:
+                if cancel_event.is_set() or self._closed:
+                    return
+                with self.lock:
+                    if self._generation != token["agent_generation"]:
+                        return
+                    try:
+                        cur_fb = self.iteration_store.get_feedback(fb["feedback_id"])
+                        if cur_fb.get("status") == "planning":
+                            self.iteration_store.update_feedback(
+                                fb["feedback_id"],
+                                status="failed",
+                                error_code=exc.code,
+                                error_message=str(exc),
+                                updated_at=now_iso(),
+                            )
+                            self.feedback_revision += 1
+                    except OSError:
+                        pass
+            except Exception as exc:
+                if cancel_event.is_set() or self._closed:
+                    return
+                with self.lock:
+                    if self._generation != token["agent_generation"]:
+                        return
+                    try:
+                        cur_fb = self.iteration_store.get_feedback(fb["feedback_id"])
+                        if cur_fb.get("status") == "planning":
+                            self.iteration_store.update_feedback(
+                                fb["feedback_id"],
+                                status="failed",
+                                error_code="PLANNER_FAILED",
+                                error_message=str(exc)[:400],
+                                updated_at=now_iso(),
+                            )
+                            self.feedback_revision += 1
+                    except OSError:
+                        pass
+            finally:
+                with self._planning_lock:
+                    self._active_planning_jobs.pop(job_id, None)
+                    self._planning_idle.notify_all()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        return {"feedback_id": fb["feedback_id"], "job_id": job_id, "status": "planning"}
+
+    def confirm_feedback(self, feedback_id: str, packet: dict, *, manager=None,
+                         active_epoch: int | None = None, runner=None) -> dict:
+        if not isinstance(packet, dict):
+            raise feedback_planner.PlannerError("INVALID_FEEDBACK", "确认请求必须是 JSON 对象", status=400)
+        change_id = str(packet.get("change_id") or "").strip()
+        idem_key = str(packet.get("idempotency_key") or "").strip()
+        if not change_id or not idem_key:
+            raise feedback_planner.PlannerError("INVALID_FEEDBACK", "缺少 change_id 或 idempotency_key", status=400)
+
+        store = self.iteration_store
+        existing_txn = store.find_by_idempotency_key(idem_key)
+        if existing_txn:
+            if existing_txn["change_id"] != change_id:
+                raise feedback_planner.PlannerError("CHANGE_VERSION_STALE", "idempotency_key 与其他草案冲突", status=409)
+            return {"txn_id": existing_txn["txn_id"], "status": existing_txn["status"],
+                    "iteration_id": existing_txn.get("iteration_id"),
+                    "pre_checkpoint_id": existing_txn.get("pre_checkpoint_id")}
+
+        with self.lock:
+            if not self.can_confirm_change():
+                raise feedback_planner.PlannerError("CHANGE_WRITER_ACTIVE", "当前状态不允许确认变更", status=409)
+            fb = store.get_feedback(feedback_id)
+            if fb.get("status") != "ready" or fb.get("active_change_id") != change_id:
+                raise feedback_planner.PlannerError("CHANGE_VERSION_STALE", "反馈草案已过期或不是当前活跃草案", status=409)
+            draft = store.get_draft(change_id)
+            if draft.get("status") != "ready":
+                raise feedback_planner.PlannerError("CHANGE_VERSION_STALE", "变更草案不可确认", status=409)
+            if draft.get("mode") != "repair":
+                raise feedback_planner.PlannerError("SPEC_APPROVAL_REQUIRED", "A1 阶段不支持规格升版", status=422)
+            # 版本与防篡改校验
+            if packet.get("expected_draft_hash") != draft.get("draft_hash"):
+                raise feedback_planner.PlannerError("CHANGE_VERSION_STALE", "草案内容哈希不匹配", status=409)
+            if packet.get("expected_feedback_revision") is not None and packet.get("expected_feedback_revision") != fb.get("revision"):
+                raise feedback_planner.PlannerError("CHANGE_VERSION_STALE", "反馈版本已变化", status=409)
+            cur_base = self.base_revision_snapshot(active_epoch=active_epoch)
+            if packet.get("expected_workspace_hash") != cur_base["workspace_hash"]:
+                raise feedback_planner.PlannerError("CHANGE_VERSION_STALE", "工作区已变化，请重新规划", status=409)
+            if packet.get("expected_delivery_id") and packet.get("expected_delivery_id") != cur_base["delivery_id"]:
+                raise feedback_planner.PlannerError("CHANGE_VERSION_STALE", "交付版本已变化，请重新规划", status=409)
+
+            txn = store.create_transaction(
+                idem_key, change_id,
+                feedback_id=feedback_id,
+                source_delivery_id=cur_base["delivery_id"],
+                expected_workspace_hash=cur_base["workspace_hash"],
+                created_at=now_iso(),
+            )
+            store.update_feedback(feedback_id, active_txn_id=txn["txn_id"], updated_at=now_iso())
+
+        def _apply_worker():
+            from contextlib import nullcontext
+            ctx = (manager.exclusive_operation("feedback_confirm", self._project[1] if self._project else None)
+                   if manager is not None else nullcontext())
+            new_iter = None
+            reopen_ids: list[str] = []
+            try:
+                with ctx:
+                    # 1. 停止预览进程树（失败则事务 aborted 且记录 PREVIEW_STOP_FAILED，原交付不变）
+                    try:
+                        self.stop_project_preview()
+                    except Exception as exc:
+                        store.update_transaction(
+                            txn["txn_id"], "aborted",
+                            error_code="PREVIEW_STOP_FAILED",
+                            detail=str(exc)[:400],
+                        )
+                        store.append_audit("preview_stop_failed", {"txn_id": txn["txn_id"], "error": str(exc)[:400]})
+                        return
+
+                    # 2. 创建唯一保护快照并绑定 txn_id
+                    cp = self._auto_checkpoint("pre_repair", name=f"返修前快照({feedback_id})", txn_id=txn["txn_id"])
+                    cp_id = cp["checkpoint_id"] if cp else None
+                    store.update_transaction(txn["txn_id"], "checkpoint_created", pre_checkpoint_id=cp_id)
+
+                    # 3. applying → 应用变更、归档旧返修任务、开启新迭代
+                    store.update_transaction(txn["txn_id"], "applying")
+                    with self.lock:
+                        self.global_paused = False
+                        self._restored_paused = False
+                        new_iter = self.begin_iteration(phase="executing")
+                        baseline_files = execution.workspace_files(self.out_dir)
+                        self._active_feedback_scope = {
+                            "feedback_id": feedback_id,
+                            "change_id": change_id,
+                            "allowed_write_paths": list(draft["allowed_write_paths"]),
+                            "baseline_files": baseline_files,
+                        }
+                        self._prepare_rework(save_checkpoint=False)
+                        store.update_draft(change_id, status="consumed")
+                        reopen_ids = [
+                            tid for tid in draft["impact"]["reopened_task_ids"]
+                            if tid in self.tasks and self.tasks[tid].get("kind", "code") == "code"
+                        ]
+                        instr_by_task = {row.get("task_id"): row for row in (draft.get("repair_instructions") or []) if isinstance(row, dict)}
+                        for tid in reopen_ids:
+                            t = self.tasks[tid]
+                            t["execution_mode"] = "feedback_repair"
+                            t["last_error"] = ""
+                            t["repair_round"] = 0
+                            t["evidence_current"] = False
+                            t["change_context"] = {
+                                "change_id": change_id,
+                                "feedback_id": feedback_id,
+                                "mode": "repair",
+                                "summary": draft["summary"],
+                                **(instr_by_task.get(tid) or {}),
+                            }
+                        store.update_feedback(
+                            feedback_id,
+                            status="executing",
+                            iteration_id=new_iter,
+                            pre_checkpoint_id=cp_id,
+                            updated_at=now_iso(),
+                        )
+                        iter_record = {
+                            "iteration_id": new_iter,
+                            "feedback_id": feedback_id,
+                            "change_id": change_id,
+                            "txn_id": txn["txn_id"],
+                            "mode": "repair",
+                            "status": "executing",
+                            "start_seq": self.iteration_start_seq,
+                            "pre_checkpoint_id": cp_id,
+                            "source_delivery_id": cur_base["delivery_id"],
+                            "result_delivery_id": None,
+                            "verification": {
+                                "feedback_checks": self.build_feedback_checks(fb.get("items") or []),
+                                "t_acc": None,
+                                "final_review": None,
+                                "delivery_gate": None,
+                            },
+                            "created_at": now_iso(),
+                        }
+                        store._path("iterations", new_iter).write_text(
+                            json.dumps(iter_record, ensure_ascii=False, indent=2), encoding="utf-8"
+                        )
+                        self.save()
+                    store.update_transaction(txn["txn_id"], "applied", iteration_id=new_iter)
+                    dispatch_id = uuid4().hex
+                    store.update_transaction(txn["txn_id"], "execution_started", iteration_id=new_iter, dispatch_id=dispatch_id)
+
+                # 4. 释放 exclusive_operation 后执行耗时返修、装配与完整回归验证，绝不阻塞 /api/progress
+                is_agentic = False
+                with self.lock:
+                    is_agentic = bool(self._build and self._build.get("mode") == "agentic" and not self.mock)
+                    if is_agentic:
+                        reopen_tasks = [deepcopy(self.tasks[tid]) for tid in reopen_ids if tid in self.tasks]
+                        spec_snap = deepcopy(self.spec)
+                        build_snap = self._build
+                        target_paths = list(draft["allowed_write_paths"])
+                        eff_runner = runner or self._agentic_runner("repair", new_iter)
+                if is_agentic:
+                    agentic_executor.execute_feedback_repair_batch(
+                        self.out_dir, spec_snap, build_snap, reopen_tasks, target_paths,
+                        runner=eff_runner,
+                    )
+                    with self.lock:
+                        for tid in reopen_ids:
+                            if tid in self.tasks:
+                                self.tasks[tid]["status"] = "done"
+                        self.assembly_dirty = True
+                        self._assemble_if_ready(self._build)
+                        self.iteration_phase = "verifying"
+                        store.update_feedback(feedback_id, status="verifying", updated_at=now_iso())
+                        self.save()
+                    self._run_delivery_checks()
+                    with self.lock:
+                        verified = self.is_iteration_technically_verified()
+                        gate_snap = self.delivery_gate()
+                        checks_snap = deepcopy(self.delivery_checks or {})
+                        if verified:
+                            self._create_delivery()
+                            self.status = "delivery_pending"
+                            self.iteration_phase = "awaiting_user"
+                            dlv_id = (self.delivery or {}).get("delivery_id")
+                            store.update_feedback(
+                                feedback_id, status="awaiting_user",
+                                result_delivery_id=dlv_id,
+                                updated_at=now_iso(),
+                            )
+                            iter_status = "awaiting_user"
+                        else:
+                            self.iteration_phase = "failed"
+                            dlv_id = None
+                            store.update_feedback(feedback_id, status="failed", updated_at=now_iso())
+                            iter_status = "failed"
+                        iter_path = store._path("iterations", new_iter)
+                        if iter_path.is_file():
+                            rec = json.loads(iter_path.read_text(encoding="utf-8"))
+                            rec["status"] = iter_status
+                            rec["result_delivery_id"] = dlv_id
+                            rec["verification"]["t_acc"] = checks_snap.get("t_acc")
+                            rec["verification"]["final_review"] = checks_snap.get("final_review")
+                            rec["verification"]["delivery_gate"] = gate_snap
+                            rec["updated_at"] = now_iso()
+                            iter_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+                        self.save()
+                else:
+                    with self.lock:
+                        self._reopen_tasks(reopen_ids, change_id, draft["summary"], prepared=True)
+                        self.save()
+            except Exception as exc:
+                try:
+                    cur_txn = json.loads((store.root / "transactions" / f"{txn['txn_id']}.json").read_text(encoding="utf-8"))
+                    if cur_txn.get("status") not in {"aborted", "execution_started"}:
+                        store.update_transaction(txn["txn_id"], "aborted", error_code="APPLY_FAILED", detail=str(exc)[:400])
+                except Exception:
+                    pass
+                try:
+                    store.update_feedback(feedback_id, status="failed", error_message=str(exc)[:400], updated_at=now_iso())
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_apply_worker, daemon=True)
+        thread.start()
+        return {"txn_id": txn["txn_id"], "status": "preparing"}
 
     def _finish_task(self, task: dict, evidence: dict, *,
                      failure_detail: str = "", manual_failure: bool = False) -> None:
@@ -3801,6 +4490,7 @@ class RealtimeAgent:
         verification_inputs = {str(path.resolve()): _file_hash(path) for path in (
             workbench_tacc.POLICY_PATH, Path(baseline.get('path') or '__missing_baseline__'))
             if Path(path).is_file()}
+        self.tacc_attempt_number = self._t_acc_round + 1
         self.emit("system", "t_acc", "T-ACC", "t_acc_started",
                   f"开始独立验收（attempt {self._t_acc_round + 1}）")
         t_acc = run_t_acc(self.out_dir, spec_path=self.out_dir / "spec.json",
@@ -4196,7 +4886,8 @@ class RealtimeAgent:
                 if verifier:
                     item["note"] = f"由 {verifier} 的验收命令验证"
             items.append(item)
-        self.delivery_seq = max(self.delivery_seq, self._infer_delivery_seq()) + 1
+        self.delivery_seq = self.iteration_store.next_delivery_seq(
+            floor=max(self.delivery_seq, self._infer_delivery_seq()))
         delivery = {
             "delivery_id": f"DLV-{self.delivery_seq:04d}",
             "instance_id": self.instance_id,
@@ -4208,6 +4899,7 @@ class RealtimeAgent:
             delivery["plan_id"] = self.plan_id
         if self.delivery_checks is not None:
             delivery["checks"] = self.delivery_checks
+        self.iteration_store.archive_delivery(dict(delivery, iteration_id=self.iteration_id))
         self.delivery = delivery
         self._write_delivery()
         self._gate_start("delivery_confirm", delivery["delivery_id"], blocking=False)
@@ -4240,6 +4932,20 @@ class RealtimeAgent:
         })
         self._write_delivery()
         self.status = "completed" if approved else "blocked"
+        active_fb = self.iteration_store.active_feedback()
+        if active_fb and active_fb.get("status") in {"awaiting_user", "verifying"}:
+            next_fb_status = "completed" if approved else "rejected_by_user"
+            self.iteration_store.update_feedback(
+                active_fb["feedback_id"],
+                status=next_fb_status,
+                result_delivery_id=delivery["delivery_id"],
+                updated_at=now_iso(),
+            )
+            self.iteration_store.append_audit(
+                "delivery_decided",
+                {"feedback_id": active_fb["feedback_id"], "action": action, "delivery_id": delivery["delivery_id"]},
+            )
+            self.feedback_revision += 1
         self.emit(decision["actor"], "delivery", delivery["delivery_id"],
                   "delivery_confirmed" if approved else "delivery_rejected",
                   f"交付 {delivery['delivery_id']} 已确认" if approved
@@ -4260,7 +4966,8 @@ class RealtimeAgent:
                 with self.lock:
                     if self._generation != generation:
                         return
-                    if not self.started or self.global_paused or self._execution_held or self._checkpointing:
+                    if (not self.started or self.global_paused or self._execution_held
+                            or self._checkpointing or self._rollback_required):
                         continue
                     if self.status in {"delivery_pending", "completed", "blocked", "aborted"}:
                         return
@@ -4527,6 +5234,7 @@ class RealtimeAgent:
         return None
 
     def snapshot(self) -> dict:
+        feedback = self.iteration_store.active_feedback() or {}
         counts = {state: sum(1 for t in self.tasks.values() if t["status"] == state)
                   for state in ["pending", "running", "done", "failed", "blocked", "skipped"]}
         terminal = counts["done"] + counts["skipped"]
@@ -4593,7 +5301,16 @@ class RealtimeAgent:
             "model_usage": {'calls': self.model_calls, 'budget': self.model_budget,
                             'tokens': None, 'cost': None},
             "model_call_log": list(self.model_call_log),
-            "change_previews": list(self._change_previews.values()),
+            "feedback_revision": self.feedback_revision,
+            "active_feedback_id": feedback.get('feedback_id'),
+            "feedback_status": feedback.get('status'),
+            "iteration_id": self.iteration_id,
+            "iteration_phase": self.iteration_phase,
+            "iteration_start_seq": self.iteration_start_seq,
+            "rollback_required": self._rollback_required,
+            "change_previews": [{key: value for key, value in preview.items()
+                                 if key not in {'proposed_spec', 'proposed_plan'}}
+                                for preview in self._change_previews.values()],
         }
 
     def event_stream(self) -> dict:
@@ -4948,6 +5665,8 @@ class RealtimeAgent:
         "codegen", "auto_deps", "run_files_from", "request_context",
         "_input_pin", "_verification_pin", "_change_previews",
         "_prepare_revision", "_execution_mode",
+        "iteration_id", "iteration_phase", "iteration_start_seq", "tacc_attempt_number",
+        "tacc_repair_round", "final_review_repair_round", "assembly_dirty", "feedback_revision",
         "model_calls", "model_budget", "model_call_log", "run_id", "_run_seq",
     )
     _SAVE_EXCLUDE = {"archive", "saves", ".env", "cli-config.local.json", ".llm_config.json", ".git", "__pycache__"}
@@ -5122,6 +5841,7 @@ class RealtimeAgent:
             self.interrupted = False
             self.paused = paused
             self._interrupt_restored_processes()
+            self._recover_iterations()
             if (self.started and self.spec
                     and self.status not in {"waiting_human", "created"}):
                 try:
@@ -5241,26 +5961,30 @@ class AgentHandler(BaseHTTPRequestHandler):
         if path == "/api/projects" or path.startswith("/api/projects/"):
             with manager.lock:
                 conflict = manager.conflict(self.headers)
-                if conflict:
+            if conflict:
+                self.close_connection = True
+                return self._send(409, conflict)
+            try:
+                body = self._body()[0] if method in {"POST", "PATCH"} else {}
+                status, result = manager.route(method, path, body, headers=self.headers)
+            except FileNotFoundError:
+                return self._send_error(404, "PROJECT_NOT_FOUND", "工程不存在")
+            except ValueError as exc:
+                return self._send_error(400, "INVALID_PROJECT", str(exc))
+            except CLIError as exc:
+                return self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc),
+                                        "plan_generation": getattr(getattr(self, "agent", None), "plan_generation", None)})
+            except ProjectConflict as exc:
+                if exc.code == "PROJECT_CONTEXT_CHANGED":
                     self.close_connection = True
-                    return self._send(409, conflict)
-                try:
-                    body = self._body()[0] if method in {"POST", "PATCH"} else {}
-                    status, result = manager.route(method, path, body)
-                except FileNotFoundError:
-                    return self._send_error(404, "PROJECT_NOT_FOUND", "工程不存在")
-                except ValueError as exc:
-                    return self._send_error(400, "INVALID_PROJECT", str(exc))
-                except CLIError as exc:
-                    return self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc),
-                                            "plan_generation": getattr(getattr(self, "agent", None), "plan_generation", None)})
-                except RuntimeError as exc:
-                    return self._send_error(409, "PROJECT_BUSY", str(exc))
-                except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
-                    return
-                except (OSError, KeyError, TypeError):
-                    return self._send_error(500, "PROJECT_IO_ERROR", "读写工程失败")
-                return self._send(status, result)
+                return self._send_error(409, exc.code, str(exc))
+            except RuntimeError as exc:
+                return self._send_error(409, "PROJECT_BUSY", str(exc))
+            except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+                return
+            except (OSError, KeyError, TypeError):
+                return self._send_error(500, "PROJECT_IO_ERROR", "读写工程失败")
+            return self._send(status, result)
         if not handler:
             return self._send(404, {"error": "not found"})
         # Acquire active agent under short manager.lock so long requests (e.g. POST /api/start)
@@ -5311,6 +6035,20 @@ class AgentHandler(BaseHTTPRequestHandler):
         elif parsed.path == '/api/project':
             with self.agent.lock:
                 self._send(200, change_control.inspect_project(self.agent.out_dir))
+        elif parsed.path == "/api/feedback":
+            self._send(200, self.agent.list_feedback())
+        elif re.fullmatch(r"/api/feedback/([^/]+)", parsed.path):
+            fb_id = re.fullmatch(r"/api/feedback/([^/]+)", parsed.path).group(1)
+            try:
+                self._send(200, self.agent.get_feedback_detail(fb_id))
+            except (FileNotFoundError, ValueError):
+                self._send_error(404, "FEEDBACK_NOT_FOUND", "反馈记录不存在")
+        elif re.fullmatch(r"/api/iterations/([^/]+)", parsed.path):
+            it_id = re.fullmatch(r"/api/iterations/([^/]+)", parsed.path).group(1)
+            try:
+                self._send(200, self.agent.get_iteration_detail(it_id))
+            except (FileNotFoundError, ValueError):
+                self._send_error(404, "ITERATION_NOT_FOUND", "迭代记录不存在")
         elif parsed.path == "/api/saves":
             self._send(200, {"saves": self.agent.list_saves()})
         elif parsed.path == "/api/tacc/report":
@@ -5439,6 +6177,30 @@ class AgentHandler(BaseHTTPRequestHandler):
             elif parsed.path == '/api/project/stop':
                 with self.agent.lock:
                     self._send(200, self.agent.stop_project_preview())
+            elif parsed.path == '/api/feedback/plan':
+                manager = getattr(self.server, "manager", None)
+                epoch = None
+                if manager is not None:
+                    ctx = manager.require_project_context(self.headers)
+                    epoch = ctx.get("active_epoch")
+                res = self.agent.start_feedback_plan(data, active_epoch=epoch)
+                self._send(202, res)
+            elif re.fullmatch(r"/api/feedback/([^/]+)/confirm", parsed.path):
+                fb_id = re.fullmatch(r"/api/feedback/([^/]+)/confirm", parsed.path).group(1)
+                manager = getattr(self.server, "manager", None)
+                epoch = None
+                if manager is not None:
+                    ctx = manager.require_project_context(self.headers)
+                    epoch = ctx.get("active_epoch")
+                res = self.agent.confirm_feedback(fb_id, data, manager=manager, active_epoch=epoch)
+                self._send(202, res)
+            elif re.fullmatch(r"/api/feedback/([^/]+)/discard", parsed.path):
+                fb_id = re.fullmatch(r"/api/feedback/([^/]+)/discard", parsed.path).group(1)
+                manager = getattr(self.server, "manager", None)
+                if manager is not None:
+                    manager.require_project_context(self.headers)
+                res = self.agent.discard_feedback(fb_id)
+                self._send(200, res)
             elif parsed.path == '/api/change/preview':
                 self._send(200, self.agent.preview_change(data))
             elif parsed.path == '/api/change/confirm':
@@ -5545,6 +6307,12 @@ class AgentHandler(BaseHTTPRequestHandler):
         except CLIError as exc:
             self._send(422, {"error": exc.code, "role": exc.role, "message": str(exc),
                              "plan_generation": getattr(self.agent, "plan_generation", None)})
+        except feedback_planner.PlannerError as exc:
+            self._send_error(exc.status, exc.code, str(exc))
+        except ProjectConflict as exc:
+            if exc.code == "PROJECT_CONTEXT_CHANGED":
+                self.close_connection = True
+            self._send_error(409, exc.code, str(exc))
         except SpecGateError as exc:
             self._send(exc.status, {"error": exc.code, "message": str(exc), "details": exc.details})
         except GraphEditError as exc:

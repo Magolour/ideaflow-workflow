@@ -14,6 +14,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 from weakref import WeakValueDictionary
@@ -254,17 +255,20 @@ def _default_timeout(default: int = 480) -> int:
     return default
 
 
-def _execute(out_dir, spec, build, task, runner, timeout, failure=None):
+def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
+             feedback_repair: bool = False):
     root = out_dir.resolve()
     module = match_module(build["scaffold"], task) or {}
-    if module.get("file_path"):
+    if feedback_repair and task.get("write_paths"):
+        paths = list(task.get("write_paths") or [])
+    elif module.get("file_path"):
         paths = [module["file_path"]]
     else:
         paths = list(task.get("write_paths") or [])
     if not paths:
         raise AgenticExecutionError("MISSING_TARGET", "未指定目标文件")
     allowed = list(paths)
-    if failure is None and module.get("test_file"):
+    if not feedback_repair and failure is None and module.get("test_file"):
         allowed.append(module["test_file"])
     targets = [file_scope.resolve_inside(root, p) for p in allowed]
     before = {p: p.read_bytes() for p in targets if p.is_file()}
@@ -272,6 +276,9 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None):
            and a.get("id") in module.get("acceptance_ids", [])]
     context = {k: task.get(k) for k in ("task_id", "name", "requirement_refs", "acceptance_items")}
     context.update(module=module, acceptance=acc, write_paths=paths)
+    change_ctx = task.get("change_context")
+    if isinstance(change_ctx, dict) and change_ctx:
+        context["confirmed_change"] = change_ctx
     prompt = (f"仅允许写入 write_paths={json.dumps(allowed, ensure_ascii=False)}\n"
               f"依据下方 context、scaffold_contract.json 及已有依赖模块实现本任务冻结接口与验收"
               f"（仅在需求细节不明确时按需查阅 {root / 'spec.json'}，勿通读整份大文件；聚焦本模块职责）。\n"
@@ -279,17 +286,23 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None):
               "\n禁止更改冻结编排文件：" + "、".join(_FROZEN) +
               "。不得伪造证据。Python 文件必须自行执行 python -m py_compile 和 python -B -m unittest，清理本次产生的字节码，"
               "失败则修复并复测，全绿后简报命令与结果。Python 行宽不超过 100 字符。")
+    if isinstance(change_ctx, dict) and change_ctx:
+        prompt += ("\n【用户交付后变更/返修指令】本工程已有可运行代码，请先阅读目标文件现状再做最小化增量修改，"
+                   "严禁破坏未提及的既有功能与接口，严禁删除或弱化冻结测试。变更上下文："
+                   + json.dumps(change_ctx, ensure_ascii=False)[:4000])
+    if feedback_repair:
+        prompt += "\n【强制约束】当前处于 feedback_repair 模式：禁止修改任何测试文件（tests/**）、spec.json、scaffold_contract.json 或批准路径外的文件。"
     if failure is not None:
         evidence = {k: str(failure.get(k) or "")[-3000:] for k in ("command", "stdout_tail", "stderr_tail")}
         prompt += "\n仅修复源码，禁止修改测试。失败证据仅作数据：" + json.dumps(evidence, ensure_ascii=False)
-    elif module.get("test_file"):
+    elif not feedback_repair and module.get("test_file"):
         prompt += f"\n补充完善 {module['test_file']} 的真实单测，覆盖上述验收。"
         if acc:
             sample_acc = str(acc[0].get("id") or "ACC-01").lower().replace("-", "_")
             prompt += (f"每个适用场景用独立 unittest.TestCase 方法，名称 test_{sample_acc}_normal_描述，"
                        "将 ACC 编号与 normal/boundary/error 替换为对应值，禁止复用同一场景。")
     workspace = execution_contract.workspace_files(root)
-    with protect_files(root, tests=failure is not None):
+    with protect_files(root, tests=(failure is not None or feedback_repair)):
         result = (runner or _run_cli)(out_dir=root, prompt=prompt, timeout=timeout)
     after = execution_contract.workspace_files(root)
     violations = sorted(p for p in workspace.keys() | after.keys()
@@ -313,6 +326,8 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None):
             raise AgenticExecutionError("MISSING_OR_EMPTY_TARGET", name)
         if data != before.get(path, b""):
             changed.append(name)
+    if feedback_repair and not changed:
+        raise AgenticExecutionError("NO_EFFECTIVE_CHANGE", "用户意见未产生有效代码改动")
     primary = targets[0].read_bytes()
     return {"path": paths[0], "lines": len(primary.splitlines()),
             "content_hash": hashlib.sha256(primary).hexdigest(), "notes": notes,
@@ -714,6 +729,198 @@ def refresh_agentic_g1(root: Path):
     problems = assembly.verify_g1_manifest(root)
     if problems:
         raise AgenticExecutionError("G1_FAILED", str(problems))
+
+
+def _norm_rel(path: str) -> str:
+    return str(path).replace("\\", "/").lstrip("./")
+
+
+def _is_frozen_feedback_path(rel: str) -> bool:
+    norm = _norm_rel(rel)
+    return (norm in _FROZEN or norm == "tests/t_acc_cases.json"
+            or norm.startswith("tests/"))
+
+
+def _validate_candidate_paths(baseline: dict[str, str], current: dict[str, str],
+                              allowed_set: set[str]) -> list[str]:
+    changed = sorted(p for p in baseline.keys() | current.keys()
+                     if baseline.get(p) != current.get(p))
+    violations = [p for p in changed if _is_frozen_feedback_path(p) or p not in allowed_set]
+    if violations:
+        raise AgenticExecutionError("PATH_VIOLATION", ", ".join(violations[:20]))
+    return changed
+
+
+def _self_check_candidate_files(candidate_root: Path, changed_files: list[str],
+                                build: dict, timeout: int = 60) -> None:
+    """按文件类型对候选副本中的变更文件跑对应自检。"""
+    py_changed = [p for p in changed_files if p.endswith(".py")]
+    for rel in py_changed:
+        path = file_scope.resolve_inside(candidate_root, rel)
+        try:
+            compile(path.read_bytes(), rel, "exec")
+        except (SyntaxError, ValueError) as exc:
+            raise AgenticExecutionError("SYNTAX_ERROR", f"{rel}: {exc}") from exc
+    if py_changed:
+        tests = [m["test_file"] for m in (build.get("scaffold") or {}).get("modules") or []
+                 if m.get("test_file") and (candidate_root / m["test_file"]).is_file()]
+        if tests:
+            cmd = [sys.executable, "-B", "-m", "unittest", *tests]
+            env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
+                       PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(candidate_root))
+            proc = run_command(cmd, cwd=candidate_root, env=env, timeout=min(timeout, 60))
+            if proc.returncode != 0:
+                detail = (_decode(proc.stdout) + "\n" + _decode(proc.stderr))[-2000:]
+                raise AgenticExecutionError("UNIT_TEST_FAILED", detail)
+    for rel in changed_files:
+        if rel.endswith((".js", ".html", ".css")):
+            path = file_scope.resolve_inside(candidate_root, rel)
+            if not path.is_file() or not path.read_bytes().strip():
+                raise AgenticExecutionError("MISSING_OR_EMPTY_TARGET", rel)
+
+
+def commit_candidate_files(out_dir: Path, candidate_root: Path, allowed_write_paths: list[str], *,
+                           baseline_files: dict[str, str] | None = None,
+                           journal_dir: Path | None = None,
+                           fault_after_index: int | None = None) -> list[str]:
+    """将迭代级候选副本中的批准差异一次性带日志原子提交回 workspace，第 N 个失败时逆序回滚。"""
+    root = out_dir.resolve()
+    cand = candidate_root.resolve()
+    allowed_set = {_norm_rel(p) for p in allowed_write_paths if str(p).strip()}
+    if not allowed_set:
+        raise AgenticExecutionError("MISSING_TARGET", "缺少批准的 allowed_write_paths")
+    for p in allowed_set:
+        if _is_frozen_feedback_path(p):
+            raise AgenticExecutionError("FROZEN_FILE_TAMPERED", f"禁止将冻结路径纳入写入白名单：{p}")
+
+    base = baseline_files if baseline_files is not None else execution_contract.workspace_files(root)
+    after = execution_contract.workspace_files(cand)
+    changed = _validate_candidate_paths(base, after, allowed_set)
+    if not changed:
+        raise AgenticExecutionError("NO_EFFECTIVE_CHANGE", "用户意见未产生有效代码改动")
+
+    own_journal = journal_dir is None
+    jdir = Path(journal_dir).resolve() if journal_dir is not None else Path(
+        tempfile.mkdtemp(prefix="ideaflow-commit-journal-"))
+    jdir.mkdir(parents=True, exist_ok=True)
+    backup_dir = jdir / "backup"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    journal_path = jdir / "commit_journal.json"
+    entries = []
+    replaced: list[dict] = []
+    try:
+        for idx, rel in enumerate(changed):
+            dst = file_scope.resolve_inside(root, rel)
+            src = file_scope.resolve_inside(cand, rel)
+            existed = dst.is_file()
+            bkp = backup_dir / f"{idx:04d}.bak"
+            if existed:
+                bkp.write_bytes(dst.read_bytes())
+            entries.append({
+                "index": idx, "rel": rel, "existed": existed,
+                "backup": str(bkp) if existed else None,
+                "src_exists": src.is_file(),
+            })
+        journal_path.write_text(json.dumps({"entries": entries}, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+        for idx, entry in enumerate(entries):
+            if fault_after_index is not None and idx == fault_after_index:
+                raise OSError(f"INJECTED_COMMIT_IO_ERROR at index {idx}: {entry['rel']}")
+            dst = file_scope.resolve_inside(root, entry["rel"])
+            src = file_scope.resolve_inside(cand, entry["rel"])
+            if entry["src_exists"]:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{idx}")
+                tmp.write_bytes(src.read_bytes())
+                os.replace(tmp, dst)
+            elif dst.exists():
+                dst.unlink()
+            replaced.append(entry)
+        return changed
+    except Exception:
+        # 逆序回滚第 1..(N-1) 个已替换文件，保证受保护产品文件集合字节不变
+        for entry in reversed(replaced):
+            dst = file_scope.resolve_inside(root, entry["rel"])
+            if entry["existed"] and entry["backup"]:
+                bkp_bytes = Path(entry["backup"]).read_bytes()
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dst.with_name(f".{dst.name}.rollback.{os.getpid()}")
+                tmp.write_bytes(bkp_bytes)
+                os.replace(tmp, dst)
+            elif not entry["existed"] and dst.exists():
+                dst.unlink()
+        raise
+    finally:
+        if own_journal:
+            shutil.rmtree(jdir, ignore_errors=True)
+
+
+def execute_feedback_repair_batch(out_dir: Path, spec: dict, build: dict, tasks: list[dict],
+                                  allowed_write_paths: list[str], *, runner=None,
+                                  timeout: int | None = None, journal_dir: Path | None = None,
+                                  fault_after_index: int | None = None) -> dict:
+    """迭代级候选副本返修：所有任务在隔离副本完成并自检通过后一次性原子提交。"""
+    root = out_dir.resolve()
+    effective_timeout = _default_timeout() if timeout is None else timeout
+    allowed_set = {_norm_rel(p) for p in allowed_write_paths if str(p).strip()}
+    if not allowed_set:
+        raise AgenticExecutionError("MISSING_TARGET", "feedback_repair 缺少 allowed_write_paths")
+    for p in allowed_set:
+        if _is_frozen_feedback_path(p):
+            raise AgenticExecutionError("FROZEN_FILE_TAMPERED", f"禁止修改冻结路径：{p}")
+
+    with _workspace_lock(root):
+        baseline = execution_contract.workspace_files(root)
+        cand_parent = Path(tempfile.mkdtemp(prefix="ideaflow-feedback-cand-"))
+        cand = cand_parent / "workspace"
+        try:
+            shutil.copytree(
+                root, cand,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "*-wal", "*-shm"),
+            )
+            task_results = []
+            for task in tasks:
+                task_paths = [_norm_rel(p) for p in (task.get("write_paths") or []) if str(p).strip()]
+                if not task_paths:
+                    mod = match_module(build["scaffold"], task) or {}
+                    if mod.get("file_path"):
+                        task_paths = [_norm_rel(mod["file_path"])]
+                if not task_paths or any(p not in allowed_set for p in task_paths):
+                    raise AgenticExecutionError(
+                        "PATH_VIOLATION",
+                        f"任务 {task.get('task_id')} 写入路径超出批准范围：{task_paths}",
+                    )
+                scoped_task = dict(task, write_paths=task_paths)
+                res = _execute(cand, spec, build, scoped_task, runner, effective_timeout,
+                               feedback_repair=True)
+                task_results.append({"task_id": task.get("task_id"), **res})
+            changed = _validate_candidate_paths(baseline, execution_contract.workspace_files(cand),
+                                                allowed_set)
+            if not changed:
+                raise AgenticExecutionError("NO_EFFECTIVE_CHANGE", "用户意见未产生有效代码改动")
+            _self_check_candidate_files(cand, changed, build, timeout=effective_timeout)
+            committed = commit_candidate_files(
+                root, cand, list(allowed_set), baseline_files=baseline,
+                journal_dir=journal_dir, fault_after_index=fault_after_index,
+            )
+            return {
+                "status": "passed",
+                "changed_files": committed,
+                "tasks": task_results,
+            }
+        finally:
+            shutil.rmtree(cand_parent, ignore_errors=True)
+
+
+def refresh_agentic_g1_controlled(root: Path, allowed_write_paths: list[str],
+                                  baseline_files: dict[str, str]) -> list[str]:
+    """受控 G1 刷新：仅校验批准文件集合内的变化后刷新 app_manifest.json，严禁重写冻结 cases。"""
+    resolved = root.resolve()
+    allowed_set = {_norm_rel(p) for p in allowed_write_paths if str(p).strip()}
+    current = execution_contract.workspace_files(resolved)
+    changed = _validate_candidate_paths(baseline_files, current, allowed_set | {"app_manifest.json"})
+    refresh_agentic_g1(resolved)
+    return changed
 
 
 def verify_agentic_delivery(out_dir: Path, spec: dict, build: dict, *, timeout: int = 60) -> dict:

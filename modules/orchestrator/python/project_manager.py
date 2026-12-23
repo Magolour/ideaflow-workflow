@@ -1,5 +1,5 @@
 """Single owner of the active runtime and project epoch on 8012."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import re
 import shutil
 import time
@@ -17,6 +17,14 @@ def _name(value):
     return value.strip()
 
 
+class ProjectConflict(RuntimeError):
+    status = status_code = 409
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(f'{code}: {message}')
+
+
 class ProjectManager:
     def __init__(self, output, *, agent_class=None, requirements_client=None, pause_timeout=45, **options):
         if agent_class is None:
@@ -25,6 +33,7 @@ class ProjectManager:
         self.agent_class = agent_class
         self.options = options
         self.lock = RLock()
+        self._exclusive_op: dict | None = None
         self._in_flight = 0
         self._no_in_flight = Condition(self.lock)
         self.store = ProjectStore(output)
@@ -76,6 +85,39 @@ class ProjectManager:
             raise FileNotFoundError("工程不存在")
         if self.projects[pid]["archived"]:
             raise RuntimeError("请先取消归档")
+
+    @contextmanager
+    def exclusive_operation(self, op_type, project_id=None, *, headers=None):
+        with self.lock:
+            if self._exclusive_op:
+                raise ProjectConflict('CHANGE_WRITER_ACTIVE', '另一个工程写操作正在进行')
+            if headers is not None and self.conflict(headers):
+                raise ProjectConflict('PROJECT_CONTEXT_CHANGED', '活跃工程已改变')
+            token = dict(op_type=op_type, op_id=uuid4().hex,
+                         project_id=project_id or self.active_project_id)
+            self._exclusive_op = token
+        try:
+            yield token
+        finally:
+            with self.lock:
+                if self._exclusive_op is token:
+                    self._exclusive_op = None
+
+    def require_project_context(self, headers):
+        with self.lock:
+            if (not self.active_project_id or not headers or self.conflict(headers)
+                    or not all(key in headers for key in ('X-IdeaFlow-Project', 'X-IdeaFlow-Epoch'))):
+                raise ProjectConflict('PROJECT_CONTEXT_CHANGED', '请刷新工程上下文后重试')
+            return self.context()
+
+    def reset(self, pid=None):
+        with self.exclusive_operation('reset', pid):
+            self._active(pid or self.active_project_id)
+            self._wait_in_flight()
+            result = self.agent.reset()
+            self.agent.persist_session()
+            self._persist()
+            return result
 
     def context(self):
         return dict(active_project_id=self.active_project_id, active_epoch=self.active_epoch)
@@ -138,8 +180,8 @@ class ProjectManager:
             self.store.write_meta(meta)
         self.store.write_index(self.listing())
 
-    def create(self, name="未命名工程", idea="", switch=True):
-        with self.lock:
+    def create(self, name="未命名工程", idea="", switch=True, *, headers=None):
+        with self.exclusive_operation('create', headers=headers):
             if not isinstance(idea, str) or type(switch) is not bool:
                 raise ValueError("idea 须为字符串，switch 须为布尔值")
             pid = "prj_" + uuid4().hex
@@ -152,7 +194,7 @@ class ProjectManager:
             self._persist()
             if switch:
                 try:
-                    return self.switch(pid)
+                    return self._switch(pid)
                 except Exception:
                     if self.active_project_id != pid:
                         self.projects.pop(pid, None)
@@ -180,28 +222,40 @@ class ProjectManager:
             return self.agent
 
     @contextmanager
-    def request_agent(self, headers):
-        with self.lock:
-            conflict = self.conflict(headers)
+    def request_agent(self, headers, *, writer=None):
+        with ExitStack() as stack:
+            with self.lock:
+                conflict = self.conflict(headers)
+                operation = self._exclusive_op
+                if operation and (writer or operation['op_type'] in {'switch', 'create', 'rollback', 'reset', 'close', '/api/reset'}):
+                    raise ProjectConflict('CHANGE_WRITER_ACTIVE', '工程写操作正在进行')
+                if not conflict:
+                    agent = self.ensure_agent()
+                    if writer:
+                        stack.enter_context(self.exclusive_operation(writer))
+                    self._in_flight += 1
             if conflict:
                 yield None, conflict
                 return
-            agent = self.ensure_agent()
-            self._in_flight += 1
-        try:
-            yield agent, None
-        finally:
-            with self.lock:
-                self._in_flight -= 1
-                if self._in_flight == 0:
-                    self._no_in_flight.notify_all()
+            try:
+                yield agent, None
+            finally:
+                with self.lock:
+                    self._in_flight -= 1
+                    if self._in_flight == 0:
+                        self._no_in_flight.notify_all()
 
     def _wait_in_flight(self, timeout=None):
         wait = self.pause_timeout if timeout is None else timeout
-        if not self._no_in_flight.wait_for(lambda: self._in_flight == 0, timeout=wait):
-            raise RuntimeError("当前工程有请求正在执行，请稍后再操作")
+        with self._no_in_flight:
+            if not self._no_in_flight.wait_for(lambda: self._in_flight == 0, timeout=wait):
+                raise RuntimeError("当前工程有请求正在执行，请稍后再操作")
 
-    def update(self, pid, changes):
+    def update(self, pid, changes, *, headers=None):
+        with self.exclusive_operation('update', pid, headers=headers):
+            return self._update(pid, changes)
+
+    def _update(self, pid, changes):
         with self.lock:
             self.store.directory(pid)
             if pid not in self.projects:
@@ -309,16 +363,17 @@ class ProjectManager:
             progress.update(self.progress_fields())
         return dict(project=dict(self.projects[pid]), progress=progress, **self.context())
 
-    def pause(self, pid):
-        with self.lock:
+    def pause(self, pid, *, headers=None):
+        with self.exclusive_operation('pause', pid, headers=headers):
             self._active(pid)
             quiet = self._drain(min(0.3, self.pause_timeout))
             return dict(self._result(pid), lifecycle="paused" if quiet else "pausing",
                         paused=quiet, quiescent=quiet)
 
-    def resume(self, pid):
-        with self.lock:
+    def resume(self, pid, *, headers=None):
+        with self.exclusive_operation('resume', pid, headers=headers):
             self._active(pid)
+            self.agent._guard_recovery()
             if self.agent.global_paused and not self.agent.wait_quiescent(0):
                 raise RuntimeError("暂停尚未完成")
             jid = self._live_job()
@@ -384,13 +439,13 @@ class ProjectManager:
         return self.checkpoints.create(pid, state, stage, name, scope=scope,
                                        req_checkpoint_id=linked["checkpoint_id"] if linked else None)
 
-    def checkpoint(self, pid, body):
-        with self.lock:
+    def checkpoint(self, pid, body, *, headers=None):
+        with self.exclusive_operation('checkpoint', pid, headers=headers):
             self._active(pid)
             name = _name(body.get("name"))
             changes = {k: body[k] for k in ("req_run_id", "req_job_id", "idea") if k in body}
             if changes:
-                self.update(pid, changes)
+                self._update(pid, changes)
             agent = self.agent
             if not agent.wait_quiescent(self.pause_timeout):
                 raise RuntimeError("任务仍在执行，暂时无法存档")
@@ -411,8 +466,8 @@ class ProjectManager:
             self._persist()
             return meta
 
-    def rollback(self, pid, cid):
-        with self.lock:
+    def rollback(self, pid, cid, *, headers=None):
+        with self.exclusive_operation('rollback', pid, headers=headers):
             self._active(pid)
             self._wait_in_flight()
             pure = isinstance(cid, str) and cid.startswith("rcp_")
@@ -427,6 +482,9 @@ class ProjectManager:
             linked = cid if pure else target.get("req_checkpoint_id")
             try:
                 protection = self._capture(pid, old.export_state(), "pre_rollback")
+                evidence = old.iteration_store.archive_tacc_evidence(
+                    old.iteration_id, self.store.directory(pid) / 'workspace-tacc-control',
+                    (old.delivery_checks or {}).get('final_review'))
                 self.options["backend"] = old.backend
                 transaction = (self.checkpoints.reset_project_runtime(pid, {}, cid) if pure
                                else self.checkpoints.restore(pid, cid))
@@ -446,11 +504,15 @@ class ProjectManager:
                     if pure:
                         target = req_res["checkpoint"]
                         replacement.global_paused = bool(req_res.get("resumable"))
+                    replacement.iteration_start_seq = replacement.seq + 1
+                    replacement.feedback_revision = max(old.feedback_revision, replacement.feedback_revision) + 1
+                    replacement.delivery_seq = max(old.delivery_seq, replacement.delivery_seq,
+                                                   old.iteration_store.ledger()['delivery_seq'])
                     replacement.persist_session()
-                    self.agent = replacement
-                    self.active_epoch += 1
+                    with self.lock:
+                        self.agent = replacement
+                        self.active_epoch += 1
                     self._persist()
-                    result = self._result(pid)
             except Exception:
                 if replacement:
                     replacement.close()
@@ -460,7 +522,10 @@ class ProjectManager:
                     remote_restore(rid, req_res["pre_rollback_checkpoint_id"])
                 raise
             old.close()
-            return dict(result, checkpoint=target, pre_rollback_checkpoint_id=protection["checkpoint_id"],
+            replacement.iteration_store.finish_rollback(cid, evidence, replacement.delivery_seq)
+            replacement._recover_iterations()
+            replacement.persist_session()
+            return dict(self._result(pid), checkpoint=target, pre_rollback_checkpoint_id=protection["checkpoint_id"],
                         scope=target.get("scope", "orchestrator"), req_rollback=req_res,
                         resumable=bool(req_res and req_res.get("resumable")))
 
@@ -474,33 +539,38 @@ class ProjectManager:
         self.agent.close()
         self.agent = None
 
-    def switch(self, pid):
-        with self.lock:
-            self._available(pid)
-            if pid != self.active_project_id:
-                old, epoch = self.active_project_id, self.active_epoch
-                self._stop()
-                try:
-                    self.agent = self._open(pid)
+    def switch(self, pid, *, headers=None):
+        with self.exclusive_operation('switch', pid, headers=headers):
+            return self._switch(pid)
+
+    def _switch(self, pid):
+        self._available(pid)
+        if pid != self.active_project_id:
+            old, epoch = self.active_project_id, self.active_epoch
+            self._stop()
+            try:
+                replacement = self._open(pid)
+                with self.lock:
+                    self.agent = replacement
                     self.active_project_id = pid
                     self.active_epoch += 1
-                    self._persist()
+                self._persist()
+            except Exception:
+                if self.agent:
+                    self.agent.close()
+                self.active_project_id, self.active_epoch = old, epoch
+                try:
+                    self.agent = self._open(old) if old else None
                 except Exception:
-                    if self.agent:
-                        self.agent.close()
-                    self.active_project_id, self.active_epoch = old, epoch
-                    try:
-                        self.agent = self._open(old) if old else None
-                    except Exception:
-                        self.agent = None
-                    raise
-            return self._result(pid)
+                    self.agent = None
+                raise
+        return self._result(pid)
 
     def close(self):
-        with self.lock:
+        with self.exclusive_operation('close'):
             self._stop()
 
-    def route(self, method, path, body):
+    def route(self, method, path, body, *, headers=None):
         if not isinstance(body, dict):
             raise ValueError("需要 JSON 对象")
         if path == "/api/projects":
@@ -510,20 +580,20 @@ class ProjectManager:
             if method == "POST":
                 if body.keys() - {"name", "idea", "switch"}:
                     raise ValueError("未知工程字段")
-                return 201, self.create(**body)
+                return 201, self.create(**body, headers=headers)
         match = re.fullmatch(r"/api/projects/([^/]+)(/switch|/pause|/resume|/checkpoints|/rollback)?", path)
         if match:
             pid, action = match.groups()
             if method == "POST" and action in {"/switch", "/pause", "/resume"}:
-                return 200, getattr(self, action[1:])(pid)
+                return 200, getattr(self, action[1:])(pid, headers=headers)
             if action == "/checkpoints":
                 self._available(pid)
                 if method == "GET":
                     return 200, self.list_checkpoints(pid)
                 if method == "POST":
-                    return 201, {"checkpoint": self.checkpoint(pid, body)}
+                    return 201, {"checkpoint": self.checkpoint(pid, body, headers=headers)}
             if action == "/rollback" and method == "POST":
-                return 200, self.rollback(pid, body.get("checkpoint_id"))
+                return 200, self.rollback(pid, body.get("checkpoint_id"), headers=headers)
             if method == "PATCH" and not action:
-                return 200, self.update(pid, body)
+                return 200, self.update(pid, body, headers=headers)
         raise FileNotFoundError

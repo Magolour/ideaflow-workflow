@@ -4454,6 +4454,153 @@ toast = () => {};
                                 capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    def test_a1_feedback_drawer_anchors_and_api_wiring(self):
+        """A1 局部返修反馈抽屉的页面锚点、状态对象与接口契约。"""
+        web = ROOT / "modules" / "visualization" / "web"
+        html = (web / "index.html").read_text(encoding="utf-8")
+        js = (web / "app.js").read_text(encoding="utf-8")
+        for anchor in ('id="feedbackModal"', 'id="fbTabNatural"', 'id="fbTabManual"',
+                       'id="fbItemsList"', 'id="fbAddItem"', 'id="fbSubmitPlan"',
+                       'id="fbActiveDetail"', 'id="fbManualTasks"', 'id="fbManualReason"'):
+            self.assertIn(anchor, html, f"index.html 缺少反馈抽屉锚点 {anchor}")
+        for token in (
+            "feedbackForm:",
+            "/api/feedback",
+            "/api/feedback/plan",
+            "/api/iterations/",
+            "expected_feedback_revision",
+            "expected_draft_hash",
+            "expected_workspace_hash",
+            "expected_delivery_id",
+            "idempotency_key",
+            "PREVIEW_STOP_FAILED",
+            "一键回滚到迭代前快照",
+            "提意见 / 迭代优化",
+            "rollbackToCheckpoint",
+            "feedback_checks",
+        ):
+            self.assertIn(token, js, f"app.js 缺少 A1 反馈抽屉关键实现 {token}")
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证 R21 阶段条迭代隔离与 renderSignature")
+    def test_r21_iteration_stage_isolation_and_render_signature(self):
+        """R21：新迭代开始时 computeStages() 不混入上一轮验收事件；renderSignature() 响应反馈与迭代字段变化。"""
+        js = (ROOT / "modules" / "visualization" / "web" / "app.js").read_text(encoding="utf-8").rsplit("init();", 1)[0]
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const document = {
+  body: { dataset: {} },
+  querySelector: key => nodes[key] ||= {
+    dataset: {}, options: [], innerHTML: "", textContent: "", hidden: false,
+    classList: { toggle() {}, add() {}, remove() {} }, addEventListener() {},
+  },
+  querySelectorAll: () => [],
+};
+const location = { href: "http://127.0.0.1:8765/", search: "", hash: "" };
+const window = { location };
+const localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+const fetch = async () => ({ ok: true, status: 200, text: async () => "{}" });
+""" + js + r"""
+render = () => {};
+renderAuto = () => {};
+toast = () => {};
+
+(() => {
+  S.mode = "live";
+  S.activeProjectId = "prj_iter_r21";
+  S.projects = [{
+    project_id: "prj_iter_r21",
+    name: "局部返修迭代隔离验证工程",
+    req_run_id: "run_iter_1",
+    lifecycle: "running",
+  }];
+  S.job = null;
+  S.runDetail = null;
+
+  const baseProgress = () => ({
+    status: "running",
+    phase: "execution",
+    plan_id: "PLAN-R21",
+    plan_version: 1,
+    total: 4,
+    done: 2,
+    iteration_id: "IT-002",
+    iteration_phase: "executing",
+    iteration_start_seq: 16,
+    feedback_revision: 3,
+    active_feedback_id: "FB-001",
+    feedback_status: "executing",
+    spec: { spec_id: "SPEC-R21", version: 1, status: "confirmed", hash: "sha256:r21" },
+    tasks: [
+      { task_id: "T1", name: "任务1", kind: "code", status: "done", depends_on: [] },
+      { task_id: "T2", name: "任务2", kind: "code", status: "running", depends_on: ["T1"] },
+    ],
+    edges: [],
+    layers: [["T1"], ["T2"]],
+    delivery: null,
+    delivery_gate: { can_confirm: false, evidence_ref: null, evidence_hash: "ev_old" },
+    waiting_on: null,
+  });
+
+  // 1. R21：上一轮交付/验收事件在 seq 10~15，新迭代 iteration_start_seq = 16 且 status = "running"
+  //    computeStages() 绝不能把上一轮事件误判为本轮已进入或已完成交付阶段
+  S.progress = baseProgress();
+  S.events = [
+    { seq: 1, ts: "2026-12-23T01:00:00Z", action: "plan_validated", object_id: "PLAN-R21" },
+    { seq: 2, ts: "2026-12-23T01:01:00Z", action: "graph_built", object_id: "G-1" },
+    { seq: 3, ts: "2026-12-23T01:02:00Z", action: "task_dispatched", object_id: "T1" },
+    { seq: 10, ts: "2026-12-23T01:10:00Z", action: "t_acc_started", object_id: "T-ACC" },
+    { seq: 11, ts: "2026-12-23T01:11:00Z", action: "t_acc_passed", object_id: "T-ACC" },
+    { seq: 12, ts: "2026-12-23T01:12:00Z", action: "final_review_started", object_id: "FR-1" },
+    { seq: 13, ts: "2026-12-23T01:13:00Z", action: "final_review_passed", object_id: "FR-1" },
+    { seq: 15, ts: "2026-12-23T01:15:00Z", action: "delivery_created", object_id: "DLV-001" },
+    { seq: 16, ts: "2026-12-23T01:20:00Z", action: "task_dispatched", object_id: "T2" },
+  ];
+  let byKey = Object.fromEntries(computeStages().map((s) => [s.key, s]));
+  assert.equal(byKey.delivery.state, "pending", "新迭代刚启动时不应受上一轮 seq<16 验收/交付事件污染");
+  assert.equal(byKey.delivery.meta, "未开始");
+  assert.equal(byKey.delivery.at, null);
+
+  // 2. 当本轮产生 seq >= 16 的 t_acc_started 时，delivery 阶段应正确进入 running
+  S.events.push({ seq: 17, ts: "2026-12-23T01:25:00Z", action: "t_acc_started", object_id: "T-ACC" });
+  byKey = Object.fromEntries(computeStages().map((s) => [s.key, s]));
+  assert.equal(byKey.delivery.state, "running");
+  assert.equal(byKey.delivery.meta, "T-ACC 验收中");
+  assert.equal(byKey.delivery.at, "2026-12-23T01:25:00Z");
+
+  // 3. renderSignature() 必须随 feedback_revision / active_feedback_id / feedback_status /
+  //    iteration_id / iteration_phase / delivery.delivery_id / delivery_gate.evidence_hash 变化而变化
+  S.progress = baseProgress();
+  const sig0 = renderSignature();
+
+  S.progress = { ...baseProgress(), feedback_revision: 4 };
+  assert.notEqual(renderSignature(), sig0, "feedback_revision 变化应触发 renderSignature 变化");
+
+  S.progress = { ...baseProgress(), active_feedback_id: "FB-002" };
+  assert.notEqual(renderSignature(), sig0, "active_feedback_id 变化应触发 renderSignature 变化");
+
+  S.progress = { ...baseProgress(), feedback_status: "verifying" };
+  assert.notEqual(renderSignature(), sig0, "feedback_status 变化应触发 renderSignature 变化");
+
+  S.progress = { ...baseProgress(), iteration_id: "IT-003" };
+  assert.notEqual(renderSignature(), sig0, "iteration_id 变化应触发 renderSignature 变化");
+
+  S.progress = { ...baseProgress(), iteration_phase: "verifying" };
+  assert.notEqual(renderSignature(), sig0, "iteration_phase 变化应触发 renderSignature 变化");
+
+  S.progress = { ...baseProgress(), delivery: { delivery_id: "DLV-002", status: "draft" } };
+  const sigDlv1 = renderSignature();
+  S.progress = { ...baseProgress(), delivery: { delivery_id: "DLV-003", status: "draft" } };
+  assert.notEqual(renderSignature(), sigDlv1, "delivery_id 变化应触发 renderSignature 变化");
+
+  S.progress = { ...baseProgress(), delivery_gate: { can_confirm: false, evidence_ref: null, evidence_hash: "ev_new" } };
+  assert.notEqual(renderSignature(), sig0, "delivery_gate.evidence_hash 变化应触发 renderSignature 变化");
+})();
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

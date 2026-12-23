@@ -266,6 +266,70 @@
   </div>
 </div>
 
+<div class="modal" id="feedbackModal" hidden>
+  <style>
+    #feedbackModal .fb-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    #feedbackModal .fb-item-card { border: 1px solid var(--line, #e2e8f0); border-radius: 10px; padding: 12px; margin-bottom: 10px; background: var(--panel-alt, #f8fafc); }
+    #feedbackModal .fb-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+    #feedbackModal .fb-item-grid { display: grid; grid-template-columns: 160px 1fr; gap: 8px; }
+    #feedbackModal .fb-item-opt { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+    #feedbackModal .fb-form-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+    #feedbackModal .fb-plan-card { border: 1px solid var(--line, #cbd5e1); border-radius: 10px; padding: 14px; margin-bottom: 14px; background: var(--panel, #fff); }
+    #feedbackModal .fb-plan-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+    #feedbackModal .fb-meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin: 10px 0; }
+    #feedbackModal .fb-meta-box { border: 1px solid var(--line, #e2e8f0); border-radius: 8px; padding: 8px 10px; background: var(--panel-alt, #f8fafc); font-size: 12px; }
+    #feedbackModal .fb-path-list { margin: 4px 0 0; padding-left: 16px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; max-height: 120px; overflow: auto; }
+    #feedbackModal .fb-plan-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+    #feedbackModal .fb-check-list { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 6px; }
+    #feedbackModal .fb-check-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line, #e2e8f0); font-size: 12px; }
+    #feedbackModal .fb-history-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border: 1px solid var(--line, #e2e8f0); border-radius: 8px; margin-top: 6px; font-size: 12px; }
+    #feedbackModal .fb-txn-err { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; font-size: 12px; }
+  </style>
+  <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="fbTitle">
+    <header>
+      <h3 id="fbTitle">提意见 / 迭代优化</h3>
+      <p class="muted" id="fbHint">用自然语言提交 1～N 条修改意见，由 AI 规划局部返修范围并自动创建保护快照；也可切换到高级模式手动选择返修任务。</p>
+    </header>
+    <div class="modal-body">
+      <div class="fb-tabs" role="tablist" aria-label="返修模式">
+        <button class="chip on" type="button" role="tab" id="fbTabNatural" data-fb-mode="natural" aria-selected="true">自然语言反馈（默认）</button>
+        <button class="chip" type="button" role="tab" id="fbTabManual" data-fb-mode="manual" aria-selected="false">高级：手动选择返修任务</button>
+      </div>
+      <p class="modal-error" id="fbError" hidden></p>
+      <div id="fbStatusBanner" hidden></div>
+
+      <div id="fbPaneNatural">
+        <div id="fbActiveDetail" hidden></div>
+        <div id="fbFormWrap">
+          <div id="fbItemsList"></div>
+          <div class="fb-form-actions">
+            <button class="btn ghost small" type="button" id="fbAddItem">+ 添加一条意见</button>
+            <button class="btn primary" type="button" id="fbSubmitPlan">提交意见并生成变更计划</button>
+          </div>
+        </div>
+        <div id="fbHistoryWrap" hidden></div>
+      </div>
+
+      <div id="fbPaneManual" hidden>
+        <p class="muted" style="margin:0 0 8px">高级模式：直接勾选需要重新打开的任务并填写说明（后端会自动保存返修前检查点并重跑以生成新交付）。</p>
+        <div id="fbManualTasks"></div>
+        <label class="field" style="margin-top:10px">
+          <span>返修 / 变更说明（必填）</span>
+          <textarea id="fbManualReason" rows="3" placeholder="写清需要返修的问题与预期结果"></textarea>
+        </label>
+        <div class="fb-form-actions">
+          <span class="muted">留空任务勾选将按说明做影响分析</span>
+          <button class="btn primary" type="button" id="fbManualSubmit">提交手动返修</button>
+        </div>
+      </div>
+    </div>
+    <footer>
+      <button class="btn ghost" type="button" id="fbRefresh">刷新状态</button>
+      <button class="btn ghost" type="button" id="fbClose">关闭</button>
+    </footer>
+  </div>
+</div>
+
 <div class="toast" id="toast" hidden></div>
 
 <dialog id="savesDialog" aria-labelledby="savesTitle">
