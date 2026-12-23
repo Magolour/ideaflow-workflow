@@ -173,7 +173,16 @@ def normalize(data, previous):
             if not isinstance(pid, str) or pid and pid not in profiles:
                 raise ValueError("绑定引用的配置不存在")
             bindings[module][role] = pid
-    return {"profiles": list(profiles.values()), "bindings": bindings}
+    agentic = data.get("agentic_profile", "")
+    if not isinstance(agentic, str):
+        raise ValueError("agentic_profile 必须是配置 ID")
+    if agentic:
+        if agentic not in profiles:
+            raise ValueError("agentic_profile 引用的配置不存在")
+        if profiles[agentic].get("mode", "api") != "cli":
+            raise ValueError("agentic_profile 必须选择 CLI Bot 配置")
+    return {"profiles": list(profiles.values()), "bindings": bindings,
+            "agentic_profile": agentic}
 
 
 def load(path, seed):
@@ -221,7 +230,8 @@ def public(data):
         masked = key[:5] + "..." + key[-4:] if len(key) > 12 else "••••" if key else ""
         row.update(has_key=bool(key), api_key_masked=masked)
         rows.append(row)
-    return {"profiles": rows, "bindings": data["bindings"]}
+    return {"profiles": rows, "bindings": data["bindings"],
+            "agentic_profile": data.get("agentic_profile", "")}
 
 
 def resolve(data, module, *, api_only=False):
@@ -290,10 +300,14 @@ def export_cli_config(data, existing=None):
         elif orch_default and orch_default != default_pid:
             roles_out[role] = {"profile": orch_default}
 
+    agentic = data.get("agentic_profile", "")
+    if agentic not in exported_profiles:
+        agentic = default_pid
     return {
         "default_profile": default_pid,
         "profiles": exported_profiles,
         "roles": roles_out,
+        "agentic_profile": agentic,
     }
 
 

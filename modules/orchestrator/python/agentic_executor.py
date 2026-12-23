@@ -48,43 +48,109 @@ def _workspace_lock(out_dir):
 
 
 def is_agentic_mode() -> bool:
-    return os.getenv("IDEAFLOW_EXECUTION_MODE", "").strip().lower() == "agentic"
+    """Route B 是默认执行模式；仅在显式关闭时才回退 Legacy。"""
+    value = os.getenv("IDEAFLOW_EXECUTION_MODE", "").strip().lower()
+    return value not in {"legacy", "off", "0", "false", "no"}
+
+
+def _resolve_executable(name: str) -> str:
+    """把 Windows 的 .cmd/.bat 启动器解析为可安全 spawn 的命令前缀。"""
+    exe = shutil.which(name)
+    if exe:
+        suffix = Path(exe).suffix.lower()
+        if suffix in {".cmd", ".bat"}:
+            shell = shutil.which("cmd") or shutil.which("cmd.exe")
+            if not shell:
+                raise AgenticExecutionError("CLI_START_FAILED", "Windows 上找不到 cmd.exe")
+            return [shell, "/d", "/s", "/c", exe]
+        if suffix == ".ps1":
+            shell = shutil.which("powershell") or shutil.which("pwsh")
+            if not shell:
+                raise AgenticExecutionError("CLI_START_FAILED", "Windows 上找不到 PowerShell")
+            return [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", exe]
+    return [exe] if exe else []
+
+
+def _profile_map(data: dict) -> dict:
+    raw = data.get("profiles") if isinstance(data, dict) else {}
+    if isinstance(raw, list):
+        return {str(item.get("id")): item for item in raw if isinstance(item, dict) and item.get("id")}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _workbuddy_agentic_command(command: list[str], model: str) -> list[str]:
+    """从 WorkBuddy 文本配置推导可编辑工作区的 agentic 调用参数。"""
+    if any(arg in {"--permission-mode", "--dangerously-skip-permissions", "-y"} for arg in command):
+        return list(command)
+    argv = list(command)
+    if "-p" not in argv and "--print" not in argv:
+        argv.append("-p")
+    argv += ["--permission-mode", "acceptEdits", "--tools", "default",
+             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+    if model:
+        argv += ["--model", model]
+    return argv
 
 
 def resolve_agentic_cli(repo_root: Path | None = None) -> dict:
     root = repo_root or Path(__file__).resolve().parents[3]
     override = os.getenv("IDEAFLOW_AGENTIC_CLI_CMD", "").strip()
     profile = {}
+    agentic_kind = ""
     try:
         if override:
             command = json.loads(override) if override.startswith("[") else [override]
         else:
-            config = root / "cli-config.local.json"
+            configured = os.getenv("IDEAFLOW_CLI_CONFIG", "").strip()
+            candidates = ([Path(configured)] if configured else
+                          [root / "cli-config.local.json",
+                           root / "output" / "cli-config.local.json"])
+            config = next((path for path in candidates if path.is_file()), candidates[-1])
             data = json.loads(config.read_text(encoding="utf-8-sig")) if config.is_file() else {}
-            profiles = data.get("profiles", data)
-            if isinstance(profiles, list):
-                profile = next((p for p in profiles if p.get("id") == "cli-codex-astra"), {})
+            agentic = data.get("agentic_cli") if isinstance(data, dict) else None
+            profiles = _profile_map(data)
+            selected = (os.getenv("IDEAFLOW_AGENTIC_PROFILE", "").strip()
+                        or (data.get("agentic_profile") if isinstance(data, dict) else "") or "")
+            if isinstance(agentic, dict) and agentic.get("command"):
+                profile = {**agentic, **agentic.get("cli_config", {})}
+                command = profile.get("command")
+            elif selected and selected in profiles:
+                profile = profiles[selected]
+                profile = {**profile, **profile.get("cli_config", {})}
+                command = profile.get("agentic_command") or profile.get("command")
             else:
                 profile = profiles.get("cli-codex-astra", {})
-            profile = {**profile, **profile.get("cli_config", {})}
-            command = profile.get("command") or ["codex"]
+                profile = {**profile, **profile.get("cli_config", {})}
+                command = profile.get("command") or ["codex"]
             if isinstance(command, str):
                 command = [command]
+            if not profile.get("agentic_command") and command:
+                first = Path(str(command[0])).stem.lower()
+                protocol = str(profile.get("protocol") or "").lower()
+                if first in {"codebuddy", "codebuddy-code"} or protocol == "workbuddy-jsonl":
+                    agentic_kind = "workbuddy"
+                elif first == "codex":
+                    agentic_kind = "codex"
         if not isinstance(command, list) or not command or not all(
                 isinstance(s, str) and s.strip() for s in command):
             raise ValueError("command 必须为非空参数数组")
+        if agentic_kind == "workbuddy":
+            command = _workbuddy_agentic_command(command, str(profile.get("model") or ""))
     except (ValueError, OSError, AttributeError, TypeError) as exc:
         raise AgenticExecutionError("CLI_CONFIG_INVALID", str(exc)) from exc
-    exe = shutil.which(command[0])
+    prefix = _resolve_executable(command[0])
+    exe = prefix[0] if prefix else ""
     if not exe and not override:
         exe = shutil.which("codex") or shutil.which("agy")
-        command = [exe]
+        prefix = [exe] if exe else []
+        command = [exe] if exe else command
     if not exe:
         raise AgenticExecutionError("CLI_START_FAILED", "未找到 Agentic CLI，请配置 IDEAFLOW_AGENTIC_CLI_CMD")
-    model = os.getenv("IDEAFLOW_AGENTIC_MODEL", "").strip() or profile.get("model") or "gpt-6.3-astra"
+    fallback_model = "codebuddy" if agentic_kind == "workbuddy" else "gpt-6.3-astra"
+    model = os.getenv("IDEAFLOW_AGENTIC_MODEL", "").strip() or profile.get("model") or fallback_model
     if not isinstance(model, str):
         raise AgenticExecutionError("CLI_CONFIG_INVALID", "model 必须为字符串")
-    return {"command": [exe, *command[1:]], "model": model}
+    return {"command": [*prefix, *command[1:]], "model": model}
 
 
 def prepare_agentic(out_dir: Path, spec: dict) -> dict:
@@ -262,7 +328,7 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
     if feedback_repair and task.get("write_paths"):
         paths = list(task.get("write_paths") or [])
     elif module.get("file_path"):
-        paths = [module["file_path"]]
+        paths = [module["file_path"], *(module.get("additional_files") or [])]
     else:
         paths = list(task.get("write_paths") or [])
     if not paths:
@@ -672,8 +738,10 @@ def _assemble(out_dir, spec, build, runner, timeout):
         for name in (build["profile"].get("delivery_contract", {}).get("required_artifacts") or [])
         if _is_concrete_artifact_path(name)
     ]
+    module_files = {path for m in build["scaffold"]["modules"]
+                    for path in [m["file_path"], *(m.get("additional_files") or [])]}
     missing = [name for name in required if name != entry and not file_scope.resolve_inside(root, name).is_file()
-               and name not in {m["file_path"] for m in build["scaffold"]["modules"]}]
+               and name not in module_files]
     valid = _entry_ok(root, entry)
     probed = False
     if valid and web:
