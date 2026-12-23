@@ -19,14 +19,15 @@ from .audit import audit_spec, save_audit
 from .contracts import CONSENSUS_LABEL, ContractError
 from .convergence import key_opinions
 from .features import (claim_requirements, features_fingerprint,
+                       inherit_features_for_derived_snapshot,
                        load_existing_features, read_features_state, synthesize)
 from .blackboard import Blackboard, EventLog
 from .pipeline import RunResult, run as run_discussion
 from .proposal import render_proposal
 from .prd import prd_ref, render_prd, save_prd, validate_prd
 from .pipeline import slugify
-from .race import (load_drafts, load_race, race_binding_problems, retry_failed,
-                   run_race, save_race)
+from .race import (inherit_race_for_derived_snapshot, load_drafts, load_race,
+                   race_binding_problems, retry_failed, run_race, save_race)
 from .resume import resume_final_gate
 from .reviews import review_all, reviews_binding_problems
 from .replay import append as append_replay, record_spec
@@ -38,7 +39,7 @@ from .roles import role_card
 from .triage import is_blocking
 from .snapshot import build, covered_discussion_ids, load, save
 from .spec import build_spec, load_spec, save_spec
-from .spec_doc import export_spec
+from .spec_doc import export_spec, verify_export
 from .spec_review import finalize_review, save_reviewed_spec
 from .render_html import render_markdown
 from .storage import now_iso, read_json, write_json
@@ -75,11 +76,13 @@ DESIGN_AUDIT_TYPES = {
     "MODULE_DEPENDENCY_INVALID", "DESIGN_CONVERSION_ERROR",
     "DESIGN_REFERENCE_INVALID", "DESIGN_MODULE_INCOMPLETE",
     "MULTIPAGE_NOT_DESIGNED", "DESIGN_CAPABILITY_GAP",
-    "REQUIREMENT_DESIGN_UNBOUND", "STARTUP_AUTO_OPEN_MISSING",
+    "REQUIREMENT_DESIGN_UNBOUND", "REQUIREMENT_DETAIL_UNBOUND",
+    "STARTUP_AUTO_OPEN_MISSING",
 }
 ACCEPTANCE_AUDIT_TYPES = {
     "ACCEPTANCE_NOT_MEASURABLE", "ACCEPTANCE_SOURCE_INVALID",
     "ACCEPTANCE_CONFLICT", "ACCEPTANCE_DUPLICATE", "MAPPING_INCONSISTENT",
+    "ACCEPTANCE_NEEDS_NORMALIZATION",
 }
 
 NEXT_ACTIONS = {
@@ -265,6 +268,264 @@ def load_case(name: str) -> str:
 
 
 SNAPSHOT_CONFIRM_FILENAME = "snapshot_confirmation.json"
+
+
+ACCEPTANCE_NORMALIZATION_RECORD = "acceptance_normalization.json"
+
+
+def _pending_acceptance_normalizations(snapshot: Any) -> list[dict[str, Any]]:
+    pending: list[dict[str, Any]] = []
+    for req in getattr(snapshot, "requirements", []) or []:
+        acc_ids = req.get("acceptance_ids") or []
+        for index, (raw, sem) in enumerate(zip(req.get("acceptance") or [],
+                                                req.get("acceptance_semantics") or [])):
+            if str((sem or {}).get("parse_status") or "") != "needs_normalization":
+                continue
+            acc_id = str(acc_ids[index] if index < len(acc_ids) else f"ACC-{req['id']}-{index+1:02d}")
+            pending.append({"acceptance_id": acc_id, "requirement_id": req["id"],
+                            "raw": raw, "steps": list((sem or {}).get("steps") or [])})
+    return pending
+
+
+def _review_normalized_acceptance(snapshot: Any, pending: list[dict[str, Any]],
+                                  normalized: dict[str, dict[str, Any]], agent: Any,
+                                  *, source_version: int) -> list[dict[str, Any]]:
+    """独立复核归一化结果与原文等价；不通过则不得写入新快照版本。"""
+    items = []
+    for row in pending:
+        candidate = normalized[row["acceptance_id"]]
+        items.append({
+            "acceptance_id": row["acceptance_id"], "requirement_id": row["requirement_id"],
+            "raw": row["raw"], "original_steps": row.get("steps") or [],
+            "preconditions": str(candidate.get("preconditions") or ""),
+            "action": str(candidate.get("action") or ""),
+            "expected": str(candidate.get("expected") or ""),
+            "steps": list(candidate.get("steps") or []),
+        })
+    role = role_card("ba")
+    response = agent.respond("acceptance_review", role, {
+        "snapshot_id": snapshot.snapshot_id, "source_snapshot_version": source_version,
+        "items": items,
+    })
+    rows = response.get("items") if isinstance(response, dict) else None
+    if not isinstance(rows, list):
+        raise ContractError("ACCEPTANCE_REVIEW_FAILED",
+                            "验收归一化复核未返回 items", "acceptance")
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        acc_id = str(row.get("acceptance_id") or row.get("id") or "")
+        if acc_id and acc_id not in by_id:
+            by_id[acc_id] = row
+    missing = [row["acceptance_id"] for row in pending if row["acceptance_id"] not in by_id]
+    if missing:
+        raise ContractError("ACCEPTANCE_REVIEW_FAILED",
+                            "验收归一化复核未覆盖：" + "、".join(missing), "acceptance")
+    review: list[dict[str, Any]] = []
+    inconsistent: list[str] = []
+    for row in pending:
+        acc_id = row["acceptance_id"]
+        verdict = str(by_id[acc_id].get("verdict") or "").strip().lower()
+        reason = str(by_id[acc_id].get("reason") or "").strip()
+        review.append({"acceptance_id": acc_id, "verdict": verdict, "reason": reason,
+                       "reviewer": role.id})
+        if verdict != "consistent":
+            inconsistent.append(acc_id)
+    if inconsistent:
+        raise ContractError("ACCEPTANCE_REVIEW_FAILED",
+                            "验收归一化复核未通过：" + "、".join(inconsistent), "acceptance",
+                            detail={"acceptance_ids": inconsistent, "review": review})
+    return review
+
+
+def _normalize_snapshot_acceptance(snapshot: Any, agent: Any, *,
+                                   reason: str = "",
+                                   source_protocol_version: int | None = None,
+                                   parent_hash: str | None = None) -> Any:
+    pending = _pending_acceptance_normalizations(snapshot)
+    if not pending or agent is None:
+        return snapshot
+    role = role_card("synthesizer")
+    response = agent.respond("acceptance_normalize", role, {
+        "snapshot_id": snapshot.snapshot_id, "snapshot_version": snapshot.version,
+        "items": pending,
+    })
+    rows = response.get("items") if isinstance(response, dict) else None
+    if not isinstance(rows, list):
+        raise ContractError("ACCEPTANCE_NORMALIZE_FAILED",
+                            "验收归一化未返回 items", "acceptance")
+    expected_ids = {row["acceptance_id"] for row in pending}
+    normalized: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        acc_id = str(row.get("acceptance_id") or row.get("id") or "")
+        if acc_id not in expected_ids or acc_id in normalized:
+            continue
+        raw_candidate = str(row.get("raw") or row.get("original") or "").strip()
+        source_raw = next(item["raw"] for item in pending if item["acceptance_id"] == acc_id)
+        if raw_candidate and raw_candidate != str(source_raw).strip():
+            raise ContractError("ACCEPTANCE_NORMALIZE_FAILED",
+                                f"验收归一化改写了原文：{acc_id}", "acceptance")
+        if not str(row.get("action") or "").strip() or not str(row.get("expected") or "").strip():
+            continue
+        normalized[acc_id] = row
+    missing = [row["acceptance_id"] for row in pending if row["acceptance_id"] not in normalized]
+    if missing:
+        raise ContractError("ACCEPTANCE_NORMALIZE_FAILED",
+                            "验收归一化未覆盖：" + "、".join(missing), "acceptance")
+    review = _review_normalized_acceptance(snapshot, pending, normalized, agent,
+                                           source_version=snapshot.version)
+    return snapshot.with_normalized_acceptance(
+        normalized, reason=reason or "验收定向归一化：生成新快照版本", review=review,
+        source_protocol_version=source_protocol_version, parent_hash=parent_hash)
+
+
+def _reexport_derived_snapshot(target: Path, snapshot: Any, original: Any,
+                               baseline_data: dict[str, Any] | None, *,
+                               confirm: str | None, discuss: bool) -> Any:
+    """派生快照必须重新通过确认/发布门禁，不能沿用旧 confirmed 状态。"""
+    if snapshot.status == "confirmed":
+        return snapshot
+    gate = (baseline_data or {}).get("gate") or {}
+    baseline_published = bool(
+        baseline_data and baseline_data.get("status") == "published" and gate.get("passed"))
+    same_baseline = bool(
+        baseline_data and (original.publication or {}).get("baseline_hash") == baseline_data.get("hash"))
+    human = str(confirm or "").strip()
+    if human:
+        confirmed = snapshot.confirm(human)
+    elif discuss and baseline_published and same_baseline and original.status == "confirmed":
+        confirmed = snapshot.confirm("agent_consensus")
+    else:
+        return snapshot
+    if baseline_data:
+        confirmed.publication = {
+            "source": "agent_plus_human" if human else "agent_consensus",
+            "baseline_id": baseline_data.get("baseline_id"),
+            "baseline_version": baseline_data.get("version"),
+            "baseline_hash": baseline_data.get("hash"),
+            "gate": gate,
+            "reviews": [
+                {"role": row.get("role"), "baseline_version": row.get("baseline_version"),
+                 "baseline_hash": row.get("baseline_hash")}
+                for row in baseline_data.get("reviews") or []
+            ],
+            "derived_from": {"snapshot_version": original.version,
+                             "snapshot_hash": original.hash,
+                             "reason": "acceptance_protocol_derivation"},
+        }
+    else:
+        confirmed.publication = {"source": "human_confirmation" if human else "manual",
+                                 "derived_from": {"snapshot_version": original.version,
+                                                  "snapshot_hash": original.hash}}
+    prd_candidate = render_prd(confirmed)
+    validate_prd(confirmed, prd_candidate)
+    save_prd(confirmed, target)
+    return confirmed
+
+
+def _recover_snapshot(target: Path, snapshot: Any, agent: Any, *,
+                      baseline_data: dict[str, Any] | None, discuss: bool,
+                      confirm: str | None, say: Callable[[str], None] | None = None) -> tuple[Any, Any]:
+    """快照恢复统一入口：加载 → 必要迁移 → 待归一化 → 合批归一化/复核 → 保存派生版本。"""
+    say = say or (lambda message: None)
+    original = snapshot
+    derived = False
+    migration_needed = bool(
+        int(getattr(snapshot, "hash_version", 0) or 0) < 3
+        or int(getattr(snapshot, "acceptance_protocol_version", 0) or 0) < 3)
+    collapsed_migration = False
+    if migration_needed:
+        migrated = snapshot.migrate_acceptance()
+        migrated_pending = _pending_acceptance_normalizations(migrated)
+        if migrated_pending and agent is not None and not isinstance(agent, MockAgent):
+            # 协议迁移与验收归一化合并为一个派生版本，保留原父版本与历史链。
+            migrated.version = snapshot.version
+            migrated.parent_version = snapshot.parent_version
+            migrated.history = list(snapshot.history)
+            snapshot = migrated
+            collapsed_migration = True
+        else:
+            snapshot = migrated
+            derived = True
+            append_replay(target, "snapshot", "snapshot_migrated",
+                          f"快照 {snapshot.snapshot_id} 验收协议迁移到 v{snapshot.acceptance_protocol_version}",
+                          source_version=original.version, source_hash=original.hash,
+                          version=snapshot.version, hash=snapshot.hash)
+            say(f"快照验收协议迁移：v{original.version} → v{snapshot.version}")
+    pending = _pending_acceptance_normalizations(snapshot)
+    if pending and agent is not None and not isinstance(agent, MockAgent):
+        record_path = target / ACCEPTANCE_NORMALIZATION_RECORD
+        reuse = None
+        if record_path.is_file():
+            try:
+                record = read_json(record_path) or {}
+            except (OSError, ValueError, TypeError):
+                record = {}
+            if str(record.get("source_snapshot_hash") or "") == snapshot.hash:
+                result_version = record.get("result_version")
+                candidate = target / f"snapshot.v{result_version}.json"
+                if isinstance(result_version, int) and candidate.is_file():
+                    try:
+                        loaded = load(candidate)
+                    except (ContractError, OSError, ValueError, TypeError):
+                        loaded = None
+                    if (loaded is not None
+                            and loaded.hash == record.get("result_hash")
+                            and loaded.inherits_from(snapshot)):
+                        reuse = loaded
+        if reuse is not None:
+            snapshot = reuse
+            say(f"复用已完成的验收归一化快照 v{snapshot.version}")
+        else:
+            source_version = original.version
+            source_hash = original.hash
+            normalized = _normalize_snapshot_acceptance(
+                snapshot, agent,
+                reason=f"验收定向归一化：v{source_version} → 派生新版本",
+                source_protocol_version=original.acceptance_protocol_version,
+                parent_hash=original.hash)
+            snapshot = normalized
+            record = {
+                "source_snapshot_ref": {"snapshot_id": original.snapshot_id,
+                                        "version": source_version, "hash": source_hash},
+                "result_snapshot_ref": {"snapshot_id": snapshot.snapshot_id,
+                                        "version": snapshot.version, "hash": snapshot.hash},
+                "source_snapshot_hash": source_hash, "source_version": source_version,
+                "result_version": snapshot.version, "result_hash": snapshot.hash,
+                "acceptance_protocol_version": snapshot.acceptance_protocol_version,
+                "normalized_acceptance_ids": [row["acceptance_id"] for row in pending],
+                "review": deepcopy(snapshot.history[-1].get("review") or []),
+                "created_at": now_iso(),
+            }
+            write_json(record_path, record)
+            append_replay(target, "snapshot", "snapshot_acceptance_normalized",
+                          f"验收定向归一化 {len(pending)} 条并复核通过",
+                          source_version=source_version, source_hash=source_hash,
+                          version=snapshot.version, hash=snapshot.hash,
+                          acceptance_ids=record["normalized_acceptance_ids"])
+            say(f"验收定向归一化 {len(pending)} 条：快照 v{snapshot.version}")
+        derived = True
+    elif pending and (agent is None or isinstance(agent, MockAgent)):
+        say(f"验收待归一化 {len(pending)} 条，当前为离线模式未调用模型")
+    if not derived:
+        return snapshot, None
+    snapshot = _reexport_derived_snapshot(target, snapshot, original, baseline_data,
+                                          confirm=confirm, discuss=discuss)
+    archive = target / f"snapshot.v{original.version}.json"
+    if not archive.exists():
+        write_json(archive, original.to_json())
+    save(snapshot, target)
+    if baseline_data:
+        write_json(target / "baseline.json", baseline_data)
+        write_json(target / f"baseline.v{baseline_data.get('version', 1)}.json", baseline_data)
+    append_replay(target, "snapshot", "snapshot_derived_saved",
+                  f"快照派生版本 v{snapshot.version} 已保存",
+                  parent_version=original.version, parent_hash=original.hash,
+                  version=snapshot.version, hash=snapshot.hash, status=snapshot.status)
+    return snapshot, original
 
 
 def snapshot_confirmation(target: str | Path, snapshot: Any | None = None) -> dict[str, Any] | None:
@@ -550,6 +811,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     # 复用快照与复用 features 分开判断：features 缺失/失效时只重做 features。
     reuse_snapshot = (resume_artifacts and existing_snapshot is not None
                       and not change_rederive)
+    recovered_from = None
     if reuse_snapshot:
         snapshot = load(target / "snapshot.json")
         if baseline_data and snapshot.status == "draft" and require_snapshot_confirmation:
@@ -636,6 +898,10 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         counts = snapshot.counts()
         append_replay(target, "snapshot", "snapshot_created", f"快照 {snapshot.snapshot_id} v{snapshot.version}",
                       snapshot={**snapshot.to_json(), "id": snapshot.snapshot_id, "counts": counts})
+    snapshot, recovered_from = _recover_snapshot(
+        target, snapshot, agent, baseline_data=baseline_data, discuss=discuss,
+        confirm=confirm, say=say)
+    counts = snapshot.counts()
     say(f"快照 {snapshot.snapshot_id} v{snapshot.version}："
         f"{counts['requirement']} 条要求、{counts['constraint']} 条约束、"
         f"{counts['open']} 个待澄清")
@@ -652,7 +918,17 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         if feature_payload is not None:
             features_reused = True
             say("复用已生成的功能清单")
-        else:
+        elif reuse_snapshot and recovered_from is not None:
+            feature_payload = inherit_features_for_derived_snapshot(
+                target, recovered_from, snapshot, board,
+                reason="验收归一化/协议迁移派生快照，业务正文与交付契约未变")
+            if feature_payload is not None:
+                features_reused = True
+                say("继承已生成的功能清单（验收归一化派生，不重调模型）")
+                append_replay(target, "features", "features_inherited",
+                              "功能清单按派生快照继承", snapshot_version=snapshot.version,
+                              snapshot_hash=snapshot.hash)
+        if feature_payload is None:
             try:
                 feature_payload = synthesize(raw_text, snapshot, board,
                                              pausable(feature_agent), target)
@@ -751,6 +1027,29 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                                        "spec_step": "drafts"})
                         append_replay(target, "draft", "draft_recovered",
                                       "从检查点续跑并补齐失败草案组")
+            elif recovered_from is not None:
+                inherited_race = inherit_race_for_derived_snapshot(
+                    target, recovered_from, snapshot, features=feature_payload,
+                    reason="验收归一化/协议迁移派生快照，业务正文与交付契约未变")
+                if inherited_race is not None:
+                    emit_progress({"type": "spec_step_start", "phase": "draft",
+                                   "spec_step": "drafts",
+                                   "message": "继承旧快照草案并按需定向补齐"})
+                    say("继承已生成的两组草案（验收归一化派生，不重调模型）")
+                    race = inherited_race
+                    if race.failed_groups:
+                        race = retry_failed(
+                            target, max_attempts=2, agent=draft_agent,
+                            features=feature_payload, notify=draft_notify)
+                    reuse_drafts = True
+                    append_replay(target, "draft", "draft_inherited",
+                                  "A/B 草案按派生快照继承", snapshot_version=snapshot.version,
+                                  snapshot_hash=snapshot.hash,
+                                  drafts={group: draft.hash
+                                          for group, draft in sorted(race.drafts.items())})
+                    if not race.failed_groups:
+                        emit_progress({"type": "spec_step_end", "phase": "draft",
+                                       "spec_step": "drafts"})
     if race is None:
         emit_progress({"type": "spec_step_start", "phase": "draft", "spec_step": "drafts",
                        "message": "生成 A/B 两组方案草案"})
@@ -775,6 +1074,36 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     failure = _record_group_failure(target, run_id, race) if race is not None else None
     if failure is not None:
         raise failure
+
+    if race is not None and draft_agent is not None:
+        from .drafts import (GROUPS, _repair_draft_design, design_contract_problems,
+                             group_context, validate_draft)
+
+        repaired = False
+        for group, draft in sorted(race.drafts.items()):
+            if not design_contract_problems(draft, snapshot):
+                continue
+            view = group_context(snapshot, GROUPS[group], features=feature_payload)
+            try:
+                _repair_draft_design(draft, snapshot, draft_agent, view, group, feature_payload)
+                validate_draft(draft, snapshot)
+            except ContractError as repair_error:
+                race.groups[group].state = "failed"
+                race.groups[group].error = {
+                    "code": repair_error.code, "message": repair_error.message,
+                    "path": repair_error.path, "detail": deepcopy(repair_error.detail or {}),
+                }
+                continue
+            state = race.groups[group]
+            state.state = "done"
+            state.error = None
+            state.draft_hash = draft.hash
+            repaired = True
+        if repaired:
+            save_race(race, target)
+            failure = _record_group_failure(target, run_id, race)
+            if failure is not None:
+                raise failure
 
     if reuse_drafts and (target / "review.json").is_file():
         try:
@@ -842,6 +1171,28 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             })
         if spec.blocking_open_items:
             spec.status = "blocked"
+    if recovered_from is not None and (target / "spec.json").is_file():
+        try:
+            previous_spec = load_spec(target)
+        except (ContractError, OSError, ValueError, TypeError):
+            previous_spec = None
+        if previous_spec is not None and int(spec.version) <= int(previous_spec.version):
+            from .feedback import next_version
+
+            spec.version = next_version(target, "spec", previous_spec.version)
+            spec.created_at = now_iso()
+            spec.status, spec.review, spec.escalation = "draft", None, None
+            spec.revisions = [*(previous_spec.revisions or []), {
+                "id": f"DERIVE-{spec.version:02d}", "version": spec.version,
+                "action": "acceptance_normalization_rederive",
+                "actor": "system",
+                "reason": "快照验收归一化/协议派生后重新评审并生成规格",
+                "at": now_iso(),
+                "changed_fields": ["snapshot_ref", "acceptance", "design_contract"],
+                "source_run_id": run_id,
+                "before": {"version": previous_spec.version, "hash": previous_spec.hash},
+                "after": {"version": spec.version, "hash": spec.hash},
+            }]
     save_spec(spec, target)
     if feedback or all_change_traces:
         save_revisions(spec, target)
@@ -1076,6 +1427,12 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     spec = finalize_review(spec, snapshot, audit, run_id)
     question = spec.escalation
     saved = save_reviewed_spec(spec, snapshot, target)
+    verified_export = verify_export(target, spec.version)
+    append_replay(target, "spec", "spec_export_verified",
+                  f"规格 v{spec.version} 导出与交接校验通过",
+                  version=spec.version, hash=spec.hash,
+                  handoff_global_sha256=verified_export.get("handoff_global_sha256"),
+                  handoff_modules_sha256=verified_export.get("handoff_modules_sha256"))
     if question:
         say(f"人工问题 {question['id']}：{question['question']}")
 

@@ -25,6 +25,10 @@
         "version": {
           "type": "integer",
           "minimum": 1
+        },
+        "hash": {
+          "type": "string",
+          "description": "可选：派生版本绑定的快照内容哈希"
         }
       }
     },
@@ -156,6 +160,37 @@
     },
     "created_at": {
       "$ref": "enums.schema.json#/$defs/timestamp"
+    },
+    "derived_from": {
+      "type": "object",
+      "description": "可选：业务内容未变时由旧快照派生继承的来源记录，不冒充重新调用模型生成",
+      "additionalProperties": true,
+      "required": [
+        "derivation",
+        "source_snapshot_ref",
+        "source_features_hash"
+      ],
+      "properties": {
+        "derivation": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "source_snapshot_ref": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "source_features_hash": {
+          "type": "string"
+        },
+        "model_called": {
+          "type": "boolean"
+        },
+        "at": {
+          "type": "string"
+        }
+      }
     }
   }
 }

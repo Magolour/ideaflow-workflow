@@ -577,6 +577,91 @@ def load_existing_features(out_dir: str | Path, snapshot: Snapshot,
     return normalized
 
 
+def inherit_features_for_derived_snapshot(out_dir: str | Path, old_snapshot: Snapshot,
+                                         snapshot: Snapshot, board: Any, *,
+                                         reason: str = "") -> dict[str, Any] | None:
+    """验收归一化等协议派生未改变业务内容时，生成新 features 版本而不重调模型。"""
+    if not snapshot.inherits_from(old_snapshot):
+        return None
+    root = Path(out_dir)
+    path = root / "features.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = read_json(path)
+        state = read_features_state(root) or {}
+        if not isinstance(payload, dict) or not isinstance(state, dict):
+            return None
+        ref = payload.get("snapshot_ref") if isinstance(payload.get("snapshot_ref"), dict) else {}
+        source = state.get("source") if isinstance(state.get("source"), dict) else {}
+        if (str(ref.get("snapshot_id") or "") != str(old_snapshot.snapshot_id)
+                or int(ref.get("version") or 0) != int(old_snapshot.version)):
+            return None
+        if (str(source.get("snapshot_id") or "") != str(old_snapshot.snapshot_id)
+                or int(source.get("snapshot_version") or 0) != int(old_snapshot.version)
+                or str(source.get("snapshot_hash") or "") != old_snapshot.hash):
+            return None
+        if str(state.get("features_hash") or "") != features_fingerprint(payload):
+            return None
+        raw_rows = payload.get("features")
+        if not isinstance(raw_rows, list) or not raw_rows:
+            return None
+        ids = [str(row.get("id") or "").strip() if isinstance(row, dict) else ""
+               for row in raw_rows]
+        if any(not item.startswith("F-") for item in ids):
+            return None
+        try:
+            normalized = normalize_features(deepcopy(payload), build_context("", snapshot, board))
+        except ContractError:
+            # 业务快照未变：旧功能清单已校验且哈希一致，保留原业务内容，
+            # 只核对需求引用仍指向当前快照，避免恢复链因缺少历史讨论证据而重生成。
+            known = snapshot.ids()
+            normalized = deepcopy(payload)
+            for row in normalized.get("features") or []:
+                refs = [str(ref) for ref in (row.get("requirement_refs")
+                                             or row.get("source_refs") or [])]
+                if any(ref not in known for ref in refs):
+                    return None
+                row["requirement_refs"] = refs
+        rows = normalized.get("features") or []
+        if len(rows) != len(ids):
+            return None
+        for row, item_id in zip(rows, ids):
+            row["id"] = item_id
+        derivation = {
+            "derivation": "acceptance_normalization",
+            "reason": reason or "业务内容未变，仅验收解析协议派生",
+            "source_snapshot_ref": {"snapshot_id": old_snapshot.snapshot_id,
+                                    "version": old_snapshot.version,
+                                    "hash": old_snapshot.hash},
+            "source_features_hash": str(state.get("features_hash") or ""),
+            "model_called": False,
+            "at": now_iso(),
+        }
+        derived = deepcopy(normalized)
+        derived["snapshot_ref"] = {"snapshot_id": snapshot.snapshot_id,
+                                   "version": snapshot.version, "hash": snapshot.hash}
+        derived["derived_from"] = derivation
+        archive = root / f"features.v{old_snapshot.version}.json"
+        if not archive.exists():
+            write_json(archive, payload)
+        new_state = deepcopy(state)
+        new_state.update({"stage": "features", "status": "validated",
+                          "features_hash": features_fingerprint(derived),
+                          "source": {**source,
+                                     "snapshot_id": snapshot.snapshot_id,
+                                     "snapshot_version": snapshot.version,
+                                     "snapshot_hash": snapshot.hash},
+                          "derived_from": derivation,
+                          "updated_at": now_iso()})
+        new_state.pop("error", None)
+        write_json(path, derived)
+        _save_state(root, new_state)
+        return derived
+    except (OSError, ValueError, TypeError, ContractError):
+        return None
+
+
 def _repair_context(context: dict[str, Any], original: dict[str, Any],
                     last_raw: dict[str, Any], error: ContractError,
                     attempt: int) -> dict[str, Any]:

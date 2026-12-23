@@ -1,0 +1,164 @@
+{
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-001",
+    "version": 5
+  },
+  "features": [
+    {
+      "name": "登录会话与角色鉴权",
+      "description": "登录退出、会话保持与权限拦截",
+      "source_refs": [
+        "R-01",
+        "R-10"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-01",
+        "R-10"
+      ],
+      "module_key": "auth",
+      "module_name": "认证权限",
+      "id": "F-01"
+    },
+    {
+      "name": "SQLite持久化与多学期种子",
+      "description": "本地SQLite读写与持久化",
+      "source_refs": [
+        "R-02",
+        "R-10"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-02",
+        "R-10"
+      ],
+      "module_key": "data",
+      "module_name": "数据持久化",
+      "id": "F-02"
+    },
+    {
+      "name": "一键恢复初始示例数据",
+      "description": "二次确认后单事务重建整库并失效会话",
+      "source_refs": [
+        "R-09"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-09"
+      ],
+      "evidence_refs": [
+        "BDEC-004",
+        "CLM-009"
+      ],
+      "module_key": "data",
+      "module_name": "数据持久化",
+      "id": "F-03"
+    },
+    {
+      "name": "当前学期与选课开关",
+      "description": "种子唯一标记当前学期与开关状态",
+      "source_refs": [
+        "R-04"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-04"
+      ],
+      "evidence_refs": [
+        "BDEC-001",
+        "CLM-001"
+      ],
+      "module_key": "term",
+      "module_name": "学期与开关",
+      "id": "F-04"
+    },
+    {
+      "name": "课程与教学班排课",
+      "description": "维护课程与教学班并拦截排课冲突",
+      "source_refs": [
+        "R-03"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-03"
+      ],
+      "module_key": "enroll",
+      "module_name": "排课选课",
+      "id": "F-05"
+    },
+    {
+      "name": "学生选课与退课",
+      "description": "开关容量重复与时间冲突同事务校验",
+      "source_refs": [
+        "R-05"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-05"
+      ],
+      "evidence_refs": [
+        "BDEC-002",
+        "BDEC-003"
+      ],
+      "module_key": "enroll",
+      "module_name": "排课选课",
+      "id": "F-06"
+    },
+    {
+      "name": "管理员选课情况与名单",
+      "description": "按当前学期查询人数容量与名单",
+      "source_refs": [
+        "R-08"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-08"
+      ],
+      "module_key": "enroll",
+      "module_name": "排课选课",
+      "id": "F-07"
+    },
+    {
+      "name": "学生课表与成绩学分绩点",
+      "description": "分学期课表、历年成绩与学分绩点",
+      "source_refs": [
+        "R-06"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-06"
+      ],
+      "evidence_refs": [
+        "BDEC-005",
+        "BDEC-006"
+      ],
+      "module_key": "grade",
+      "module_name": "成绩统计",
+      "id": "F-08"
+    },
+    {
+      "name": "教师成绩录入与班级统计",
+      "description": "按会话归属录改成绩并统计班级",
+      "source_refs": [
+        "R-07"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-07"
+      ],
+      "module_key": "grade",
+      "module_name": "成绩统计",
+      "id": "F-09"
+    }
+  ],
+  "created_at": "2026-12-23T22:29:59+08:00"
+}

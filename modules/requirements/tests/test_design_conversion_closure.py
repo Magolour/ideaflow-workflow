@@ -695,5 +695,193 @@ class DesignGapRepairTest(unittest.TestCase):
             save_race(resumed, root)
 
 
+class R4GapClosureTest(unittest.TestCase):
+    def test_multi_arrow_acceptance_preserves_steps_and_marks_uncertain(self):
+        from ideaflow.acceptance import parse_acceptance
+        labeled = parse_acceptance(
+            "前提：教师已登录且当前学期本人教学班有已选课学生 → 打开成绩录入页 → 仅显示本人教学班及对应学生名单")
+        self.assertEqual(labeled["parse_status"], "structured")
+        self.assertIn("教师已登录", labeled["preconditions"])
+        self.assertEqual(labeled["action"], "打开成绩录入页")
+        self.assertIn("仅显示本人教学班", labeled["expected"])
+        self.assertEqual(labeled["steps"][0], labeled["preconditions"])
+        unlabeled = parse_acceptance(
+            "管理员登录且当前学期已确定 → 提交无冲突教学班 → 页面提示成功")
+        self.assertEqual(unlabeled["parse_status"], "needs_normalization")
+        self.assertEqual(len(unlabeled["steps"]), 3)
+        self.assertEqual(unlabeled["raw"],
+                         "管理员登录且当前学期已确定 → 提交无冲突教学班 → 页面提示成功")
+        arrow_expected = parse_acceptance("操作：点击保存 → 预期：显示箭头 → 后续结果")
+        self.assertEqual(arrow_expected["parse_status"], "structured")
+        self.assertIn("显示箭头 → 后续结果", arrow_expected["expected"])
+
+    def test_acceptance_migration_creates_new_snapshot_version(self):
+        from ideaflow.snapshot import Snapshot
+        from tests.test_closed_loop_baseline import baseline, requirement
+        b = baseline(requirements=[requirement(acceptance=[
+            "管理员登录且当前学期已确定 → 提交教学班 → 页面提示成功"])])
+        b.publish()
+        old = b.to_snapshot("迁移").confirm("测试负责人")
+        old_payload = old.to_json()
+        old_payload["hash_version"] = 3
+        old_payload["acceptance_protocol_version"] = 2
+        for item in old_payload["items"]:
+            if item.get("type") == "requirement":
+                item["acceptance_protocol_version"] = 2
+        old_payload.pop("hash", None)
+        loaded = Snapshot.from_json(old_payload)
+        migrated = loaded.migrate_acceptance()
+        self.assertEqual(migrated.version, loaded.version + 1)
+        self.assertEqual(migrated.acceptance_protocol_version, 3)
+        self.assertNotEqual(migrated.hash, loaded.hash)
+        self.assertEqual(migrated.requirements[0]["acceptance"],
+                         loaded.requirements[0]["acceptance"])
+        self.assertEqual(migrated.requirements[0]["acceptance_semantics"][0]["parse_status"],
+                         "needs_normalization")
+
+    def test_shared_resource_contract_and_interface_validation(self):
+        from ideaflow.spec import collect_shared_resources
+        snapshot = _snapshot([requirement(
+            "R-01", name="数据", text="维护数据",
+            acceptance=["输入：保存 → 预期：显示已保存"])])
+        mod = _module("db", ["R-01"], ["server/db.py", "data/app.db"])
+        mod["interfaces"] = [{
+            "name": "transaction", "operation": "事务", "caller": "调用方",
+            "parameters": [{"name": "request", "type": "dict"}],
+            "returns": {"type": "dict", "description": "结果"},
+            "errors": [{"condition": "非法", "message": "错误"}],
+        }]
+        design = _design([mod])
+        design["shared_resources"] = [{
+            "id": "sqlite_db", "owner_module": "db", "consumers": [],
+            "contract_version": "v1", "access_interface": "server/db.py: seed_if_absent()",
+            "contract": {"tables": ["users"], "keys": ["id"], "constraints": ["unique"]},
+        }]
+        issues, trial = design_problems(snapshot, design)
+        self.assertIn("SHARED_RESOURCE_INTERFACE_INVALID", {row["type"] for row in issues})
+        self.assertIn("contract_definition", trial["shared_resources"][0])
+        self.assertEqual(trial["shared_resources"][0]["contract_hash"],
+                         __import__("ideaflow.storage", fromlist=["content_hash"]).content_hash(
+                             {"tables": ["users"], "keys": ["id"], "constraints": ["unique"]}))
+        resources = collect_shared_resources({"modules": trial["modules"],
+                                              "delivery_contract": {"shared_resources": trial["shared_resources"]}})
+        self.assertTrue(resources[0].get("contract_definition"))
+
+    def test_score_band_requirement_detail_is_checked(self):
+        snapshot = build_snapshot(
+            "教师录入成绩并查看班级平均分、及格率和分数段分布。").confirm("测试负责人")
+        req_ids = [row["id"] for row in snapshot.requirements]
+        for row in snapshot.requirements:
+            row["normal_flow"] = ["教师查看班级平均分、及格率及分数段分布"]
+        rid = req_ids[0]
+        mod = _module("grade", req_ids, ["grade.py"])
+        mod["interfaces"] = [{
+            "name": "stats", "operation": "查看班级成绩统计", "caller": "教师",
+            "parameters": [{"name": "request", "type": "dict"}],
+            "returns": {"type": "dict", "description": "average, pass_rate"},
+            "errors": [{"condition": "非法", "message": "错误"}],
+        }]
+        issues, _ = design_problems(snapshot, _design([mod]))
+        self.assertIn("REQUIREMENT_DETAIL_UNBOUND", {row["type"] for row in issues})
+        good = copy.deepcopy(mod)
+        good["interfaces"][0]["returns"] = {
+            "type": "dict",
+            "description": "average, pass_rate, bands(90-100,80-89,70-79,60-69,<60), 空班级/未录成绩处理",
+        }
+        issues_good, _ = design_problems(snapshot, _design([good]))
+        self.assertNotIn("REQUIREMENT_DETAIL_UNBOUND",
+                         {row["type"] for row in issues_good})
+
+
+class R4SavedInputReplayTest(unittest.TestCase):
+    FIXTURE = Path(__file__).resolve().parent / "fixtures" / "r4_replay"
+
+    def test_r4_saved_inputs_replay_reports_expected_gaps(self):
+        payload = json.loads((self.FIXTURE / "snapshot.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload.get("hash"), "4ba8f3543ca9c9f37ee93ec9b0378176d64d65dd68124be51f9cfd4eac2bf674")
+        snapshot = Snapshot.from_json(payload)
+        migrated = snapshot.migrate_acceptance()
+        self.assertEqual(migrated.version, snapshot.version + 1)
+        self.assertEqual(migrated.acceptance_protocol_version, 3)
+        raw = {row["id"]: row for row in snapshot.requirements}
+        raw_acc = {rid: list(row.get("acceptance") or []) for rid, row in raw.items()}
+        self.assertTrue(all(list(row.get("acceptance") or []) == raw_acc[rid]
+                            for rid, row in ((r["id"], r) for r in migrated.requirements)))
+        statuses = [sem.get("parse_status")
+                    for row in migrated.requirements
+                    for sem in row.get("acceptance_semantics") or []]
+        self.assertIn("needs_normalization", statuses)
+        self.assertNotIn("conversion_failed", statuses)
+        features = json.loads((self.FIXTURE / "features.json").read_text(encoding="utf-8"))
+        for group in ("B",):
+            draft = Draft.from_json(json.loads(
+                (self.FIXTURE / "drafts" / f"DRAFT-{group}.json").read_text(encoding="utf-8")))
+            conv = convert_design_to_spec(
+                migrated, draft.design, decisions=list(draft.decisions),
+                acceptance=[], features=features, base=draft)
+            self.assertTrue(any(err.get("code") == "SHARED_RESOURCE_INTERFACE_INVALID"
+                                for err in conv["errors"]))
+            self.assertTrue(all(row.get("contract_definition") for row in conv["shared_resources"]))
+            issues, _ = design_problems(migrated, draft.design, features=features,
+                                        decisions=draft.decisions, base=draft)
+            types = {row["type"] for row in issues}
+            self.assertIn("SHARED_RESOURCE_INTERFACE_INVALID", types)
+            self.assertIn("REQUIREMENT_DETAIL_UNBOUND", types)
+
+
+class SnapshotHistoricalCompatibilityTest(unittest.TestCase):
+    FIXTURE = Path(__file__).resolve().parent / "fixtures" / "r4_replay"
+
+    def _payload(self):
+        return json.loads((self.FIXTURE / "snapshot.json").read_text(encoding="utf-8"))
+
+    def test_r4_loads_with_original_hash_and_tampering_fails(self):
+        payload = self._payload()
+        loaded = Snapshot.from_json(payload)
+        self.assertTrue(loaded.hash == payload["hash"])
+        for mutate in ("requirement", "constraint", "semantics"):
+            changed = copy.deepcopy(payload)
+            if mutate == "requirement":
+                changed["items"][0]["text"] = "被改写的需求"
+            elif mutate == "constraint":
+                item = next(row for row in changed["items"] if row["type"] == "constraint")
+                item["text"] = "被改写的约束"
+            else:
+                item = next(row for row in changed["items"] if row["type"] == "requirement")
+                item["acceptance_semantics"][0]["expected"] = "被改写的预期"
+            with self.assertRaises(ContractError) as caught:
+                Snapshot.from_json(changed)
+            self.assertEqual(caught.exception.code, "HASH_MISMATCH")
+
+    def test_parser_swap_does_not_change_historical_validation(self):
+        import ideaflow.snapshot as snapshot_module
+        payload = self._payload()
+        original = snapshot_module.parse_acceptance
+        try:
+            snapshot_module.parse_acceptance = lambda value: {"changed": True}
+            loaded = Snapshot.from_json(copy.deepcopy(payload))
+        finally:
+            snapshot_module.parse_acceptance = original
+        self.assertEqual(loaded.hash, payload["hash"])
+        self.assertEqual(loaded.requirements[0]["acceptance_semantics"],
+                         payload["items"][0]["acceptance_semantics"])
+
+    def test_migration_invalidates_old_bindings(self):
+        payload = self._payload()
+        old = Snapshot.from_json(payload)
+        new = old.migrate_acceptance()
+        self.assertEqual(new.version, old.version + 1)
+        self.assertEqual(new.parent_version, old.version)
+        self.assertNotEqual(new.hash, old.hash)
+        from ideaflow.spec import spec_binding_problems
+        class FakeSpec:
+            snapshot_id = old.snapshot_id
+            snapshot_version = old.version
+            snapshot_hash = old.hash
+            source_binding = {}
+            review_ref = {}
+        self.assertTrue(spec_binding_problems(FakeSpec(), new))
+
+
 if __name__ == "__main__":
     unittest.main()

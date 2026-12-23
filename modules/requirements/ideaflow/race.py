@@ -8,12 +8,13 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
 from .contracts import ContractError
-from .drafts import DESIGN_PROTOCOL_VERSION, Draft, build_draft
+from .drafts import DESIGN_PROTOCOL_VERSION, Draft, build_draft, validate_draft
 from .snapshot import Snapshot, load as load_snapshot
 from .storage import now_iso, read_json, write_json
 
@@ -57,6 +58,7 @@ class Race:
     drafts: dict[str, Draft] = field(default_factory=dict)
     features_fingerprint: str = ""
     protocol_version: str = DESIGN_PROTOCOL_VERSION
+    derived_from: dict[str, Any] = field(default_factory=dict)
 
     @property
     def done_groups(self) -> list[str]:
@@ -76,6 +78,7 @@ class Race:
             "protocol_version": self.protocol_version,
             "groups": {group: state.to_json() for group, state in self.groups.items()},
             "attempts": self.attempts,
+            **({"derived_from": deepcopy(self.derived_from)} if self.derived_from else {}),
         }
 
     @classmethod
@@ -97,7 +100,8 @@ class Race:
                        attempts=list(payload.get("attempts", [])),
                        created_at=payload.get("created_at", now_iso()),
                        features_fingerprint=str(payload.get("features_fingerprint") or ""),
-                       protocol_version=str(payload.get("protocol_version") or "legacy"))
+                       protocol_version=str(payload.get("protocol_version") or "legacy"),
+                       derived_from=deepcopy(payload.get("derived_from") or {}))
         except KeyError as error:
             raise ContractError("INVALID_RACE", f"赛马记录缺少字段 {error}", "race") from None
 
@@ -277,6 +281,117 @@ def load_drafts(race: Race, directory: str | Path) -> None:
                     or draft.snapshot_hash != race.snapshot_hash):
                 continue
             race.drafts[group] = draft
+
+
+def _inheritable_draft(draft: Draft, snapshot: Snapshot) -> bool:
+    """结构/引用完整即可继承；设计缺口留给后续定向设计修复处理。"""
+    try:
+        validate_draft(draft, snapshot)
+        return True
+    except ContractError as error:
+        return error.code == "DRAFT_DESIGN_INCOMPLETE"
+
+
+def inherit_race_for_derived_snapshot(directory: str | Path, old_snapshot: Snapshot,
+                                      snapshot: Snapshot, *, features: Any = None,
+                                      reason: str = "") -> Race | None:
+    """业务内容未变时把已完成草案/赛马派生到新快照版本，不重调模型。"""
+    if not snapshot.inherits_from(old_snapshot):
+        return None
+    root = Path(directory)
+    if not (root / "race.json").is_file():
+        return None
+    try:
+        race = load_race(root)
+        if (str(race.snapshot_id) != str(old_snapshot.snapshot_id)
+                or int(race.snapshot_version) != int(old_snapshot.version)
+                or str(race.snapshot_hash) != old_snapshot.hash):
+            return None
+        fingerprint = _features_fingerprint(features) if features is not None else race.features_fingerprint
+        if (fingerprint and race.features_fingerprint
+                and str(race.features_fingerprint) != str(fingerprint)):
+            return None
+        old_drafts: dict[str, Draft] = {}
+        for group, state in race.groups.items():
+            if state.state != "done":
+                continue
+            path = root / "drafts" / f"DRAFT-{group}.json"
+            if not path.exists():
+                continue
+            draft = Draft.from_json(read_json(path))
+            if (str(draft.snapshot_id) != str(old_snapshot.snapshot_id)
+                    or int(draft.snapshot_version) != int(old_snapshot.version)
+                    or str(draft.snapshot_hash) != old_snapshot.hash):
+                continue
+            if state.draft_hash != draft.hash:
+                continue
+            if not _inheritable_draft(draft, old_snapshot):
+                continue
+            old_drafts[group] = draft
+        derivation = {
+            "derivation": "acceptance_normalization",
+            "reason": reason or "业务内容未变，仅验收解析协议派生",
+            "source_snapshot_ref": {"snapshot_id": old_snapshot.snapshot_id,
+                                    "version": old_snapshot.version,
+                                    "hash": old_snapshot.hash},
+            "source_race_snapshot_ref": race.to_json()["snapshot_ref"],
+            "model_called": False,
+            "at": now_iso(),
+        }
+        derived = Race(snapshot_id=snapshot.snapshot_id, snapshot_version=snapshot.version,
+                       snapshot_hash=snapshot.hash, groups={}, attempts=deepcopy(race.attempts),
+                       created_at=now_iso(), features_fingerprint=fingerprint,
+                       protocol_version=race.protocol_version, derived_from=derivation)
+        archive = root / f"race.v{old_snapshot.version}.json"
+        if not archive.exists():
+            write_json(archive, race.to_json())
+        for group, state in race.groups.items():
+            new_state = GroupState(group=group, state=state.state, attempts=state.attempts,
+                                   draft_hash=state.draft_hash, error=deepcopy(state.error),
+                                   duration_ms=state.duration_ms, started_at=state.started_at,
+                                   finished_at=state.finished_at)
+            draft = old_drafts.get(group)
+            if state.state == "done":
+                if draft is None:
+                    new_state.state = "failed"
+                    new_state.error = {"code": "SOURCE_BINDING_MISMATCH",
+                                       "message": f"{group} 组草案缺失或不满足派生继承条件",
+                                       "path": "drafts"}
+                else:
+                    archived = root / "drafts" / f"DRAFT-{group}.v{old_snapshot.version}.json"
+                    if not archived.exists():
+                        write_json(archived, draft.to_json())
+                    inherited = replace(
+                        deepcopy(draft), snapshot_version=snapshot.version,
+                        snapshot_hash=snapshot.hash, features_fingerprint=fingerprint,
+                        derived_from={"derivation": "acceptance_normalization",
+                                      "reason": derivation["reason"],
+                                      "source_draft_id": draft.draft_id,
+                                      "source_draft_hash": draft.hash,
+                                      "source_snapshot_ref": derivation["source_snapshot_ref"],
+                                      "model_called": False, "at": now_iso()})
+                    try:
+                        valid = _inheritable_draft(inherited, snapshot)
+                    except ContractError as error:
+                        valid = False
+                        new_state.state = "failed"
+                        new_state.error = {"code": error.code, "message": error.message,
+                                           "path": error.path}
+                    if valid:
+                        derived.drafts[group] = inherited
+                        new_state.state = "done"
+                        new_state.draft_hash = inherited.hash
+                        new_state.error = None
+                    elif new_state.state != "failed":
+                        new_state.state = "failed"
+                        new_state.error = {"code": "SOURCE_BINDING_MISMATCH",
+                                           "message": f"{group} 组草案不满足派生继承条件",
+                                           "path": "drafts"}
+            derived.groups[group] = new_state
+        save_race(derived, root)
+        return derived
+    except (OSError, ValueError, TypeError, KeyError, ContractError):
+        return None
 
 
 def retry_failed(directory: str | Path, *, max_attempts: int = 1,

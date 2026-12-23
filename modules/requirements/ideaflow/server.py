@@ -51,7 +51,7 @@ from .drafts import Draft
 from .snapshot import Snapshot, load as load_snapshot
 from .tradeoffs import build_tradeoffs
 from .specflow import CASE_NAMES, classify_stop, load_case, run as run_spec
-from .storage import content_hash, read_json, write_json
+from .storage import content_hash, now_iso, read_json, write_json
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 STATIC_TYPES = {
@@ -1936,21 +1936,98 @@ def _waiting_change_preview_job(store: JobStore, target: Path) -> Job | None:
     return max(jobs, key=lambda job: job.started_at, default=None)
 
 
+def _controlled_repair_request(body):
+    if not isinstance(body, dict):
+        return None
+    for key in ("repair", "controlled_repair", "targeted_repair"):
+        if key in body and body[key]:
+            value = body[key]
+            return value if isinstance(value, dict) else {"requested": value}
+    mode = str(body.get("mode") or "").strip()
+    if mode in {"repair", "targeted_repair", "controlled_repair"}:
+        return {"mode": mode, "requested": body.get("tasks") or body.get("targets") or []}
+    return None
+
+
+def _repair_attempt_dirs(target: Path) -> list[Path]:
+    return sorted(path for path in target.parent.glob(f"{target.name}-repair-*")
+                  if path.is_dir())
+
+
+def _existing_repair_attempt(target: Path, fingerprint: str) -> Path | None:
+    for path in reversed(_repair_attempt_dirs(target)):
+        try:
+            meta = read_json(path / "attempt.json") or {}
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(meta, dict) or meta.get("request_fingerprint") != fingerprint:
+            continue
+        try:
+            flow = read_json(path / "flow.json") or {}
+        except (OSError, ValueError, TypeError):
+            flow = {}
+        if _finished(path) and str(flow.get("status") or "") in {"confirmed", "done"}:
+            return path
+    return None
+
+
+def _create_repair_attempt(target: Path, repair: dict[str, Any], fingerprint: str) -> Path:
+    suffix = 2
+    while True:
+        candidate = target.parent / f"{target.name}-repair-{suffix}"
+        if not candidate.exists():
+            break
+        suffix += 1
+    shutil.copytree(target, candidate)
+    snapshot = _read_json(candidate / "snapshot.json") or {}
+    spec = _read_json(candidate / "spec.json") or {}
+    meta = {
+        "attempt_id": candidate.name,
+        "kind": "controlled_repair",
+        "parent_run_id": target.name,
+        "parent_dir": str(target),
+        "request": repair,
+        "request_fingerprint": fingerprint,
+        "source_snapshot_ref": {"snapshot_id": snapshot.get("snapshot_id"),
+                                "version": snapshot.get("version"),
+                                "hash": snapshot.get("hash")},
+        "source_spec_ref": {"spec_id": spec.get("spec_id"),
+                            "version": spec.get("version"), "hash": spec.get("hash")},
+        "created_at": now_iso(),
+    }
+    write_json(candidate / "attempt.json", meta)
+    return candidate
+
+
 def _resume_run(store, target, body, runtime):
-    rid = target.name
+    source = target
+    rid = source.name
     for job in store.jobs_for(target):
         if _is_active_execution_job(job):
             if job._cancelled:
                 raise ApiError(409, "JOB_BUSY", "任务正在停止")
             job.set_paused(False)
             return 200, dict(job_id=job.id, state=job.state, resumed=True, existing=True, run_id=rid)
+    repair = _controlled_repair_request(body)
+    attempt_meta = None
     if _finished(target):
-        return 200, dict(already_done=True, run_id=rid, run=load_run(store.runs_dir, rid))
+        if repair is None:
+            return 200, dict(already_done=True, run_id=rid, run=load_run(store.runs_dir, rid))
+        fingerprint = content_hash({"parent": target.name, "repair": repair})
+        existing = _existing_repair_attempt(target, fingerprint)
+        if existing is not None:
+            return 200, dict(already_done=True, run_id=existing.name,
+                             parent_run_id=target.name, repair=True,
+                             run=load_run(store.runs_dir, existing.name))
+        target = _create_repair_attempt(target, repair, fingerprint)
+        attempt_meta = read_json(target / "attempt.json")
+        rid = target.name
     checkpoint = max(target.glob("discussion/*/checkpoint.json"),
                      key=lambda path: path.stat().st_mtime_ns, default=None)
     if checkpoint is None and (target / "checkpoint.json").is_file():
         checkpoint = target / "checkpoint.json"
-    data = store.checkpoints.read_job_meta(rid) or _legacy_options(target, checkpoint)
+    data = (store.checkpoints.read_job_meta(source.name)
+            or _legacy_options(target, checkpoint))
     if not data.get("idea"):
         idea = ""
         if checkpoint is not None and Path(checkpoint).is_file():
@@ -1970,7 +2047,10 @@ def _resume_run(store, target, body, runtime):
                                          "require_snapshot_confirmation", "answer_timeout")
                if key in data}
     options.update({key: body[key] for key in ("live", "backend", "confirmed_by",
-                                               "require_snapshot_confirmation") if key in body})
+                                               "require_snapshot_confirmation",
+                                               "llm", "cli_roles", "case",
+                                               "max_rounds", "threshold")
+                    if key in body})
     options.setdefault("confirm_inputs", data.get("state") == "awaiting_human")
     options = _parse_generate(options, runtime)
     records = {row["question_id"]: row for row in data.get("answered_questions", [])}
@@ -1991,7 +2071,11 @@ def _resume_run(store, target, body, runtime):
     job = store.create(**options)
     store.attach_run(job, rid, target)
     store.submit(job)
-    return 202, dict(job_id=job.id, state=job.state, run_id=rid, resumed=True)
+    response = dict(job_id=job.id, state=job.state, run_id=rid, resumed=True)
+    if attempt_meta is not None:
+        response.update(parent_run_id=source.name, new_attempt=True,
+                        attempt=attempt_meta)
+    return 202, response
 
 
 def make_server(host: str, port: int, runs_dir: str | Path, *,

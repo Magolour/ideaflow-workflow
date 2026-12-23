@@ -80,9 +80,7 @@ def _parse_labeled(body: str) -> dict[str, str] | None:
     expected = next((parts[key] for key in _LABEL_ORDER
                      if key in _EXPECTED_KEYS and parts.get(key)), "")
     has_expected_marker = any(key in _EXPECTED_KEYS for key in parts)
-    if not action and not expected:
-        return None
-    if not action and not preconditions_only(parts):
+    if not action and not expected and not preconditions_only(parts):
         return None
     return {"preconditions": precondition, "action": action,
             "expected": expected, "input": action,
@@ -106,7 +104,14 @@ def _split_arrow(value: str) -> tuple[str, str]:
     return left, right
 
 
-ACCEPTANCE_PROTOCOL_VERSION = 2
+ACCEPTANCE_PROTOCOL_VERSION = 3
+def _arrow_segments(value: str) -> list[str]:
+    text = str(value or "").strip()
+    if not text:
+        return []
+    return [part.strip() for part in _ACCEPTANCE_DELIMITER.split(text) if part.strip()]
+
+
 
 _LEGACY_LABELED_PART = re.compile(
     r"(?P<label>前提条件|前置条件|前提|操作|动作|步骤|输入|预期结果|预期|结果)\s*[:：]\s*"
@@ -196,7 +201,9 @@ def parse_acceptance(text: Any) -> dict[str, str]:
     base = {
         "source_id": source_id, "body": body or raw, "raw": raw,
         "input": "", "expected": "", "action": "", "preconditions": "",
+        "steps": _arrow_segments(body),
         "parse_status": "ambiguous", "ambiguity_reason": "",
+        "protocol_version": ACCEPTANCE_PROTOCOL_VERSION,
     }
 
     pair = _AC_INPUT_EXPECTED.search(body)
@@ -213,10 +220,30 @@ def parse_acceptance(text: Any) -> dict[str, str]:
         action = labeled["action"]
         expected = labeled["expected"]
         precondition = labeled["preconditions"]
+        if precondition and not action and not expected:
+            segments = _arrow_segments(precondition)
+            if len(segments) >= 3:
+                precondition = segments[0]
+                action = " → ".join(segments[1:-1])
+                expected = segments[-1]
+                return {**base, "input": action, "action": action, "expected": expected,
+                        "preconditions": precondition,
+                        "steps": [precondition, *segments[1:]],
+                        "parse_status": "structured", "ambiguity_reason": ""}
+            if len(segments) == 2:
+                return {**base, "input": precondition, "steps": segments,
+                        "preconditions": segments[0],
+                        "parse_status": "needs_normalization",
+                        "ambiguity_reason": "前提标签后只有一个箭头，动作与预期边界不确定，需定向归一化"}
         if action and not expected:
-            left, right = _split_arrow(action)
-            if left and right:
-                action, expected = left, right
+            segments = _arrow_segments(action)
+            if len(segments) == 2:
+                action, expected = segments[0], segments[1]
+            elif len(segments) > 2:
+                return {**base, "input": action, "action": action,
+                        "preconditions": precondition, "steps": segments,
+                        "parse_status": "needs_normalization",
+                        "ambiguity_reason": "操作标签下包含多个箭头，需定向归一化动作与预期边界"}
             elif labeled.get("has_expected_marker") and _EXPECTED_MARKER.search(body):
                 return {**base, "input": action, "action": action,
                         "preconditions": precondition,
@@ -230,19 +257,29 @@ def parse_acceptance(text: Any) -> dict[str, str]:
         else:
             status = "ambiguous"
             reason = "分段验收缺少动作或预期标签内容"
+        if status == "structured":
+            steps = ([precondition] if precondition else []) + [action, expected]
+        else:
+            steps = list(base.get("steps") or [])
         return {**base, "input": action, "action": action, "expected": expected,
-                "preconditions": precondition,
+                "preconditions": precondition, "steps": steps,
                 "parse_status": status, "ambiguity_reason": reason}
 
-    left, right = _split_arrow(body)
-    if left and right:
-        input_text = re.sub(r"^(?:输入|操作|步骤)\s*[:：]\s*", "", left).strip()
-        expected = re.sub(r"^预期\s*(?:结果)?\s*[:：]\s*", "", right).strip()
+    segments = _arrow_segments(body)
+    if len(segments) >= 3:
+        return {**base, "input": body, "steps": segments,
+                "parse_status": "needs_normalization",
+                "ambiguity_reason": "无标签多箭头验收，已保留原文和步骤，需定向归一化前提/动作/预期"}
+    if len(segments) == 2:
+        input_text = re.sub(r"^(?:输入|操作|步骤)\s*[:：]\s*", "", segments[0]).strip()
+        expected = re.sub(r"^预期\s*(?:结果)?\s*[:：]\s*", "", segments[1]).strip()
         if input_text and expected:
             return {**base, "input": input_text, "action": input_text,
-                    "expected": expected, "parse_status": "structured"}
+                    "expected": expected, "steps": segments,
+                    "parse_status": "structured"}
         return {**base, "input": input_text, "expected": expected,
-                "action": input_text, "parse_status": "conversion_failed",
+                "action": input_text, "steps": segments,
+                "parse_status": "conversion_failed",
                 "ambiguity_reason": "验收文本箭头一侧为空，程序未能拆分动作与预期"}
 
     if _ACCEPTANCE_DELIMITER.search(body) or (
@@ -284,6 +321,17 @@ def acceptance_semantics(value: Any) -> dict[str, Any]:
         result.update(status="vague", reason="验收只写空泛感受或通用兜底表述")
         return result
     parsed = parse_acceptance(text)
+    if parsed.get("parse_status") == "needs_normalization":
+        result.update(steps=list(parsed.get("steps") or []),
+                      action=str(parsed.get("action") or "").strip(),
+                      expected=str(parsed.get("expected") or "").strip(),
+                      preconditions=str(parsed.get("preconditions") or "").strip(),
+                      input=str(parsed.get("input") or ""),
+                      source_id=str(parsed.get("source_id") or ""),
+                      body=str(parsed.get("body") or text),
+                      status="needs_normalization",
+                      reason=str(parsed.get("ambiguity_reason") or "验收需定向归一化"))
+        return result
     if parsed.get("parse_status") == "conversion_failed":
         result.update(action=str(parsed.get("action") or "").strip(),
                       expected=str(parsed.get("expected") or "").strip(),
@@ -349,7 +397,7 @@ def is_valid_acceptance(value: Any) -> bool:
     if len(text) < 6:
         return False
     semantics = acceptance_semantics(text)
-    if semantics["status"] == "valid":
+    if semantics["status"] in {"valid", "needs_normalization"}:
         return True
     if semantics["status"] == "needs_review":
         # 关键词和固定结构只产生疑点；有明确动作与结果线索时不能仅凭词表缺失判失败。

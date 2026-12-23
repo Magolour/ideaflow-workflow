@@ -64,14 +64,18 @@ TYPE_SEVERITY = {
     "SHARED_RESOURCE_CONTRACT_CONFLICT": "blocking",
     "SHARED_RESOURCE_OWNER_MISSING": "blocking",
     "SHARED_RESOURCE_INTERFACE_MISSING": "blocking",
+    "SHARED_RESOURCE_INTERFACE_INVALID": "blocking",
+    "SHARED_RESOURCE_CONTRACT_MISSING": "blocking",
     "DESIGN_CONVERSION_ERROR": "blocking",
     "DESIGN_REFERENCE_INVALID": "blocking",
     "DESIGN_MODULE_INCOMPLETE": "blocking",
     "MULTIPAGE_NOT_DESIGNED": "blocking",
     "DESIGN_CAPABILITY_GAP": "blocking",
     "REQUIREMENT_DESIGN_UNBOUND": "blocking",
+    "REQUIREMENT_DETAIL_UNBOUND": "blocking",
     "STARTUP_AUTO_OPEN_MISSING": "blocking",
     "ACCEPTANCE_CONVERSION_FAILED": "blocking",
+    "ACCEPTANCE_NEEDS_NORMALIZATION": "blocking",
 }
 TYPE_LABEL = {
     "COVERAGE_MISSING_DECISION": "需求没有对应决策",
@@ -114,14 +118,18 @@ TYPE_LABEL = {
     "SHARED_RESOURCE_CONTRACT_CONFLICT": "共享资源契约不一致",
     "SHARED_RESOURCE_OWNER_MISSING": "共享资源缺少维护方",
     "SHARED_RESOURCE_INTERFACE_MISSING": "共享资源缺少访问接口",
+    "SHARED_RESOURCE_INTERFACE_INVALID": "共享资源接口引用无效",
+    "SHARED_RESOURCE_CONTRACT_MISSING": "共享资源缺少完整契约定义",
     "DESIGN_CONVERSION_ERROR": "设计转换失败",
     "DESIGN_REFERENCE_INVALID": "设计引用无法解析",
     "DESIGN_MODULE_INCOMPLETE": "设计模块说明不完整",
     "MULTIPAGE_NOT_DESIGNED": "多页面要求未落实为页面设计",
     "DESIGN_CAPABILITY_GAP": "设计不满足已登记运行能力",
     "REQUIREMENT_DESIGN_UNBOUND": "冻结要求未绑定到设计或验收",
+    "REQUIREMENT_DETAIL_UNBOUND": "冻结要求的关键细节未落实到设计",
     "STARTUP_AUTO_OPEN_MISSING": "启动后自动打开首页未设计",
     "ACCEPTANCE_CONVERSION_FAILED": "验收文本转换失败",
+    "ACCEPTANCE_NEEDS_NORMALIZATION": "验收待定向归一化",
 }
 
 MEASURABLE = re.compile(
@@ -151,6 +159,9 @@ def _acceptance_decidability(row: dict[str, Any]) -> tuple[bool, str, str]:
     if status == "conversion_failed":
         return False, "conversion_failed", (str(row.get("ambiguity_reason") or "").strip()
                                              or "验收文本转换失败：程序未能拆分动作与预期")
+    if status == "needs_normalization":
+        return False, "needs_normalization", (str(row.get("ambiguity_reason") or "").strip()
+                                               or "验收含多个箭头，需定向归一化前提、动作与预期")
     if status == "ambiguous":
         return False, "ambiguous", (str(row.get("ambiguity_reason") or "").strip()
                                      or "验收文本无法可靠分离动作与预期，需补全或定向复核")
@@ -837,6 +848,17 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
 
     measurable = 0
     ambiguous = 0
+    frozen_semantics: dict[str, dict[str, Any]] = {}
+    for requirement in getattr(snapshot, "requirements", []) or []:
+        ids = requirement.get("acceptance_ids") or []
+        semantics = requirement.get("acceptance_semantics") or []
+        for index, semantic in enumerate(semantics):
+            if not isinstance(semantic, dict):
+                continue
+            key = str(ids[index] if index < len(ids) else
+                      semantic.get("source_id") or "")
+            if key:
+                frozen_semantics[key] = semantic
     seen_acceptance: dict[str, dict[str, Any]] = {}
     seen_source: dict[str, dict[str, Any]] = {}
     seen_merge_keys: dict[tuple[str, tuple[str, ...]], str] = {}
@@ -892,7 +914,9 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
             raw = str(row.get("raw") or "")
             if raw:
                 from .acceptance import parse_acceptance
-                parsed = parse_acceptance(raw)
+                parsed = (frozen_semantics.get(source_id)
+                          or frozen_semantics.get(row_id)
+                          or parse_acceptance(raw))
                 if parsed["parse_status"] == "structured":
                     if (str(row.get("expected") or "").strip()
                             and str(row.get("expected") or "").strip() != parsed["expected"]):
@@ -913,7 +937,9 @@ def audit_spec(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
             if kind == "ambiguous":
                 ambiguous += 1
             issue_type = ("ACCEPTANCE_CONVERSION_FAILED"
-                          if kind == "conversion_failed"
+                          if kind == "conversion_failed" else
+                          "ACCEPTANCE_NEEDS_NORMALIZATION"
+                          if kind == "needs_normalization"
                           else "ACCEPTANCE_NOT_MEASURABLE")
             _issue(issues, issue_type,
                    f"{row['id']} 不满足可判定条件（{reason}）："

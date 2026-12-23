@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import builtins
+import json
 import keyword
 import re
 
@@ -379,10 +380,27 @@ def validate_shared_resource_contracts(payload: Any) -> list[dict[str, Any]]:
     return issues
 
 
-def attach_shared_resources(contract: dict[str, Any], modules: list[dict[str, Any]]) -> dict[str, Any]:
+def attach_shared_resources(contract: dict[str, Any], modules: list[dict[str, Any]],
+                            *, declared: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """把显式共享资源契约放进交付契约；没有声明时不强制新增资源。"""
     payload = {"modules": modules, "delivery_contract": contract}
     resources = collect_shared_resources(payload)
+    if declared:
+        canonical = collect_shared_resources(
+            {"delivery_contract": {"shared_resources": declared}})
+        by_id = {str(row.get("id") or ""): row for row in resources}
+        merged: list[dict[str, Any]] = []
+        for resource in canonical:
+            base = by_id.pop(str(resource.get("id") or ""), {})
+            combined = {**base, **resource}
+            for key in ("name", "kind", "owner_module", "contract_version", "contract_hash",
+                        "contract_definition", "access_interface", "interfaces",
+                        "consumers", "consumer_modules"):
+                if not combined.get(key) and base.get(key):
+                    combined[key] = deepcopy(base.get(key))
+            merged.append(combined)
+        merged.extend(by_id.values())
+        resources = merged
     if not resources and not (contract or {}).get("shared_resources"):
         return contract
     result = deepcopy(contract)
@@ -1117,9 +1135,23 @@ def acceptance_contract_rows(item: dict[str, Any], module_ids: list[str],
     rows: list[dict[str, Any]] = []
     stored_ids = [str(item_id) for item_id in (item.get("acceptance_ids") or [])
                   if str(item_id).strip()]
+    frozen_semantics = item.get("acceptance_semantics") or []
     for index, value in enumerate(values, 1):
-        parsed = _parse_acceptance_text(value)
-        source_id = parsed["source_id"]
+        frozen = (frozen_semantics[index - 1]
+                  if index - 1 < len(frozen_semantics)
+                  and isinstance(frozen_semantics[index - 1], dict) else None)
+        frozen_raw = str((frozen or {}).get("raw") or (frozen or {}).get("body") or "").strip()
+        if (frozen and frozen_raw == str(value).strip()
+                and str(frozen.get("parse_status") or "") in {
+                    "structured", "needs_normalization", "ambiguous", "conversion_failed"}):
+            parsed = deepcopy(frozen)
+            parsed["raw"] = str(frozen.get("raw") or value)
+            parsed["body"] = str(frozen.get("body") or parsed["raw"])
+            parsed["input"] = str(frozen.get("input") or frozen.get("action") or "")
+            parsed["expected"] = str(frozen.get("expected") or "")
+        else:
+            parsed = _parse_acceptance_text(value)
+        source_id = str(parsed.get("source_id") or "")
         body, input_text, expected = parsed["body"], parsed["input"], parsed["expected"]
         if source_id:
             acceptance_id = (source_id if source_id.startswith("ACC-")
@@ -1142,6 +1174,8 @@ def acceptance_contract_rows(item: dict[str, Any], module_ids: list[str],
             "input": input_text,
             "expected": expected,
             "action": parsed["action"],
+            "steps": list(parsed.get("steps") or []),
+            "acceptance_protocol_version": parsed.get("protocol_version"),
             "parse_status": parsed["parse_status"],
             "preconditions": _merged_preconditions(item, parsed),
             "errors": [str(x) for x in (item.get("exceptions") or item.get("errors") or [])
@@ -1926,6 +1960,77 @@ def convert_design_to_spec(
             if declaration not in declared:
                 declared.append(declaration)
 
+    # 共享资源：规范化 contract_definition 与稳定接口引用。
+    def resource_interface_names(value: Any) -> list[str]:
+        text = str(value or "").strip()
+        if not text:
+            return []
+        if "(" in text or "/" in text or "、" in text or "；" in text or ":" in text or "：" in text:
+            names = re.findall(r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\(", text)
+            return list(dict.fromkeys(names))
+        return [text] if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", text) else []
+
+    module_interfaces: dict[str, dict[str, str]] = {}
+    for module in modules:
+        lookup: dict[str, str] = {}
+        for interface in module.get("interfaces") or []:
+            if not isinstance(interface, dict):
+                continue
+            iface_id = str(interface.get("interface_id") or interface.get("name") or "")
+            for key in (interface.get("name"), iface_id):
+                if str(key or "").strip():
+                    lookup[str(key).strip()] = iface_id
+        module_interfaces[str(module.get("id") or "")] = lookup
+
+    for resource in resources:
+        definition = (resource.get("contract_definition")
+                      if resource.get("contract_definition") not in (None, "", [], {})
+                      else next((resource.get(key) for key in
+                                 ("contract", "schema", "definition", "model")
+                                 if resource.get(key) not in (None, "", [], {})), None))
+        if definition is not None:
+            resource["contract_definition"] = deepcopy(definition)
+            if not str(resource.get("contract_hash") or "").strip():
+                resource["contract_hash"] = content_hash(definition)
+        elif not str(resource.get("contract_hash") or "").strip():
+            resource["contract_hash"] = ""
+        owner_id = str(resource.get("owner_module") or "")
+        access_text = (resource.get("access_interface") or resource.get("interfaces")
+                       or resource.get("access"))
+        refs: list[str] = []
+        if isinstance(access_text, list):
+            for item in access_text:
+                refs.extend(resource_interface_names(item))
+        else:
+            refs.extend(resource_interface_names(access_text))
+        refs = list(dict.fromkeys(refs))
+        lookup = module_interfaces.get(owner_id) or {}
+        if refs and ("(" in str(access_text) or "/" in str(access_text)
+                     or "、" in str(access_text) or "；" in str(access_text)
+                     or ":" in str(access_text) or "：" in str(access_text)):
+            resolved_interfaces: list[str] = []
+            unresolved_interfaces: list[str] = []
+            for ref in refs:
+                iface_id = lookup.get(ref)
+                if iface_id:
+                    if iface_id not in resolved_interfaces:
+                        resolved_interfaces.append(iface_id)
+                else:
+                    unresolved_interfaces.append(ref)
+            resource["interface_ids"] = resolved_interfaces
+            resource["unresolved_interfaces"] = unresolved_interfaces
+            if unresolved_interfaces:
+                errors.append({
+                    "code": "SHARED_RESOURCE_INTERFACE_INVALID",
+                    "message": (f"共享资源 {resource.get('id')} 的访问接口引用无法解析到维护方 "
+                                f"{owner_id} 的公开接口：{'、'.join(unresolved_interfaces)}"),
+                    "resource_id": resource.get("id"),
+                })
+        elif refs:
+            resolved = [lookup[ref] for ref in refs if ref in lookup]
+            resource["interface_ids"] = list(dict.fromkeys(resolved))
+            resource["unresolved_interfaces"] = []
+
     # 交付物：类别、实际路径、产出模块、页面与启动关系。
     deliverables = normalize_deliverables(design, modules)
     module_by_id = {m["id"]: m for m in modules}
@@ -2510,6 +2615,8 @@ def _design_state_issues(snapshot: Snapshot, trial: dict[str, Any], *,
         elif code == "DESIGN_UNRESOLVED_REQUIREMENT_REF":
             add("DESIGN_REFERENCE_INVALID", message,
                 module_ids=[str(error.get("module_key") or "")])
+        elif code == "SHARED_RESOURCE_INTERFACE_INVALID":
+            add("SHARED_RESOURCE_INTERFACE_INVALID", message)
         else:
             add("DESIGN_CONVERSION_ERROR", message,
                 module_ids=[str(error.get("module_key") or "")])
@@ -2656,6 +2763,14 @@ def _design_state_issues(snapshot: Snapshot, trial: dict[str, Any], *,
                    or resource.get("interfaces") or resource.get("api") or "").strip():
             add("SHARED_RESOURCE_INTERFACE_MISSING",
                 f"共享资源 {rid} 没有说明访问接口")
+        if resource.get("unresolved_interfaces"):
+            add("SHARED_RESOURCE_INTERFACE_INVALID",
+                f"共享资源 {rid} 引用了维护方不存在的公开接口："
+                + "、".join(str(x) for x in resource.get("unresolved_interfaces") or []))
+        if (resource.get("contract_definition") in (None, "", [], {})
+                and any(key in resource for key in ("contract", "schema", "definition"))):
+            add("SHARED_RESOURCE_CONTRACT_MISSING",
+                f"共享资源 {rid} 缺少规范化的 contract_definition 定义")
     version_by_resource: dict[str, set[str]] = {}
     for module in modules:
         for item in module.get("shared_resources") or []:
@@ -2913,6 +3028,37 @@ def _design_state_issues(snapshot: Snapshot, trial: dict[str, Any], *,
 
     # 冻结要求与设计/验收绑定。
     requirements = list(getattr(snapshot, "requirements", []) or [])
+    detail_keywords = (
+        (("分数段", "分数分布"),
+         ("分数段", "score_band", "score_bands", "bands", "distribution", "分数分布")),
+    )
+    for item in requirements:
+        rid = str(item.get("id") or "")
+        requirement_text = " ".join([
+            str(item.get("text") or ""),
+            " ".join(str(x) for x in item.get("normal_flow") or []),
+            " ".join(str(x) for x in item.get("rules") or []),
+        ])
+        for triggers, accepted in detail_keywords:
+            if not any(token in requirement_text for token in triggers):
+                continue
+            covering = [module for module in modules
+                        if rid in (module.get("requirement_ids") or [])]
+            evidence = json.dumps([
+                (module.get("interfaces") or []) for module in covering
+            ], ensure_ascii=False)
+            if not any(token in evidence for token in accepted):
+                add("REQUIREMENT_DETAIL_UNBOUND",
+                    f"冻结需求 {rid} 要求“分数段分布”，但覆盖模块的接口与返回结构未体现"
+                    "分数段区间、人数统计及空班级/未录成绩处理",
+                    requirement_ids=[rid], scope="design",
+                    target_modules=[{"module_key": m.get("module_key"),
+                                     "module_id": m.get("id"), "name": m.get("name")}
+                                    for m in covering],
+                    required_detail={"name": "分数段分布",
+                                     "fields": ["average", "pass_rate", "bands"],
+                                     "rules": ["区间边界明确", "每个有效成绩只进入一个区间",
+                                               "未录成绩和空班级单独处理", "退课/改分后按现存记录重算"]})
     if modules:
         covered = {str(ref) for module in modules
                    for ref in module.get("requirement_ids") or []}
@@ -3679,7 +3825,8 @@ def build_spec(snapshot: Snapshot, drafts: dict[str, Draft],
                 **({key: gap[key] for key in ("scope", "severity", "category", "target_refs",
                                              "verification") if key in gap}),
             })
-        contract = attach_shared_resources(contract, modules)
+        contract = attach_shared_resources(contract, modules,
+                                           declared=converted["shared_resources"])
         module_bindings = {
             module["id"]: {
                 "design_keys": [str(module.get("module_key") or "").casefold(),
@@ -4324,7 +4471,8 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
                 **({key: gap[key] for key in ("scope", "severity", "category", "target_refs",
                                              "verification") if key in gap}),
             })
-        contract = attach_shared_resources(contract, modules)
+        contract = attach_shared_resources(contract, modules,
+                                           declared=converted["shared_resources"])
         module_bindings = {
             module["id"]: {
                 "design_keys": [str(module.get("module_key") or "").casefold(),

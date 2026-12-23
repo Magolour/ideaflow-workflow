@@ -260,8 +260,6 @@ class Snapshot:
     def freeze_acceptance_semantics(self) -> None:
         """在哈希计算前冻结规范化验收内容，后续解析器升级不能改变已冻结哈希。"""
         for item in self.items:
-            if item.get("type") != "requirement":
-                continue
             values = item.get("acceptance") or []
             item["acceptance_semantics"] = [parse_acceptance(value) for value in values]
             item["acceptance_protocol_version"] = self.acceptance_protocol_version
@@ -291,17 +289,22 @@ class Snapshot:
                     str(value) for value in (item.get("acceptance_ids") or [])
                 ] or [f"ACC-{item['id']}-{index:02d}"
                       for index in range(1, len(item.get("acceptance") or []) + 1)]
-                if self.hash_version >= 3:
-                    frozen = item.get("acceptance_semantics")
-                    if isinstance(frozen, list) and len(frozen) == len(item.get("acceptance") or []):
-                        row["acceptance_semantics"] = deepcopy(frozen)
-                    else:
-                        row["acceptance_semantics"] = [
-                            parse_acceptance(value) for value in item.get("acceptance") or []
-                        ]
+                values = item.get("acceptance") or []
+                frozen = item.get("acceptance_semantics")
+                has_frozen = isinstance(frozen, list) and len(frozen) == len(values)
+                if self.hash_version >= 3 and self.acceptance_protocol_version >= 3:
+                    if values and not has_frozen:
+                        raise ContractError(
+                            "SNAPSHOT_FROZEN_FIELDS_MISSING",
+                            f"快照条目 {item.get('id')} 缺少已冻结的验收语义", "items")
+                    row["acceptance_semantics"] = deepcopy(frozen) if has_frozen else []
+                elif self.hash_version >= 3:
+                    # 历史协议：有冻结语义用冻结值；旧版本未冻结的条目按旧解析规则验证。
+                    row["acceptance_semantics"] = (deepcopy(frozen) if has_frozen else [
+                        parse_acceptance_legacy(value) for value in values])
                 else:
                     row["acceptance_semantics"] = [
-                        parse_acceptance_legacy(value) for value in item.get("acceptance") or []
+                        parse_acceptance_legacy(value) for value in values
                     ]
             items.append(row)
         content: dict[str, Any] = {"items": items}
@@ -312,6 +315,109 @@ class Snapshot:
         if self.hash_version >= 3:
             content["acceptance_protocol_version"] = self.acceptance_protocol_version
         return content
+
+    def business_content(self) -> dict[str, Any]:
+        """业务正文/范围/规则/交付契约与 ACC 原文指纹，不含解析后的验收语义与版本。"""
+        content = deepcopy(self._content())
+        for row in content.get("items") or []:
+            row.pop("acceptance_semantics", None)
+        content.pop("acceptance_protocol_version", None)
+        content.pop("hash_version", None)
+        return content
+
+    def business_fingerprint(self) -> str:
+        return content_hash(self.business_content())
+
+    def inherits_from(self, parent: "Snapshot") -> bool:
+        """仅当业务内容、ACC 原文和交付契约未变时，才允许下游按派生版本继承。"""
+        if self.snapshot_id != parent.snapshot_id:
+            return False
+        if self.version <= parent.version:
+            return False
+        if self.parent_version is not None and self.parent_version != parent.version:
+            if not any(str(row.get("hash") or "") == parent.hash for row in self.history):
+                return False
+        return self.business_fingerprint() == parent.business_fingerprint()
+
+    def with_normalized_acceptance(self, normalized: dict[str, dict[str, Any]],
+                                   *, reason: str = "",
+                                   review: list[dict[str, Any]] | None = None,
+                                   source_protocol_version: int | None = None,
+                                   parent_hash: str | None = None) -> "Snapshot":
+        """基于旧快照生成带定向归一化验收语义的新版本；保留原文与 ACC 编号。
+
+        新版本始终从 draft 开始，必须重新通过确认/发布门禁，不能原地沿用 confirmed。
+        """
+        items = deepcopy(self.items)
+        changed = False
+        for item in items:
+            if (item.get("type") != "requirement"):
+                values = item.get("acceptance") or []
+                existing = item.get("acceptance_semantics") or []
+                if len(existing) != len(values):
+                    item["acceptance_semantics"] = [parse_acceptance(v) for v in values]
+                item["acceptance_protocol_version"] = ACCEPTANCE_PROTOCOL_VERSION
+                item["acceptance_ids"] = [
+                    str(value) for value in (item.get("acceptance_ids") or [])
+                ] or [f"ACC-{item['id']}-{index:02d}" for index in range(1, len(values)+1)]
+                continue
+            acc_ids = item.get("acceptance_ids") or []
+            values = item.get("acceptance") or []
+            semantics = item.get("acceptance_semantics") or []
+            for index, value in enumerate(values):
+                acc_id = str(acc_ids[index] if index < len(acc_ids) else "")
+                payload = normalized.get(acc_id)
+                if not isinstance(payload, dict):
+                    continue
+                raw = str(value)
+                action = str(payload.get("action") or "").strip()
+                expected = str(payload.get("expected") or "").strip()
+                preconditions = str(payload.get("preconditions") or "").strip()
+                if not action or not expected:
+                    continue
+                steps = list(payload.get("steps") or
+                             ([preconditions] if preconditions else []) + [action, expected])
+                if not steps or steps[-1] != expected:
+                    steps = [*steps, expected]
+                sem = {
+                    "source_id": acc_id, "body": raw, "raw": raw,
+                    "input": action, "action": action, "expected": expected,
+                    "preconditions": preconditions,
+                    "steps": steps,
+                    "parse_status": "structured", "ambiguity_reason": "",
+                    "protocol_version": ACCEPTANCE_PROTOCOL_VERSION,
+                }
+                if index < len(semantics) and semantics[index] != sem:
+                    semantics[index] = sem
+                    changed = True
+                elif index >= len(semantics):
+                    semantics.append(sem)
+                    changed = True
+            item["acceptance_semantics"] = semantics
+            item["acceptance_protocol_version"] = ACCEPTANCE_PROTOCOL_VERSION
+        snapshot = Snapshot(
+            snapshot_id=self.snapshot_id, version=self.version + 1,
+            status="draft", items=items, raw_text=self.raw_text,
+            created_at=now_iso(), parent_version=self.version,
+            confirmed_by=None, confirmed_at=None,
+            retired_ids=list(self.retired_ids), history=list(self.history),
+            publication=None, product=deepcopy(self.product),
+            hash_version=3, acceptance_protocol_version=ACCEPTANCE_PROTOCOL_VERSION,
+            freeze_on_init=False,
+        )
+        record = {"version": snapshot.version, "hash": snapshot.hash,
+                  "reason": reason or "验收定向归一化：生成新快照版本",
+                  "actor": "normalization", "at": now_iso(),
+                  "derivation": "acceptance_normalization",
+                  "parent_version": self.version,
+                  "parent_hash": parent_hash or self.hash,
+                  "source_protocol_version": (source_protocol_version
+                                              if source_protocol_version is not None
+                                              else self.acceptance_protocol_version),
+                  "acceptance_protocol_version": ACCEPTANCE_PROTOCOL_VERSION,
+                  "review": deepcopy(review or [])}
+        snapshot.history = [*self.history, record]
+        return snapshot
 
     def migrate_acceptance(self, *, reason: str = "") -> "Snapshot":
         """旧解析协议快照迁移为新版本；旧下游绑定因版本/哈希变化自动失效。"""
@@ -324,8 +430,15 @@ class Snapshot:
             publication=None, product=deepcopy(self.product),
             hash_version=3, acceptance_protocol_version=ACCEPTANCE_PROTOCOL_VERSION,
         )
-        migrated.history = self._append_history(
-            migrated, reason or "验收解析协议迁移：冻结新规范化内容，需重新确认", "migration")
+        migrated.history = [*self.history, {
+            "version": migrated.version, "hash": migrated.hash,
+            "reason": reason or "验收解析协议迁移：冻结新规范化内容，需重新确认",
+            "actor": "migration", "at": now_iso(),
+            "derivation": "acceptance_protocol_migration",
+            "parent_version": self.version, "parent_hash": self.hash,
+            "source_protocol_version": self.acceptance_protocol_version,
+            "acceptance_protocol_version": ACCEPTANCE_PROTOCOL_VERSION,
+        }]
         return migrated
 
     def by_id(self, item_id: str) -> dict[str, Any]:
@@ -546,9 +659,9 @@ class Snapshot:
             )
         except KeyError as error:
             raise ContractError("INVALID_SNAPSHOT", f"快照缺少字段 {error}", "snapshot") from None
-        if hash_version >= 3:
+        if hash_version >= 3 and protocol_version >= 3:
             for item in snapshot.items:
-                if item.get("type") != "requirement":
+                if not (item.get("acceptance") or []):
                     continue
                 semantics = item.get("acceptance_semantics")
                 if (not isinstance(semantics, list)

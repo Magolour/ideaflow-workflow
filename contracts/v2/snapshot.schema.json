@@ -356,6 +356,40 @@
           },
           "at": {
             "$ref": "enums.schema.json#/$defs/timestamp"
+          },
+          "parent_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parent_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "derivation": {
+            "type": "string"
+          },
+          "source_protocol_version": {
+            "type": "integer"
+          },
+          "acceptance_protocol_version": {
+            "type": "integer"
+          },
+          "change_request_id": {
+            "type": "string"
+          },
+          "feedback_id": {
+            "type": "string"
+          },
+          "review": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
           }
         }
       }

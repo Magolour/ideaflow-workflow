@@ -2162,6 +2162,33 @@ DESIGN_REPAIR_RULE = (
 )
 
 
+ACCEPTANCE_NORMALIZE_HINT = (
+    '{"items":[{"acceptance_id":"ACC-R-03-01","preconditions":"前提",'
+    '"action":"动作","expected":"预期结果","steps":["前提","动作","预期结果"]}]}'
+)
+ACCEPTANCE_NORMALIZE_RULE = (
+    "只归一化本次提供的待归一化验收条目：逐字保留原文和 ACC 编号，只明确 preconditions、action、expected、steps；"
+    "不得新增、删除或弱化原行为，不得改写原文；每条必须返回结果。"
+)
+ACCEPTANCE_REVIEW_HINT = (
+    '{"items":[{"acceptance_id":"ACC-R-03-01","verdict":"consistent",'
+    '"reason":"与原文及步骤一致"}]}'
+)
+ACCEPTANCE_REVIEW_RULE = (
+    "只复核本批验收归一化结果与原文是否等价：逐条对照 raw、preconditions、action、expected、steps，"
+    "确认没有新增、删除、弱化或改变业务条件；verdict 只能是 consistent 或 inconsistent；"
+    "不得改写或补充验收内容，每条必须返回结论和依据。"
+)
+STAGE_HINTS["acceptance_normalize"] = ACCEPTANCE_NORMALIZE_HINT
+STAGE_RULES["acceptance_normalize"] = ACCEPTANCE_NORMALIZE_RULE
+STAGE_HINTS["acceptance_review"] = ACCEPTANCE_REVIEW_HINT
+STAGE_RULES["acceptance_review"] = ACCEPTANCE_REVIEW_RULE
+STAGE_BEHAVIOR_RULES["acceptance_normalize"] = (
+    "阶段行为：只归一化待处理验收条目，不重写无关条目，不重跑澄清或讨论。")
+STAGE_BEHAVIOR_RULES["acceptance_review"] = (
+    "阶段行为：独立复核验收归一化与原文字面及步骤是否等价，只给结论和依据。")
+
+
 DRAFT_PLAN_HINT = (
     '{"decisions":[{"requirement_ids":["R-01"],"choice":"方案选择",'
     '"reason":"选择理由","cost_days":2.0,"satisfies":"full","risk":"风险"}],'
@@ -2213,6 +2240,10 @@ def resolve_output_protocol(stage: str, context: dict[str, Any] | None = None
     context = context or {}
     if stage == "draft" and str(context.get("draft_task") or "") == "design_repair":
         return "draft_design_repair", DESIGN_REPAIR_HINT, DESIGN_REPAIR_RULE
+    if stage == "acceptance_normalize":
+        return "acceptance_normalize", ACCEPTANCE_NORMALIZE_HINT, ACCEPTANCE_NORMALIZE_RULE
+    if stage == "acceptance_review":
+        return "acceptance_review", ACCEPTANCE_REVIEW_HINT, ACCEPTANCE_REVIEW_RULE
     if stage == "draft" and str(context.get("draft_task") or "") == "draft_plan":
         return "draft_plan", DRAFT_PLAN_HINT, DRAFT_PLAN_RULE
     if stage == "draft" and str(context.get("draft_task") or "") == "design_skeleton":
@@ -2298,6 +2329,8 @@ def output_target_for(stage: str, context: dict[str, Any] | None = None) -> tupl
     context = context or {}
     if stage == "draft" and str(context.get("draft_task") or "") == "design_repair":
         return "design_repair", (0, 0, 0)
+    if stage in {"acceptance_normalize", "acceptance_review"}:
+        return stage, (0, 0, 0)
     if stage == "draft":
         return "design_draft", (0, 0, 0)
     if stage == "coverage":
@@ -2690,6 +2723,27 @@ class LLMAgent:
             # 行级校验和有限重试由人工门负责，保留同批合法结果。
             return data
         protocol_key, _hint, _rule = resolve_output_protocol(stage, context)
+        if protocol_key == "acceptance_normalize":
+            rows = data.get("items")
+            if not isinstance(rows, list) or not rows:
+                raise ContractError("INVALID_FIELD", "验收归一化输出必须包含 items 数组", "items")
+            return {"items": [row for row in rows if isinstance(row, dict)]}
+        if protocol_key == "acceptance_review":
+            rows = data.get("items")
+            if not isinstance(rows, list) or not rows:
+                raise ContractError("INVALID_FIELD", "验收复核输出必须包含 items 数组", "items")
+            cleaned = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                verdict = str(row.get("verdict") or "").strip().lower()
+                if verdict not in {"consistent", "inconsistent"}:
+                    continue
+                cleaned.append({**row, "verdict": verdict,
+                                "reason": str(row.get("reason") or "")})
+            if not cleaned:
+                raise ContractError("INVALID_FIELD", "验收复核没有有效结论", "items")
+            return {"items": cleaned}
         if protocol_key in {"draft_design_repair", "design_skeleton"}:
             from .drafts import normalize_design
             design = normalize_design(data)

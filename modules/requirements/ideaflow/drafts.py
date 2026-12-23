@@ -859,6 +859,7 @@ class Draft:
     design: dict[str, Any] = field(default_factory=dict)
     features_fingerprint: str = ""
     protocol_version: str = DESIGN_PROTOCOL_VERSION
+    derived_from: dict[str, Any] = field(default_factory=dict)
 
     @property
     def hash(self) -> str:
@@ -876,6 +877,8 @@ class Draft:
             content["features_fingerprint"] = self.features_fingerprint
         if self.protocol_version and self.protocol_version != "legacy":
             content["protocol_version"] = self.protocol_version
+        if self.derived_from:
+            content["derived_from"] = self.derived_from
         return content
 
     @property
@@ -918,6 +921,8 @@ class Draft:
         }
         if self.design:
             payload["design"] = deepcopy(self.design)
+        if self.derived_from:
+            payload["derived_from"] = deepcopy(self.derived_from)
         return payload
 
     @classmethod
@@ -944,6 +949,7 @@ class Draft:
                 design=normalize_design(payload),
                 features_fingerprint=str(payload.get("features_fingerprint") or ""),
                 protocol_version=str(payload.get("protocol_version") or "legacy"),
+                derived_from=deepcopy(payload.get("derived_from") or {}),
             )
         except KeyError as error:
             raise ContractError("INVALID_DRAFT", f"草案缺少字段 {error}", "draft") from None
@@ -1046,7 +1052,7 @@ def design_contract_problems(draft: Draft, snapshot: Snapshot) -> list[dict[str,
             "issue": str(item.get("issue") or item.get("message") or ""),
         }
         for key in ("target", "target_module", "target_modules", "required_interface",
-                    "existing_pages", "evidence"):
+                    "existing_pages", "required_detail", "evidence"):
             if item.get(key) not in (None, "", [], {}):
                 row[key] = deepcopy(item[key])
         rows.append(row)
