@@ -1488,6 +1488,21 @@ def normalize_baseline_output(raw: Any, *, idea: str, constraints: list[str] | N
     baseline.actions = [str(item) for item in actions if str(item).strip()]
     coverage_todos = explicit_coverage_todos(idea, constraints)
     if coverage_todos:
+        for todo in coverage_todos:
+            wanted = _normalized_text_space(todo.get("text"))
+            matched = next((row for row in requirements
+                            if wanted and wanted in _normalized_text_space(
+                                json.dumps(row, ensure_ascii=False))), None)
+            if matched is not None:
+                todo.update({
+                    "status": "resolved", "requirement_ids": [matched["id"]],
+                    "resolution": {
+                        "action": "linked", "requirement_ids": [matched["id"]],
+                        "source_text": todo.get("text", ""),
+                        "reason": "初稿需求条目已直接保留用户明确要求",
+                        "actor": "coordinator", "at": now_iso(),
+                    },
+                })
         baseline.budget["explicit_coverage_todos"] = coverage_todos
     if table_conversions:
         baseline.budget["decision_table_conversions"] = table_conversions

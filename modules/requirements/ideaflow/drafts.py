@@ -306,11 +306,15 @@ def _offline_deliverables(snapshot: Snapshot) -> dict[str, Any]:
             required.append({"kind": "artifact", "category": text,
                              "path": path, "required": True,
                              "runtime_generated": False})
+    single_file_web = (app_type == "web" and capability == "static_web"
+                       and delivery == "single_file")
     return {
         "entry": entry,
         "required": required,
-        "pages": ([{"route": "/", "path": "web/index.html"}] if app_type == "web" else []),
-        "static_assets": (["web/app.js"] if app_type == "web" else []),
+        "pages": ([] if single_file_web else
+                  ([{"route": "/", "path": "web/index.html"}] if app_type == "web" else [])),
+        "static_assets": ([] if single_file_web else
+                          (["web/app.js"] if app_type == "web" else [])),
         "seed_data": [],
         "runtime_generated": [],
     }
@@ -332,8 +336,9 @@ def _offline_design(snapshot: Snapshot, decisions: list[dict[str, Any]],
     capability = str(contract.get("capability") or "")
     static = capability == "static_web" or contract.get("allows_backend") is False
     deliverables = _offline_deliverables(snapshot)
-    from .spec import (_interfaces, _requires_multipage, command_for,
+    from .spec import (_interfaces, _req_digest, _requires_multipage, command_for,
                        interface_is_placeholder, normalize_design_interface)
+    digest = _req_digest(snapshot)
     if app_type == "web" and _requires_multipage(snapshot, contract):
         pages = list(deliverables.get("pages") or [])
         if len(pages) < 2:
@@ -530,6 +535,18 @@ def _offline_design(snapshot: Snapshot, decisions: list[dict[str, Any]],
             **({"shared_resources": list(group.get("shared_resources") or [])}
                if group.get("shared_resources") else {}),
         })
+    for module in modules:
+        if module.get("kind") != "business":
+            continue
+        choices = [str(row.get("choice") or "").strip() for row in decisions
+                   if set(row.get("requirement_ids") or []) & set(module.get("requirement_ids") or [])
+                   and str(row.get("choice") or "").strip()]
+        if choices:
+            module["responsibility"] = "；".join(dict.fromkeys(choices))
+    if app_type == "web" and static and contract.get("delivery") == "single_file":
+        target_entry = str(deliverables.get("entry") or "index.html")
+        if modules and not any(target_entry in (m.get("write_paths") or []) for m in modules):
+            modules[0]["write_paths"] = [target_entry]
     req_ids = [str(item.get("id") or "") for item in snapshot.requirements
                if str(item.get("id") or "")]
     required_paths = [str(row.get("path") or "") for row in deliverables.get("required") or []
@@ -562,7 +579,7 @@ def _offline_design(snapshot: Snapshot, decisions: list[dict[str, Any]],
             "kind": "support",
             "necessity": "为已登记的 web_service 运行能力提供 HTTP 接口边界",
             "source": "delivery_contract.capability=web_service",
-            "responsibility": "技术支撑模块：解析 HTTP 方法与路径、校验输入并调用业务模块，返回状态码与 JSON 响应",
+            "responsibility": f"技术支撑模块：解析 HTTP 方法与路径、校验输入并调用业务模块，覆盖已审查需求：{digest}，返回状态码与 JSON 响应",
             "requirement_ids": [],
             "interfaces": [{
                 "name": "handle_request",
@@ -589,7 +606,7 @@ def _offline_design(snapshot: Snapshot, decisions: list[dict[str, Any]],
                 "kind": "support",
                 "necessity": "为浏览器提供可加载的页面入口与角色导航",
                 "source": "delivery_contract.required_artifacts 页面入口",
-                "responsibility": "技术支撑模块：承载页面展示、导航与交互控件并引用前端资源",
+                "responsibility": f"技术支撑模块：承载页面展示、导航与交互控件并引用前端资源，覆盖已审查需求：{digest}",
                 "requirement_ids": [],
                 "interfaces": [{
                     "name": "pageShell",
@@ -611,7 +628,7 @@ def _offline_design(snapshot: Snapshot, decisions: list[dict[str, Any]],
                 "kind": "support",
                 "necessity": "把页面交互连接到 HTTP 接口并更新页面状态",
                 "source": "delivery_contract.required_artifacts 前端资源",
-                "responsibility": "技术支撑模块：实现页面交互、状态更新与接口调用",
+                "responsibility": f"技术支撑模块：实现页面交互、状态更新与接口调用，覆盖已审查需求：{digest}",
                 "requirement_ids": [],
                 "interfaces": [{
                     "name": "appRuntime",
@@ -633,7 +650,7 @@ def _offline_design(snapshot: Snapshot, decisions: list[dict[str, Any]],
                 "kind": "support",
                 "necessity": "交付契约要求独立样式产物以提供清晰排版与错误提示",
                 "source": "delivery_contract.required_artifacts 前端资源",
-                "responsibility": "技术支撑模块：提供页面排版、状态与错误提示样式",
+                "responsibility": f"技术支撑模块：提供页面排版、状态与错误提示样式，覆盖已审查需求：{digest}",
                 "requirement_ids": [],
                 "interfaces": [{
                     "name": "pageStyles",

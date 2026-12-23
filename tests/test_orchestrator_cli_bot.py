@@ -91,7 +91,8 @@ class CliIntegration(unittest.TestCase):
         self.replies["repair:integration:1"] = dict(self.replies["codegen:MOD-M-02"], target="MOD-M-02")
         self.save_config()
         env = patch.dict(os.environ, IDEAFLOW_CLI_CONFIG=str(self.config), IDE_FLOW_LLM="1",
-                         IDE_FLOW_DEPS="1", IDE_FLOW_TEST_TASKS="1", IDEAFLOW_ORCH_BACKEND="api")
+                         IDE_FLOW_DEPS="1", IDE_FLOW_TEST_TASKS="1", IDEAFLOW_ORCH_BACKEND="api",
+                         IDEAFLOW_EXECUTION_MODE="legacy")
         env.start()
         self.addCleanup(env.stop)
 

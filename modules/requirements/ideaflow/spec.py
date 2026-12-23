@@ -4308,6 +4308,10 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
         mapping = converted["mapping"]
         acceptance = converted["acceptance"]
         deliverables = converted["deliverables"]
+        if (app_type == "web" and contract.get("capability") == "static_web"
+                and contract.get("delivery") == "single_file"):
+            _legacy_augment_web_spec(snapshot, decisions, modules, mapping,
+                                     acceptance, base, app_type)
         if design or any(deliverables.get(key) for key in ("entry", "required", "pages",
                                                            "static_assets", "seed_data",
                                                            "runtime_generated")):

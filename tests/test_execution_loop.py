@@ -147,6 +147,25 @@ class CandidateTest(unittest.TestCase):
         self.module["file_path"] = "../outside.py"
         self.assertIn("UNSAFE_PATH", self.verify()["detail"])
 
+    def test_windows_short_path_workspace_is_accepted(self):
+        if os.name != "nt":
+            return
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(1024)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(self.root), buffer, 1024)
+        if not length:
+            return
+        short_root = Path(buffer.value)
+
+        def repair(work):
+            (work / "value.py").write_bytes(b"VALUE = 1\n")
+            return {"changed": True}
+
+        result = execution_loop.verify_candidate_repair(
+            short_root, self.module, repair, round_no=1, timeout=10)
+        self.assertTrue(result["committed"], result)
+        self.assertEqual(self.source.read_bytes(), b"VALUE = 1\n")
+
     def test_directory_link_is_rejected_before_repair(self):
         folder = self.root / "real"
         folder.mkdir()

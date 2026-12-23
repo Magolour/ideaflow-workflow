@@ -81,7 +81,12 @@ def run_unit_test(workspace, test_file, timeout):
         proc = run_command(command, env=env, cwd=workspace, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         return -1, f"TIMEOUT after {timeout}s\n{_decode(exc.stdout)}\n{_decode(exc.stderr)}"
-    return proc.returncode, (_decode(proc.stdout) + "\n" + _decode(proc.stderr)).strip()
+    code = proc.returncode
+    output = (_decode(proc.stdout) + "\n" + _decode(proc.stderr)).strip()
+    # Python 3.13 makes unittest return 5 when no tests ran; 0 测试仍由 unittest_passed 判失败。
+    if code == 5 and "NO TESTS RAN" in output:
+        code = 0
+    return code, output
 
 
 def unittest_passed(code, output):
@@ -121,8 +126,8 @@ def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, ti
     root = Path(workspace).absolute()
     try:
         _check_path(root)
-        if root.resolve() != root:
-            raise ValueError(f"UNSAFE_PATH: {root}")
+        # Windows 临时目录可能以 8.3 短名（RUNNER~1）给出；先校验根自身不是链接再规范化。
+        root = root.resolve()
         target = file_scope.normalize(module["file_path"])
         test = file_scope.normalize(module["test_file"])
         tests = {test, *(file_scope.normalize(p) for p in test_files)}
