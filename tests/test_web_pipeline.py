@@ -17,8 +17,10 @@ ORCH = ROOT / "modules" / "orchestrator" / "python"
 if str(ORCH) not in sys.path:
     sys.path.insert(0, str(ORCH))
 
+import agentic_executor  # noqa: E402
 import build_project  # noqa: E402
 import project_adapters  # noqa: E402
+import scaffold_contract  # noqa: E402
 import tacc_repair  # noqa: E402
 import web_project  # noqa: E402
 import workbench_tacc  # noqa: E402
@@ -32,6 +34,60 @@ TRANSCRIPT = FIXTURE / "transcript.json"
 
 def _load(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+class WebServiceEntryTest(unittest.TestCase):
+    def setUp(self):
+        self.spec = _load(SPEC)
+        self.contract = self.spec["delivery_contract"]
+        self.contract.update(entry="http://127.0.0.1:8123/", start="python app.py",
+                             required_artifacts=["README", "fallback.py"])
+
+    def test_prepare_keeps_url_and_selects_script(self):
+        frozen = json.dumps(self.spec)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = agentic_executor.prepare_agentic(Path(tmp), self.spec)
+            manifest = _load(Path(tmp) / "app_manifest.json")
+        self.assertEqual(json.dumps(self.spec), frozen)
+        self.assertEqual(result["scaffold"]["assembly"]["entry_file"], "app.py")
+        self.assertEqual(manifest["entrypoint"]["path"], "app.py")
+        self.assertEqual(manifest["entrypoint"]["url"], self.contract["entry"])
+        self.assertEqual(manifest["web_runtime"]["start_command"][:2], ["python", "app.py"])
+        self.assertIn("{port}", manifest["web_runtime"]["url"])
+
+    def test_profile_checks_the_script_not_a_url_or_argument(self):
+        scaffold = scaffold_contract.build_scaffold_contract(self.spec)
+        profile = _load(PROFILE)
+        profile["web"]["start_command"] = ["python3", "-u", "app.py"]
+        web_project.validate_web_profile(self.spec, profile, scaffold)
+        profile["web"]["start_command"] = ["python", "wrong.py", "app.py"]
+        with self.assertRaisesRegex(web_project.WebProjectError, "WEB_ENTRY_MISMATCH"):
+            web_project.validate_web_profile(self.spec, profile, scaffold)
+
+    def test_script_precedence(self):
+        self.contract["entry"] = "https://localhost:8443/"
+        for start, artifacts, expected in [
+            ("python3 -u src/server.py", ["other.py"], "src/server.py"),
+            ("python -m service", ["README", "../bad.py", "server.py"], "server.py"),
+            ("", ["README"], "main.py"),
+        ]:
+            with self.subTest(start=start):
+                self.contract.update(start=start, required_artifacts=artifacts)
+                scaffold = scaffold_contract.build_scaffold_contract(self.spec)
+                self.assertEqual(scaffold["assembly"]["entry_file"], expected)
+
+    def test_unsafe_script_cannot_fall_back_to_artifacts(self):
+        for path in ("../evil.py", r"..\evil.py", "/evil.py", r"C:\evil.py", "bad?.py"):
+            with self.subTest(path=path), self.assertRaisesRegex(
+                    scaffold_contract.ScaffoldError, "UNSAFE_PATH"):
+                self.contract["start"] = "python " + path
+                scaffold_contract.build_scaffold_contract(self.spec)
+
+    def test_static_entry_must_still_be_a_file(self):
+        spec = _load(ROOT / "tests/fixtures/static_counter_pipeline/spec.json")
+        spec["delivery_contract"].update(entry=self.contract["entry"], start="python app.py")
+        with self.assertRaisesRegex(scaffold_contract.ScaffoldError, "UNSAFE_PATH"):
+            scaffold_contract.build_scaffold_contract(spec)
 
 
 class StaticWebFixturePipelineTest(unittest.TestCase):

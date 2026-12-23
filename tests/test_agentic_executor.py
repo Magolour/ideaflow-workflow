@@ -606,3 +606,77 @@ class Check(unittest.TestCase):
             legacy.assert_called_once()
             agentic.assert_not_called()
             self.assertEqual(app.pending_gates[0]["gate_type"], "scaffold_failed")
+
+    def test_module_path_overrides_plan_placeholder_and_env_timeout(self):
+        captured = {}
+        placeholder_task = dict(task_id="T1", name="分词", write_paths=["t1.py"])
+
+        def runner(out_dir, prompt, timeout):
+            captured["prompt"] = prompt
+            captured["timeout"] = timeout
+            paths = json.loads(prompt.splitlines()[0].split("=", 1)[1])
+            captured["allowed"] = paths
+            (out_dir / self.module["file_path"]).write_text("def split_words(text):\n    return text.split()\n")
+            return {"exit_code": 0, "stdout_tail": "ok"}
+
+        with patch.dict(os.environ, IDEAFLOW_AGENTIC_TIMEOUT="600"):
+            result = executor.execute_code_task(self.root, self.spec, self.build, placeholder_task, runner=runner)
+        self.assertEqual(captured["timeout"], 600)
+        self.assertEqual(captured["allowed"], [self.module["file_path"], self.module["test_file"]])
+        self.assertNotIn("t1.py", captured["allowed"])
+        self.assertEqual(result["path"], self.module["file_path"])
+        self.assertIn("勿通读整份大文件", captured["prompt"])
+
+    def test_assemble_ignores_descriptive_required_artifacts(self):
+        self.assertTrue(executor._is_concrete_artifact_path("app.py"))
+        self.assertTrue(executor._is_concrete_artifact_path("web/index.html"))
+        self.assertTrue(executor._is_concrete_artifact_path("../evil.py"))
+        self.assertFalse(executor._is_concrete_artifact_path("本地网页及静态资源"))
+        self.assertFalse(executor._is_concrete_artifact_path("多学期示例数据"))
+        self.assertFalse(executor._is_concrete_artifact_path("一键启动脚本"))
+
+    def test_external_cases_and_adapter_module_acc_tags(self):
+        spec = dict(
+            self.spec,
+            acceptance=[
+                {"id": "ACC-R-01-01", "requirement_id": "R-01",
+                 "criterion": "自动打开本地首页，页面样式和交互可用",
+                 "input": "启动服务", "expected": "显示首页", "categories": ["normal"],
+                 "category_reasons": {"boundary": "无数值范围", "error": "仅验证正常启动"}},
+                {"id": "ACC-R-02-01", "requirement_id": "R-02",
+                 "criterion": "切换预置账号", "input": "切换", "expected": "成功", "categories": ["normal"],
+                 "category_reasons": {"boundary": "无边界", "error": "仅验证正常切换"}},
+            ],
+        )
+        profile = {
+            "capability": "web_service",
+            "web": {"health_path": "/api/health"},
+            "delivery_contract": {"references": {"requirements": ["R-01", "R-02"]}},
+        }
+        ext = executor._external_cases(spec, profile)
+        self.assertEqual([c["acc"] for c in ext], ["ACC-R-01-01", "ACC-R-01-01"])
+        self.assertEqual([c["execution"]["path"] for c in ext], ["/api/health", "/"])
+
+        # Adapter module with no acceptance_ids using shorthand test_acc_01_* should not abort mapping
+        (self.root / "tests/test_adapter.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_acc_01_normal_smoke(self):\n        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        (self.root / "tests/test_main.py").write_text(
+            "import unittest\nclass M(unittest.TestCase):\n"
+            "    def test_acc_r_01_01_normal_home(self):\n        self.assertTrue(True)\n"
+            "    def test_acc_r_02_01_normal_switch(self):\n        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        scaffold = {
+            "modules": [
+                {"module_id": "MOD-M-01", "file_path": "m1.py", "test_file": "tests/test_main.py",
+                 "acceptance_ids": ["ACC-R-01-01", "ACC-R-02-01"]},
+                {"module_id": "MOD-M-10", "file_path": "web_backend.py", "test_file": "tests/test_adapter.py",
+                 "acceptance_ids": []},
+            ]
+        }
+        doc = executor.build_agentic_case_mapping(self.root, spec, scaffold, profile, write=False)
+        covered = {a for c in doc["cases"] for a in c["acceptance_ids"]}
+        self.assertEqual(covered, {"ACC-R-01-01", "ACC-R-02-01"})

@@ -94,7 +94,8 @@ _WEB_PROFILE_SYSTEM_PROMPT = (
     "为已确认的服务型 Web 规格生成纯标准库 Python HTTP 后端 + HTML/CSS/JS 前端的画像。"
     "顶层 app_type 必须为 \"web\"，含 app_name、summary、dependencies、user_journeys、"
     "health_check（mode:http_get，url 为 http://127.0.0.1/health，expected_exit_codes:[0]）。"
-    "web 对象必须包含：start_command（使用冻结交付契约声明的入口，不得自行改写）、"
+    "web 对象必须包含：start_command（使用冻结交付契约声明的入口，若 entry 为 HTTP(S) 地址，"
+    "则使用输入中 entry_file 指定的 Python 脚本，访问地址不得作为脚本路径）、"
     "host、port、url（如 http://127.0.0.1:{port}）、ready_pattern（如 READY (?P<url>http://\\\\S+)）、"
     "ready_timeout、health_path（如 /health）、health_expect（{\"status\":200,\"json\":{\"ok\":true}}）、"
     "max_log_lines、backend（{\"module\":规格模块ID, \"function\":\"handle_request\"}，"
@@ -711,6 +712,9 @@ def _compact_profile_spec(spec):
             "app_type", "delivery_contract", "acceptance_contract", "product", "requirements",
             "decisions", "non_goals", "open_items", "constraints", "stdin_session")
     compact = {key: spec[key] for key in keep if key in spec}
+    contract = spec.get("delivery_contract") or {}
+    if isinstance(contract, dict) and scaffold_contract.web_entry_url(contract):
+        compact["entry_file"] = scaffold_contract.delivery_entry_file(contract)
     return compact or dict(spec)
 
 

@@ -27,6 +27,7 @@ import keyword
 import json
 import posixpath
 import re
+import shlex
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -517,6 +518,52 @@ def _package_name(spec: dict, package: str | None) -> str:
     return _slug(value, "app")
 
 
+def web_entry_url(contract: dict) -> str:
+    entry = str(contract.get("entry") or "").strip()
+    if (contract.get("app_type") == "web" and contract.get("allows_backend") is True
+            and entry.startswith(("http://", "https://"))):
+        return entry
+    return ""
+
+
+def python_entry_script(command) -> str:
+    # POSIX 转义会吞掉 Windows 路径中的反斜杠，掩盖越界路径。
+    if isinstance(command, str):
+        try:
+            argv = [arg[1:-1] if arg.startswith(('"', "'")) else arg
+                    for arg in shlex.split(command, posix=False)]
+        except ValueError:
+            return ""
+    elif isinstance(command, list):
+        argv = list(map(str, command))
+    else:
+        return ""
+    if not argv or argv[0].lower() not in {"python", "python3", "py", "{python}"}:
+        return ""
+    for arg in argv[1:]:
+        if arg in {"-m", "-c"}:
+            return ""
+        if arg.startswith("-"):
+            continue
+        return _clean_relative(arg, "入口文件") if arg.lower().endswith(".py") else ""
+    return ""
+
+
+def delivery_entry_file(contract: dict) -> str:
+    if not web_entry_url(contract):
+        return str(contract.get("entry") or DEFAULT_ENTRY_FILE)
+    script = python_entry_script(contract.get("start"))
+    if script:
+        return script
+    for artifact in contract.get("required_artifacts") or []:
+        if isinstance(artifact, str) and artifact.lower().endswith(".py"):
+            try:
+                return _clean_relative(artifact, "入口文件")
+            except ScaffoldError:
+                continue
+    return DEFAULT_ENTRY_FILE
+
+
 def build_scaffold_contract(
     spec: dict,
     *,
@@ -556,7 +603,7 @@ def build_scaffold_contract(
         app_type = str(contract.get("app_type") or "")
         static_web = app_type == "web" and not contract.get("allows_backend", False)
         if entry_file == DEFAULT_ENTRY_FILE:
-            entry_file = str(contract.get("entry") or entry_file)
+            entry_file = delivery_entry_file(contract)
     else:
         new_spec = bool(spec.get("app_type") or spec.get("requirements") or any(
             isinstance(row, dict) and (row.get("input") or row.get("expected") or row.get("origin"))
@@ -899,7 +946,7 @@ def build_manifest_draft(
         if not static_web:
             if "{port}" in url or not url.startswith(("http://", "https://")):
                 url = "http://127.0.0.1:8000/"
-            manifest["entrypoint"]["url"] = url
+            manifest["entrypoint"]["url"] = web_entry_url(delivery_contract) or url
     require_valid(manifest, "app-manifest.schema.json", "成品清单")
     return manifest
 

@@ -180,9 +180,13 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str], entry: str = "")
         for path in collector.paths:
             if path in defs or path.endswith(".do_*"):
                 pending.append(path)
+            if f"{path}.__init__" in defs:
+                pending.append(f"{path}.__init__")
             head = path.split(".", 1)[0]
             if head in defs:
                 pending.append(head)
+            if f"{head}.__init__" in defs:
+                pending.append(f"{head}.__init__")
     seen: set[str] = set()
     while pending:
         name = pending.pop()
@@ -204,9 +208,13 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str], entry: str = "")
         for path in collector.paths:
             if (path in defs or path.endswith(".do_*")) and path not in seen:
                 pending.append(path)
+            if f"{path}.__init__" in defs and f"{path}.__init__" not in seen:
+                pending.append(f"{path}.__init__")
             head = path.split(".", 1)[0]
             if head in defs and head not in seen:
                 pending.append(head)
+            if f"{head}.__init__" in defs and f"{head}.__init__" not in seen:
+                pending.append(f"{head}.__init__")
     return paths
 
 

@@ -446,7 +446,66 @@ class ResumeRecoveryRegressionTest(unittest.TestCase):
                                 "controlled_review_tasks") or []))
 
 
+class LocalReviewAgent(RecordingReviewAgent):
+    attempts = 0
+    revise_again = False
+
+    def respond(self, stage, role, context):
+        if stage == 'baseline':
+            return _baseline().to_json()
+        if stage == 'revise_draft':
+            self.attempts += 1
+            revision = {'issue_id': context['issues'][0]['id'], 'requirement_id': 'R-01',
+                        'action': 'refute', 'reason': '规则明确重复提交均新增一条记录', 'policy': 'default'}
+            if self.attempts == 1:
+                revision.update(action='accept', reason='明确重复提交规则',
+                                changes={'rules': ['提交内容按输入原样保存', '重复提交均新增一条记录']})
+            elif self.revise_again:
+                revision.update(action='accept', reason='补充重复提交的保留规则',
+                                changes={'rules': ['提交内容按输入原样保存', '重复提交均新增一条记录，不覆盖原记录']})
+            return {'revisions': [revision]}
+        if stage == 'verify_fix':
+            return {'checks': [{'issue_id': issue_id, 'verified': self.attempts == 2,
+                                'note': '规则已覆盖' if self.attempts == 2 else '请说明重复提交依据'}
+                               for issue_id in context['issue_ids']]}
+        return super().respond(stage, role, context)
+
+
 class NormalPipelineReviewSchedulingTest(unittest.TestCase):
+    def test_local_verification_closes_last_issue_before_current_review(self):
+        for cycles, latest, new_defect in [(2, 2, False), (3, 2, False), (2, 3, False), (2, 2, True)]:
+            with (self.subTest(cycles=cycles, latest=latest, new_defect=new_defect),
+                  tempfile.TemporaryDirectory() as folder,
+                  patch.dict(os.environ, {'IDEAFLOW_DISCUSSION_MAX_CYCLES': str(cycles)})):
+                def review(role, context):
+                    if context['baseline_version'] == 1:
+                        return _review_issue()
+                    if new_defect:
+                        return _review_issue(field='trigger', target_refs=['R-01.trigger'],
+                                             text='未明确离线提交触发方式', counterexample='断网时按钮不可用',
+                                             suggestion='明确离线提交方式')
+                    return {'role': role.id, 'issues': []}
+
+                agent = LocalReviewAgent(issues_by_role={'ba': review})
+                agent.revise_again = latest == 3
+                result = run_discussion('记录并显示结果', out_dir=Path(folder), agent=agent, max_rounds=2)
+                saved = result.report['baseline']
+                self.assertEqual(agent.attempts, 2)
+                self.assertEqual(saved['version'], latest)
+                self.assertEqual(saved['budget']['progress_log'][1]['issues_resolved'], 1)
+                self.assertEqual(saved['stop_reason'], 'review_defects_pending' if new_defect else '')
+                roles = ['ba', 'user', 'tech', 'innovation', 'risk', 'skeptic']
+                self.assertCountEqual([role for stage, role, version in agent.calls
+                                       if stage == 'critique' and version == latest], roles)
+                self.assertCountEqual([row['role'] for row in saved['reviews']
+                                       if row['baseline_version'] == latest
+                                       and row['baseline_hash'] == saved['hash']], roles)
+                checks = {row['key']: row['passed'] for row in saved['gate']['checks']}
+                self.assertTrue(checks['delivery_contract_reviewed'])
+                self.assertEqual(checks['issues_closed'], not new_defect)
+                self.assertEqual(saved['gate']['passed'], not new_defect)
+                self.assertEqual(saved['status'], 'stopped' if new_defect else 'published')
+
     def test_last_round_revision_reviews_new_version_before_round_limit(self):
         class LastRoundAgent(RecordingReviewAgent):
             def respond(self, stage, role, context):

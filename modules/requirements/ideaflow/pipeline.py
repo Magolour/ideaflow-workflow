@@ -3774,11 +3774,12 @@ def run(idea: str, *, constraints: list[str] | None = None,
         gate_after = baseline.evaluate_gate()
         if gate_after["passed"]:
             break
-        if baseline.open_issues():
-            needs_full_review = False
-        else:
-            needs_full_review = True
+        needs_full_review = not baseline.open_issues()
         if baseline.version == version_before_cycle:
+            if (needs_full_review and not baseline.stop_reason
+                    and set(gate_after['failure_classes'].values()) == {'review_pending'}
+                    and baseline.missing_review_roles()):
+                continue
             baseline.budget["stalled"] = True
             if not baseline.stop_reason:
                 baseline.stop_reason = ("patch_rejected" if applied.get("rejected")

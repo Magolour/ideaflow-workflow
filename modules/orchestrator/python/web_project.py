@@ -314,15 +314,16 @@ def validate_web_profile(spec: dict, profile: dict, scaffold: dict) -> None:
             "WEB_DEPENDENCY_NOT_ALLOWED",
             "冻结交付契约不允许外部依赖，但画像声明了 dependencies.packages")
     start_command = profile.get("web", {}).get("start_command")
-    entry_name = Path(str(contract.get("entry") or "main.py")).name
-    if isinstance(start_command, list):
-        joined = " ".join(str(item) for item in start_command)
-        if entry_name not in joined:
-            raise WebProjectError(
-                "WEB_ENTRY_MISMATCH",
-                f"Web 启动命令必须使用冻结契约入口 {contract.get('entry')}，实际 {start_command}")
-
-    from project_adapters import normalize_web_contract
+    entry_file = scaffold_contract.delivery_entry_file(contract)
+    if scaffold_contract.web_entry_url(contract):
+        matches = scaffold_contract.python_entry_script(start_command) == entry_file
+    else:
+        matches = (not isinstance(start_command, list)
+                   or Path(entry_file).name in " ".join(map(str, start_command)))
+    if not matches:
+        raise WebProjectError(
+            "WEB_ENTRY_MISMATCH",
+            f"Web 启动命令必须使用冻结契约入口 {entry_file}，实际 {start_command}")
 
     web = profile.get("web")
     if not isinstance(web, dict):
@@ -540,7 +541,7 @@ def generate_entry_source(scaffold: dict, profile: dict) -> str:
         "from pathlib import Path",
         "from urllib.parse import urlparse",
         "",
-        "ROOT = Path(__file__).resolve().parent",
+        f"ROOT = Path(__file__).resolve().parents[{len(Path(entry_file).parts) - 1}]",
         path_lines,
         f"from {import_path} import {function} as handle_request",
         "",
@@ -679,9 +680,6 @@ def generate_entry_source(scaffold: dict, profile: dict) -> str:
         "    raise SystemExit(main())",
         "",
     ]
-    if entry_file != "main.py":
-        # entry path itself is used by callers; content is path-agnostic.
-        pass
     return "\n".join(lines)
 
 
@@ -733,7 +731,7 @@ def generate_integration_test_source(scaffold: dict, profile: dict) -> str:
         "        port = _free_port()",
         "        env = {**os.environ, 'HOST': '127.0.0.1', 'PORT': str(port),",
         "               'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'}",
-        "        proc = subprocess.Popen([sys.executable, str(ROOT / 'main.py')],",
+        f"        proc = subprocess.Popen([sys.executable, str(ROOT / {scaffold['assembly']['entry_file']!r})],",
         "                                cwd=str(ROOT), env=env,",
         "                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,",
         "                                text=True, encoding='utf-8', errors='replace')",
@@ -843,7 +841,8 @@ def assemble_web(workspace: str | Path, spec: dict, scaffold: dict, profile: dic
         "start_command": ["python", entry_file],
         "readme_path": "README.md",
         "usage_examples": [f"python {entry_file}"],
-        "url": "http://127.0.0.1:8000/",
+        "url": scaffold_contract.web_entry_url(spec.get("delivery_contract") or {})
+               or "http://127.0.0.1:8000/",
     }
     manifest["health_check"] = {
         "mode": "http_get",

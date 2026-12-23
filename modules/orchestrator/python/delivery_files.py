@@ -4,6 +4,8 @@ from pathlib import Path
 
 CACHE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__",
               ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+RUNTIME_DB_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm",
+                       ".sqlite-wal", ".sqlite-shm", ".sqlite3-wal", ".sqlite3-shm"}
 ROOT_RUNTIME = {"events.jsonl", "event_stream_example.json", "runtime_state.json",
                 "decisions.jsonl", "delivery.json", "summary.json", "replay",
                 "artifacts", "attempts", "changes", "change-packets", "reviews",
@@ -16,7 +18,8 @@ STANDARD_PRODUCT_FILES = {
 
 
 def excluded(relative: Path) -> bool:
-    if CACHE_DIRS.intersection(relative.parts) or relative.suffix in {".pyc", ".pyo"}:
+    if (CACHE_DIRS.intersection(relative.parts)
+            or relative.suffix.lower() in {".pyc", ".pyo"} | RUNTIME_DB_SUFFIXES):
         return True
     if relative.parts[0] in ROOT_RUNTIME:
         return True

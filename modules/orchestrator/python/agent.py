@@ -3782,8 +3782,12 @@ class RealtimeAgent:
             for item in (scaffold, manifest):
                 if item["status"] not in {"passed", "skipped"}:
                     problems.extend(item.get("issues") or [item["status"]])
-            for name in ("tests/t_acc_cases.json", "README.md", "requirements.lock",
-                         *self._build["profile"]["delivery_contract"].get("required_artifacts", [])):
+            concrete_artifacts = [
+                item.strip().replace("\\", "/")
+                for item in (self._build["profile"]["delivery_contract"].get("required_artifacts") or [])
+                if agentic_executor._is_concrete_artifact_path(item)
+            ]
+            for name in ("tests/t_acc_cases.json", "README.md", "requirements.lock", *concrete_artifacts):
                 if not file_scope.resolve_inside(self.out_dir, name).is_file():
                     problems.append(f"缺少 {name}")
             if problems:
@@ -4005,7 +4009,7 @@ class RealtimeAgent:
                 elif identifier == "entry":
                     result = module_repair.apply_integration_repair(
                         self.out_dir, scaffold, failure,
-                        lambda system, user, _rid=f"{task_id}:entry": self._provider(
+                        lambda system, user, _rid=f"repair:{task_id}:entry": self._provider(
                             system, user, request_id=_rid),
                         round_no=self._final_review_round, preferred_target="entry",
                         spec=self.spec, profile=profile)
@@ -4016,7 +4020,7 @@ class RealtimeAgent:
                     result = web_project.repair_target(
                         self.out_dir, self.spec or {}, scaffold, profile, identifier,
                         {"final_review": failure["final_review"]},
-                        lambda system, user, _rid=f"{task_id}:{identifier}": self._provider(
+                        lambda system, user, _rid=f"repair:{task_id}:{identifier}": self._provider(
                             system, user, request_id=_rid),
                         round_no=self._final_review_round)
                 else:
