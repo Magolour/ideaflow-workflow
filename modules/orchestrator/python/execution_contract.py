@@ -32,7 +32,8 @@ def atomic_json(path, value):
             json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        from win_process import replace_with_retry
+        replace_with_retry(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -55,7 +56,35 @@ def workspace_files(root):
     return files
 
 
+def execution_input_pin(spec, plan, scaffold, authorization=None, *, pin_version=2):
+    if pin_version == 1:
+        if authorization is not None or (plan or {}).get("feature_auth_hash"):
+            raise ValueError("INPUT_VERSION_STALE: feature pin downgrade")
+        return dict(pin_version=1, **inputs(spec, plan, scaffold))
+    if pin_version != 2:
+        raise ValueError("Unsupported pin version")
+    import change_control
+    import scaffold_contract as schema
+
+    schema.require_valid(plan, "plan.schema.json", "published plan")
+    expected = change_control.feature_authorization(spec, scaffold, plan)
+    if (authorization is not None and expected != authorization) or any(
+            plan.get(key) != expected[key] for key in ("feature_auth_hash", "scaffold_hash", "plan_core_hash")):
+        raise ValueError("INPUT_VERSION_STALE: authorization mismatch")
+    return dict(pin_version=2, spec=digest(spec), scaffold=digest(scaffold),
+                plan=digest(plan), **expected)
+
+
+def verify_execution_input_pin(pin, spec, plan, scaffold, authorization=None):
+    current = (execution_input_pin(spec, plan, scaffold, authorization, pin_version=pin["pin_version"])
+               if "pin_version" in pin else inputs(spec, plan, scaffold))
+    if current != pin:
+        raise ValueError("INPUT_VERSION_STALE: execution inputs changed")
+
+
 def inputs(spec, plan, scaffold=None):
+    if any(key in (plan or {}) for key in ("feature_auth_hash", "feature_id", "plan_core_hash")):
+        return execution_input_pin(spec, plan, scaffold)
     tasks = [{k: t.get(k) for k in ('task_id', 'kind', 'name', 'deliverable',
              'depends_on', 'write_paths', 'acceptance_items', 'design_refs', 'requirement_refs')}
              for t in (plan or {}).get('tasks', [])]
@@ -75,7 +104,7 @@ def command_kind(command, task):
     return 'command'
 
 
-def gate_status(root, checks, pin, *, required=True):
+def gate_status(root, checks, pin, *, required=True, strict_report=False):
     reasons = []
     if not required:
         return {'can_confirm': True, 'technical_verified': False,
@@ -90,6 +119,14 @@ def gate_status(root, checks, pin, *, required=True):
         try:
             raw = report.read_bytes()
             body = json.loads(raw)
+            from acceptance_report import validate_acceptance_report
+            # Pre-v2 signoff stored only a status and a pair of digests.
+            legacy = (body == {'status': 'passed'}
+                      and set(pin) == {'workspace_hash', 'report_hash'}
+                      and set(gate) == {'status', 'exit_code', 'report_path'}
+                      and type(gate['exit_code']) is int)
+            if strict_report or not legacy:
+                validate_acceptance_report(body)
             if body.get('status') != 'passed':
                 reasons.append('验收报告正文未通过')
             if hashlib.sha256(raw).hexdigest() != pin.get('report_hash'):

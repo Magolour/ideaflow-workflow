@@ -16,6 +16,7 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from tacc import create_baseline, save_baseline  # noqa: E402
+from tacc.baseline import upgrade_baseline
 
 DEFAULT_POLICY = ROOT / "docs" / "testing_policy.json"
 
@@ -28,18 +29,34 @@ def _fail(message: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="冻结 T-ACC 可信基线（工程目录外）")
     parser.add_argument("--workspace", required=True, help="被测工程目录")
-    parser.add_argument("--spec", required=True, help="本次规格文件")
-    parser.add_argument("--out", required=True, help="基线输出路径，必须在工程目录外")
+    parser.add_argument("--spec", help="本次规格文件，默认 workspace/spec.json")
+    parser.add_argument("--out", help="基线输出路径，必须在工程目录外")
+    parser.add_argument("--parent-baseline", help="上一版可信基线")
     parser.add_argument("--cases", default=None,
                         help="case 映射，默认 workspace/tests/t_acc_cases.json")
     parser.add_argument("--policy", default=str(DEFAULT_POLICY), help="测试考纲 JSON")
-    parser.add_argument("--approved-by", required=True, help="批准人，例如 human:成员4")
+    parser.add_argument("--approved-by", default="", help="批准人，例如 human:成员4")
     parser.add_argument("--reason", default="", help="批准理由")
     args = parser.parse_args(argv)
 
     workspace = Path(args.workspace).resolve()
-    spec = Path(args.spec).resolve()
+    spec = Path(args.spec).resolve() if args.spec else workspace / 'spec.json'
     policy = Path(args.policy).resolve()
+    if args.parent_baseline:
+        try:
+            parent = Path(args.parent_baseline).resolve()
+            baseline = upgrade_baseline(workspace, parent_baseline_path=parent,
+                                        approved_by=args.approved_by, reason=args.reason,
+                                        cases_path=args.cases, out_path=args.out,
+                                        spec_path=args.spec, policy_path=policy, legacy_same_spec=True)
+            target = Path(args.out).resolve() if args.out else parent.with_name(
+                f"baseline-v{baseline['version']}.json")
+            print(json.dumps(dict(path=str(target), **baseline), ensure_ascii=False))
+            return 0
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return _fail(str(error))
+    if not args.out:
+        return _fail('首次冻结需要 --out')
     out = Path(args.out).resolve()
     cases = (Path(args.cases).resolve() if args.cases
              else workspace / "tests" / "t_acc_cases.json")

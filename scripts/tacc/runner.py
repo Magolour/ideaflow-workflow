@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 ORCHESTRATOR_PY = REPO_ROOT / "modules" / "orchestrator" / "python"
 if str(ORCHESTRATOR_PY) not in sys.path:
     sys.path.insert(0, str(ORCHESTRATOR_PY))
-from win_process import hidden_process_kwargs
+from win_process import hidden_process_kwargs, run_managed_tree
 
 UNIT_PROBE = REPO_ROOT / "scripts" / "tacc" / "unittest_probe.py"
 FRAMEWORK_EXPECTED = {"exit_code"}
@@ -398,7 +398,7 @@ def _run_unittest(case: dict[str, Any], workspace: Path, python: str,
     result_path = Path(result_name)
     command = [python, str(UNIT_PROBE), str(result_path), str(case["test_ref"])]
     try:
-        completed = subprocess.run(
+        completed = run_managed_tree(
             command, cwd=workspace, env=_env(workspace, env), capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=float(timeout or case["timeout_seconds"]),
@@ -423,10 +423,10 @@ def _run_pytest(case: dict[str, Any], workspace: Path, python: str,
     handle, report_name = tempfile.mkstemp(prefix="tacc-pytest-", suffix=".xml")
     os.close(handle)
     report_path = Path(report_name)
-    command = [python, "-m", "pytest", "-q", "--junitxml", str(report_path),
+    command = [python, "-m", "pytest", "-q", "-o", "junit_family=legacy", "--junitxml", str(report_path),
                str(case["test_ref"])]
     try:
-        completed = subprocess.run(
+        completed = run_managed_tree(
             command, cwd=workspace, env=_env(workspace, env), capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=float(timeout or case["timeout_seconds"]),
@@ -441,15 +441,18 @@ def _run_pytest(case: dict[str, Any], workspace: Path, python: str,
                 failures = sum(int(s.get("failures", 0)) for s in suites)
                 errors = sum(int(s.get("errors", 0)) for s in suites)
                 skipped = sum(int(s.get("skipped", 0)) for s in suites)
-                executed = []
+                executed, sources = [], {}
                 for suite in suites:
                     for row in suite.iter("testcase"):
                         classname = row.get("classname") or ""
                         name = row.get("name") or ""
                         if classname and name:
                             executed.append(f"{classname}.{name}")
+                            if row.get("file"):
+                                source = (workspace / row.get("file")).resolve()
+                                sources[executed[-1]] = source.relative_to(workspace.resolve()).as_posix()
                 machine = {"tests": tests, "failures": failures, "errors": errors,
-                           "skipped": skipped, "executed": executed}
+                           "skipped": skipped, "executed": executed, "sources": sources}
             except ET.ParseError:
                 machine = {}
         return {
@@ -457,7 +460,7 @@ def _run_pytest(case: dict[str, Any], workspace: Path, python: str,
             "stdout_tail": _tail(completed.stdout or ""),
             "stderr_tail": _tail(completed.stderr or ""),
             "machine_result": machine,
-            "resolved_test_ids": list(machine.get("executed") or [str(case["test_ref"])]),
+            "resolved_test_ids": list(machine.get("executed") or []),
         }
     finally:
         report_path.unlink(missing_ok=True)
@@ -584,7 +587,7 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
             if execution_mode(case) == "stdin_session":
                 return _run_stdin_session(case, root, interpreter, env, timeout, started)
             argv, stdin = _external_command(case, interpreter)
-            completed = subprocess.run(
+            completed = run_managed_tree(
                 argv, cwd=root, env=_env(root, env), input=stdin, capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
                 timeout=timeout, **hidden_process_kwargs(),
@@ -640,6 +643,8 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
     if case["framework"] == "unittest":
         if not executed or str(case["test_ref"]) not in executed:
             status, code, detail = "error", "TEST_NOT_EXECUTED", "测试未被实际执行"
+        elif machine.get("loader_errors"):
+            status, code, detail = "error", "TEST_LOAD_ERROR", str(machine["loader_errors"])
         elif skipped:
             status, code, detail = "skipped", "TEST_SKIPPED", "必需测试被跳过"
         elif unexpected_successes:
@@ -650,6 +655,8 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
             status, code, detail = "failed", "SUBTEST_FAILED", "子测试断言失败"
         elif failures or errors:
             status, code, detail = "failed", "TEST_FAILED", "测试失败或报错"
+        elif outcome.get("exit_code") != 0 or machine.get("success") is not True:
+            status, code, detail = "error", "TEST_PROBE_FAILED", "Unverified unittest result"
         else:
             status, code, detail = "passed", "OK", ""
     else:
@@ -665,7 +672,7 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
             status, code, detail = "skipped", "TEST_SKIPPED", "必需测试被跳过"
         elif machine and skip_count:
             status, code, detail = "failed", "TEST_SKIPPED", "选择器内部分测试被跳过，不能计为通过"
-        elif exit_code == 0:
+        elif exit_code == 0 and executed and len(executed) == tests:
             status, code, detail = "passed", "OK", ""
         else:
             status, code, detail = "failed", "TEST_FAILED", f"pytest 退出码 {exit_code}"
@@ -677,7 +684,7 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
         "stderr_tail": outcome.get("stderr_tail") or "",
         "detail": detail, "machine_result": machine,
         "resolved_test_ids": executed,
-        "exec_complete": (bool(executed) and not skipped
+        "exec_complete": (bool(executed) and status != "error" and not skipped
                           and not expected_failures and not unexpected_successes),
     }
 

@@ -847,13 +847,17 @@ def write_g1_manifest(workspace: str | Path, manifest: dict) -> dict:
     root = Path(workspace).resolve()
     tracked = None
     sidecar = root / "project_files.json"
-    if sidecar.is_file():
-        try:
-            data = json.loads(sidecar.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("files"), list):
-                tracked = {Path(str(item)).as_posix() for item in data["files"]}
-        except (OSError, ValueError):
-            tracked = None
+    if sidecar.exists() or sidecar.is_symlink():
+        from file_scope import check_fs_structural_conflict, normalize
+
+        check_fs_structural_conflict(root, ["project_files.json"])
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        names = data.get("files") if isinstance(data, dict) else None
+        if not isinstance(names, list) or not names or not all(
+                isinstance(item, str) and item == normalize(item) for item in names):
+            raise ValueError("INVALID_PROJECT_FILES")
+        check_fs_structural_conflict(root, names)
+        tracked = set(names)
     files = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():

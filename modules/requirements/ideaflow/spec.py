@@ -807,6 +807,7 @@ class Spec:
     constraints: list[str] = field(default_factory=list)
     fact_checks: list[dict[str, Any]] = field(default_factory=list)
     engineering_tasks: list[dict[str, Any]] = field(default_factory=list)
+    layout_mode: str | None = None
 
     @property
     def hash(self) -> str:
@@ -847,6 +848,8 @@ class Spec:
             content["constraints"] = list(self.constraints)
         if self.fact_checks:
             content["fact_checks"] = deepcopy(self.fact_checks)
+        if self.layout_mode is not None:
+            content["layout_mode"] = self.layout_mode
         if self.engineering_tasks:
             content["engineering_tasks"] = deepcopy(self.engineering_tasks)
         return content
@@ -889,6 +892,7 @@ class Spec:
                 delivery_contract=deepcopy(payload.get("delivery_contract") or {}),
                 constraints=list(payload.get("constraints") or []),
                 fact_checks=deepcopy(payload.get("fact_checks") or []),
+                layout_mode=payload.get("layout_mode"),
                 engineering_tasks=deepcopy(payload.get("engineering_tasks") or []),
             )
         except KeyError as error:

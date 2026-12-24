@@ -373,11 +373,12 @@ def check_scaffold(out_dir) -> dict:
     try:
         from delivery_files import unexpected_product_files
         extras = unexpected_product_files(out_dir, contract)
-    except Exception:
-        extras = []
-    if extras:
-        issues.append("发现未登记文件：" + "、".join(extras[:8])
-                      + ("…" if len(extras) > 8 else ""))
+    except Exception as exc:
+        issues.append(f"INVENTORY_CHECK_FAILED: {exc}")
+    else:
+        if extras:
+            issues.append("发现未登记文件：" + "、".join(extras[:8])
+                          + ("…" if len(extras) > 8 else ""))
 
     return {
         "status": "passed" if not issues else "failed",

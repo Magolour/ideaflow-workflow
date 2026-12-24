@@ -69,8 +69,10 @@ from plan_review import review_plan
 import scaffold_contract
 from scaffold_check import (check_scaffold, load_contract, test_fingerprint,
                             test_mutations)
-from spec_gate import SpecGateError
-from t_acc_pipeline import MAX_T_ACC_REPAIR_ROUNDS, control_root, ensure_baseline, run_t_acc
+from spec_gate import SpecGateError, validate_spec_upgrade_continuity
+import coordinator
+import repair_commit
+from t_acc_pipeline import MAX_T_ACC_REPAIR_ROUNDS, approve_upgrade, control_root, ensure_baseline, run_t_acc
 from win_process import hidden_process_kwargs
 
 PYTHON_DIR = Path(__file__).resolve().parent
@@ -168,7 +170,7 @@ GRAPH_EDIT_LOCKED_STATES = {"running", "review", "done", "failed", "blocked", "s
 ARTIFACTS_DIR = "artifacts"
 REPLAY_DIR = "replay"
 SUMMARY_FILE = "summary.json"
-EXEC_TIMEOUT = float(os.getenv("EXEC_TIMEOUT", "30"))
+EXEC_TIMEOUT = float(os.getenv("EXEC_TIMEOUT", "120"))
 EXEC_IGNORED_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache",
                      "artifacts", "replay", "requirements", "attempts", "changes", "change-packets", "reviews"}
 EXEC_IGNORED_FILES = {"runtime_state.json", "events.jsonl", "event_stream_example.json",
@@ -825,6 +827,7 @@ class RealtimeAgent:
         self._t_acc_round = 0
         self._final_review_round = 0
         self._tacc_baseline: dict | None = None
+        self._upgrade = None
         self._auto_thread: threading.Thread | None = None
         self.queue: queuelib.PriorityQueue = queuelib.PriorityQueue()
         self._tick = itertools.count()
@@ -832,6 +835,7 @@ class RealtimeAgent:
         self._checkpointing = False
         self._starting = False
         self._active_tasks = 0
+        self._package_inflight = set()
         self._idle = threading.Condition(self.lock)
         self._project = None
         self.checkpoint_store = None
@@ -952,6 +956,12 @@ class RealtimeAgent:
 
     def _recover_iterations(self):
         store = self.iteration_store
+        recovered = store.recover_project_state()
+        if recovered.get('pending_generation') == self.iteration_id:
+            self._t_acc_round = max(self._t_acc_round, recovered['repair_rounds'])
+            if recovered['recovery_state'] in coordinator.BLOCKED:
+                self.global_paused = self.interrupted = True
+                self.last_error = recovered['recovery_reason']
         self._rollback_required = None
         self._resume_txn = None
         active = store.active_feedback()
@@ -976,6 +986,9 @@ class RealtimeAgent:
                 self._resume_txn = row
 
     def _guard_recovery(self):
+        blocker = self.iteration_store.generation_snapshot()['recovery_blocker']
+        if blocker:
+            raise RuntimeError(blocker)
         if self._rollback_required:
             raise RuntimeError('CHANGE_ROLLBACK_REQUIRED: ' + self._rollback_required)
 
@@ -991,6 +1004,37 @@ class RealtimeAgent:
         # A pre-assembly rollback reserves a scope without fabricating a build.
         return bool(self._build and self._build.keys() - {"baseline_scope"})
 
+    def _recover_interrupted_running_tasks(self) -> list[str]:
+        """用户显式恢复执行时，回收重启残留的僵尸 running(process_state=unknown) 任务重新派发。"""
+        recovered: list[str] = []
+        if self._active_tasks:
+            return recovered
+        for tid, task in self.tasks.items():
+            if task.get("historical_retained") is True:
+                continue
+            row = task.get("execution") or {}
+            if (task.get("status") == "running" and row.get("process_state") == "unknown"
+                    and tid in self.paused):
+                row["process_state"] = "exited"
+                row["status"] = "interrupted"
+                self.paused.discard(tid)
+                task["status"] = "pending"
+                recovered.append(tid)
+            elif (task.get("kind") == "test" and task.get("status") == "done"
+                  and not task.get("evidence_current")):
+                # 历史升版残留的无证据 done 测试节点会导致下游 _deps_done 永久阻塞，恢复时重置为 pending 重跑真证据
+                parent_id = tid[:-1] if tid.endswith("T") else ""
+                has_blocked_downstream = any(
+                    edge.get("from") == parent_id
+                    and (self.tasks.get(edge.get("to")) or {}).get("status") == "pending"
+                    for edge in self.edges
+                )
+                if parent_id and has_blocked_downstream:
+                    task["status"] = "pending"
+                    task["attempts"] = 0
+                    recovered.append(tid)
+        return recovered
+
     def resume_project(self):
         with self.lock:
             self._guard_recovery()
@@ -1000,6 +1044,14 @@ class RealtimeAgent:
                 # Only a subsequent explicit execution action may restart model work.
                 self._execution_held = True
             self.global_paused = False
+            self._prune_stale_task_gates()
+            recovered = self._recover_interrupted_running_tasks()
+            if recovered:
+                self._execution_held = False
+                self.emit("human:web", "task", recovered[0], "task_reopened",
+                          f"恢复重启中断任务并重新派发：{'、'.join(recovered)}")
+                self._dispatch_ready()
+                self._auto_wakeup.set()
             self.persist_session()
 
     def _cancel_planning_jobs(self) -> None:
@@ -1061,7 +1113,7 @@ class RealtimeAgent:
 
     def _saved_fields(self, data):
         defaults = dict(_build=None, delivery_checks=None, _tacc_baseline=None, _t_acc_round=0,
-                        _input_pin=None, _verification_pin=None, _change_previews={},
+                        _input_pin=None, _verification_pin=None, _change_previews={}, _upgrade=None,
                         _prepare_revision=False, model_calls=0, model_budget=self.model_budget,
                         model_call_log=[], run_id="", _run_seq=0, _final_review_round=0)
         build = data.get("_build") or {}
@@ -1121,18 +1173,25 @@ class RealtimeAgent:
             self._auto_thread.join()
 
     def _freeze_inputs(self):
-        self._input_pin = execution.inputs(self.spec, self.plan, load_contract(self.out_dir))
+        auth = (self._upgrade or {}).get("feature_authorization")
+        scaffold = load_contract(self.out_dir)
+        if auth is not None:
+            self._input_pin = execution.execution_input_pin(self.spec, self.plan, scaffold, auth)
+        else:
+            self._input_pin = execution.inputs(self.spec, self.plan, scaffold)
 
     def _check_inputs(self):
         if self._input_pin is None:
             return
-        current = execution.inputs(self.spec, self.plan, load_contract(self.out_dir))
+        if self._input_pin.get("pin_version") == 2:
+            if workbench_tacc.read(self.out_dir / "plan.json") != self.plan:
+                raise ValueError("INPUT_VERSION_STALE: published plan changed")
+        execution.verify_execution_input_pin(self._input_pin, self.spec, self.plan, load_contract(self.out_dir),
+                                             (self._upgrade or {}).get("feature_authorization"))
         spec_file = self.out_dir / 'spec.json'
         if self.spec:
             if not spec_file.is_file() or execution.digest(workbench_tacc.read(spec_file)) != execution.digest(self.spec):
                 raise ValueError('INPUT_VERSION_STALE: 已确认规格文件发生变化')
-        if current != self._input_pin:
-            raise ValueError('INPUT_VERSION_STALE: 请重新确认规格、计划或骨架')
 
     @staticmethod
     def _require_known_process(task):
@@ -1164,7 +1223,9 @@ class RealtimeAgent:
     def delivery_gate(self):
         required = bool(not self.mock and (self.spec or self._assembled))
         result = execution.gate_status(self.out_dir, self.delivery_checks,
-                                       self._verification_pin, required=required)
+                                       self._verification_pin, required=required,
+                                       strict_report=bool((self._input_pin or {}).get("pin_version") == 2
+                                                          or (self.spec or {}).get("layout_mode")))
         if required:
             try:
                 self._check_inputs()
@@ -1209,13 +1270,10 @@ class RealtimeAgent:
             if packet.get('spec') is not None:
                 if not self.spec:
                     raise ValueError('本轮没有可修订的规格')
-                replacement = reviewed_replacement(self.spec, packet['spec'])
+                replacement = deepcopy(packet['spec'])
+                delta = validate_spec_upgrade_continuity(self.spec, replacement)
                 old_modules = {m['id']: m for m in self.spec.get('modules', [])}
-                changed_modules = {m['id'] for m in replacement.get('modules', [])
-                                   if old_modules.get(m['id']) != m}
-                changed_modules |= set(old_modules) - {m['id'] for m in replacement.get('modules', [])}
-                targets = sorted(set(targets) | {t['task_id'] for t in self.tasks.values()
-                                                if changed_modules.intersection(t.get('design_refs', []))})
+                changed_modules = set(delta['modified_modules'] + delta['removed_modules'])
                 next_plan = plan_from_spec(replacement, plan_id=self.plan_id,
                                            max_parallel=(self.plan or {}).get('max_parallel', 2))
                 next_plan['version'] = (self.plan or {}).get('version', 1) + 1
@@ -1230,20 +1288,52 @@ class RealtimeAgent:
                        'baseline_hash': baseline['baseline_hash'],
                        'plan_hash': execution.digest(self.plan), 'created_at': now_iso()}
             if replacement:
-                preview.update(proposed_spec=replacement, proposed_plan=next_plan,
-                               added_modules=sorted({m['id'] for m in replacement['modules']} - set(old_modules)))
+                feature_modules = set(delta['modified_modules'] + delta['added_modules'])
+                if feature_modules and (replacement.get('layout_mode') or any(
+                        m.get("scope_kind") in {"package", "asset_bundle"} for m in replacement["modules"])):
+                    from plan_adapter import plan_feature_upgrade
+                    next_plan = plan_feature_upgrade(replacement, feature_id=preview["change_id"],
+                        module_ids=feature_modules, plan_id=self.plan_id, max_parallel=next_plan["max_parallel"])
+                    next_plan["version"] = self.plan["version"] + 1
+                normalized, _ = normalize_tasks(next_plan)
+                graph = self._build_plan_graph(normalized)
+                changed_modules.update(change_control.stable_task_identity(self.tasks[tid])[0]
+                                       for tid in plan['impacted_task_ids'])
+                changed_acc = delta['added_acceptance_ids'] + delta['amended_acceptance_ids']
+                for row in replacement['acceptance']:
+                    if row['id'] in changed_acc:
+                        changed_modules.update(row.get('module_ids') or [])
+                        refs = set(row.get('requirement_ids') or []) | {row.get('requirement_id')}
+                        changed_modules.update(module['id'] for module in replacement['modules']
+                                               if refs.intersection(module.get('requirement_ids') or []))
+                diff = change_control.diff_task_graphs(self.tasks, self.edges, normalized, graph[0],
+                                                       changed_modules=changed_modules,
+                                                       changed_acceptance=changed_acc)
+                preview.update(delta, **diff, proposed_spec=replacement, proposed_plan=next_plan,
+                               proposed_graph=graph, old_graph_hash=execution.digest(self.edges),
+                               impacted_task_ids=sorted(diff['reopened'] + diff['added']),
+                               retained_task_ids=diff['retained'], new_tasks=diff['added'],
+                               new_edges=diff['added_edges'])
                 preview['classification'] = change_control.classify({
                     **(packet.get('signals') or {}), 'modules_touched': len(changed_modules)
                     + len(preview['added_modules']), 'public_api': any(
                         old_modules.get(m['id'], {}).get('interfaces') != m.get('interfaces')
                         for m in replacement['modules'])})
+                preview['classification']['required_approvals'] = ['spec_review', 'plan_approval', 'baseline_approval']
+                if not self.mock and replacement.get("parent_snapshot_ref"):
+                    if delta["removed_modules"]:
+                        raise ValueError("SPEC_APPROVAL_REQUIRED")
+                    published, authorization = change_control.compile_feature_plan(
+                        replacement, next_plan, preview["change_id"], diff["retained"])
+                    preview.update(proposed_plan=published, feature_authorization=authorization)
+                preview['draft_hash'] = execution.digest(preview)
             if len(self._change_previews) >= 50:
                 self._change_previews.pop(next(iter(self._change_previews)))
-            self._change_previews[preview['change_id']] = preview
+            self._change_previews[preview['change_id']] = deepcopy(preview)
             execution.atomic_json(self.out_dir / 'changes' / (preview['change_id'] + '.json'), preview)
             return preview
 
-    def confirm_change(self, packet, *, feedback=False):
+    def confirm_change(self, packet, *, feedback=False, save_checkpoint=True):
         with self.lock:
             self._guard_recovery()
             if not isinstance(packet, dict):
@@ -1252,10 +1342,14 @@ class RealtimeAgent:
             if not change or packet.get('expected_baseline') != change['baseline_hash']:
                 raise ValueError('CHANGE_VERSION_STALE: 需要匹配的变更预览')
             if packet.get('proposed_spec') or change.get('proposed_spec'):
-                if os.getenv('IDEAFLOW_ENABLE_SPEC_UPGRADE') != '1' and (
-                        feedback or packet.get('feedback_id') or packet.get('proposed_spec') or self._project):
+                if feedback or packet.get('feedback_id') or packet.get('proposed_spec'):
                     raise ValueError('SPEC_UPGRADE_DISABLED')
-                reviewed_replacement(self.spec, change['proposed_spec'])
+                reviewed_replacement(self.spec, change['proposed_spec'], check_continuity=True)
+                if (packet.get('draft_hash', change['draft_hash']) != change['draft_hash']
+                        or change['old_graph_hash'] != execution.digest(self.edges)
+                        or execution.digest({key: value for key, value in change.items()
+                                             if key != 'draft_hash'}) != change['draft_hash']):
+                    raise ValueError('CHANGE_VERSION_STALE: 候选图已变化')
             if (execution.digest(execution.workspace_files(self.out_dir)) != change['baseline_hash']
                     or execution.digest(self.plan) != change['plan_hash']):
                 raise ValueError('CHANGE_VERSION_STALE: 工程或计划已变化，请重新预览')
@@ -1265,24 +1359,39 @@ class RealtimeAgent:
             if not ids and not change.get('proposed_spec'):
                 raise ValueError('变更没有可重开的任务')
             if change.get('proposed_spec'):
-                previous = self.tasks
+                previous = {change_control.stable_task_identity(task): task for task in self.tasks.values()}
                 next_spec, next_plan = change['proposed_spec'], change['proposed_plan']
                 normalized, _ = normalize_tasks(next_plan)
-                edges, analysis, layers, order = self._build_plan_graph(normalized)
+                edges, analysis, layers, order = change['proposed_graph']
                 review = self._review(next_spec, next_plan)
-                self._prepare_rework()
+                parent = self._tacc_baseline or {}
+                if parent.get('path'):
+                    parent = dict(parent, hash=parent.get('hash') or _file_hash(Path(parent['path'])))
+                if self._upgrade and parent.get('status') != 'frozen':
+                    raise SpecGateError('BASELINE_APPROVAL_REQUIRED', '请先完成上次基线审批', status=422)
+                self._prepare_rework(save_checkpoint=save_checkpoint)
+                iteration_id = self.begin_iteration(phase="awaiting_plan_approval")
+                with coordinator.transaction(self.iteration_store.root) as generation:
+                    generation.update(pending_generation=iteration_id, repair_rounds=0, repair_origin=None,
+                        feature_change_manifest={k: change.get(k) for k in ("change_id", "added_modules",
+                            "modified_modules", "added_acceptance_ids", "amended_acceptance_ids")},
+                        authorization_diff=change.get("feature_authorization"))
+                    coordinator.set_state(generation, "PENDING")
+                self._upgrade = dict(iteration_id=iteration_id, parent=parent.get('path'), parent_hash=parent.get('hash'),
+                                     feature_authorization=change.get("feature_authorization"),
+                                     old_spec=self.spec, change_id=change['change_id'])
                 self._change_previews.pop(change['change_id'])
                 self.spec, self.plan = change['proposed_spec'], change['proposed_plan']
                 self.tasks = {}
                 for item in normalized:
                     tid = item['task_id']
-                    old = previous.get(tid) or {}
-                    preserve = (tid not in ids and old.get('status') == 'done'
-                                and item.get('kind', 'code') == 'code'
-                                and all(old.get(k) == item.get(k) for k in
-                                        ('design_refs', 'write_paths', 'acceptance_items', 'depends_on')))
-                    self.tasks[tid] = {**(old if preserve else {}), **item,
-                                       'status': 'done' if preserve else 'pending', 'attempts': 0,
+                    old = previous.get(change_control.stable_task_identity(item)) or {}
+                    # 仅保留未受影响的 code 任务为 done；test 验证节点一律置为 pending 以产出当前版本真实证据，避免阻塞下游 _deps_done
+                    preserve = (tid in change['retained'] and old.get('status') == 'done'
+                                and item.get('kind', 'code') == 'code')
+                    self.tasks[tid] = {**item, 'status': 'done' if preserve else 'pending',
+                                       'attempts': old.get('attempts', 0) if preserve else 0,
+                                       'retained_from': old.get('task_id') if preserve else None,
                                        'evidence_current': False,
                                        'change_context': {'change_id': change['change_id'], 'summary': change['summary']}}
                 self.spec_version = f"v{self.spec['version']}"
@@ -1993,6 +2102,8 @@ class RealtimeAgent:
 
     def _ai_report(self, packet: dict) -> None:
         task_id = str(packet.get("task_id") or "")
+        if task_id in self._package_inflight:
+            raise ValueError("OCC_BATCH_IN_PROGRESS")
         task = self.tasks.get(task_id)
         if not task:
             raise ValueError(f"AI 回报引用了不存在的任务：{task_id}")
@@ -2083,6 +2194,8 @@ class RealtimeAgent:
                 return
             raise ValueError("当前没有等待中的人工节点")
         task_id = gate["object_id"]
+        if gate['gate_type'] == 'baseline_approval':
+            raise ValueError('BASELINE_APPROVAL_REQUIRED: 请使用独立基线审批接口')
         task = self.tasks.get(task_id)
         if action == "approve" and task and "_repair_proposal" in task:
             action = "retry"
@@ -2172,6 +2285,10 @@ class RealtimeAgent:
             if task_id not in self.paused:
                 raise ValueError(f"任务 {task_id} 未处于暂停状态")
             self.paused.discard(task_id)
+            row = task.get("execution") or {}
+            if task.get("status") == "running" and row.get("process_state") == "unknown":
+                row["process_state"] = "exited"
+                task["status"] = "pending"
             self.emit(f"human:{operator}", "task", task_id, "task_resumed",
                       f"恢复 {task['name']}")
             self._dispatch_ready()
@@ -2289,6 +2406,8 @@ class RealtimeAgent:
                                                use_paired=use_paired,
                                                on_retry=_emit_profile_retry)
             build["baseline_scope"] = (self._build or {}).get("baseline_scope") or uuid4().hex
+            if self._upgrade:
+                build['upgrade_from'] = self._upgrade['old_spec']
             if self._prepare_revision:
                 for task in self.tasks.values():
                     if task.get('status') != 'done' or task.get('kind') != 'code':
@@ -2302,7 +2421,8 @@ class RealtimeAgent:
                             module, build['plan'][module['module_id']])
                         test_path = file_scope.resolve_inside(self.out_dir, module['test_file'])
                         test_path.parent.mkdir(parents=True, exist_ok=True)
-                        test_path.write_text(source, encoding='utf-8', newline='\n')
+                        if not test_path.exists():
+                            test_path.write_text(source, encoding='utf-8', newline='\n')
                         build['done'].append(module['module_id'])
                 if agentic:
                     with self.lock:
@@ -2338,6 +2458,12 @@ class RealtimeAgent:
                 raise ValueError("计划 ID 或版本已变更，请刷新后再操作")
         operator = str(packet.get("operator") or "demo")
         if action == "approve":
+            auth = (self._upgrade or {}).get("feature_authorization")
+            if auth is not None:
+                if workbench_tacc.read(self.out_dir / "plan.json") != plan:
+                    raise ValueError("INPUT_VERSION_STALE: published plan changed")
+                execution.execution_input_pin(self.spec, plan,
+                                              scaffold_contract.build_scaffold_contract(self.spec), auth)
             plan["status"] = "approved"
             self._write_plan_artifacts(plan)
             decision = self._record_decision("approve", self.plan_id, "", operator,
@@ -2369,7 +2495,7 @@ class RealtimeAgent:
         if target == "spec":
             if old_spec is None:
                 raise ValueError("本次运行没有可退回的规格正文")
-            spec = reviewed_replacement(old_spec, packet.get("spec"))
+            spec = reviewed_replacement(old_spec, packet.get("spec"), check_continuity=bool(self._upgrade))
 
         if spec is None:
             plan = {**old_plan, "created_at": now_iso()}
@@ -2381,6 +2507,11 @@ class RealtimeAgent:
             else:
                 plan = plan_from_spec(spec, plan_id=self.plan_id, max_parallel=parallel)
         plan = {**plan, "version": old_plan["version"] + 1, "status": "validated"}
+        auth = (self._upgrade or {}).get("feature_authorization")
+        if auth is not None:
+            if target == "spec" and validate_spec_upgrade_continuity(old_spec, spec)["removed_modules"]:
+                raise ValueError("SPEC_APPROVAL_REQUIRED")
+            plan, auth = change_control.compile_feature_plan(spec, plan, auth["feature_id"])
         tasks, _ = normalize_tasks(plan)
         edges, summary, layers, order = self._build_plan_graph(tasks)
         self.plan_review = self._review(spec, plan)
@@ -2393,6 +2524,8 @@ class RealtimeAgent:
         self._gate_close(decision["actor"], decision["decision_id"])
         self.emit(f"human:{operator}", target, target_id, f"{target}_returned",
                   f"{target_id} v{artifact['version']} 已退回：{reason}")
+        if auth is not None:
+            self._upgrade["feature_authorization"] = auth
         self.plan, self.spec = plan, spec
         if spec is not None:
             self.spec_version = f"v{spec['version']}"
@@ -2504,7 +2637,9 @@ class RealtimeAgent:
     def _prepare_rework(self, *, save_checkpoint: bool = True) -> None:
         """返修/变更重开前保存检查点，清空旧交付并恢复运行态。"""
         if save_checkpoint and self.checkpoint_store and self._project:
-            self._auto_checkpoint("pre_repair")
+            cp = self._auto_checkpoint("pre_repair")
+            if not cp or not cp.get("checkpoint_id"):
+                raise RuntimeError("CHECKPOINT_REQUIRED")
         self._verification_pin = self.delivery_checks = None
         self._delivery_checkpointed = False
         if self.delivery is not None:
@@ -2661,6 +2796,8 @@ class RealtimeAgent:
             for parent in parents:
                 verifier_id = parent + 'T'
                 verifier = self.tasks.get(verifier_id)
+                if verifier and verifier.get("historical_retained") is True:
+                    continue
                 if (verifier and verifier_id != task_id and self.tasks[parent].get('kind') == 'code'
                         and task_id != parent + 'R'):
                     if verifier.get('status') != 'done' or self._own_acceptance(verifier) != 'passed':
@@ -2670,6 +2807,8 @@ class RealtimeAgent:
     def _unit_spec(self, task: dict, *, check_file: bool = False) -> list[str] | str | None:
         contract = load_contract(self.out_dir) or {}
         module = match_module(contract, task)
+        if task.get("feature_id") and len(task.get("design_refs", [])) > 1:
+            return (contract.get("testing") or {}).get("unit_command")
         if module and module.get("test_file"):
             path = Path(module["test_file"])
             if check_file:
@@ -2755,6 +2894,8 @@ class RealtimeAgent:
                 if self.global_paused or self._checkpointing:
                     break
                 task = self.tasks[task_id]
+                if task.get("historical_retained") is True:
+                    continue
                 if task["status"] != "pending" or not self._deps_done(task_id):
                     continue
                 if task_id in self.paused:
@@ -2770,6 +2911,9 @@ class RealtimeAgent:
                             if (t.get('write_paths') or []) or (t.get('kind') or 'code') == 'code']
 
                 def scope_conflict(other):
+                    if task.get("package_root") and other.get("package_root"):
+                        if file_scope.overlaps([task["package_root"]], [other["package_root"]]):
+                            return True
                     other_scope = list(other.get('write_paths') or [])
                     if scope and other_scope:
                         return file_scope.overlaps(scope, other_scope)
@@ -2823,9 +2967,27 @@ class RealtimeAgent:
             row.update(detail=reason, reason=reason)
         self.gate_log.append(row)
         if blocking:
+            for existing in list(self.pending_gates):
+                if existing.get("gate_type") == gate_type and existing.get("object_id") == object_id:
+                    self._gate_close(actor="system", row=existing)
             self.pending_gates.append(row)
             self._gate_sync_waiting()
         return row
+
+    def _prune_stale_task_gates(self, task_id: str | None = None) -> int:
+        """清理指向已终态（done/skipped）任务的陈旧 task_failed 僵尸人工门。"""
+        closed = 0
+        for row in list(self.pending_gates):
+            if row.get("gate_type") != "task_failed":
+                continue
+            oid = str(row.get("object_id") or "")
+            if task_id is not None and oid != task_id:
+                continue
+            target = self.tasks.get(oid)
+            if target and target.get("status") in TERMINAL:
+                self._gate_close(actor="system", row=row)
+                closed += 1
+        return closed
 
     def _gate_sync_waiting(self) -> None:
         """waiting_on 始终指向队首门；队列清空后置空，避免互相覆盖。"""
@@ -2972,6 +3134,8 @@ class RealtimeAgent:
             "check_kind": execution.command_kind(evidence.get('command'), task),
             "input_pin": self._input_pin,
         }
+        if "occ" in evidence:
+            payload["occ"] = evidence["occ"]
         if "candidate_repair" in evidence:
             payload["candidate_repair"] = evidence["candidate_repair"]
         task['evidence_current'] = True
@@ -3202,7 +3366,7 @@ class RealtimeAgent:
         if generated is not None:
             output = (f"CODEGEN {generated['path']} lines={generated['lines']} "
                       f"sha256={generated['content_hash'][:12]} model={model}")
-            if generated["notes"]:
+            if generated.get("notes"):
                 output += f"\n{generated['notes']}"
             self.emit("ai", "task", task["task_id"], "task_codegen",
                       f"生成 {generated['path']}（{generated['lines']} 行，{model}）")
@@ -3707,7 +3871,7 @@ class RealtimeAgent:
         return {"feedback": updated}
 
     def start_feedback_plan(self, packet: dict, *, active_epoch: int | None = None,
-                            planner_provider=None) -> dict:
+                            planner_provider=None, reviewer_provider=None) -> dict:
         if not isinstance(packet, dict):
             raise feedback_planner.PlannerError("INVALID_FEEDBACK", "请求体必须是 JSON 对象", status=400)
         items = feedback_planner.sanitize_feedback_items(packet.get("items"))
@@ -3760,6 +3924,7 @@ class RealtimeAgent:
             with self._planning_lock:
                 self._active_planning_jobs[job_id] = {"cancelled": cancel_event, "token": token}
             effective_provider = planner_provider
+            effective_reviewer = reviewer_provider
             if effective_provider is None and not self.mock and (self._cli or self.provider):
                 raw_chat = self._cli or self.provider
                 req_id = f"impact:{fb['feedback_id']}"
@@ -3771,6 +3936,17 @@ class RealtimeAgent:
                         return raw_chat(sys_prompt, usr_prompt)
 
                 effective_provider = _readonly_provider
+            if effective_reviewer is None and not self.mock and (self._cli or self.provider):
+                raw_rev = self._cli or self.provider
+                rev_id = f"plan_review:{fb['feedback_id']}"
+
+                def _independent_reviewer(sys_prompt: str, usr_prompt: str):
+                    try:
+                        return raw_rev(sys_prompt, usr_prompt, request_id=rev_id)
+                    except TypeError:
+                        return raw_rev(sys_prompt, usr_prompt)
+
+                effective_reviewer = _independent_reviewer
 
         def _worker():
             try:
@@ -3782,6 +3958,9 @@ class RealtimeAgent:
                     feedback_revision=fb["revision"],
                     base_revision=base_rev,
                     provider=effective_provider,
+                    reviser_provider=effective_provider,
+                    reviewer_provider=effective_reviewer,
+                    production=not self.mock,
                     budget_hook=self._planner_budget_hook if effective_provider is not None else None,
                     audit_hook=lambda ev, pl: self.iteration_store.append_audit(ev, pl),
                 )
@@ -3878,10 +4057,13 @@ class RealtimeAgent:
             draft = store.get_draft(change_id)
             if draft.get("status") != "ready":
                 raise feedback_planner.PlannerError("CHANGE_VERSION_STALE", "变更草案不可确认", status=409)
-            if draft.get("mode") != "repair":
-                raise feedback_planner.PlannerError("SPEC_APPROVAL_REQUIRED", "A1 阶段不支持规格升版", status=422)
+            if draft.get("mode") not in {"repair", "feature"}:
+                raise feedback_planner.PlannerError("SPEC_APPROVAL_REQUIRED", "不支持的变更模式", status=422)
+            if draft.get("mode") == "feature" and not isinstance(draft.get("proposed_spec"), dict):
+                raise feedback_planner.PlannerError("SPEC_APPROVAL_REQUIRED", "功能升版草案缺少已复审的新版规格", status=422)
             # 版本与防篡改校验
-            if packet.get("expected_draft_hash") != draft.get("draft_hash"):
+            if (packet.get("expected_draft_hash") != draft.get("draft_hash")
+                    or change_control.compute_draft_hash(draft) != draft.get("draft_hash")):
                 raise feedback_planner.PlannerError("CHANGE_VERSION_STALE", "草案内容哈希不匹配", status=409)
             if packet.get("expected_feedback_revision") is not None and packet.get("expected_feedback_revision") != fb.get("revision"):
                 raise feedback_planner.PlannerError("CHANGE_VERSION_STALE", "反馈版本已变化", status=409)
@@ -3922,11 +4104,61 @@ class RealtimeAgent:
 
                     # 2. 创建唯一保护快照并绑定 txn_id
                     cp = self._auto_checkpoint("pre_repair", name=f"返修前快照({feedback_id})", txn_id=txn["txn_id"])
-                    cp_id = cp["checkpoint_id"] if cp else None
+                    if not cp or not cp.get("checkpoint_id"):
+                        raise RuntimeError("CHECKPOINT_REQUIRED")
+                    cp_id = cp["checkpoint_id"]
                     store.update_transaction(txn["txn_id"], "checkpoint_created", pre_checkpoint_id=cp_id)
 
                     # 3. applying → 应用变更、归档旧返修任务、开启新迭代
                     store.update_transaction(txn["txn_id"], "applying")
+                    if draft.get("mode") == "feature":
+                        proposed_spec = draft["proposed_spec"]
+                        with self.lock:
+                            self.global_paused = False
+                            self._restored_paused = False
+                            preview = self.preview_change({"spec": proposed_spec, "summary": draft["summary"]})
+                            self.confirm_change({
+                                "change_id": preview["change_id"],
+                                "expected_baseline": preview["baseline_hash"],
+                                "draft_hash": preview["draft_hash"],
+                            }, save_checkpoint=False)
+                            new_iter = self._upgrade["iteration_id"]
+                            store.update_draft(change_id, status="consumed")
+                            store.update_feedback(
+                                feedback_id,
+                                status="awaiting_plan_approval",
+                                iteration_id=new_iter,
+                                pre_checkpoint_id=cp_id,
+                                updated_at=now_iso(),
+                            )
+                            iter_record = {
+                                "iteration_id": new_iter,
+                                "feedback_id": feedback_id,
+                                "change_id": change_id,
+                                "txn_id": txn["txn_id"],
+                                "mode": "feature",
+                                "status": "awaiting_plan_approval",
+                                "start_seq": self.iteration_start_seq,
+                                "pre_checkpoint_id": cp_id,
+                                "source_delivery_id": cur_base["delivery_id"],
+                                "result_delivery_id": None,
+                                "spec_diff": draft.get("spec_diff"),
+                                "verification": {
+                                    "feedback_checks": self.build_feedback_checks(fb.get("items") or []),
+                                    "t_acc": None,
+                                    "final_review": None,
+                                    "delivery_gate": None,
+                                },
+                                "created_at": now_iso(),
+                            }
+                            store._path("iterations", new_iter).write_text(
+                                json.dumps(iter_record, ensure_ascii=False, indent=2), encoding="utf-8"
+                            )
+                            self.save()
+                        store.update_transaction(txn["txn_id"], "applied", iteration_id=new_iter)
+                        store.update_transaction(txn["txn_id"], "execution_started", iteration_id=new_iter, dispatch_id=uuid4().hex)
+                        return
+
                     with self.lock:
                         self.global_paused = False
                         self._restored_paused = False
@@ -4103,6 +4335,9 @@ class RealtimeAgent:
                      and not manual_failure)
         if evidence["exit_code"] == 0 or manual_ok:
             task["status"] = "done"
+            if self._prune_stale_task_gates(task_id):
+                # A successful change-driven rerun still needs its own decision.
+                self._open_gate("task_execution", task_id, f"Review rerun of {task_id}")
             done = self.emit("ai", "task", task_id, "task_done",
                              failure_detail or f"完成 {task['name']}")
             task["finished_at"] = done["ts"]
@@ -4150,7 +4385,8 @@ class RealtimeAgent:
             task["last_error"] = summary
             task["status"] = "pending"
             # 进入自修前先把基线冻结在工程外，后面 T-ACC 才能拿到 --baseline
-            self._ensure_tacc_baseline()
+            if not self._upgrade:
+                self._ensure_tacc_baseline()
             self.emit("ai", "task", task_id, "task_self_heal",
                       f"第 {task['repair_round']}/{LEVEL1_HEAL_ROUNDS} 轮定向自修：{summary}")
             self.emit("system", "task", task_id, "task_retried",
@@ -4208,6 +4444,17 @@ class RealtimeAgent:
         if (not self.mock and self._assembled and task.get("kind") == "test"
                 and task.get("repair_round") and task.get("last_error")):
             latest = self._latest_evidence(task) or {}
+            previous = latest.get("candidate_repair") or {}
+            if not latest or str(latest.get("command") or "") == "repair":
+                # 返修记录不能替代测试 traceback。重测已落盘，失败时沿用本次派发返修。
+                latest = self._execute_task(task)
+                if latest.get("exit_code") == 0:
+                    self._finish_task(task, latest)
+                    return
+                if (latest.get("failure_kind") in {"provider", "integrity"}
+                        or latest.get("command") in {"input-check", "manual"}):
+                    self._finish_task(task, latest, manual_failure=True)
+                    return
             if agentic or os.getenv("IDEAFLOW_CANDIDATE_REPAIR") == "1":
                 module = match_module(self._build["scaffold"], task)
                 if agentic or (module and (module.get("language") or "python") == "python"):
@@ -4249,7 +4496,6 @@ class RealtimeAgent:
                 if released:
                     self.lock.acquire()
             if candidate and result["status"] not in {"passed", "unchanged"}:
-                previous = latest.get("candidate_repair") or {}
                 fingerprint = result["failure_fingerprint"]
                 repeated = bool(fingerprint and fingerprint == previous.get("failure_fingerprint"))
                 if result["proposal"] is not None:
@@ -4361,13 +4607,57 @@ class RealtimeAgent:
             return own
         return "passed" if self._acceptance_verifier(task) else "unverified"
 
+    def require_baseline_approval(self):
+        state = self._tacc_baseline or {}
+        if state.get('status') == 'pending_approval':
+            raise SpecGateError(state['error'], state['detail'], status=422,
+                                details={'diff_summary': state['diff_summary']})
+
+    def approve_baseline(self, iteration_id, packet):
+        with self.lock:
+            self._guard_recovery()
+            state = self._tacc_baseline or {}
+            receipt = {k: packet.get(k) for k in ("candidate_hash", "approved_by", "reason")}
+            if (iteration_id == self.iteration_id and state.get("status") == "frozen"
+                    and receipt == state.get("approval_receipt") and state.get("hash")
+                    and _file_hash(Path(state["path"])) == state["hash"]):
+                return dict(baseline=state, progress=self.snapshot())
+            if (not receipt["candidate_hash"] or receipt["candidate_hash"] !=
+                    (state.get("candidate") or {}).get("candidate_hash")
+                    or iteration_id != self.iteration_id or not self._upgrade or self._active_tasks
+                    or (self.waiting_on or {}).get('gate_type') != 'baseline_approval'
+                    or state.get('status') != 'pending_approval'):
+                raise SpecGateError('BASELINE_APPROVAL_REQUIRED', '当前迭代没有待批基线', status=422)
+            self._check_inputs()
+            try:
+                approved = approve_upgrade(self.out_dir, state, packet.get('approved_by'), packet.get('reason'))
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                raise SpecGateError('BASELINE_APPROVAL_REQUIRED', str(exc), status=422,
+                                    details=state['diff_summary']) from exc
+            approved["approval_receipt"] = receipt
+            self._tacc_baseline = approved
+            self._gate_pop(packet['approved_by'])
+            self.status = 'running'
+            self.emit(packet['approved_by'], 't_acc', 'T-ACC', 'baseline_approved', packet['reason'])
+            self.save()
+            self._maybe_complete()
+            self.save()
+            return dict(baseline=approved, progress=self.snapshot())
+
+
     def _ensure_tacc_baseline(self) -> dict:
         """第一次自修前把可信基线冻结到工程外的控制区，整个 run 只冻一次。"""
         if not self._tacc_baseline or self._tacc_baseline.get("status") != "frozen":
             spec = self.out_dir / "spec.json"
             options = {"scope": (self._build or {}).get("baseline_scope")}
+            if self._upgrade:
+                if not self._upgrade.get('parent'):
+                    raise ValueError('规格升版缺少可信父基线，禁止重新冻结 v1')
+                options.update(parent_baseline_path=self._upgrade['parent'], parent_hash=self._upgrade['parent_hash'])
             state = ensure_baseline(self.out_dir, spec if spec.is_file() else None, **options)
             self._tacc_baseline = state
+            if state.get('status') == 'pending_approval':
+                return state
             if state.get("status") == "frozen":
                 self.emit("system", "t_acc", "T-ACC", "t_acc_baseline_frozen",
                           f"自修前基线已冻结：{state.get('path')}")
@@ -4449,6 +4739,14 @@ class RealtimeAgent:
                 self._open_gate("t_acc_failed", "T-ACC", detail, reason=detail)
                 return
         scaffold = check_scaffold(self.out_dir)
+        if (self._upgrade and 'agentic' not in checks and self._build
+                and self._build['scaffold'].get('app_type') == 'web'
+                and self._build['scaffold']['assembly']['entry_file'].endswith('.py')):
+            try:
+                checks['upgrade_web'] = agentic_executor.probe_upgrade(self.out_dir, self.spec, self._build, 15)
+            except (RuntimeError, OSError, ValueError, SyntaxError) as exc:
+                self._open_gate('t_acc_failed', 'T-ACC', str(exc), reason=str(exc))
+                return
         manifest = probe_manifest(self.out_dir)
         for kind, report, prefix in (
                 ("scaffold", scaffold, "scaffold_check"),
@@ -4483,9 +4781,28 @@ class RealtimeAgent:
                 detail = "；".join(problems[:5])
                 self._open_gate("t_acc_input_error", "T-ACC", detail, reason=detail)
                 return
-        baseline = self._ensure_tacc_baseline()
-        if self._assembled and manifest.get("status") in {"passed", "skipped", "failed"}:
-            workbench_tacc.refresh_delivery_manifest(self.out_dir)
+        try:
+            baseline = self._ensure_tacc_baseline()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._open_gate('t_acc_input_error', 'T-ACC', str(exc), reason=str(exc))
+            return
+        if baseline.get('status') == 'pending_approval':
+            self.delivery_checks = dict(checks, scaffold=scaffold, manifest=manifest,
+                                        t_acc={key: baseline[key] for key in
+                                               ('status', 'http_status', 'error', 'detail', 'diff_summary')})
+            self.delivery_checks['t_acc'].update(candidate_hash=baseline['candidate']['candidate_hash'],
+                policy_migration_hash=baseline['candidate'].get('policy_migration_hash'),
+                test_source_diff=baseline['diff_summary']['test_source_diff'])
+            self._open_gate('baseline_approval', self.iteration_id, baseline['detail'], reason=baseline['error'])
+            return
+        transition_pin = {}
+        if self._assembled:
+            try:
+                transition_pin = workbench_tacc.refresh_delivery_manifest(self.out_dir)
+            except (OSError, ValueError, KeyError, TypeError, scaffold_contract.ScaffoldError) as exc:
+                self._verification_pin = None
+                self._open_gate("t_acc_input_error", "T-ACC", str(exc), reason=str(exc))
+                return
         tested_files = execution.workspace_files(self.out_dir)
         verification_inputs = {str(path.resolve()): _file_hash(path) for path in (
             workbench_tacc.POLICY_PATH, Path(baseline.get('path') or '__missing_baseline__'))
@@ -4493,10 +4810,24 @@ class RealtimeAgent:
         self.tacc_attempt_number = self._t_acc_round + 1
         self.emit("system", "t_acc", "T-ACC", "t_acc_started",
                   f"开始独立验收（attempt {self._t_acc_round + 1}）")
+        strict = (self._input_pin or {}).get("pin_version") == 2
+        if strict:
+            baseline = dict(baseline, coordinator_dir=str(self.iteration_store.root),
+                            transition_pin=transition_pin, generation=self.iteration_id)
         t_acc = run_t_acc(self.out_dir, spec_path=self.out_dir / "spec.json",
                           attempt=self._t_acc_round + 1, baseline=baseline)
+        unchanged = execution.workspace_files(self.out_dir) == tested_files
+        if strict:
+            if not unchanged:
+                with coordinator.transaction(self.iteration_store.root) as record:
+                    coordinator.set_state(record, "RECOVERY_REQUIRED", "WORKSPACE_CHANGED")
+            state = self.iteration_store.recover_project_state()
+            if (not state.get("absorbed_attempts", {}).get(state.get("attempt_id")) or
+                    state["recovery_state"] != {0: "T_ACC_PASSED", 1: "T_ACC_FAILED",
+                        2: "T_ACC_INPUT_ERROR", 3: "T_ACC_INTERNAL_ERROR"}.get(t_acc.get("exit_code"))):
+                t_acc.update(status="internal_error", exit_code=3, detail="RECOVERY_REQUIRED")
         if (t_acc.get('status') == 'passed' and t_acc.get('exit_code') == 0
-                and execution.workspace_files(self.out_dir) != tested_files):
+                and not unchanged):
             t_acc = {**t_acc, 'status': 'input_error', 'exit_code': 2,
                      'detail': '工程在验收期间变化，本次报告不能绑定当前工程'}
         self._verification_pin = None
@@ -4507,11 +4838,24 @@ class RealtimeAgent:
             str(row.get("code") or row.get("target") or "未知失败") for row in failures[:3]
         ) or str(t_acc.get("detail") or "见 acceptance_report.json")
         if status == "passed" and t_acc.get("exit_code") == 0:
-            if self._assembled:
-                workbench_tacc.mark_manifest_verified(self.out_dir)
             report = Path(t_acc.get('report_path') or '__missing_report__')
+            verified_at = now_iso()
+            if self._assembled:
+                try:
+                    intent = workbench_tacc.mark_manifest_verified(self.out_dir, transition_pin, t_acc)
+                    verification_inputs.update(transition_pin)
+                    sidecar = self.out_dir / "project_files.json"
+                    if sidecar.is_file():
+                        verification_inputs[str(sidecar.resolve())] = _file_hash(sidecar)
+                    verified_at = intent["verified_at"]
+                    for key in ("inventory_revision", "sealed_inventory_sha256", "product_payload_sha256"):
+                        t_acc[key] = intent[key]
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    t_acc.update(status="error", exit_code=3, detail=str(exc))
+                    self._open_gate("t_acc_input_error", "T-ACC", str(exc), reason=str(exc))
+                    return
             self._verification_pin = ({'workspace_hash': execution.digest(execution.workspace_files(self.out_dir)),
-                                       'report_hash': _file_hash(report), 'verified_at': now_iso(),
+                                       'report_hash': _file_hash(report), 'verified_at': verified_at,
                                        'verification_inputs': verification_inputs}
                                       if report.is_file() else None)
             if report.is_file():
@@ -4681,6 +5025,8 @@ class RealtimeAgent:
         failures: list[str] = []
         rechecks: list[dict] = []
         proposals: list[dict] = []
+        formal = (self._input_pin or {}).get("pin_version") == 2
+        work = self._begin_formal_repair("final_review_issues") if formal else self.out_dir
         for identifier, group in groups.items():
             module = group["module"]
             failure = {
@@ -4694,11 +5040,11 @@ class RealtimeAgent:
             try:
                 if identifier in {"deterministic:docs", "deterministic:artifacts"}:
                     result = workbench_tacc.apply_deterministic_review_repair(
-                        self.out_dir, scaffold, profile, identifier,
+                        work, scaffold, profile, identifier,
                         round_no=self._final_review_round)
                 elif identifier == "entry":
                     result = module_repair.apply_integration_repair(
-                        self.out_dir, scaffold, failure,
+                        work, scaffold, failure,
                         lambda system, user, _rid=f"repair:{task_id}:entry": self._provider(
                             system, user, request_id=_rid),
                         round_no=self._final_review_round, preferred_target="entry",
@@ -4708,7 +5054,7 @@ class RealtimeAgent:
                         failures.append(f"{identifier}: 缺少 Web 画像，无法返修前端资源")
                         continue
                     result = web_project.repair_target(
-                        self.out_dir, self.spec or {}, scaffold, profile, identifier,
+                        work, self.spec or {}, scaffold, profile, identifier,
                         {"final_review": failure["final_review"]},
                         lambda system, user, _rid=f"repair:{task_id}:{identifier}": self._provider(
                             system, user, request_id=_rid),
@@ -4724,11 +5070,11 @@ class RealtimeAgent:
                     }
                     try:
                         result = workbench_tacc.repair_module(
-                            self.out_dir, self._build, repair_task, self._provider, {},
+                            work, self._build, repair_task, self._provider, {},
                             failure=failure)
                     except Exception:
                         result = module_repair.apply_module_repair(
-                            self.out_dir, module, scaffold, failure,
+                            work, module, scaffold, failure,
                             lambda system, user, _rid=f"{task_id}:{identifier}": self._provider(
                                 system, user, request_id=_rid),
                             round_no=self._final_review_round,
@@ -4752,7 +5098,7 @@ class RealtimeAgent:
                     try:
                         import review_gate
                         report = review_gate.review_module(
-                            self.out_dir, module, scaffold,
+                            work, module, scaffold,
                             task_id=f"{task_id}:{identifier}", spec=self.spec,
                             profile=profile, run_tests=True)
                         rechecks.append({
@@ -4768,6 +5114,11 @@ class RealtimeAgent:
                                          "detail": f"{type(exc).__name__}: {exc}"})
         changed_any = bool(changed_paths)
         failed_rechecks = [row for row in rechecks if row.get("status") not in {"passed", None}]
+        if formal and changed_any and not failed_rechecks and not proposals:
+            if failures:
+                changed_any = False
+            else:
+                repair_commit.commit_repair(self.out_dir, self.iteration_store.root, work)
         task["status"] = "done" if changed_any and not failed_rechecks and not proposals else "failed"
         if not changed_any:
             task["last_error"] = "；".join(failures)[:400] or "返修未产生有效变更"
@@ -4797,7 +5148,7 @@ class RealtimeAgent:
                   "最终评审返修改动：" + "、".join(sorted(set(changed_paths)))
                   if changed_any else task["last_error"])
         succeeded = bool(changed_any and not failed_rechecks and not proposals)
-        if succeeded and self._build and (self.out_dir / "app_manifest.json").is_file():
+        if succeeded and not formal and self._build and (self.out_dir / "app_manifest.json").is_file():
             workbench_tacc.refresh_delivery_manifest(self.out_dir)
         self.delivery = None
         if succeeded:
@@ -4815,7 +5166,23 @@ class RealtimeAgent:
         meta = (self.delivery_checks or {}).get("t_acc") or {}
         return workbench_tacc.latest(self.out_dir, meta)
 
+    def _begin_formal_repair(self, origin):
+        scaffold = self._build["scaffold"]
+        allowed = {scaffold["assembly"]["entry_file"], "README.md"}
+        for module in scaffold["modules"]:
+            allowed.update(module.get("owned_paths") or [module["file_path"]])
+        return repair_commit.begin_repair(self.out_dir, self.iteration_store.root, origin,
+            exit_code=self.delivery_checks["t_acc"]["exit_code"], allowed=allowed,
+            inventory_dir=control_root(self.out_dir) / "inventory")
+
     def _repair_attempt(self):
+        if (self._input_pin or {}).get("pin_version") == 2:
+            work = self._begin_formal_repair("t_acc_failed")
+            result = workbench_tacc.repair(self.out_dir, self.delivery_checks["t_acc"],
+                self._build["profile"], self._provider, candidate=work)
+            if result["status"] == "repaired":
+                repair_commit.commit_repair(self.out_dir, self.iteration_store.root, work)
+            return result
         return workbench_tacc.repair(self.out_dir, self.delivery_checks["t_acc"],
                                      (self._build or {}).get("profile", {}), self._provider)
 
@@ -4921,6 +5288,18 @@ class RealtimeAgent:
                 raise ValueError('DELIVERY_BLOCKED: ' + '；'.join(gate['reasons']))
             if gate['technical_verified'] and expected_evidence != gate.get('evidence_hash'):
                 raise ValueError('DELIVERY_VERSION_STALE: 请确认页面中当前报告的版本')
+        if approved and gate["technical_verified"]:
+            if (self._input_pin or {}).get("pin_version") == 2:
+                layer = (self.spec or {}).get("data_layer")
+                hooks = getattr(self, "database_migration", {})
+                if isinstance(layer, dict) and layer.get("enabled", True) and not hooks:
+                    raise ValueError("DB_MIGRATION_HOOKS_REQUIRED")
+                coordinator.activate(self.iteration_store.root, gate, **hooks)
+            else:
+                with coordinator.transaction(self.iteration_store.root) as state:
+                    state.update(last_delivered_generation=self.iteration_id,
+                                 active_generation=self.iteration_id, pending_generation=None)
+                    coordinator.set_state(state, "DELIVERED")
         decision = self._record_decision(action, delivery["delivery_id"], reason,
                                          operator, target_type="delivery")
         self._gate_close(decision["actor"], decision["decision_id"])
@@ -4952,6 +5331,55 @@ class RealtimeAgent:
                   else f"交付 {delivery['delivery_id']} 已驳回：{reason}")
         self._write_summary()
 
+    def _package_ready(self, task):
+        return (self.codegen and self._assembled and not self.mock
+                and self._build.get("mode") != "agentic"
+                and (self.spec or {}).get("layout_mode") == "package"
+                and task.get("kind") == "code" and not task.get("feature_id")
+                and task.get("scope_kind") in {"package", "asset_bundle"}
+                and task["status"] == "running" and task["task_id"] not in self.paused
+                and not self._effective_command(task))
+
+    def _run_packages(self):
+        tasks = [t for t in self.tasks.values() if self._package_ready(t)]
+        started = time.perf_counter()
+        batch = deepcopy(tasks)
+        self._package_inflight.update(t["task_id"] for t in batch)
+        self._active_tasks += len(tasks)
+        results = {}
+        try:
+            self._check_inputs()
+            for task in tasks:
+                self._require_known_process(task)
+            self.lock.release()
+            try:
+                results = workbench_tacc.generate_packages(
+                    self.out_dir, self.spec, self._build, batch, self._provider,
+                    self.plan["max_parallel"], self._check_inputs)
+            finally:
+                self.lock.acquire()
+        except (Exception, SystemExit) as exc:
+            failure = dict(command="codegen:package", exit_code=-1, stdout_tail=str(exc),
+                           failure_kind="provider" if permanent(exc) else "generation")
+        finally:
+            self._package_inflight.clear()
+            self._active_tasks -= len(tasks)
+            self._idle.notify_all()
+        for task in tasks:
+            if results:
+                record = results[task["task_id"]]
+                generated = record.pop("result")
+                evidence = dict(command="codegen:package", exit_code=0, occ=record,
+                                content_hash=generated["content_hash"], stdout_tail=generated["path"],
+                                duration_ms=int((time.perf_counter() - started) * 1000))
+                task["last_error"] = ""
+                self.emit("ai", "task", task["task_id"], "task_codegen", generated["path"])
+            else:
+                evidence = dict(failure)
+            self._record_evidence(task, evidence)
+            self._finish_task(task, evidence)
+        self._dispatch_ready()
+
     def _start_auto_executor(self) -> None:
         """自动执行器：把 running 的 AI 任务逐个收尾，仅在 --auto-exec 时启用。"""
         if self._closed or (self._auto_thread is not None and self._auto_thread.is_alive()):
@@ -4978,8 +5406,11 @@ class RealtimeAgent:
                         continue
                     self._auto_busy = True
                     try:
-                        self._ai_report({"task_id": task["task_id"], "result": "done",
-                                         "detail": "自动执行完成（--auto-exec）"})
+                        if self._package_ready(task):
+                            self._run_packages()
+                        else:
+                            self._ai_report({"task_id": task["task_id"], "result": "done",
+                                             "detail": "自动执行完成（--auto-exec）"})
                         self.save()
                     except Exception as exc:  # 自动执行失败留在 last_error，等人工介入
                         self.last_error = str(exc)
@@ -5240,6 +5671,7 @@ class RealtimeAgent:
         terminal = counts["done"] + counts["skipped"]
         total = len(self.tasks)
         return {
+            **self.iteration_store.generation_snapshot(),
             "instance_id": self.instance_id,
             "run_id": self.run_id or self.instance_id,
             "status": self.status,
@@ -5306,6 +5738,8 @@ class RealtimeAgent:
             "feedback_status": feedback.get('status'),
             "iteration_id": self.iteration_id,
             "iteration_phase": self.iteration_phase,
+            "baseline_approval": ((self.delivery_checks or {}).get('t_acc')
+                                  if (self._tacc_baseline or {}).get('status') == 'pending_approval' else None),
             "iteration_start_seq": self.iteration_start_seq,
             "rollback_required": self._rollback_required,
             "change_previews": [{key: value for key, value in preview.items()
@@ -5517,6 +5951,7 @@ class RealtimeAgent:
                 if self._has_stale_outputs():
                     archived = self._archive_outputs("stale")
                     self._build = self.delivery_checks = self._tacc_baseline = None
+                    self._upgrade = None
                     self._t_acc_round = self._final_review_round = 0
                     self._test_baselines.clear()
                     self._input_pin = self._verification_pin = None
@@ -5544,6 +5979,7 @@ class RealtimeAgent:
             self.started = False
             archived = self._archive_outputs(previous["instance_id"])
             self._build = self.delivery_checks = self._tacc_baseline = None
+            self._upgrade = None
             self._t_acc_round = self._final_review_round = 0
             self._test_baselines.clear()
             self.spec = None
@@ -5664,7 +6100,7 @@ class RealtimeAgent:
         "pending_gates", "_build", "delivery_checks", "_tacc_baseline", "_t_acc_round", "_final_review_round",
         "codegen", "auto_deps", "run_files_from", "request_context",
         "_input_pin", "_verification_pin", "_change_previews",
-        "_prepare_revision", "_execution_mode",
+        "_prepare_revision", "_execution_mode", "_upgrade",
         "iteration_id", "iteration_phase", "iteration_start_seq", "tacc_attempt_number",
         "tacc_repair_round", "final_review_repair_round", "assembly_dirty", "feedback_revision",
         "model_calls", "model_budget", "model_call_log", "run_id", "_run_seq",
@@ -6177,6 +6613,18 @@ class AgentHandler(BaseHTTPRequestHandler):
             elif parsed.path == '/api/project/stop':
                 with self.agent.lock:
                     self._send(200, self.agent.stop_project_preview())
+            elif match := re.fullmatch(r'/api/iterations/([^/]+)/approve-baseline', parsed.path):
+                manager = getattr(self.server, 'manager', None)
+                if not manager:
+                    return self._send_error(409, 'PROJECT_CONTEXT_CHANGED', '需要活动工程上下文')
+                manager.require_project_context(self.headers)
+                import hmac
+                token = os.environ.get("IDEAFLOW_APPROVER_TOKEN", "")
+                supplied = self.headers.get("X-IdeaFlow-Approver-Token", "")
+                if (not token or not hmac.compare_digest(token.encode(), supplied.encode())
+                        or not isinstance(data, dict) or data.get("approved_by") != "human:成员6"):
+                    return self._send_error(403, "APPROVER_FORBIDDEN", "需要成员 6 凭据")
+                self._send(200, self.agent.approve_baseline(match[1], data if isinstance(data, dict) else {}))
             elif parsed.path == '/api/feedback/plan':
                 manager = getattr(self.server, "manager", None)
                 epoch = None
@@ -6207,6 +6655,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                 self._send(200, {'progress': self.agent.confirm_change(data)})
             elif parsed.path == '/api/delivery/check':
                 with self.agent.lock:
+                    self.agent.require_baseline_approval()
                     if self.agent._active_tasks or any(t['status'] != 'done' for t in self.agent.tasks.values()):
                         raise ValueError('请先完成任务再重新验收')
                     if any(not row['gate_type'].startswith('t_acc_') for row in self.agent.pending_gates):
@@ -6219,6 +6668,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                         self.agent._create_delivery()
                         self.agent.status = 'delivery_pending'
                     self.agent.save()
+                    self.agent.require_baseline_approval()
                     self._send(200, {'progress': self.agent.snapshot()})
             elif parsed.path == '/api/delivery/confirm':
                 with self.agent.lock:

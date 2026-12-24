@@ -1,5 +1,6 @@
 """解析编排的四种启动输入，并调用需求模块或规格适配器。"""
 
+from copy import deepcopy
 import json
 import os
 import sys
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from plan_adapter import plan_from_spec, plan_from_spec_llm
 from spec_gate import SpecGateError, attach_local_review, validate_spec_review
+from spec_gate import validate_spec_upgrade_continuity
 from spec_markdown import spec_from_markdown
 import stage_context
 import testgen
@@ -62,6 +64,12 @@ def normalize_tasks(data) -> tuple[list[dict], str]:
             task["estimate_days"] = float(item["estimate_days"])
         if item.get("kind"):
             task["kind"] = str(item["kind"])
+        for field in ("scope_kind", "owned_paths", "allowed_extensions", "max_files",
+                      "public_submodules", "test_paths", "feature_id", "historical_retained",
+                      "module_id", "package_root", "verification_mode", "language", "shared_layer",
+                      "shared_tier", "acceptance_ids", "read_paths"):
+            if field in item:
+                task[field] = deepcopy(item[field])
         normalized.append(task)
     if not normalized:
         raise ValueError("任务清单为空")
@@ -134,6 +142,15 @@ def _build_plan(spec: dict, use_llm: bool, provider=None, attempt_log=None) -> d
 def _validate_import_contract(spec: dict) -> None:
     validate_spec_review(spec)
     stage_context.validate_spec_delivery(spec)
+    review = spec.get("review")
+    if not isinstance(review, dict):
+        raise SpecGateError("SPEC_APPROVAL_REQUIRED", "Missing specification review", status=422)
+    audit = review.get("audit")
+    if not isinstance(audit, dict) or not isinstance(audit.get("checks"), dict):
+        raise SpecGateError("SPEC_AUDIT_MISMATCH", "Missing audit checks", status=422)
+    if (review.get("reviewer_role") == "offline"
+            or audit["checks"].get("production_eligible") is False):
+        raise SpecGateError("SPEC_APPROVAL_REQUIRED", "离线升版草案不能作为已发布规格导入", status=422)
     try:
         testgen.validate_acceptance_categories(spec)
     except testgen.TestgenError as exc:
@@ -202,7 +219,10 @@ def parse_start(data, requirements_output: Path, list_version: str,
     return StartEntry(tasks, spec_version, list_version, plan_id, plan, spec)
 
 
-def reviewed_replacement(current: dict, replacement: dict | None) -> dict:
+def reviewed_replacement(current: dict, replacement: dict | None, *, check_continuity: bool = False) -> dict:
+    if check_continuity:
+        validate_spec_upgrade_continuity(current, replacement)
+        return replacement
     if replacement is None:
         raise ValueError("退回规格需要提交已复审通过的下一版规格")
     if (not isinstance(replacement, dict) or replacement.get("spec_id") != current["spec_id"]

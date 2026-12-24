@@ -17,7 +17,7 @@ from pathlib import Path
 
 from acceptance_check import REPORT_NAME, run_acceptance
 from manifest_probe import _copy_sandbox
-from win_process import hidden_process_kwargs
+from win_process import hidden_process_kwargs, run_managed_tree
 
 MAX_T_ACC_REPAIR_ROUNDS = 2
 EXIT_PASSED = 0
@@ -78,7 +78,7 @@ def _has_gate_inputs(workspace: Path) -> bool:
 def _run_command(command: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     try:
-        completed = subprocess.run(
+        completed = run_managed_tree(
             command, cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
             timeout=timeout, env=env, **hidden_process_kwargs())
     except subprocess.TimeoutExpired:
@@ -133,18 +133,52 @@ def _baseline_meta(path: Path) -> dict:
             "baseline_id": data.get("baseline_id")}
 
 
-def ensure_baseline(out_dir, spec_path=None, *, scope=None) -> dict:
+def _baseline_tools():
+    scripts = str(_repo_root() / 'scripts')
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from tacc import baseline
+    return baseline
+
+
+def approve_upgrade(workspace, state, approved_by, reason):
+    tools = _baseline_tools()
+    parent = Path(state['parent_path'])
+    candidate = state['candidate']
+    target = parent.with_name(f"baseline-v{candidate['version']}.json")
+    baseline = tools.upgrade_baseline(workspace, parent_baseline_path=parent, approved_by=approved_by,
+                                      reason=reason, expected_candidate=candidate,
+                                      spec_path=state['spec_path'], out_path=target, resume=True)
+    return dict(status='frozen', path=str(target), reused=False, hash=tools.sha256_file(target),
+                version=baseline['version'], baseline_id=baseline['baseline_id'],
+                parent_hash=baseline['parent_hash'], diff_summary=baseline['diff_summary'])
+
+
+
+def ensure_baseline(out_dir, spec_path=None, *, scope=None, parent_baseline_path=None,
+                    parent_hash=None) -> dict:
     """自修前冻结可信基线；已冻结就复用，绝不写进被测工程。"""
     workspace = Path(out_dir).resolve()
+    if parent_baseline_path is not None:
+        spec = Path(spec_path) if spec_path else workspace / 'spec.json'
+        parent = Path(parent_baseline_path).resolve()
+        candidate = _baseline_tools().baseline_candidate(workspace, parent, spec_path=spec)
+        if parent_hash and parent_hash != candidate['parent_hash']:
+            raise ValueError('父基线内容已变化')
+        return dict(status='pending_approval', path=None, error='BASELINE_APPROVAL_REQUIRED',
+                    http_status=422, detail='请由成员 6 审批新版测试基线', candidate=candidate,
+                    spec_path=str(spec), parent_path=str(parent), diff_summary=candidate['diff_summary'])
     directory = control_root(workspace) / "baseline"
     if scope is not None:
         # A reset reuses out_dir, but each approved workbench build owns its baseline.
         if not isinstance(scope, str) or not scope.isalnum():
             raise ValueError("非法基线作用域")
         directory = directory / scope
-    existing = sorted(directory.glob("baseline-v*.json")) if directory.is_dir() else []
+    existing = sorted((path for path in directory.glob('baseline-v*.json') if path.stem[10:].isdigit()),
+                      key=lambda path: int(path.stem[10:]))
     if existing:
         return {"status": "frozen", "path": str(existing[-1]), "reused": True,
+                "hash": hashlib.sha256(existing[-1].read_bytes()).hexdigest(),
                 "detail": "沿用已冻结基线", **_baseline_meta(existing[-1])}
 
     freezer = resolve_freezer()
@@ -167,6 +201,7 @@ def ensure_baseline(out_dir, spec_path=None, *, scope=None) -> dict:
     code, _, stderr = _run_command(command, workspace.parent, 300)
     if code == EXIT_PASSED and target.is_file():
         return {"status": "frozen", "path": str(target), "reused": False,
+                "hash": hashlib.sha256(target.read_bytes()).hexdigest(),
                 "detail": "基线已冻结", **_baseline_meta(target)}
     tail = (stderr.strip().splitlines() or [f"退出码 {code}"])[-1][:300]
     return {"status": "failed", "path": None, "reused": False,
@@ -229,6 +264,12 @@ def run_t_acc(out_dir, spec_path=None, attempt: int = 1,
         return result
 
     state = baseline if isinstance(baseline, dict) else ensure_baseline(workspace, spec)
+    if state.get('status') == 'pending_approval':
+        result.update(status='input_error', exit_code=EXIT_INPUT, category='input', repair_eligible=False,
+                      error=state['error'], http_status=422, diff_summary=state['diff_summary'],
+                      detail=state['detail'])
+        _write_pipeline_meta(attempt_dir, result)
+        return result
     baseline_path = Path(state["path"]) if state.get("path") else None
     if baseline_path is None:
         result.update({
@@ -254,6 +295,13 @@ def run_t_acc(out_dir, spec_path=None, attempt: int = 1,
                "--out", str(report_path),
                "--baseline", str(baseline_path),
                "--attempt-id", attempt_dir.name]
+    if state.get("coordinator_dir"):
+        import coordinator
+        with coordinator.transaction(state["coordinator_dir"]) as record:
+            record.update(attempt_id=attempt_dir.name, report_path=str(report_path),
+                          baseline_hash=_sha256_file(baseline_path), pending_generation=state["generation"],
+                          transition_pin=state["transition_pin"])
+            coordinator.set_state(record, "T_ACC_RUNNING")
     code, stdout_tail, stderr_tail = _run_command(command, runner.parent.parent, timeout)
 
     report = _load_report(report_path)

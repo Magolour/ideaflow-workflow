@@ -6,6 +6,7 @@
   "required": ["status", "spec_ref", "snapshot_ref", "audit", "question"],
   "additionalProperties": false,
   "properties": {
+    "reviewer_role": {"type": "string", "minLength": 1},
     "status": {"enum": ["draft", "approved", "awaiting_human", "blocked"]},
     "spec_ref": {"$ref": "spec-review.schema.json#/$defs/specRef"},
     "snapshot_ref": {"$ref": "spec-review.schema.json#/$defs/snapshotRef"},

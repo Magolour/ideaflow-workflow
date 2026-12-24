@@ -477,6 +477,10 @@ def default_test_command(task: dict) -> tuple[str | None, str | None]:
         return None, None
     paths = [str(path) for path in task.get("write_paths") or []
              if str(path).lower().endswith(".py")]
+    if task.get("scope_kind") == "package" and paths and all(
+            re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", p) and not p.startswith("-")
+            and ".." not in p.split("/") for p in paths):
+        return "python -B -m py_compile " + " ".join(paths), "Compile package sources"
     if len(paths) == 1:
         path = paths[0].replace("\\", "/")
         if (re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", path) and not path.startswith("-")
@@ -559,6 +563,52 @@ def _require_spec_hash(spec: dict) -> str:
     return value
 
 
+def _package_plan(spec, plan_id, max_parallel, created_at, with_tests):
+    import scaffold_contract
+
+    scaffold = scaffold_contract.build_scaffold_contract(spec)
+    mapping = _module_task_map(spec)
+    compiled = {m["module_id"].removeprefix("MOD-"): m for m in scaffold["modules"]}
+    tasks = []
+    for raw in spec["modules"]:
+        key = raw["id"]
+        module = compiled[key]
+        paths = module.get("owned_paths") or [module["file_path"]]
+        days = float(raw.get("estimate_days", 1))
+        if not 0 < days <= 3:
+            raise ValueError("TASK_ESTIMATE_EXCEEDED: " + key)
+        deps = set(raw.get("depends_on", []))
+        deps.update(ref.removeprefix("MOD-") for ref in module["allowed_imports"])
+        if not deps <= mapping.keys():
+            raise ValueError("UNKNOWN_DEPENDENCY: " + key)
+        items = list(raw.get("acceptance_items") or [])
+        for interface in raw.get("interfaces") or []:
+            if isinstance(interface, dict):
+                items.append(_interface_acceptance(interface))
+        role = raw.get("suggested_role") or "ai"
+        task = dict(task_id=mapping[key], kind="code", name=raw["name"],
+                    deliverable=raw.get("deliverable") or module["responsibility"],
+                    acceptance_items=list(dict.fromkeys(items or module["acceptance_ids"])),
+                    suggested_role=role, priority="high", review_required="human" in role,
+                    requirement_refs=list(module["requirement_ids"]), design_refs=[key],
+                    depends_on=sorted(mapping[d] for d in deps), estimate_days=days,
+                    scope_kind=module.get("scope_kind", "file"),
+                    owned_paths=list(paths), write_paths=list(paths))
+        for field in ("package_root", "test_paths", "max_files", "allowed_extensions",
+                      "public_submodules", "shared_layer"):
+            if field in module:
+                task[field] = module[field]
+        tasks.append(task)
+    if _has_cycle(tasks):
+        raise ValueError("PACKAGE_CYCLE")
+    return dict(plan_id=plan_id or "PLAN-" + spec["spec_id"], version=1,
+                spec_ref=dict(spec_id=spec["spec_id"], version=spec["version"],
+                              hash=_require_spec_hash(spec)),
+                layout_mode="package", max_parallel=max_parallel,
+                tasks=_attach_test_review(tasks, _module_commands(spec)) if with_tests else tasks,
+                status="draft", created_at=created_at or _now())
+
+
 def plan_from_spec(spec: dict, *, plan_id: str | None = None,
                    max_parallel: int = 2, created_at: str | None = None,
                    with_test_tasks: bool = True) -> dict:
@@ -577,6 +627,9 @@ def plan_from_spec(spec: dict, *, plan_id: str | None = None,
     if not spec_id or not isinstance(version, int):
         raise ValueError("设计规格缺少 spec_id 或 version")
     _require_spec_hash(spec)
+
+    if spec.get("layout_mode") == "package":
+        return _package_plan(spec, plan_id, max_parallel, created_at, with_test_tasks)
 
     tasks = []
     # module_id -> [task_id, ...]，用于跨模块依赖取最后一段
@@ -1101,6 +1154,8 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
     if not spec_id or not isinstance(version, int):
         raise ValueError("设计规格缺少 spec_id 或 version")
     spec_hash = _require_spec_hash(spec)
+    if spec.get("layout_mode") == "package":
+        return _package_plan(spec, plan_id, max_parallel, None, with_test_tasks)
     if provider is None and backend_name(backend) == "cli":
         provider = json_provider()
     cli_mode = provider is not None
@@ -1242,3 +1297,50 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def plan_feature_upgrade(spec, *, feature_id, module_ids, plan_id=None, max_parallel=2,
+                         created_at=None, historical_retained=()):
+    """Collapse the authorized module set before constructing the execution DAG."""
+    import scaffold_contract
+    scaffold = scaffold_contract.build_scaffold_contract(spec)
+    plan = plan_from_spec(spec, plan_id=plan_id, max_parallel=max_parallel,
+                          created_at=created_at, with_test_tasks=False)
+    selected = set(module_ids)
+    raw = {m['id']: m for m in spec['modules']}
+    if not selected or not selected <= raw.keys():
+        raise ValueError('INVALID_FEATURE_SCOPE')
+    compiled = {m['module_id'].removeprefix('MOD-'): m for m in scaffold['modules']}
+    groups = [sorted(selected)] + [[k] for k in sorted(raw.keys() - selected)]
+    owners = {key: f'T{i}' for i, group in enumerate(groups, 1) for key in group}
+    tasks = []
+    for i, group in enumerate(groups, 1):
+        tid = f'T{i}'
+        original = [t for t in plan['tasks'] if set(t['design_refs']) & set(group)]
+        task = dict(original[0])
+        days = sum(float(raw[key].get('estimate_days', 1)) for key in group)
+        if not 0 < days <= (10 if i == 1 else 3):
+            raise ValueError('TASK_ESTIMATE_EXCEEDED')
+        dependencies = {ref for key in group for ref in raw[key].get('depends_on', [])}
+        dependencies.update(ref.removeprefix('MOD-') for key in group
+                            for ref in compiled[key]['allowed_imports'])
+        paths = sorted({p for key in group for p in compiled[key].get('owned_paths')
+                        or [compiled[key]['file_path']]})
+        task.update(task_id=tid, name=' + '.join(raw[k]['name'] for k in group),
+                    estimate_days=days, design_refs=group, owned_paths=paths, write_paths=paths,
+                    depends_on=sorted({owners[d] for d in dependencies} - {tid}),
+                    requirement_refs=sorted({r for k in group for r in raw[k]['requirement_ids']}),
+                    acceptance_items=list(dict.fromkeys(a for t in original for a in t['acceptance_items'])))
+        if len(group) == 1:
+            task.update({k: compiled[group[0]][k] for k in ('scope_kind', 'package_root',
+                        'test_paths', 'max_files', 'allowed_extensions') if k in compiled[group[0]]})
+        if i == 1:
+            task['feature_id'] = feature_id
+        tasks.append(task)
+    if _has_cycle(tasks):
+        raise ValueError('FEATURE_CYCLE')
+    plan.update(execution_strategy='feature', feature_id=feature_id,
+                tasks=_attach_test_review(tasks, _module_commands(spec)))
+    for task in plan['tasks']:
+        task['historical_retained'] = task['task_id'] in historical_retained
+    return plan

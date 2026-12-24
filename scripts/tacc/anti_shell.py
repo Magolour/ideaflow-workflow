@@ -285,6 +285,18 @@ def check(project_root: str | Path, scaffold: dict[str, Any],
     aliases = _aliases(tree, package, dynamic)
     imports, call_paths = _project_calls(root, scaffold, tree, aliases, dynamic)
 
+    for module in scaffold.get("modules", []):
+        if module.get("scope_kind") != "package":
+            continue
+        from symbol_resolver import resolve_export
+        try:
+            for export in module["exports"]:
+                resolve_export(root, module, export["name"])
+            if not any(module["import_path"] + "." + e["name"] in call_paths
+                       for e in module["exports"]):
+                raise ValueError("PUBLIC_API_NOT_CALLED")
+        except (ValueError, OSError, SyntaxError) as exc:
+            issues.append({"code": "INVALID_PACKAGE", "detail": str(exc)})
     module_rows = []
     for module_id in required_ids:
         imported_path = paths.get(module_id)

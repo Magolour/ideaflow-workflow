@@ -455,6 +455,12 @@ def _runtime_body(project, manifest, evidence, timeout, port, probe_path, releas
     checks = []
     if str(manifest.get("artifact_type") or "").lower() == "static_web":
         return _static_web_body(project, manifest, evidence)
+    contract = project / "scaffold_contract.json"
+    if contract.is_file():
+        for module in _json(contract.read_bytes()).get("modules", []):
+            if module.get("scope_kind") in {"package", "asset_bundle"}:
+                for name in set(module["owned_paths"]) - listed:
+                    problems.append(f"{name} missing from manifest")
     base = project / "src" if (project / "src").is_dir() else project
     targets = []
     for file in sorted(base.rglob("*.py")):

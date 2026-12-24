@@ -100,6 +100,8 @@
       <div class="gates-mini" id="gatesMini"><span class="muted">质量门禁：—</span></div>
     </div>
 
+    <div class="recovery-banner" id="recoveryBanner" data-recovery-banner role="alert" hidden></div>
+    <div class="generation-bar" id="generationBar" data-generation-bar hidden></div>
     <div class="replay-banner" id="replayBanner" hidden></div>
     <div class="stage-head" id="stageHead"></div>
 
@@ -268,6 +270,11 @@
 
 <div class="modal" id="feedbackModal" hidden>
   <style>
+    #feedbackModal { align-items: center; justify-content: center; overflow-y: auto; padding: 20px 16px; }
+    #feedbackModal .modal-card { max-height: calc(100vh - 40px); width: min(960px, 94vw); display: flex; flex-direction: column; overflow: hidden; }
+    #feedbackModal .modal-card > header { flex: 0 0 auto; }
+    #feedbackModal .modal-card > .modal-body { flex: 1 1 auto; overflow-y: auto; min-height: 0; padding-right: 4px; }
+    #feedbackModal .modal-card > footer { flex: 0 0 auto; border-top: 1px solid var(--line, #e2e8f0); padding-top: 10px; }
     #feedbackModal .fb-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
     #feedbackModal .fb-item-card { border: 1px solid var(--line, #e2e8f0); border-radius: 10px; padding: 12px; margin-bottom: 10px; background: var(--panel-alt, #f8fafc); }
     #feedbackModal .fb-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
@@ -284,11 +291,18 @@
     #feedbackModal .fb-check-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line, #e2e8f0); font-size: 12px; }
     #feedbackModal .fb-history-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border: 1px solid var(--line, #e2e8f0); border-radius: 8px; margin-top: 6px; font-size: 12px; }
     #feedbackModal .fb-txn-err { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; font-size: 12px; }
+    #feedbackModal .fb-feature-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 8px 10px; margin: 8px 0; border-radius: 8px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; font-size: 12px; }
+    #feedbackModal .fb-approval-chain { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .baseline-approval-card { border: 1px solid #f59e0b; background: #fffbeb; }
+    .baseline-approval-card .baseline-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin: 10px 0; }
+    .baseline-approval-card .baseline-box { border: 1px solid #fde68a; border-radius: 8px; padding: 8px 10px; background: #fff; font-size: 12px; }
+    .baseline-approval-card .baseline-form { display: grid; gap: 10px; margin-top: 12px; }
+    .baseline-approval-card .baseline-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   </style>
   <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="fbTitle">
     <header>
       <h3 id="fbTitle">提意见 / 迭代优化</h3>
-      <p class="muted" id="fbHint">用自然语言提交 1～N 条修改意见，由 AI 规划局部返修范围并自动创建保护快照；也可切换到高级模式手动选择返修任务。</p>
+      <p class="muted" id="fbHint">用自然语言提交 1～N 条修改意见（支持缺陷修复、功能优化与新增功能规格升版），由 AI 规划局部返修或规格升版范围并自动创建保护快照；也可切换到高级模式手动选择返修任务。</p>
     </header>
     <div class="modal-body">
       <div class="fb-tabs" role="tablist" aria-label="返修模式">

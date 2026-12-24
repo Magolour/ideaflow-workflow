@@ -14,6 +14,7 @@ CATEGORIES = ("normal", "boundary", "error")
 def evaluate(cases: list[dict[str, Any]], results: list[dict[str, Any]],
              *, required: list[str], core: list[str],
              required_categories: tuple[str, ...] = CATEGORIES,
+             required_sources=(), asset_bundles=(), asset_bundle_rules=None,
              categories_by_acceptance: dict[str, Any] | None = None) -> dict[str, Any]:
     by_case = {row["case_id"]: row for row in results}
     planned = {(acc, case["category"]) for case in cases
@@ -41,6 +42,24 @@ def evaluate(cases: list[dict[str, Any]], results: list[dict[str, Any]],
     covered = sorted({acc for acc, _ in passed})
     missing = [acc for acc in required if acc not in covered]
     missing_scenarios = []
+    proven = set()
+    for case in cases:
+        result = by_case.get(case["case_id"], {})
+        if result.get("status") != "passed" or not result.get("exec_complete"):
+            continue
+        sources = (result.get("machine_result") or {}).get("sources", {})
+        proven.update(sources[t] for t in result.get("resolved_test_ids", []) if t in sources)
+    missing_scenarios.extend("source:" + p for p in sorted(set(required_sources) - proven))
+    rules = asset_bundle_rules or {}
+    for bundle in asset_bundles:
+        required_checks = set(rules.get("required_checks", []))
+        if rules.get("require_browser_check", True):
+            required_checks.add("browser")
+        for acc in bundle.get("acceptance_ids") or required:
+            executed_checks = {c.get("executor", "cli") for c in cases if acc in c["acceptance_ids"]
+                               and by_case.get(c["case_id"], {}).get("status") == "passed"
+                               and by_case[c["case_id"]].get("exec_complete")}
+            missing_scenarios.extend(acc + ":" + check for check in sorted(required_checks - executed_checks))
     for acc in core:
         applicable = ((categories_by_acceptance or {}).get(acc)
                       or required_categories)

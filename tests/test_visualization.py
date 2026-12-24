@@ -4601,6 +4601,398 @@ toast = () => {};
                                 capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    def test_a2_a3_new_feature_and_baseline_approval_wiring(self):
+        """A2/A3：新增功能规格升版反馈项、spec_diff 渲染与测试基线升版审批接线。"""
+        web = ROOT / "modules" / "visualization" / "web"
+        html = (web / "index.html").read_text(encoding="utf-8")
+        js = (web / "app.js").read_text(encoding="utf-8")
+        self.assertIn(".baseline-approval-card", html)
+        self.assertIn(".fb-feature-banner", html)
+        for token in (
+            '<option value="new_feature"',
+            "新增功能（合规规格升版）",
+            "新增功能 · 规格升版",
+            "spec_review",
+            "spec_diff",
+            "added_modules",
+            "added_acceptance_ids",
+            "preserved_acceptance_ids",
+            "added_task_ids",
+            "renumbered",
+            "确认规格升版（随后进入新计划审批）",
+            'baseline_approval: "测试基线升版审批"',
+            "baselineApprovalCard",
+            "submitBaselineApproval",
+            "/approve-baseline",
+            "批准测试基线升版并重新验收",
+            "human:成员6",
+        ):
+            self.assertIn(token, js, f"app.js 缺少 A2/A3 关键实现 {token}")
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证 A2/A3 运行时渲染与审批接口")
+    def test_a2_a3_new_feature_draft_and_baseline_approval_runtime(self):
+        """A2/A3 运行时验证：new_feature 选项与 spec_diff 卡片渲染、baseline_approval 门禁与 approve-baseline 调用。"""
+        js = (ROOT / "modules" / "visualization" / "web" / "app.js").read_text(encoding="utf-8").rsplit("init();", 1)[0]
+        script = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const makeNode = () => ({
+  dataset: {}, options: [], innerHTML: "", textContent: "", value: "", hidden: false, disabled: false, title: "",
+  classList: { toggle() {}, add() {}, remove() {} },
+  setAttribute() {},
+  addEventListener() {},
+});
+const document = {
+  body: { dataset: {} },
+  querySelector: key => nodes[key] ||= makeNode(),
+  querySelectorAll: () => [],
+};
+const location = { href: "http://127.0.0.1:8765/", search: "", hash: "" };
+const window = { location };
+const localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+const requests = [];
+const fetch = async (path, opts = {}) => {
+  requests.push({ path, method: opts.method || "GET", headers: opts.headers || {}, body: opts.body || "" });
+  if (path === "/api/feedback/plan") {
+    return { ok: true, status: 200, text: async () => JSON.stringify({ feedback_id: "FB-FEAT-1" }) };
+  }
+  if (path.endsWith("/approve-baseline")) {
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, iteration_id: "IT-009" }) };
+  }
+  return { ok: true, status: 200, text: async () => "{}" };
+};
+""" + js + r"""
+render = () => {};
+renderAuto = () => {};
+toast = () => {};
+pollProgress = async () => {};
+refreshFeedbackDrawer = async () => {};
+
+(async () => {
+  S.mode = "live";
+  S.activeProjectId = "prj_a23";
+  S.activeEpoch = 7;
+
+  // 1. new_feature 选项渲染与提交
+  S.feedbackForm.items = [{
+    kind: "new_feature",
+    title: "新增导出报表功能",
+    description: "支持按月导出 CSV 与 PDF 报表",
+    page_or_route: "/reports",
+    expected_behavior: "点击导出生成文件",
+    error_log: "",
+  }];
+  renderFeedbackFormItems();
+  const itemsHtml = $("#fbItemsList").innerHTML;
+  assert.match(itemsHtml, /value="new_feature"[^>]*selected/);
+  assert.match(itemsHtml, /新增功能（合规规格升版）/);
+
+  await submitFeedbackPlan();
+  const planReq = requests.find((r) => r.path === "/api/feedback/plan");
+  assert.ok(planReq, "应调用 /api/feedback/plan");
+  assert.equal(JSON.parse(planReq.body).items[0].kind, "new_feature");
+
+  // 2. Step 2 mode === "feature" 变更计划卡片渲染
+  S.feedbackForm.detailData = {
+    feedback: { feedback_id: "FB-FEAT-1", status: "ready", revision: 2, items: [{ kind: "new_feature", title: "新增导出报表功能", description: "支持导出" }] },
+    draft: {
+      mode: "feature",
+      change_id: "CHG-FEAT-1",
+      draft_hash: "sha256:feat1",
+      summary: "新增报表导出模块并扩展验收项",
+      classification: {
+        tier: "feature",
+        reasons: ["涉及新增业务模块与验收标准"],
+        required_approvals: ["spec_review", "plan_approval", "baseline_approval"],
+      },
+      spec_diff: {
+        added_modules: ["MOD-REPORT"],
+        modified_modules: ["MOD-UI"],
+        added_acceptance_ids: ["ACC-201", "ACC-202"],
+        preserved_acceptance_ids: ["ACC-001", "ACC-002", "ACC-003"],
+      },
+      impact: {
+        retained_task_ids: ["T1", "T2"],
+        reopened_task_ids: ["T3"],
+        added_task_ids: ["T4", "T5"],
+        renumbered: { "T4_old": "T4" },
+      },
+      allowed_write_paths: ["src/report.py"],
+      protected_paths: ["tests/baseline.py"],
+    },
+  };
+  renderFeedbackDetailAndHistory();
+  const detailHtml = $("#fbActiveDetail").innerHTML;
+  assert.match(detailHtml, /新增功能 · 规格升版/);
+  assert.match(detailHtml, /spec_review → plan_approval → baseline_approval/);
+  assert.match(detailHtml, /MOD-REPORT/);
+  assert.match(detailHtml, /ACC-201/);
+  assert.match(detailHtml, /3<\/strong> 项旧验收标准保持不变/);
+  assert.match(detailHtml, /T4, T5/);
+  assert.match(detailHtml, /T4_old → T4/);
+  assert.match(detailHtml, /确认规格升版（随后进入新计划审批）/);
+
+  // 3. baseline_approval 门禁标签、顶栏提示与审批表单/接口接线
+  assert.equal(GATE_LABEL.baseline_approval, "测试基线升版审批");
+  assert.equal(humanGateTitle("baseline_approval"), "测试基线升版审批");
+  assert.equal(gateStage("baseline_approval"), "delivery");
+
+  S.progress = {
+    status: "waiting_human",
+    phase: "delivery",
+    iteration_id: "IT-009",
+    total: 5,
+    done: 5,
+    tasks: [],
+    waiting_on: {
+      gate_type: "baseline_approval",
+      object_id: "IT-009",
+      reason: "新功能新增 tests/test_report.py，需人工确认测试基线升版",
+    },
+    baseline_approval: {
+      required: true,
+      changed_files: ["tests/test_report.py"],
+      added_tests: ["test_export_csv"],
+    },
+  };
+  renderTopbar();
+  assert.equal($("#todoChip").hidden, false);
+  assert.match($("#todoChip").textContent, /测试基线升版审批/);
+
+  const cardHtml = baselineApprovalCard(S.progress);
+  assert.match(cardHtml, /测试基线升版审批/);
+  assert.match(cardHtml, /tests\/test_report\.py/);
+  assert.match(cardHtml, /test_export_csv/);
+  assert.match(cardHtml, /value="human:成员6"/);
+  assert.match(cardHtml, /批准测试基线升版并重新验收/);
+
+  // 理由为空时拦截，不发请求
+  $("#baselineApprovedBy").value = "human:成员6";
+  $("#baselineApprovalReason").value = "   ";
+  const beforeCount = requests.length;
+  await submitBaselineApproval();
+  assert.equal(requests.length, beforeCount, "缺少理由时不应提交审批请求");
+  assert.match(S.baselineApprovalForm.error, /必填/);
+
+  // 填写理由后正常调用 POST /api/iterations/IT-009/approve-baseline
+  $("#baselineApprovalReason").value = "已核对新增报表测试，批准基线升版";
+  await submitBaselineApproval();
+  const baReq = requests.find((r) => r.path === "/api/iterations/IT-009/approve-baseline");
+  assert.ok(baReq, "应调用 /api/iterations/IT-009/approve-baseline");
+  assert.equal(baReq.method, "POST");
+  assert.equal(baReq.headers["X-IdeaFlow-Project"], "prj_a23");
+  assert.equal(baReq.headers["X-IdeaFlow-Epoch"], "7");
+  assert.deepEqual(JSON.parse(baReq.body), {
+    approved_by: "human:成员6",
+    reason: "已核对新增报表测试，批准基线升版",
+  });
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+
+class EngineV2FrontendContractTest(unittest.TestCase):
+    """v2.2.3 执行引擎升级（成员5前端与代理层）回归断言。"""
+
+    def test_server_forwards_approver_token_and_v2_routes(self):
+        import server as viz_server
+
+        forwarded = viz_server._project_headers({
+            "X-IdeaFlow-Project": "prj_v2",
+            "X-IdeaFlow-Epoch": "3",
+            "X-IdeaFlow-Approver-Token": "tok-member6-secret",
+            "X-Arbitrary": "ignored",
+        })
+        self.assertEqual(forwarded, {
+            "X-IdeaFlow-Project": "prj_v2",
+            "X-IdeaFlow-Epoch": "3",
+            "X-IdeaFlow-Approver-Token": "tok-member6-secret",
+        })
+        route_map = dict(viz_server.ROUTES)
+        for prefix in ("/api/generations", "/api/recovery", "/api/baseline",
+                       "/api/policy-migration", "/api/feature"):
+            self.assertEqual(route_map.get(prefix), "orchestrator", f"缺少路由 {prefix}")
+        src = (ROOT / "modules" / "visualization" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("X-IdeaFlow-Approver-Token", src)
+
+    def test_html_css_js_v2_anchors(self):
+        web = ROOT / "modules" / "visualization" / "web"
+        html = (web / "index.html").read_text(encoding="utf-8")
+        css = (web / "app.css").read_text(encoding="utf-8")
+        js = (web / "app.js").read_text(encoding="utf-8")
+        for anchor in ('id="recoveryBanner"', 'data-recovery-banner', 'id="generationBar"', 'data-generation-bar'):
+            self.assertIn(anchor, html)
+        for style in (".recovery-banner", ".generation-bar", ".scope-chip", ".test-diff-pre"):
+            self.assertIn(style, css)
+        for token in (
+            "isRecoveryBlocked",
+            "renderGenerationAndRecoveryBars",
+            "X-IdeaFlow-Approver-Token",
+            "feature_change_manifest",
+            "authorization_diff",
+            "test_source_diff",
+            "data-scope-kind",
+            "data-historical-retained",
+            "data-feature-task",
+        ):
+            self.assertIn(token, js, f"app.js 缺少 {token}")
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 执行 v2.2.3 前端行为回归")
+    def test_v2_recovery_dual_generation_and_approver_token_flow(self):
+        js_path = ROOT / "modules" / "visualization" / "web" / "app.js"
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const js = fs.readFileSync(process.argv[2], "utf-8");
+const nodes = new Map();
+function makeEl(id) {
+  const el = {
+    id, hidden: true, innerHTML: "", textContent: "", value: "", dataset: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+  nodes.set("#" + id, el);
+  return el;
+}
+for (const id of ["recoveryBanner", "generationBar", "baselineApprovedBy", "baselineApproverToken", "baselineApprovalReason"]) {
+  makeEl(id);
+}
+
+const requests = [];
+let nextResponse = { ok: true, status: 200, body: { ok: true } };
+const ctx = vm.createContext({
+  console,
+  encodeURIComponent,
+  JSON,
+  Date,
+  Map,
+  Set,
+  Math,
+  Array,
+  Object,
+  String,
+  Boolean,
+  Number,
+  Error,
+  $: (sel) => nodes.get(sel) || null,
+  esc: (s) => String(s == null ? "" : s),
+  icon: (name) => `[${name}]`,
+  setHTMLIfChanged: (el, html) => { el.innerHTML = html; return true; },
+  toast: () => {},
+  render: () => {},
+  pollProgress: async () => {},
+  refreshFeedbackDrawer: async () => {},
+  errorMessage: (e) => (e && e.message) || String(e || ""),
+  isBaselineApprovalPending: (s) => Boolean(s && s.waiting_on && s.waiting_on.gate_type === "baseline_approval"),
+  S: {
+    mode: "live",
+    activeProjectId: "prj_v2",
+    activeEpoch: 5,
+    generationView: "active",
+    feedbackForm: { open: false },
+    baselineApprovalForm: { approvedBy: "human:成员6", approverToken: "", reason: "", submitting: false, error: "" },
+    progress: {},
+  },
+  viewState: () => ctx.S.progress,
+  api: async (path, opts) => {
+    requests.push({ path, opts });
+    if (!nextResponse.ok) {
+      const err = new Error(nextResponse.body.message || "ERR");
+      err.status = nextResponse.status;
+      err.body = nextResponse.body;
+      throw err;
+    }
+    return nextResponse.body;
+  },
+});
+
+const sliceBetween = (startToken, endToken) => {
+  const i = js.indexOf(startToken);
+  const j = js.indexOf(endToken, i);
+  assert.ok(i >= 0 && j > i, `找不到切片 ${startToken} .. ${endToken}`);
+  return js.slice(i, j);
+};
+
+vm.runInContext(sliceBetween("function isRecoveryBlocked(", "function renderStageHead("), ctx);
+vm.runInContext(sliceBetween("function baselineApprovalCard(", "function deliveryGateCard("), ctx);
+
+(async () => {
+  // 1. Dual-generation & repair_origin rendering
+  ctx.S.progress = {
+    last_delivered_generation: { generation_id: "gen-1", status: "delivered" },
+    active_generation: { generation_id: "gen-1", status: "active" },
+    pending_generation: { generation_id: "gen-2", status: "awaiting_baseline_approval" },
+    repair_origin: "t_acc_failed",
+    recovery_state: "normal",
+  };
+  ctx.renderGenerationAndRecoveryBars();
+  assert.equal(nodes.get("#recoveryBanner").hidden, true);
+  assert.equal(nodes.get("#generationBar").hidden, false);
+  assert.match(nodes.get("#generationBar").innerHTML, /gen-1/);
+  assert.match(nodes.get("#generationBar").innerHTML, /gen-2/);
+  assert.match(nodes.get("#generationBar").innerHTML, /首次 T-ACC 失败/);
+
+  // 2. Gate 2 card renders candidate_hash, policy_migration_hash, test_source_diff & token input
+  ctx.S.progress = {
+    iteration_id: "IT-012",
+    waiting_on: { gate_type: "baseline_approval", object_id: "IT-012" },
+    baseline_approval: {
+      baseline_version: 2,
+      candidate_hash: "abcdef0123456789abcdef0123456789",
+      policy_migration_hash: "mig-999",
+      added_tests: ["tests/test_auth_feature.py"],
+      test_source_diff: "+ def test_login_ok(): pass",
+    },
+  };
+  const card = ctx.baselineApprovalCard(ctx.S.progress);
+  assert.match(card, /政策迁移 v2→v3/);
+  assert.match(card, /abcdef0123456789/);
+  assert.match(card, /data-test-source-diff/);
+  assert.match(card, /data-baseline-approver-token/);
+
+  // 3. Submit with X-IdeaFlow-Approver-Token & candidate_hash
+  nodes.get("#baselineApprovedBy").value = "human:成员6";
+  nodes.get("#baselineApproverToken").value = "secret-member6-token";
+  nodes.get("#baselineApprovalReason").value = "核对新增认证测试无误";
+  await ctx.submitBaselineApproval();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, "/api/iterations/IT-012/approve-baseline");
+  assert.equal(requests[0].opts.headers["X-IdeaFlow-Approver-Token"], "secret-member6-token");
+  assert.equal(JSON.parse(requests[0].opts.body).candidate_hash, "abcdef0123456789abcdef0123456789");
+
+  // 4. 403 auth failure surfaces explicit 403 message
+  nextResponse = { ok: false, status: 403, body: { message: "invalid approver token" } };
+  nodes.get("#baselineApprovalReason").value = "重试审批";
+  await ctx.submitBaselineApproval();
+  assert.match(ctx.S.baselineApprovalForm.error, /403/);
+
+  // 5. RECOVERY_REQUIRED / DB_RECOVERY_REQUIRED shows blocking banner & blocks approval
+  ctx.S.progress = {
+    recovery_state: "db_recovery_required",
+    recovery_reason: "WAL checkpoint 未完成且已恢复写入",
+    recovery_blocker: { backup_path: "control/db_backup.sqlite" },
+    iteration_id: "IT-012",
+    waiting_on: { gate_type: "baseline_approval", object_id: "IT-012" },
+  };
+  ctx.renderGenerationAndRecoveryBars();
+  assert.equal(nodes.get("#recoveryBanner").hidden, false);
+  assert.match(nodes.get("#recoveryBanner").innerHTML, /DB_RECOVERY_REQUIRED/);
+  assert.match(nodes.get("#recoveryBanner").innerHTML, /control\/db_backup\.sqlite/);
+  const reqCountBeforeBlocked = requests.length;
+  await ctx.submitBaselineApproval();
+  assert.equal(requests.length, reqCountBeforeBlocked, "恢复阻断时不得发送审批请求");
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-", str(js_path)], input=script.encode("utf-8"),
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

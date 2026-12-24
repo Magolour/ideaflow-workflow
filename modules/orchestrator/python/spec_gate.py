@@ -129,6 +129,56 @@ def validate_spec_review(spec):
                         details={"audit": audit})
 
 
+def validate_spec_upgrade_continuity(old_spec: dict, new_spec: dict, *,
+                                     allow_approved_amendment: bool = False) -> dict:
+    def reject(message):
+        raise SpecGateError('SPEC_APPROVAL_REQUIRED', message, status=422)
+
+    def index(spec, key):
+        result = {}
+        for row in spec.get(key, []):
+            identifier = row.get('id') if isinstance(row, dict) else None
+            if not isinstance(identifier, str) or not identifier.strip() or identifier in result:
+                reject(f'{key} 标识缺失或重复')
+            result[identifier] = row
+        return result
+
+    if (not isinstance(new_spec, dict) or new_spec.get('spec_id') != old_spec.get('spec_id')
+            or new_spec.get('version') != old_spec['version'] + 1):
+        reject('必须提交同一规格的下一版本')
+    validate_spec_review(new_spec)
+    parent, current = old_spec.get('snapshot_ref'), new_spec['snapshot_ref']
+    if not _valid_ref(parent, 'snapshot_id') or (current != parent and (
+            new_spec.get('parent_snapshot_ref') != parent or
+            (current['snapshot_id'] == parent['snapshot_id'] and current['version'] <= parent['version']))):
+        reject('需求快照未连续引用上一版本及其哈希')
+    before, after = index(old_spec, 'acceptance'), index(new_spec, 'acceptance')
+    old, new = index(old_spec, 'modules'), index(new_spec, 'modules')
+    if before.keys() - after.keys():
+        reject('不可移除已有验收承诺')
+    amended = {key for key in before if _digest(before[key]) != _digest(after[key])}
+    approval = new_spec.get('amendment_approval')
+    authorized = (allow_approved_amendment and isinstance(approval, dict)
+                  and isinstance(approval.get('approved_by'), str) and approval['approved_by'].strip()
+                  and approval.get('approved', True) is True)
+    marked = new_spec.get('amended_acceptance_ids', [])
+    if amended and not (authorized and isinstance(marked, list) and amended.issubset(marked)):
+        reject(f'验收承诺或来源变更未经上游审批：{sorted(amended)}')
+    source_keys = ('source_req', 'requirement_id', 'requirement_ids', 'source_hash',
+                   'source_ref', 'snapshot_ref', 'requirement_refs', 'source_requirement_ids')
+    for key in old.keys() & new.keys():
+        if any(old[key].get(field) != new[key].get(field) for field in source_keys):
+            if not authorized or key not in approval.get('amended_module_ids', []):
+                reject(f'模块 {key} 的需求来源变更未经审批')
+    return dict(added_modules=sorted(new.keys() - old.keys()),
+                modified_modules=sorted(key for key in old.keys() & new.keys() if old[key] != new[key]),
+                removed_modules=sorted(old.keys() - new.keys()),
+                added_acceptance_ids=sorted(after.keys() - before.keys()),
+                preserved_acceptance_ids=sorted(before.keys() - amended),
+                amended_acceptance_ids=sorted(amended))
+
+
+
 def attach_local_review(spec, audit, run_id):
     """从本次需求模块写出的审查文件补齐旧版输出，外部导入不走此路径。"""
     expected = _spec_ref(spec)

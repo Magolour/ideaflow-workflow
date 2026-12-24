@@ -661,6 +661,8 @@ def sys_path_roots(modules: list[dict]) -> list[str]:
     for module in modules:
         file_parts = Path(str(module["file_path"]).replace("\\", "/")).parts
         import_parts = str(module["import_path"]).split(".")
+        if file_parts[-1:] == ("__init__.py",) and import_parts[-1] != "__init__":
+            file_parts = file_parts[:-1]
         prefix_len = max(0, len(file_parts) - len(import_parts))
         prefix = "/".join(file_parts[:prefix_len]) or "."
         if prefix not in roots:

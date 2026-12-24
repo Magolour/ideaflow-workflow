@@ -152,13 +152,15 @@ def review_plan(spec: dict, plan: dict) -> dict:
                 prerequisites[task_id].append(source)
 
         # 工期超限（测试/评审任务不参与粒度判定）
+        limit = 10.0 if (plan.get("execution_strategy") == "feature" and plan.get("feature_id")
+                         and task.get("feature_id") == plan["feature_id"]) else MAX_ESTIMATE_DAYS
         days = task.get("estimate_days")
         if (_task_kind(task) == "code" and isinstance(days, (int, float))
-                and days > MAX_ESTIMATE_DAYS):
+                and days > limit):
             issues.append({
-                "code": "TASK_TOO_LARGE", "severity": SEVERITY_BY_CODE["TASK_TOO_LARGE"],
+                "code": "TASK_TOO_LARGE", "severity": "blocking" if plan.get("execution_strategy") == "feature" else SEVERITY_BY_CODE["TASK_TOO_LARGE"],
                 "task_id": task_id, "estimate_days": float(days),
-                "message": f"任务 {task_id} 预估 {days} 天，超过 {MAX_ESTIMATE_DAYS:g} 天上限",
+                "message": f"任务 {task_id} 预估 {days} 天，超过 {limit:g} 天上限",
             })
 
     # 环检测
@@ -235,7 +237,12 @@ def review_plan(spec: dict, plan: dict) -> dict:
             days = task.get("estimate_days")
             if isinstance(days, (int, float)):
                 module_day_sum.setdefault(ref, 0)
-                module_day_sum[ref] += float(days)
+                refs = task.get("design_refs") or []
+                weight = 1.0
+                if task.get("feature_id") and len(refs) > 1:
+                    budgets = scope["mod_total_days"]
+                    weight = budgets.get(ref, 1) / sum(budgets.get(r, 1) for r in refs)
+                module_day_sum[ref] += float(days) * weight
 
     for mid, total in module_day_sum.items():
         orig = scope["mod_total_days"].get(mid)
@@ -325,6 +332,8 @@ def review_plan(spec: dict, plan: dict) -> dict:
     return {
         "plan_id": plan.get("plan_id"),
         "spec_ref": plan.get("spec_ref"),
+        "active_task_ids": [t["task_id"] for t in tasks if t.get("historical_retained") is not True],
+        "historical_task_ids": [t["task_id"] for t in tasks if t.get("historical_retained") is True],
         "counts": counts,
         "issues": issues,
     }

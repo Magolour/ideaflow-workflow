@@ -298,7 +298,8 @@
               "python",
               "html",
               "css",
-              "javascript"
+              "javascript",
+              "web_assets"
             ]
           },
           "logical_units": {
@@ -312,6 +313,71 @@
             "items": {
               "type": "string"
             }
+          },
+          "scope_kind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owned_paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "allowed_extensions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "max_files": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "public_submodules": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "test_paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "package_root": {
+            "type": "string",
+            "minLength": 1
+          },
+          "verification_mode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "shared_tier": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2
+              },
+              {
+                "type": "string",
+                "pattern": "^[012]$"
+              }
+            ]
+          },
+          "shared_layer": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "allOf": [
@@ -486,6 +552,77 @@
     "contract_hash": {
       "type": "string",
       "pattern": "^[a-f0-9]{64}$"
+    },
+    "layout_mode": {
+      "type": "string",
+      "minLength": 1
+    },
+    "data_layer": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "minLength": 1
+            },
+            "backend": {
+              "type": "string",
+              "minLength": 1
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "module_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "storage": {
+              "type": "string",
+              "minLength": 1
+            },
+            "shared_modules": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            }
+          }
+        }
+      ]
+    },
+    "shared_modules": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "feature_integration_tests": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "contract_hash_version": {
+      "enum": [
+        1,
+        2
+      ]
     }
   }
 }

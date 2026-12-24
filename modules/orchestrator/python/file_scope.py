@@ -100,29 +100,67 @@ def _intersects(left, right):
     return False
 
 
-def overlaps(left, right):
+def overlaps(left, right, *, strict=False):
     if not left or not right:
         return True  # Unknown scope cannot establish independent ownership.
     for a in left:
         for b in right:
             a, b = normalize(a, pattern=True).casefold(), normalize(b, pattern=True).casefold()
-            if a == b or a.startswith(b + '/') or b.startswith(a + '/'):
+            if a == b or (not strict and (a.startswith(b + '/') or b.startswith(a + '/'))):
                 return True
             if _intersects(a, b):
                 return True
     return False
 
 
-def allows(path, scopes):
+def allows(path, scopes, *, strict=False):
     try:
         path = normalize(path).casefold()
         for raw in scopes:
             scope = normalize(raw, pattern=True).casefold()
             if not re.search(r'[*?]', scope):
-                if path == scope or path.startswith(scope + '/'):
+                if path == scope or (not strict and path.startswith(scope + '/')):
                     return True
             elif _intersects(path, scope):
                 return True
         return False
     except ValueError:
         return False
+
+
+def check_fs_structural_conflict(root, paths):
+    """Reject aliases, reparse points and file/ancestor collisions before any write."""
+    import stat
+    root = Path(root).absolute()
+    names, files, directories = {}, set(), set()
+    for raw in ([paths] if isinstance(paths, (str, Path)) else paths):
+        if not isinstance(raw, (str, Path)):
+            raise ValueError("UNSAFE_PATH")
+        name = normalize(raw)
+        if len(name.encode("utf-16-le")) // 2 > 240:
+            raise ValueError("PATH_TOO_LONG: " + name)
+        current = root
+        parts = name.split("/")
+        for index, part in enumerate([""] + parts):
+            current = current / part
+            relative = "/".join(parts[:index])
+            key = relative.casefold()
+            leaf = index == len(parts)
+            if names.setdefault(key, relative) != relative:
+                raise ValueError("PATH_ALIAS: " + relative)
+            if key in files or (leaf and key in directories):
+                raise ValueError("PATH_CONFLICT: " + relative)
+            (files if leaf else directories).add(key)
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError("LINKED_PATH: " + relative)
+            if index and not any(child.name == part for child in current.parent.iterdir()):
+                raise ValueError("PATH_ALIAS: " + relative)
+            if leaf:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("UNSAFE_FILE: " + relative)
+            elif not stat.S_ISDIR(info.st_mode):
+                raise ValueError("PATH_CONFLICT: " + relative)

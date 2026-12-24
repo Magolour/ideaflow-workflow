@@ -1102,18 +1102,114 @@ def assemble_project(root, spec, scaffold, profile, *, case_mapping=None):
     return assembled
 
 
+def generate_packages(root, spec, build, tasks, provider, max_parallel, check_inputs):
+    """Generate independent packages concurrently, serialize test publication and assembly."""
+    import occ_concurrency
+    import execution_loop
+    from symbol_resolver import resolve_export
+
+    scaffold = build["scaffold"]
+    modules = {m["module_id"]: m for m in scaffold["modules"]}
+    staged = dict(build, done=list(build["done"]))
+    selected = {t["task_id"]: codegen.match_module(scaffold, t) for t in tasks}
+    for task in tasks:
+        module = selected[task["task_id"]]
+        if not module or set(module["owned_paths"]) != set(task["owned_paths"]):
+            raise ValueError("OCC_SCOPE_MISMATCH")
+
+    def worker(task, view):
+        module = selected[task["task_id"]]
+        pending = list(module["allowed_imports"])
+        seen, sources = set(), {}
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            dependency = modules[key]
+            pending.extend(dependency["allowed_imports"])
+            for path in dependency.get("owned_paths") or [dependency["file_path"]]:
+                data = view.read(path)
+                if data is None:
+                    raise ValueError("MISSING_DEPENDENCY: " + path)
+                sources[path] = data.decode("utf-8")
+        with tempfile.TemporaryDirectory() as folder:
+            result = codegen.generate_bundle(dict(task, dependency_sources=sources), Path(folder),
+                lambda system, user: provider(system, user, request_id="codegen:" + module["module_id"]),
+                module, scaffold)
+            return {p: (Path(folder) / p).read_bytes() for p in module["owned_paths"]}, result
+
+    def verify(stage):
+        check_inputs()
+        for task in tasks:
+            module = selected[task["task_id"]]
+            _publish_module(stage, spec, staged, module)
+        for key in staged["done"]:
+            module = modules[key]
+            for path in module.get("owned_paths") or [module["file_path"]]:
+                data = (stage / path).read_bytes()
+                if path.endswith(".py"):
+                    compile(data, path, "exec")
+            if module.get("scope_kind") == "package":
+                for export in module["exports"]:
+                    resolve_export(stage, module, export["name"])
+        if any(modules[k].get("test_file") for k in staged["done"]):
+            before = occ_concurrency._snapshot(stage)
+            pattern = Path(scaffold["testing"]["test_dir"]) / "test*.py"
+            code, output = execution_loop.run_unit_test(stage, pattern, timeout=60)
+            if not execution_loop.unittest_passed(code, output):
+                raise ValueError("OCC_MERGED_TESTS_FAILED: " + output[-2000:])
+            if occ_concurrency._snapshot(stage) != before:
+                raise ValueError("OCC_TEST_MUTATION")
+        return True
+
+    results = occ_concurrency.run_batch(root, tasks, worker, verify, max_parallel=max_parallel)
+    build["done"][:] = staged["done"]
+    return results
+
+
 def generate(root, spec, build, task, provider):
     scaffold = build["scaffold"]
+    if task.get("feature_id") and len(task.get("design_refs", [])) > 1:
+        results = []
+        for ref in task["design_refs"]:
+            part = dict(task, design_refs=[ref])
+            results.append(generate(root, spec, build, part, provider))
+        return dict(results[0], generated_files=[r["path"] for r in results])
     module = codegen.match_module(scaffold, task)
     if not module:
         raise ValueError("编码任务与骨架模块不匹配")
     key = module["module_id"]
     language = str(module.get("language") or "python")
+    bundle = module.get("scope_kind") in {"package", "asset_bundle"}
+    if bundle:
+        result = codegen.generate_bundle(task, root, lambda system, user:
+            provider(system, user, request_id=f"codegen:{key}"), module, scaffold)
     if language != "python":
-        result = codegen.generate_asset(
+        if not bundle:
+            result = codegen.generate_asset(
             task, root, lambda system, user: provider(system, user, request_id=f"codegen:{key}"),
             module, scaffold, web_contract=(build.get("profile") or {}).get("web"),
             spec=spec, profile=build.get("profile"))
+        _publish_module(root, spec, build, module)
+        return result
+    codegen_module = {**module, "approved_cases": build["plan"][key]["cases"]}
+    if app_type_of(spec, build.get("profile")) == "web":
+        codegen_module["web_contract"] = (build.get("profile") or {}).get("web")
+    if not bundle:
+        result = codegen.generate_scaffolded(
+            task, root, lambda system, user: provider(system, user, request_id=f"codegen:{key}"),
+        module=codegen_module,
+        scaffold=scaffold, require_test=False, write_test=False,
+        spec=spec, profile=build.get("profile"))
+    _publish_module(root, spec, build, module)
+    return result
+
+
+def _publish_module(root, spec, build, module):
+    scaffold = build["scaffold"]
+    key = module["module_id"]
+    if module.get("language", "python") != "python":
         if key not in build["done"]:
             build["done"].append(key)
             if len(build["done"]) == len(scaffold["modules"]):
@@ -1121,15 +1217,7 @@ def generate(root, spec, build, task, provider):
                                              case_mapping=build["cases"])
                 scaffold_contract.require_valid(assembled["manifest"], "app-manifest.schema.json",
                                                  "成品清单")
-        return result
-    codegen_module = {**module, "approved_cases": build["plan"][key]["cases"]}
-    if app_type_of(spec, build.get("profile")) == "web":
-        codegen_module["web_contract"] = (build.get("profile") or {}).get("web")
-    result = codegen.generate_scaffolded(
-        task, root, lambda system, user: provider(system, user, request_id=f"codegen:{key}"),
-        module=codegen_module,
-        scaffold=scaffold, require_test=False, write_test=False,
-        spec=spec, profile=build.get("profile"))
+        return
     # Publish only tests whose imports are available. Tests can precede later code in the DAG.
     if key not in build["done"]:
         plan = build["plan"][key]
@@ -1144,12 +1232,15 @@ def generate(root, spec, build, task, provider):
             scaffold_contract.require_valid(assembled["manifest"], "app-manifest.schema.json",
                                              "成品清单")
         build["done"].append(key)
-    return result
 
 
 def refresh_delivery_manifest(root):
     """Bind the final source bytes after module repairs and before snapshotting."""
+    from delivery_files import prepare_verification_transition
+
     assembly.write_g1_manifest(root, read(root / "app_manifest.json"))
+    return prepare_verification_transition(root, control_root(root) / "inventory",
+                                           verified_at=assembly._now())
 
 
 _DOC_FILES = {"README.md", "app_manifest.json", "manifest.json", "requirements.txt", "requirements.lock"}
@@ -1257,14 +1348,17 @@ def apply_deterministic_review_repair(root: Path, scaffold: dict, profile: dict,
     }
 
 
-def mark_manifest_verified(root):
-    """Update only the live delivery files. The gate report stays in its immutable attempt."""
-    path = root / "app_manifest.json"
-    manifest = assembly._manifest_document(
-        read(path), verified=True, acceptance_report_path=None, verified_at=None)
-    manifest["verification"]["notes"] = "T-ACC 验收通过，报告保存在本次验收的控制区。"
-    scaffold_contract.write_json(path, manifest)
-    assembly.write_g1_manifest(root, manifest)
+def mark_manifest_verified(root, transition_pin, result):
+    from delivery_files import recover_verification_transition
+
+    # A returned summary can advance the manifest, but only a real report can pin delivery.
+    if result.get("status") != "passed" or result.get("exit_code") != 0:
+        raise ValueError("T_ACC_NOT_PASSED")
+    if result.get("report_path"):
+        report = read(Path(result["report_path"]))
+        if report.get("status") != "passed" or report.get("exit_code") != 0:
+            raise ValueError("T_ACC_REPORT_NOT_PASSED")
+    return recover_verification_transition(root, transition_pin)
 
 
 def repair_module(root, build, task, provider, evidence, *, failure=None):
@@ -1333,13 +1427,14 @@ def latest(root, meta):
         return empty
 
 
-def repair(root, meta, profile, provider):
+def repair(root, meta, profile, provider, *, candidate=None):
     folder = attempt_dir(root, meta)
     if not folder:
         return {"status": "blocked", "detail": "缺少验收 attempt"}
     original = folder / "app"
     scaffold = read(original / "scaffold_contract.json")
-    paths = [scaffold["assembly"]["entry_file"]] + [m["file_path"] for m in scaffold["modules"]]
+    paths = [scaffold["assembly"]["entry_file"]] + [
+        p for m in scaffold["modules"] for p in m.get("owned_paths") or [m["file_path"]]]
     # The report binds the exact sandbox digest, excluding orchestrator logs.
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp) / "app"
@@ -1357,6 +1452,7 @@ def repair(root, meta, profile, provider):
                     return {"status": "blocked", "detail": "返修目标越界或工程已变化"}
             for rel in paths:
                 if (work / rel).read_bytes() != (original / rel).read_bytes():
-                    shutil.copyfile(work / rel, root / rel)
-            refresh_delivery_manifest(root)
+                    shutil.copyfile(work / rel, (candidate or root) / rel)
+            if candidate is None:
+                refresh_delivery_manifest(root)
         return outcome

@@ -429,6 +429,10 @@ def match_module(scaffold: dict | None, task: dict) -> dict | None:
         return None
     modules = scaffold.get("modules") or []
     task_id = str(task.get("task_id") or "")
+    if scaffold.get("contract_hash_version") == 2 and task.get("design_refs"):
+        refs = set(task["design_refs"])
+        return next((m for m in modules if m["module_id"].removeprefix("MOD-") in refs
+                     or m["module_id"] in refs), None)
     for module in modules:
         if module.get("task_id") and str(module["task_id"]) == task_id:
             return module
@@ -638,6 +642,11 @@ def validate_module_source(code: str, module: dict, scaffold: dict) -> list[str]
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             defined.add(node.target.id)
     problems: list[str] = []
+    layer = scaffold.get("data_layer")
+    if isinstance(layer, dict) and layer.get("module_id") and module["module_id"] != "MOD-" + layer["module_id"]:
+        from data_layer import ddl_violations
+        if ddl_violations(code):
+            problems.append("NON_OWNER_DDL")
     functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     for export in module.get("exports") or []:
         function = functions.get(export["name"])
@@ -653,11 +662,19 @@ def validate_module_source(code: str, module: dict, scaffold: dict) -> list[str]
     paths = {item["module_id"]: item["import_path"]
              for item in scaffold.get("modules") or []}
     allowed = {paths[mid] for mid in module.get("allowed_imports") or [] if mid in paths}
+    package = module.get("scope_kind") == "package"
+    if package:
+        allowed.add(module["import_path"])
     for node in ast.walk(tree):
         names: list[str] = []
         if isinstance(node, ast.Import):
             names = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
+            if node.level and package:
+                depth = len(Path(module["file_path"]).relative_to(module["package_root"]).parts)
+                if node.level > depth:
+                    problems.append("RELATIVE_IMPORT_ESCAPE")
+                continue
             if node.level:
                 problems.append("禁止相对 import：请使用图纸里的 import_path")
                 continue
@@ -819,3 +836,39 @@ def generate_scaffolded(task: dict, out_dir: str | Path, chat, module: dict,
         result["test_path"] = test_target.relative_to(out_dir.resolve()).as_posix()
         result["test_hash"] = hashlib.sha256(test_code.encode("utf-8")).hexdigest()
     return result
+
+
+def generate_bundle(task, root, chat, module, scaffold):
+    import tempfile
+    import file_scope
+    from scaffold_contract import ASSET_SUFFIXES
+    from symbol_resolver import resolve_export
+    paths = module['owned_paths']
+    file_scope.check_fs_structural_conflict(root, paths)
+    reply = chat('Return JSON {"files": {"relative/path": "complete source"}} for every owned path.',
+                 json.dumps(dict(task=task, module=module, modules=scaffold['modules']), ensure_ascii=False))
+    files = reply.get('files', {})
+    if not isinstance(files, dict) or set(files) != set(paths):
+        raise CodegenError('BUNDLE_SCOPE_MISMATCH')
+    with tempfile.TemporaryDirectory() as folder:
+        for name in paths:
+            source = _clean_code(files[name], name)
+            if name.endswith('.py'):
+                compile(source, name, 'exec')
+                issues = validate_module_source(source, dict(module, exports=[], file_path=name), scaffold)
+            else:
+                issues = validate_asset_source(source, ASSET_SUFFIXES[Path(name).suffix])
+            if issues:
+                raise CodegenError('INVALID_BUNDLE', str(issues))
+            _write_source(Path(folder), name, source)
+        for export in module['exports']:
+            node = resolve_export(folder, module, export['name'])
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                problems = _signature_problems(export, node)
+                if problems:
+                    raise CodegenError('INVALID_SIGNATURE', str(problems))
+        for name in paths:
+            _write_source(Path(root), name, (Path(folder) / name).read_text(encoding='utf8'))
+    raw = (Path(root) / module['file_path']).read_bytes()
+    return dict(path=module['file_path'], lines=len(raw.splitlines()),
+                content_hash=hashlib.sha256(raw).hexdigest(), files=paths)

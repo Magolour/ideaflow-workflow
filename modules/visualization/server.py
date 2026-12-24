@@ -381,6 +381,11 @@ ROUTES: tuple[tuple[str, str], ...] = (
     ('/api/delivery/', 'orchestrator'),
     ('/api/feedback', 'orchestrator'),
     ('/api/iterations', 'orchestrator'),
+    ('/api/generations', 'orchestrator'),
+    ('/api/recovery', 'orchestrator'),
+    ('/api/baseline', 'orchestrator'),
+    ('/api/policy-migration', 'orchestrator'),
+    ('/api/feature', 'orchestrator'),
     ('/api/project', 'orchestrator'),
     ("/api/spec/", "requirements"),
     ("/api/job", "requirements"),
@@ -447,7 +452,7 @@ _request_context = ContextVar("project_headers", default=None)
 
 
 def _project_headers(headers):
-    return {key: headers[key] for key in ("X-IdeaFlow-Project", "X-IdeaFlow-Epoch")
+    return {key: headers[key] for key in ("X-IdeaFlow-Project", "X-IdeaFlow-Epoch", "X-IdeaFlow-Approver-Token")
             if headers and key in headers}
 
 
@@ -570,7 +575,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.startswith("/api/llm/"):
             self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-IdeaFlow-Project, X-IdeaFlow-Epoch")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-IdeaFlow-Project, X-IdeaFlow-Epoch, X-IdeaFlow-Approver-Token")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -623,7 +628,7 @@ class Handler(BaseHTTPRequestHandler):
                                        or "application/json; charset=utf-8")
         request = urllib.request.Request(url, data=body or None, headers=headers,
                                          method=method)
-        timeout = 180.0 if (parsed.path.startswith(("/api/projects", "/api/feedback", "/api/iterations"))
+        timeout = 180.0 if (parsed.path.startswith(("/api/projects", "/api/feedback", "/api/iterations", "/api/recovery", "/api/baseline"))
                             or parsed.path in {"/api/start", "/api/saves", "/api/saves/load"}) else Config.timeout
         try:
             with _NO_PROXY_OPENER.open(request, timeout=timeout) as response:

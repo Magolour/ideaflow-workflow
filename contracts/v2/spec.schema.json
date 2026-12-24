@@ -97,12 +97,16 @@
     },
     "fact_checks": {
       "type": "array",
-      "items": {"type": "object"},
+      "items": {
+        "type": "object"
+      },
       "description": "技术事实核验记录及证据位置，随需求来源链传入规格与验收"
     },
     "engineering_tasks": {
       "type": "array",
-      "items": {"type": "object"},
+      "items": {
+        "type": "object"
+      },
       "description": "实现风险转入的工程任务，保留需求/验收引用和关闭证据要求"
     },
     "review": {
@@ -195,7 +199,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^M-?\\d+$"
+            "pattern": "^(?:M-?\\d+|m_[a-z][a-z0-9_]{0,31})$"
           },
           "name": {
             "type": "string"
@@ -271,6 +275,70 @@
             "items": {
               "type": "string"
             }
+          },
+          "scope_kind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owned_paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "allowed_extensions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "max_files": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "public_submodules": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "test_paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "shared_upgrade_module": {
+            "type": "boolean"
+          },
+          "shared_layer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "shared_tier": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2
+              },
+              {
+                "type": "string",
+                "pattern": "^[012]$"
+              }
+            ]
+          },
+          "package_root": {
+            "type": "string",
+            "minLength": 1
           }
         }
       }
@@ -503,6 +571,120 @@
       "type": "array",
       "items": {
         "type": "string"
+      }
+    },
+    "layout_mode": {
+      "type": "string",
+      "minLength": 1
+    },
+    "data_layer": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "minLength": 1
+            },
+            "backend": {
+              "type": "string",
+              "minLength": 1
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "module_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "storage": {
+              "type": "string",
+              "minLength": 1
+            },
+            "shared_modules": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            }
+          }
+        }
+      ]
+    },
+    "parent_snapshot_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "version",
+        "hash"
+      ],
+      "properties": {
+        "snapshot_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "hash": {
+          "$ref": "enums.schema.json#/$defs/hash"
+        }
+      }
+    },
+    "amended_acceptance_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "amendment_approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "approved": {
+          "type": "boolean"
+        },
+        "approved_by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "approved_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "amended_module_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "amended_acceptance_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
       }
     }
   }

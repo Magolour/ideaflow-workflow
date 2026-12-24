@@ -38,6 +38,15 @@ class IterationStore:
             _child(self.root, 'audit.jsonl').touch(exist_ok=True)
             self._reconcile_feedback()
 
+    def recover_project_state(self):
+        from coordinator import recover_project_state
+        return recover_project_state(self.root, self.workspace)
+
+    def generation_snapshot(self):
+        from coordinator import load_state, FIELDS
+        state = load_state(self.root)
+        return {key: state.get(key) for key in FIELDS}
+
     @property
     def _ledger(self):
         return _child(self.root, 'ledger.json')

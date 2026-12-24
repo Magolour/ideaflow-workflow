@@ -22,7 +22,10 @@
       "minimum": 1
     },
     "spec_ref": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "由规格生成的计划引用对应的规格版本；直接从任务清单启动时为 null",
       "additionalProperties": false,
       "required": [
@@ -120,6 +123,102 @@
           "kind": {
             "$ref": "enums.schema.json#/$defs/taskKind",
             "description": "任务类型；缺省按 code 处理。计划生成时自动追加 test / review 任务"
+          },
+          "scope_kind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owned_paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "allowed_extensions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "max_files": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "public_submodules": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "test_paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "feature_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "historical_retained": {
+            "type": "boolean"
+          },
+          "module_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "package_root": {
+            "type": "string",
+            "minLength": 1
+          },
+          "verification_mode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "language": {
+            "type": "string",
+            "minLength": 1
+          },
+          "shared_layer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "shared_tier": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2
+              },
+              {
+                "type": "string",
+                "pattern": "^[012]$"
+              }
+            ]
+          },
+          "acceptance_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "read_paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
           }
         }
       }
@@ -138,6 +237,30 @@
     },
     "hash": {
       "$ref": "enums.schema.json#/$defs/hash"
+    },
+    "execution_strategy": {
+      "type": "string",
+      "minLength": 1
+    },
+    "feature_auth_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "feature_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "layout_mode": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_core_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "scaffold_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
     }
   }
 }

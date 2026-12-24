@@ -3657,3 +3657,83 @@ table.tradeoff-grid td.tradeoff-cell { padding: 8px 0; border: 0; vertical-align
   max-width: 100%;
   overflow-wrap: anywhere;
 }
+
+/* =====================================================================
+   v2.2.3 执行引擎升级：恢复阻断条、三代双视图、域包与审批差异面板
+   ===================================================================== */
+.recovery-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  border: 1px solid #FCA5A5;
+  background: linear-gradient(135deg, #FEF2F2, #FFF5F5);
+  color: #991B1B;
+  font-size: 13px;
+}
+.recovery-banner[hidden] { display: none; }
+.recovery-banner strong { color: #7F1D1D; }
+.recovery-banner .recovery-meta { font-size: 12px; color: #B91C1C; margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+.generation-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 14px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  border: 1px solid #DBEAFE;
+  background: linear-gradient(135deg, #EFF6FF, #F8FAFC);
+  font-size: 12px;
+  color: #1E3A8A;
+}
+.generation-bar[hidden] { display: none; }
+.gen-pills { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.gen-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid #BFDBFE;
+  background: #FFFFFF;
+  font-size: 12px;
+  color: #1E40AF;
+}
+.gen-pill.delivered { border-color: #A7F3D0; background: #ECFDF5; color: #065F46; }
+.gen-pill.pending { border-color: #FDE68A; background: #FFFBEB; color: #92400E; }
+.gen-switcher { display: inline-flex; gap: 6px; }
+
+.scope-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid #CBD5E1;
+  background: #F8FAFC;
+  color: #334155;
+}
+.scope-chip.package { border-color: #C7D2FE; background: #EEF2FF; color: #3730A3; }
+.scope-chip.asset_bundle { border-color: #FBCFE8; background: #FDF2F8; color: #9D174D; }
+.scope-chip.feature { border-color: #BAE6FD; background: #F0F9FF; color: #075985; }
+
+.test-diff-pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #0F172A;
+  color: #E2E8F0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

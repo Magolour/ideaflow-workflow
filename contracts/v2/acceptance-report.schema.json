@@ -92,6 +92,22 @@
     "finished_at": {
       "type": "string",
       "format": "date-time"
+    },
+    "checks_profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "inventory_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "sealed_inventory_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "product_payload_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
     }
   },
   "$defs": {

@@ -116,19 +116,28 @@ def _inline_refs(node, cache: dict):
     return node
 
 
-def validate_contract(payload: dict, schema_name: str) -> list[str]:
-    """按冻结的 v2 Schema 校验；未安装 jsonschema 时返回空清单（由调用方兜底）。"""
+def preflight_check_validator():
     try:
         from jsonschema import Draft202012Validator
-    except ImportError:  # pragma: no cover - 运行环境可能不带开发依赖
+    except ImportError as exc:
+        raise ScaffoldError("SCHEMA_VALIDATOR_MISSING", "jsonschema") from exc
+    return Draft202012Validator
+
+
+def validate_contract(payload: dict, schema_name: str, *, strict_validator=True) -> list[str]:
+    try:
+        Draft202012Validator = preflight_check_validator()
+    except ScaffoldError:
+        if strict_validator:
+            raise
         return []
     schema = _inline_refs(_schema_document(schema_name), {})
     errors = sorted(Draft202012Validator(schema).iter_errors(payload), key=str)
     return [f"{error.json_path}: {error.message}" if error.path else error.message for error in errors]
 
 
-def require_valid(payload: dict, schema_name: str, label: str) -> None:
-    errors = validate_contract(payload, schema_name)
+def require_valid(payload: dict, schema_name: str, label: str, *, strict_validator=True) -> None:
+    errors = validate_contract(payload, schema_name, strict_validator=strict_validator)
     if errors:
         raise ScaffoldError("SCHEMA_INVALID", f"{label}不符合 {schema_name}：{errors[0]}")
 
@@ -587,6 +596,11 @@ def build_scaffold_contract(
 
     spec_modules = _spec_modules(spec)
     _spec_acceptance_ids(spec)
+    v2 = bool(spec.get("parent_snapshot_ref") or "layout_mode" in spec or "data_layer" in spec
+              or any(m.get("scope_kind", "file") != "file" or m.get("shared_upgrade_module")
+                     or "shared_layer" in m or "shared_tier" in m for m in spec_modules))
+    if v2:
+        spec_modules = sorted(spec_modules, key=lambda m: _module_id(m["id"]))
     delivery_contract = spec.get("delivery_contract") if isinstance(
         spec.get("delivery_contract"), dict) else {}
     raw_app_type = str(spec.get("app_type") or "").strip().lower()
@@ -660,7 +674,34 @@ def build_scaffold_contract(
     strict_interfaces = not trusted_legacy
     modules: list[dict] = []
     for index, module in enumerate(spec_modules):
-        file_path = _module_file_path(module, package_name, app_type)
+        kind = module.get("scope_kind", "file")
+        if kind == "file":
+            file_path = _module_file_path(module, package_name, app_type)
+        elif kind in {"package", "asset_bundle"}:
+            import file_scope
+            try:
+                owned = sorted(file_scope.normalize(p) for p in
+                               (module.get("owned_paths") or module.get("write_paths") or []))
+                if not owned or len(owned) > module.get("max_files", len(owned)):
+                    raise ValueError("invalid file count")
+                package_root = file_scope.normalize(module.get("package_root") or
+                                                    Path(owned[0]).parent.as_posix())
+                extensions = {".py"} if kind == "package" else set(ASSET_SUFFIXES)
+                if kind == "asset_bundle" and app_type != "web":
+                    raise ValueError("assets require web")
+                if module.get("allowed_extensions"):
+                    extensions &= set(module["allowed_extensions"])
+                if any(not p.startswith(package_root + "/") or Path(p).suffix not in extensions
+                       or p.startswith("tests/") for p in owned):
+                    raise ValueError("scope escape or extension")
+                file_path = package_root + "/__init__.py" if kind == "package" else owned[0]
+                if file_path not in owned:
+                    raise ValueError("missing package facade")
+                module = dict(module, owned_paths=owned, package_root=package_root)
+            except ValueError as exc:
+                raise ScaffoldError("INVALID_SCOPE", str(exc)) from exc
+        else:
+            raise ScaffoldError("INVALID_SCOPE", str(kind))
         language = _module_language(file_path)
         if app_type == "web" and not file_path.lower().endswith((".py", ".html", ".css", ".js")):
             raise ScaffoldError(
@@ -688,6 +729,10 @@ def build_scaffold_contract(
             test_file = _test_file_path(test_dir, file_path, used_tests)
             exports = _module_exports(enriched, strict=strict_interfaces)
             import_path = _import_path(file_path)
+            if kind == "package":
+                import_path = import_path.removesuffix(".__init__")
+                test_file = (module.get("test_paths") or [_test_file_path(
+                    test_dir, package_root + ".py", used_tests)])[0]
         else:
             test_file = ""
             exports = []
@@ -708,15 +753,45 @@ def build_scaffold_contract(
             "exports": exports,
             "allowed_imports": [_module_id(item) for item in depends_on],
         }
+        for field in ("scope_kind", "owned_paths", "allowed_extensions", "max_files",
+                      "public_submodules", "test_paths", "package_root", "shared_layer"):
+            if field in module:
+                module_row[field] = copy.deepcopy(module[field])
         if isinstance(module.get("logical_units"), list):
             module_row["logical_units"] = copy.deepcopy(module["logical_units"])
         if isinstance(module.get("state_changes"), list):
             module_row["state_changes"] = list(module["state_changes"])
         modules.append(module_row)
 
+    if v2:
+        data = spec.get("data_layer") or {}
+        owner = data.get("module_id") if isinstance(data, dict) else data
+        python = {m["module_id"] for m in modules if m["language"] == "python"}
+        if isinstance(data, dict) and owner and _module_id(owner) not in python:
+            raise ScaffoldError("INVALID_DATA_OWNER", owner)
+        shared = {}
+        claimed = set()
+        for raw, row in zip(spec_modules, modules):
+            for name in row.get("owned_paths") or [row["file_path"]]:
+                if name.casefold() in claimed:
+                    raise ScaffoldError("PATH_CONFLICT", name)
+                claimed.add(name.casefold())
+            if row["language"] != "python":
+                row["allowed_imports"] = []
+                continue
+            base = raw["id"] == owner or raw.get("shared_upgrade_module")
+            tier = raw.get("shared_tier", 0 if base else 1 if raw.get("shared_layer") else 2)
+            if str(tier) not in {"0", "1", "2"}:
+                raise ScaffoldError("INVALID_SHARED_TIER", str(tier))
+            row["shared_tier"] = int(tier)
+            if base or raw.get("shared_layer"):
+                shared[row["module_id"]] = int(tier)
+        for row in modules:
+            if row["language"] == "python":
+                row["allowed_imports"] = sorted((set(row["allowed_imports"]) & python) |
+                    {mid for mid, tier in shared.items() if tier < row["shared_tier"]})
     _check_import_graph(modules)
-
-    file_paths = [module["file_path"] for module in modules]
+    file_paths = [p for m in modules for p in m.get("owned_paths") or [m["file_path"]]]
     scaffold = {
         "schema_version": SCHEMA_VERSION,
         "scaffold_id": f"SCF-{spec_id[len('SPEC-'):]}",
@@ -751,6 +826,11 @@ def build_scaffold_contract(
         },
         "created_at": created_at or _now(),
     }
+    for field in ("layout_mode", "data_layer"):
+        if field in spec:
+            scaffold[field] = copy.deepcopy(spec[field])
+    if v2:
+        scaffold["contract_hash_version"] = 2
     if revision_reason:
         scaffold["revision_reason"] = revision_reason
     scaffold["contract_hash"] = _scaffold_contract_hash(scaffold)
@@ -759,6 +839,9 @@ def build_scaffold_contract(
 
 
 def _scaffold_contract_hash(scaffold: dict) -> str:
+    if scaffold.get("contract_hash_version") == 2:
+        from execution_contract import digest
+        return digest({k: v for k, v in scaffold.items() if k not in {"created_at", "contract_hash"}})
     payload = {
         "schema_version": scaffold.get("schema_version"),
         "spec_id": scaffold.get("spec_id"),

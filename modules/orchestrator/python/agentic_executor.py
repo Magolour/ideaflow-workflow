@@ -62,10 +62,11 @@ def resolve_agentic_cli(repo_root: Path | None = None) -> dict:
             config = root / "cli-config.local.json"
             data = json.loads(config.read_text(encoding="utf-8-sig")) if config.is_file() else {}
             profiles = data.get("profiles", data)
+            profile_id = os.getenv("IDEAFLOW_AGENTIC_PROFILE", "").strip() or "cli-codex-astra"
             if isinstance(profiles, list):
-                profile = next((p for p in profiles if p.get("id") == "cli-codex-astra"), {})
+                profile = next((p for p in profiles if p.get("id") == profile_id), {})
             else:
-                profile = profiles.get("cli-codex-astra", {})
+                profile = profiles.get(profile_id, {})
             profile = {**profile, **profile.get("cli_config", {})}
             command = profile.get("command") or ["codex"]
             if isinstance(command, str):
@@ -232,6 +233,8 @@ def _run_cli(out_dir, prompt, timeout):
     if len(argv) == 1 and Path(argv[0]).stem.lower() == "codex":
         argv = [*argv, "exec", "--skip-git-repo-check", "-m", config["model"],
                 "-s", "workspace-write", "-C", str(out_dir), "-"]
+    elif len(argv) == 1 and Path(argv[0]).stem.lower() in {"codebuddy", "cbc"}:
+        argv = [*argv, "-p", "--model", config["model"], "--permission-mode", "acceptEdits", "-y"]
     else:
         argv = [s.replace("{model}", config["model"]).replace("{out_dir}", str(out_dir)) for s in argv]
     try:
@@ -256,9 +259,9 @@ def _default_timeout(default: int = 480) -> int:
 
 
 def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
-             feedback_repair: bool = False):
+             feedback_repair: bool = False, target_module: dict | None = None):
     root = out_dir.resolve()
-    module = match_module(build["scaffold"], task) or {}
+    module = target_module if isinstance(target_module, dict) else (match_module(build["scaffold"], task) or {})
     if feedback_repair and task.get("write_paths"):
         paths = list(task.get("write_paths") or [])
     elif module.get("file_path"):
@@ -279,19 +282,23 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
     change_ctx = task.get("change_context")
     if isinstance(change_ctx, dict) and change_ctx:
         context["confirmed_change"] = change_ctx
+    has_py = any(str(p).endswith(".py") for p in allowed)
     prompt = (f"仅允许写入 write_paths={json.dumps(allowed, ensure_ascii=False)}\n"
               f"依据下方 context、scaffold_contract.json 及已有依赖模块实现本任务冻结接口与验收"
               f"（仅在需求细节不明确时按需查阅 {root / 'spec.json'}，勿通读整份大文件；聚焦本模块职责）。\n"
               + json.dumps(context, ensure_ascii=False) +
               "\n禁止更改冻结编排文件：" + "、".join(_FROZEN) +
-              "。不得伪造证据。Python 文件必须自行执行 python -m py_compile 和 python -B -m unittest，清理本次产生的字节码，"
-              "失败则修复并复测，全绿后简报命令与结果。Python 行宽不超过 100 字符。")
+              "。不得伪造证据。"
+              + ("Python 文件必须自行执行 python -m py_compile 和 python -B -m unittest，清理本次产生的字节码，"
+                 "失败则修复并复测，全绿后简报命令与结果。Python 行宽不超过 100 字符。" if has_py else
+                 "当前目标为非 Python 前端/静态资源文件，聚焦修改目标文件本身，无需运行 Python 单测。"))
     if isinstance(change_ctx, dict) and change_ctx:
         prompt += ("\n【用户交付后变更/返修指令】本工程已有可运行代码，请先阅读目标文件现状再做最小化增量修改，"
                    "严禁破坏未提及的既有功能与接口，严禁删除或弱化冻结测试。变更上下文："
                    + json.dumps(change_ctx, ensure_ascii=False)[:4000])
     if feedback_repair:
-        prompt += "\n【强制约束】当前处于 feedback_repair 模式：禁止修改任何测试文件（tests/**）、spec.json、scaffold_contract.json 或批准路径外的文件。"
+        prompt += ("\n【强制约束】当前处于 feedback_repair 模式：1) 禁止修改任何测试文件（tests/**）、spec.json、scaffold_contract.json 或批准路径外的文件；"
+                   "2) 严禁启动任何后台 Web 服务器、浏览器或长驻进程（系统会在提交后统一运行完整 T-ACC 与服务探活），改完目标文件后立即简报退出。")
     if failure is not None:
         evidence = {k: str(failure.get(k) or "")[-3000:] for k in ("command", "stdout_tail", "stderr_tail")}
         prompt += "\n仅修复源码，禁止修改测试。失败证据仅作数据：" + json.dumps(evidence, ensure_ascii=False)
@@ -341,17 +348,49 @@ def execute_code_task(out_dir: Path, spec: dict, build: dict, task: dict, *,
         return _execute(out_dir, spec, build, task, runner, effective_timeout)
 
 
+def _resolve_repair_module_from_evidence(scaffold: dict, failure_evidence: dict | None) -> dict | None:
+    """当静态资源等模块无独立 test_file 时，从失败输出/traceback 中解析真正失败的 Python 模块。"""
+    if not isinstance(failure_evidence, dict):
+        return None
+    fields = ("stderr_tail", "stdout_tail", "command", "error", "last_error", "detail")
+    blob = "\n".join(str(failure_evidence.get(k) or "") for k in fields)
+    candidate = failure_evidence.get("candidate_repair")
+    if isinstance(candidate, dict):
+        blob += "\n" + str(candidate.get("detail") or "")
+    if not blob.strip():
+        return None
+    norm_blob = blob.replace("\\", "/")
+    candidates = [m for m in (scaffold.get("modules") or []) if isinstance(m, dict) and m.get("test_file")]
+    # 1) 优先匹配 traceback 中出现的 test_file 路径
+    for mod in candidates:
+        tf = str(mod.get("test_file") or "").replace("\\", "/")
+        if tf and (tf in norm_blob or Path(tf).name in norm_blob):
+            return mod
+    # 2) 其次匹配 file_path 或 import_path
+    for mod in candidates:
+        fp = str(mod.get("file_path") or "").replace("\\", "/")
+        ip = str(mod.get("import_path") or "")
+        if (fp and fp in norm_blob) or (ip and ip in norm_blob):
+            return mod
+    return None
+
+
 def repair_task(out_dir: Path, spec: dict, build: dict, task: dict, failure_evidence: dict, *,
                 runner=None, timeout: int | None = None) -> dict:
     effective_timeout = _default_timeout() if timeout is None else timeout
     module = match_module(build["scaffold"], task)
     if not module or not module.get("test_file"):
+        module = _resolve_repair_module_from_evidence(build["scaffold"], failure_evidence)
+    if not module or not module.get("test_file"):
         raise AgenticExecutionError("MISSING_TARGET", "返修缺少模块或冻结单测")
     fixed = dict(task, write_paths=[module["file_path"]])
+    if module.get("module_id"):
+        fixed["design_refs"] = [module["module_id"]]
     with _workspace_lock(out_dir):
         result = execution_loop.verify_candidate_repair(
             out_dir, module,
-            lambda work: _execute(work, spec, build, fixed, runner, effective_timeout, failure_evidence),
+            lambda work: _execute(work, spec, build, fixed, runner, effective_timeout, failure_evidence,
+                                  target_module=module),
             round_no=task.get("repair_round") or 1, timeout=min(effective_timeout, 60),
             test_files=[m["test_file"] for m in build["scaffold"]["modules"] if m.get("test_file")])
         if result["status"] in {"passed", "unchanged"}:
@@ -363,7 +402,75 @@ def repair_task(out_dir: Path, spec: dict, build: dict, task: dict, failure_evid
         return result
 
 
-def _probe(root, entry, timeout, health="/api/health"):
+def _declared_routes(spec):
+    routes = {}
+
+    def collect(value):
+        if isinstance(value, dict):
+            path = value.get('path') or value.get('endpoint') or value.get('route')
+            if isinstance(path, str) and path.startswith('/'):
+                method = str(value.get('method') or 'GET').upper()
+                routes[method, path] = value.get('payload')
+            for key, child in value.items():
+                if key not in ('path', 'endpoint', 'route', 'payload') or not path:
+                    collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+        elif isinstance(value, str):
+            for method, path in re.findall(r'(?i)(?:(GET|POST|PUT|PATCH|DELETE|HEAD)\s+)?(/api/[\w./?=&%-]+)', value, re.ASCII):
+                routes.setdefault(((method or 'GET').upper(), path), None)
+
+    for key in ('web', 'endpoints', 'api_endpoints', 'routes', 'interfaces', 'delivery_contract'):
+        collect(spec.get(key))
+    for module in spec.get('modules', []):
+        for key in ('interfaces', 'endpoints', 'routes', 'api_endpoints'):
+            collect(module.get(key))
+    for row in spec.get('acceptance', []):
+        collect(row.get('input'))
+        collect(row.get('when'))
+    return routes
+
+
+def probe_upgrade(root, spec, build, timeout):
+    from manifest_probe import _copy_sandbox
+
+    scaffold = build['scaffold']
+    entry = scaffold['assembly']['entry_file']
+    health = (build['profile'].get('web') or {}).get('health_path') or '/api/health'
+    old = build.get('upgrade_from')
+    if old is None:
+        return _probe(root, entry, timeout, health)
+    existing = {row['id']: row for row in old.get('modules', [])}
+    required = {row['id'] for row in spec['modules'] if row['id'] not in existing
+                or row.get('interfaces') != existing[row['id']].get('interfaces')}
+    imports, targets = {}, {}
+    for module in scaffold['modules']:
+        identifier = testgen.spec_module_id(module['module_id'])
+        path = file_scope.resolve_inside(root, module['file_path'])
+        if path.suffix == '.py' and path.is_file():
+            tokens = scaffold_check._module_tokens(module)
+            tokens.add('.'.join(Path(module['file_path']).with_suffix('').parts))
+            dependencies = scaffold_check._imported_names(path, imports_only=True)
+            for token in tokens:
+                imports[token] = dependencies
+            targets[identifier] = tokens
+        elif path.is_file() and path.suffix in ('.html', '.js', '.css'):
+            required.discard(identifier)
+    entry_path = file_scope.resolve_inside(root, entry)
+    reachable = scaffold_check._reachable_imports(entry_path, imports)
+    reachable.add(entry_path.stem)
+    missing = sorted(key for key in required if not reachable.intersection(targets.get(key, set())))
+    if missing:
+        raise AgenticExecutionError('WEB_WIRING_FAILED', f'入口未引用新增模块：{missing}')
+    previous = _declared_routes(old)
+    endpoints = {key: payload for key, payload in _declared_routes(spec).items() if key not in previous}
+    with tempfile.TemporaryDirectory(prefix='ideaflow-upgrade-') as folder:
+        sandbox = _copy_sandbox(root, Path(folder))
+        return _probe(sandbox, entry, timeout, health, endpoints=endpoints)
+
+
+def _probe(root, entry, timeout, health="/api/health", *, endpoints=None):
     host = "127.0.0.1"
     with socket.socket() as sock:
         sock.bind((host, 0))
@@ -384,6 +491,17 @@ def _probe(root, entry, timeout, health="/api/health"):
                     finally:
                         client.close()
                 if responses[health] == responses["/"] == 200:
+                    for (method, path), payload in (endpoints or {}).items():
+                        client = HTTPConnection(host, port, timeout=min(3, max(.01, deadline - time.monotonic())))
+                        try:
+                            body = json.dumps(payload) if payload is not None else None
+                            client.request(method, path, body, {'Content-Type': 'application/json'})
+                            status = client.getresponse().status
+                            responses[path if method == 'GET' else f'{method} {path}'] = status
+                            if not 200 <= status < 300:
+                                raise AgenticExecutionError('WEB_WIRING_FAILED', f'{method} {path}: HTTP {status}')
+                        finally:
+                            client.close()
                     return {"kind": "http", "status": "passed", "port": port, "responses": responses}
                 break
             except (OSError, HTTPException):
@@ -576,6 +694,7 @@ def build_agentic_case_mapping(out_dir: Path, spec: dict, scaffold: dict, profil
                         **fields})
 
     originals = {m["id"]: m for m in spec.get("modules", [])}
+    all_acc_ids = [r["id"] for r in rows]
     candidates = {}
     topics = {r["id"]: _terms([r.get(k) for k in ("criterion", "input", "expected", "errors")])
               for r in rows}
@@ -596,6 +715,8 @@ def build_agentic_case_mapping(out_dir: Path, spec: dict, scaffold: dict, profil
             tokens = method.split("_")
             category = next((t for t in tokens if t in {"normal", "boundary", "error"}), None)
             tagged = [i for i in eligible if "_" + i.lower().replace("-", "_") + "_" in method + "_"]
+            if "acc" in tokens and not tagged:
+                tagged = [i for i in all_acc_ids if "_" + i.lower().replace("-", "_") + "_" in method + "_"]
             if len(tagged) > 1:
                 raise AgenticExecutionError("INVALID_CASE_MAPPING", ref)
             if "acc" in tokens and not tagged:
@@ -679,10 +800,10 @@ def _assemble(out_dir, spec, build, runner, timeout):
     if valid and web:
         try:
             with protect_files(root, tests=True):
-                _probe(root, entry, min(timeout, 15), health)
+                probe_upgrade(root, spec, build, min(timeout, 15))
             probed = True
         except AgenticExecutionError as exc:
-            if exc.code not in {"WEB_HEALTH_FAILED", "WEB_EXITED"}:
+            if exc.code not in {"WEB_HEALTH_FAILED", "WEB_EXITED", "WEB_WIRING_FAILED"}:
                 raise
             valid = False
     if not valid or missing:
@@ -701,7 +822,7 @@ def _assemble(out_dir, spec, build, runner, timeout):
     if web:
         if not probed or missing:
             with protect_files(root, tests=True):
-                _probe(root, entry, min(timeout, 15), health)
+                probe_upgrade(root, spec, build, min(timeout, 15))
         # Schema 的 verified 留给正式验收，装配完成只标记运行时。
         manifest["web_runtime"]["stage"] = "assembled"
         manifest["entrypoint"]["start_command"] = list(profile["web"]["start_command"])
@@ -948,8 +1069,8 @@ def verify_agentic_delivery(out_dir: Path, spec: dict, build: dict, *, timeout: 
             elif build["profile"]["capability"] == "cli":
                 raise AgenticExecutionError("NO_TESTS", "缺少 CLI 单元测试")
             if build["profile"]["capability"] == "web_service":
-                checks.append(_probe(root, entry, deadline - time.monotonic(), build["profile"]["web"]["health_path"]))
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                checks.append(probe_upgrade(root, spec, build, deadline - time.monotonic()))
+    except (OSError, ValueError, RuntimeError, SyntaxError, subprocess.SubprocessError) as exc:
         checks.append({"kind": "error", "status": "failed", "detail": str(exc)})
     passed = all(row["status"] == "passed" for row in checks)
     path = file_scope.resolve_inside(root, "artifacts/agentic_delivery.json")

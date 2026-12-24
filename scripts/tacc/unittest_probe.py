@@ -5,6 +5,7 @@ Run with cwd = target workspace so the workspace's own `tests` package wins.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -28,7 +29,7 @@ def main(argv: list[str]) -> int:
     names = argv[1:]
     sys.path.insert(0, os.getcwd())
     payload = {
-        "discovered": [], "executed": [], "failures": [], "errors": [],
+        "sources": {}, "discovered": [], "executed": [], "failures": [], "errors": [],
         "skipped": [], "subtest_failures": [], "expected_failures": [],
         "unexpected_successes": [], "loader_errors": [], "success": False,
     }
@@ -40,6 +41,9 @@ def main(argv: list[str]) -> int:
             def startTest(self, test):
                 super().startTest(test)
                 payload["executed"].append(test.id())
+                method = getattr(test, test._testMethodName)
+                source = Path(inspect.getfile(inspect.unwrap(method))).resolve()
+                payload["sources"][test.id()] = source.relative_to(Path.cwd().resolve()).as_posix()
 
             def addFailure(self, test, err):
                 super().addFailure(test, err)

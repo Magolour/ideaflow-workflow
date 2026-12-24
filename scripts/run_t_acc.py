@@ -50,8 +50,7 @@ TOTAL_TIMEOUT = 600.0
 SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules"}
 ATTEMPT_LOCK = ".tacc-attempt.lock"
 ACCEPTANCE_ID = re.compile(r"^ACC-[A-Za-z0-9_-]+$")
-REQUIRED_CHECK_IDS = ("functional_check", "g1_engineering", "coverage",
-                      "anti_shell", "baseline")
+from acceptance_report import REQUIRED_CHECK_IDS, validate_acceptance_report
 REPORT_SCHEMA = ROOT / "contracts" / "v2" / "acceptance-report.schema.json"
 
 
@@ -377,11 +376,10 @@ def _base_report(*, spec_path: Path, policy_path: Path, workspace: Path,
 
 
 def _validate_schema(payload: dict[str, Any], schema_path: Path, label: str) -> None:
-    """可选 JSON Schema 校验：安装了 jsonschema 就严格校验，未安装时退回手工检查。"""
     try:
         from jsonschema import Draft202012Validator
-    except ImportError:  # pragma: no cover - 运行环境可能不带开发依赖
-        return
+    except ImportError as exc:
+        raise TaccInternalError("SCHEMA_VALIDATOR_MISSING") from exc
     try:
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -696,6 +694,10 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
         baseline_issues.extend(after_issues)
         coverage = evaluate_coverage(
             cases, results, required=required, core=core,
+            required_sources=(baseline.get("diff_summary") or {}).get("test_source_diff", [])
+                if scaffold.get("contract_hash_version") == 2 else (),
+            asset_bundles=[m for m in scaffold["modules"] if m.get("scope_kind") == "asset_bundle"],
+            asset_bundle_rules=policy.get("asset_bundle_rules"),
             categories_by_acceptance=categories_by_acceptance)
         failed_cases = [row for row in results if row.get("status") != "passed"]
         entry_ok, entry_detail = _entry_behavior_covered(
@@ -1244,6 +1246,10 @@ def _case_failure_category(code: str) -> str:
 
 def validate_report_semantics(report: dict[str, Any]) -> None:
     """Schema 之外的一致性判据：passed 必须有可验证条件。"""
+    try:
+        validate_acceptance_report(report)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise TaccInternalError(str(exc)) from exc
     status = report.get("status")
     exit_code = report.get("exit_code")
     coverage = report.get("coverage") or {}
@@ -1312,6 +1318,12 @@ def run(*, workspace: str | Path, spec: str | Path, out: str | Path,
     attempt = attempt_id or out_path.parent.name or f"attempt-{int(time.time())}"
     with claim_attempt(out_path):
         try:
+            if not policy and baseline and Path(baseline).is_file():
+                from tacc.baseline import resolve_policy
+                try:
+                    policy_path = resolve_policy(load_baseline(baseline)["policy_ref"])
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise TaccInputError(str(exc)) from exc
             report = build_report(workspace=workspace_path, spec_path=spec_path,
                                   policy_path=policy_path, out_path=out_path,
                                   attempt_id=attempt,
@@ -1336,7 +1348,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace", required=True, help="成员 4 建好的工程沙箱目录")
     parser.add_argument("--spec", required=True, help="本次对应的 spec.json")
     parser.add_argument("--out", required=True, help="acceptance_report.json 输出路径")
-    parser.add_argument("--policy", default=str(DEFAULT_POLICY), help="测试考纲 JSON")
+    parser.add_argument("--policy", default=None, help="测试考纲 JSON")
     parser.add_argument("--attempt-id", default=None, help="本次尝试编号，默认取输出目录名")
     parser.add_argument("--cases", default=None,
                         help="case 映射，默认读 workspace/tests/t_acc_cases.json")
