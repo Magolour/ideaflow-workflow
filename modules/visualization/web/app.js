@@ -1098,17 +1098,33 @@ function planFailureInfo() {
 }
 
 async function requestPlanStart(binding, runId, useLiveModel) {
-  const headers = {
-    "X-IdeaFlow-Run-Id": encodeURIComponent(binding.runId || runId || ""),
-    "X-IdeaFlow-Spec-Id": binding.specId || "",
-    "X-IdeaFlow-Spec-Version": binding.specVersion == null ? "" : String(binding.specVersion),
-    "X-IdeaFlow-Spec-Hash": binding.specHash || "",
-    "X-IdeaFlow-Plan-Attempt": binding.attempt || "",
+  const buildHeaders = (epochOverride) => {
+    const headers = {
+      "X-IdeaFlow-Run-Id": encodeURIComponent(binding.runId || runId || ""),
+      "X-IdeaFlow-Spec-Id": binding.specId || "",
+      "X-IdeaFlow-Spec-Version": binding.specVersion == null ? "" : String(binding.specVersion),
+      "X-IdeaFlow-Spec-Hash": binding.specHash || "",
+      "X-IdeaFlow-Plan-Attempt": binding.attempt || "",
+    };
+    if (binding.projectId) headers["X-IdeaFlow-Project"] = String(binding.projectId);
+    const epoch = epochOverride != null ? epochOverride : binding.projectEpoch;
+    if (epoch != null) headers["X-IdeaFlow-Epoch"] = String(epoch);
+    return headers;
   };
-  if (binding.projectId) headers["X-IdeaFlow-Project"] = String(binding.projectId);
-  if (binding.projectEpoch != null) headers["X-IdeaFlow-Epoch"] = String(binding.projectEpoch);
-  return api(`/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`,
-    { method: "GET", headers });
+  const url = `/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`;
+  try {
+    return await api(url, { method: "GET", headers: buildHeaders() });
+  } catch (error) {
+    const msg = String(error?.message || "");
+    const pid = binding.projectId || (S.progress && (S.progress.project_id || S.progress.active_project_id)) || "";
+    if (pid && (error?.status === 409 || msg.includes("请先恢复工程")) && msg.includes("请先恢复工程")) {
+      toast("工程重启后处于暂停状态，正在自动恢复并提交计划…", "ok");
+      const resumed = await postJson(`/api/projects/${encodeURIComponent(pid)}/resume`, {});
+      const nextEpoch = resumed && resumed.active_epoch != null ? resumed.active_epoch : binding.projectEpoch;
+      return await api(url, { method: "GET", headers: buildHeaders(nextEpoch) });
+    }
+    throw error;
+  }
 }
 
 function confirmSpecAndSubmit() {

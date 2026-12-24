@@ -77,7 +77,7 @@ class CandidateTest(unittest.TestCase):
         replace.assert_called_once()
         src, dst = map(Path, replace.call_args.args)
         self.assertEqual(src.parent, dst.parent)
-        self.assertEqual(dst, self.source)
+        self.assertEqual(dst, self.source.resolve())
 
     def test_failure_preserves_source(self):
         result = self.verify(b"VALUE = 2\n")
@@ -235,3 +235,15 @@ class AgentTest(unittest.TestCase):
         verify.assert_not_called()
         self.assertIn("_repair_proposal", task)
         self.assertNotIn("candidate_repair", app._latest_evidence(task))
+
+    def test_canonical_safe_root_allows_non_symlink_short_path_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp).resolve()
+            # 模拟 Windows 8.3 短路径（如 RUNNER~1 vs runneradmin）：无符号链接且 samefile 为真时允许通过
+            canonical = execution_loop._canonical_safe_root(str(real_dir).lower() if os.name == "nt" else real_dir)
+            self.assertEqual(canonical, real_dir)
+            # 若任意祖先存在 reparse point / symlink，仍必须拒绝
+            with patch.object(Path, "resolve", return_value=real_dir.parent / "different"), \
+                    patch("os.path.samefile", return_value=False):
+                with self.assertRaisesRegex(ValueError, "UNSAFE_PATH"):
+                    execution_loop._canonical_safe_root(real_dir)

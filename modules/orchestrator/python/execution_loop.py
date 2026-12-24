@@ -33,6 +33,24 @@ def _check_path(path):
     return info
 
 
+def _canonical_safe_root(workspace):
+    """校验工作区及其祖先链不含符号链接/重解析点，同时兼容 Windows 8.3 短路径（如 RUNNER~1）。"""
+    current = Path(workspace).absolute()
+    _check_path(current)
+    resolved = current.resolve()
+    if resolved != current:
+        for ancestor in (current, *current.parents):
+            if ancestor == ancestor.parent:
+                break
+            info = ancestor.lstat()
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError(f"UNSAFE_PATH: {current}")
+        if not os.path.samefile(current, resolved):
+            raise ValueError(f"UNSAFE_PATH: {current}")
+    return resolved
+
+
 def _snapshot(root, copy_to=None):
     """Skip caches only on input. Newly created files in the copy count as writes."""
     hashes = {}
@@ -142,11 +160,8 @@ def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, ti
                   unit_test_exit_code=None, committed=False, failure_fingerprint=None,
                   detail="", proposal=None)
     workspace_path = Path(workspace).absolute()
-    root = workspace_path
     try:
-        _check_path(root)
-        # Windows 临时目录可能以 8.3 短名（RUNNER~1）给出；先校验根自身不是链接再规范化。
-        root = root.resolve()
+        root = _canonical_safe_root(workspace)
         target = file_scope.normalize(module["file_path"])
         test = file_scope.normalize(module["test_file"])
         tests = {test, *(file_scope.normalize(p) for p in test_files)}
@@ -158,8 +173,8 @@ def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, ti
             target = test
             result["target"] = target
         with tempfile.TemporaryDirectory(prefix="repair-") as tmp:
-            work = Path(tmp)
-            if work.resolve().is_relative_to(root.resolve()):
+            work = _canonical_safe_root(tmp)
+            if work.is_relative_to(root):
                 raise ValueError("UNSAFE_PATH: temporary directory inside workspace")
             before = _snapshot(root, work)
             # Other tasks may not have generated their tests yet.

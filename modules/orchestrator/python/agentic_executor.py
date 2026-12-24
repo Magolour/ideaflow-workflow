@@ -1,6 +1,7 @@
 """Opt-in, workspace-based execution of frozen IdeaFlow tasks."""
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 import ast
 import hashlib
@@ -37,6 +38,70 @@ class AgenticExecutionError(RuntimeError):
         super().__init__(f"{code}: {detail}")
 
 
+class _FairRLock:
+    """FIFO 公平可重入锁：按到达顺序授予工作区访问权，避免并发任务被后继任务插队饥饿。"""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._owner: int | None = None
+        self._depth = 0
+        self._waiters: deque[object] = deque()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        me = threading.get_ident()
+        with self._cond:
+            if self._owner == me:
+                self._depth += 1
+                return True
+            if self._owner is None and not self._waiters:
+                self._owner = me
+                self._depth = 1
+                return True
+            if not blocking:
+                return False
+            token = object()
+            self._waiters.append(token)
+            deadline = None if timeout is None or timeout < 0 else (time.monotonic() + timeout)
+            try:
+                while not (self._owner is None and self._waiters and self._waiters[0] is token):
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            self._waiters.remove(token)
+                            if self._owner is None and self._waiters:
+                                self._cond.notify_all()
+                            return False
+                        self._cond.wait(remaining)
+                    else:
+                        self._cond.wait()
+                self._waiters.popleft()
+                self._owner = me
+                self._depth = 1
+                return True
+            except BaseException:
+                if token in self._waiters:
+                    self._waiters.remove(token)
+                    if self._owner is None and self._waiters:
+                        self._cond.notify_all()
+                raise
+
+    def release(self) -> None:
+        me = threading.get_ident()
+        with self._cond:
+            if self._owner != me:
+                raise RuntimeError("cannot release un-acquired lock")
+            self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+                self._cond.notify_all()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
 _LOCKS = WeakValueDictionary()
 _LOCK_GUARD = threading.Lock()
 
@@ -44,7 +109,7 @@ _LOCK_GUARD = threading.Lock()
 def _workspace_lock(out_dir):
     key = Path(out_dir).resolve()
     with _LOCK_GUARD:
-        return _LOCKS.setdefault(key, threading.RLock())
+        return _LOCKS.setdefault(key, _FairRLock())
 
 
 def is_agentic_mode() -> bool:
@@ -342,16 +407,21 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
     before = {p: p.read_bytes() for p in targets if p.is_file()}
     acc = [a for a in spec.get("acceptance", []) if isinstance(a, dict)
            and a.get("id") in module.get("acceptance_ids", [])]
+    schema_owner = scaffold_contract.identify_shared_schema_owner(spec, build.get("scaffold"))
+    schema_rule = scaffold_contract.shared_schema_prompt_rule(spec, build.get("scaffold"), module)
     context = {k: task.get(k) for k in ("task_id", "name", "requirement_refs", "acceptance_items")}
     context.update(module=module, acceptance=acc, write_paths=paths)
     change_ctx = task.get("change_context")
     if isinstance(change_ctx, dict) and change_ctx:
         context["confirmed_change"] = change_ctx
+    if schema_owner:
+        context["shared_schema_owner"] = schema_owner
     has_py = any(str(p).endswith(".py") for p in allowed)
     prompt = (f"仅允许写入 write_paths={json.dumps(allowed, ensure_ascii=False)}\n"
               f"依据下方 context、scaffold_contract.json 及已有依赖模块实现本任务冻结接口与验收"
               f"（仅在需求细节不明确时按需查阅 {root / 'spec.json'}，勿通读整份大文件；聚焦本模块职责）。\n"
               + json.dumps(context, ensure_ascii=False) +
+              (f"\n{schema_rule}" if schema_rule else "") +
               "\n禁止更改冻结编排文件：" + "、".join(_FROZEN) +
               "。不得伪造证据。"
               + ("Python 文件必须自行执行 python -m py_compile 和 python -B -m unittest，清理本次产生的字节码，"
