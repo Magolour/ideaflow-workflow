@@ -2575,6 +2575,13 @@ def _design_state_issues(snapshot: Snapshot, trial: dict[str, Any], *,
     canonical = trial.get("canonical") or {}
     module_rows = canonical.get("modules") or []
     module_by_id = {str(row.get("id") or ""): row for row in modules}
+    module_label_by_id = {
+        str(row.get("module_id") or row.get("id") or ""):
+            str(row.get("module_key") or row.get("name") or row.get("module_id") or "")
+        for row in module_rows
+    }
+    for module_id, module in module_by_id.items():
+        module_label_by_id.setdefault(module_id, str(module.get("module_key") or module.get("name") or module_id))
     all_ids = set(module_by_id)
 
     def resolve_module_id(ref: Any) -> str:
@@ -2735,8 +2742,39 @@ def _design_state_issues(snapshot: Snapshot, trial: dict[str, Any], *,
             cycle = tuple(sorted(path[start_index:] + [node]))
             if cycle not in reported:
                 reported.add(cycle)
+                cycle_ids = path[start_index:] + [node]
+                cycle_labels = [module_label_by_id.get(item, item) for item in cycle_ids]
+                cycle_edges = [f"{cycle_labels[i]}→{cycle_labels[i + 1]}"
+                               for i in range(len(cycle_labels) - 1)]
+                dependencies = canonical.get("dependencies") or []
+                via_resources = []
+                for left, right in zip(cycle_ids, cycle_ids[1:]):
+                    for edge in dependencies:
+                        if (str(edge.get("from")) == str(left)
+                                and str(edge.get("to")) == str(right)
+                                and edge.get("via_resource")):
+                            resource_id = str(edge.get("via_resource"))
+                            if resource_id not in via_resources:
+                                via_resources.append(resource_id)
+                message = "模块依赖成环（存在依赖环）：" + " → ".join(cycle_labels)
+                if via_resources:
+                    message += "；环路由共享资源消费者关系引入：" + "、".join(via_resources)
                 add("MODULE_DEPENDENCY_INVALID",
-                    "模块依赖成环（存在依赖环）：" + " → ".join(path[start_index:] + [node]))
+                    message,
+                    module_ids=list(dict.fromkeys(cycle_ids)),
+                    cycle=cycle_labels,
+                    cycle_edges=cycle_edges,
+                    via_resources=via_resources,
+                    allowed_resolutions=[
+                        "split_data_layer_and_http_dispatch",
+                        "explicit_callback_injection_contract",
+                    ],
+                    fix_hint=(
+                        "不得仅删除依赖边或把模块强行串行来绕过检查。必须明确解决依赖方向："
+                        "优先将数据访问层与 HTTP 路由/分发拆分为单向依赖模块；"
+                        "或完整声明回调注入契约（注入方、被注入接口、参数、注册/调用时机与调用方向），"
+                        "并同步修正 calls/depends_on 与 shared_resources.consumers，"
+                        "使依赖图无环且与实际调用一致。"))
             return
         if node in visited:
             return

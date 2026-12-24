@@ -159,6 +159,7 @@ def group_context(snapshot: Snapshot, profile: GroupProfile,
             "每条明确要求都必须给出本组的选择",
             "与约束冲突时必须写明冲突，不能静默忽略",
             "标为人工裁决的快照条目是已确认答复；与讨论推断或候选范围冲突时采用人工裁决",
+            "模块依赖图必须无环且真实反映调用与共享资源关系；若数据访问层与 HTTP 路由/分发互相需要，应拆分为单向依赖模块，或完整声明回调注入契约（注入方、被注入接口、参数、注册/调用时机与方向），不得仅删除依赖边或放宽检查",
             "engineering design 必须基于冻结需求与交付契约：明确模块职责与调用、接口参数/返回/错误、共享资源维护方与访问方式、交付入口与工程路径、未解决的关键设计缺口；不得新增产品功能，不得强行增加不需要的数据层，不得用占位接口代替业务契约",
             "design.modules 必须使用 features 中给定的 module_key / module_name 作为模块边界键，覆盖每个功能模块；可另加必要的技术支撑模块，但不得把每个需求的全部接口复制到每个模块，也不得让一个模块的接口承担无关模块职责",
             "deliverables.required 中每一项必须以 category 保留 delivery_contract.required_artifacts 的原文类别，并给出对应相对 path；没有 required_artifacts 时也需给出 entry 和必需文件路径；每个必需文件/页面/静态资源/初始数据路径必须被某模块 write_paths 覆盖，可写 module_id 绑定产出模块；runtime_generated 必须使用 {path, module_id, mechanism}；Web 服务若启动入口与 HTTP 接口后端不是同一模块，必须在 deliverables.startup 写明 entry_module、backend_module 和 connection",
@@ -1052,7 +1053,8 @@ def design_contract_problems(draft: Draft, snapshot: Snapshot) -> list[dict[str,
             "issue": str(item.get("issue") or item.get("message") or ""),
         }
         for key in ("target", "target_module", "target_modules", "required_interface",
-                    "existing_pages", "required_detail", "evidence"):
+                    "existing_pages", "required_detail", "evidence", "fix_hint",
+                    "allowed_resolutions", "cycle", "cycle_edges", "via_resources"):
             if item.get(key) not in (None, "", [], {}):
                 row[key] = deepcopy(item[key])
         rows.append(row)
@@ -1082,7 +1084,8 @@ def _repair_draft_design(draft: Draft, snapshot: Snapshot, agent: Any,
             "decisions": deepcopy(draft.decisions),
             "estimate": deepcopy(draft.estimate),
             "format_error": last_format_error,
-            "allowed_paths": ["design.modules", "design.deliverables.pages",
+            "allowed_paths": ["design.modules", "design.modules.depends_on",
+                              "design.modules.calls", "design.deliverables.pages",
                               "design.deliverables.startup", "design.shared_resources",
                               "design.design_gaps"],
             "instruction": (
@@ -1094,6 +1097,11 @@ def _repair_draft_design(draft: Draft, snapshot: Snapshot, agent: Any,
                 "并按 required_interface 补全或修正 handle_request 接口（参数顺序、类型、返回二元组）。"
                 "若 tasks 包含 MULTIPAGE_NOT_DESIGNED，必须使用 existing_pages 中的页面 ID/路由，"
                 "在对应页面的 navigation 中写明起点、终点和访问入口，不得编造不存在的页面 ID。"
+                "若 tasks 包含 MODULE_DEPENDENCY_INVALID 且指出依赖环：不得仅删除依赖边、"
+                "清空 consumers 或放宽检查来放行。优先将数据访问层与 HTTP 路由/分发拆成单向依赖模块；"
+                "或完整声明回调注入契约（注入方、被注入接口、参数、注册/调用时机与方向），"
+                "并同步修正 calls、depends_on、shared_resources.owner_module/consumers，"
+                "使依赖图无环并真实反映实际调用。"
             ),
         }
         try:
@@ -1106,6 +1114,7 @@ def _repair_draft_design(draft: Draft, snapshot: Snapshot, agent: Any,
                     "design_repair_tasks": deepcopy(issues),
                     "attempts": errors,
                     "preserved": {
+                        "draft": draft.to_json(),
                         "decisions": deepcopy(draft.decisions),
                         "claims": deepcopy(draft.claims),
                         "packages": deepcopy(draft.packages),
@@ -1151,6 +1160,7 @@ def _repair_draft_design(draft: Draft, snapshot: Snapshot, agent: Any,
             "design_repair_tasks": deepcopy(issues),
             "attempts": errors,
             "preserved": {
+                "draft": draft.to_json(),
                 "decisions": deepcopy(draft.decisions),
                 "claims": deepcopy(draft.claims),
                 "packages": deepcopy(draft.packages),

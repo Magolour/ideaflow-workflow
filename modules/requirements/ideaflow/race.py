@@ -133,10 +133,95 @@ def _terminal_group_error(race: Race, group: str) -> bool:
     return code in _TERMINAL_GROUP_ERRORS or code.startswith(("CLI_", "LLM_", "MODEL_"))
 
 
+def _preserved_resume_draft(state: GroupState, snapshot: Snapshot,
+                            expected_fingerprint: str = "") -> Draft | None:
+    error = state.error if isinstance(state.error, dict) else {}
+    detail = error.get("detail") if isinstance(error.get("detail"), dict) else {}
+    preserved = detail.get("preserved") if isinstance(detail.get("preserved"), dict) else {}
+    payload = preserved.get("draft") if isinstance(preserved.get("draft"), dict) else None
+    if isinstance(payload, dict):
+        try:
+            draft = Draft.from_json(payload)
+        except ContractError:
+            return None
+    elif isinstance(preserved.get("decisions"), list) and isinstance(preserved.get("design"), dict):
+        from .drafts import GROUPS, DESIGN_PROTOCOL_VERSION
+
+        group = str(state.group or "")
+        if group not in GROUPS:
+            return None
+        draft = Draft(
+            draft_id=f"DRAFT-{group}", group=group, group_name=GROUPS[group].name,
+            objective=GROUPS[group].objective,
+            snapshot_id=snapshot.snapshot_id, snapshot_version=snapshot.version,
+            snapshot_hash=snapshot.hash,
+            summary=f"{GROUPS[group].name}：保留失败草案有效内容",
+            decisions=deepcopy(preserved.get("decisions") or []),
+            claims=deepcopy(preserved.get("claims") or []),
+            assumptions=deepcopy(preserved.get("assumptions") or []),
+            risks=deepcopy(preserved.get("risks") or []),
+            constraints_checked=deepcopy(preserved.get("constraints_checked") or []),
+            packages=deepcopy(preserved.get("packages") or []),
+            estimate=deepcopy(preserved.get("estimate") or {}),
+            attempt=max(1, int(state.attempts or 0)),
+            design=deepcopy(preserved.get("design") or {}),
+            features_fingerprint=expected_fingerprint,
+            protocol_version=DESIGN_PROTOCOL_VERSION,
+        )
+    else:
+        return None
+    if (str(draft.snapshot_id) != str(snapshot.snapshot_id)
+            or int(draft.snapshot_version) != int(snapshot.version)
+            or str(draft.snapshot_hash) != snapshot.hash):
+        return None
+    if expected_fingerprint and draft.features_fingerprint != expected_fingerprint:
+        return None
+    return draft
+
+
+def _repair_resumed_draft(draft: Draft, snapshot: Snapshot, group: str,
+                          agent: Any | None, features: dict[str, Any] | None,
+                          attempt: int) -> tuple[Draft, bool]:
+    from .drafts import (GROUPS, _repair_draft_design, design_contract_problems,
+                         group_context, validate_draft)
+
+    resumed = deepcopy(draft)
+    resumed.attempt = attempt
+    issues = design_contract_problems(resumed, snapshot)
+    if issues:
+        if agent is None:
+            raise ContractError(
+                "DRAFT_DESIGN_INCOMPLETE",
+                "缺少模型，无法定向修复失败草案设计："
+                + "；".join(str(row.get("issue") or "") for row in issues[:4]),
+                "design",
+                detail={
+                    "stage": "design_pending",
+                    "draft_id": resumed.draft_id,
+                    "design_repair_tasks": deepcopy(issues),
+                    "preserved": {
+                        "draft": resumed.to_json(),
+                        "decisions": deepcopy(resumed.decisions),
+                        "claims": deepcopy(resumed.claims),
+                        "packages": deepcopy(resumed.packages),
+                        "estimate": deepcopy(resumed.estimate),
+                        "design": deepcopy(resumed.design),
+                    },
+                    "recoverable": True,
+                },
+            )
+        view = group_context(snapshot, GROUPS[group], features=features)
+        _repair_draft_design(resumed, snapshot, agent, view, group, features)
+        resumed = deepcopy(resumed)
+    validate_draft(resumed, snapshot)
+    return resumed, True
+
+
 def _attempt(race: Race, snapshot: Snapshot, group: str, attempt: int,
              *, simulate_failure: bool = False, agent: Any | None = None,
              features: dict[str, Any] | None = None,
-             notify: Any | None = None) -> None:
+             notify: Any | None = None,
+             resume_draft: Draft | None = None) -> None:
     state = race.groups[group]
     state.state = "running"
     state.attempts = attempt
@@ -147,8 +232,12 @@ def _attempt(race: Race, snapshot: Snapshot, group: str, attempt: int,
         if simulate_failure:
             raise ContractError("SIMULATED_FAILURE",
                                 f"{group} 组第 {attempt} 次尝试被模拟为失败", "group")
-        draft = build_draft(snapshot, group, attempt=attempt, agent=agent,
-                            features=features, notify=notify)
+        if resume_draft is not None:
+            draft, _ = _repair_resumed_draft(
+                resume_draft, snapshot, group, agent, features, attempt)
+        else:
+            draft = build_draft(snapshot, group, attempt=attempt, agent=agent,
+                                features=features, notify=notify)
     except ContractError as error:
         state.state = "failed"
         state.error = {"code": error.code, "message": error.message, "path": error.path}
@@ -464,8 +553,10 @@ def retry_failed(directory: str | Path, *, max_attempts: int = 1,
     for group in race.failed_groups:
         start_attempt = race.groups[group].attempts + 1
         for attempt in range(start_attempt, start_attempt + max_attempts):
+            state = race.groups[group]
+            resume_draft = _preserved_resume_draft(state, snapshot, expected_fingerprint)
             _attempt(race, snapshot, group, attempt, agent=agent, features=features,
-                     notify=notify)
+                     notify=notify, resume_draft=resume_draft)
             save_race(race, root)
             if race.groups[group].state == "done":
                 break

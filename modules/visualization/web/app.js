@@ -4350,6 +4350,8 @@ function jobFailureInfo(job) {
   return {
     title, cls, code, recoverable, retryAllowed, remaining, conflicts, stopReason, action,
     recoveryTask, recoveryReason, recoveryBlockedReason, failedStage, budgetExhausted,
+    previousFailure: err.previous_failure && typeof err.previous_failure === "object"
+      ? err.previous_failure : null,
     legacy,
     message: String(err.message || "需求模块执行失败"),
     repairCount: Number(err.repair_count || 0),
@@ -4384,7 +4386,15 @@ function jobFailureDetailsHtml(info) {
   const conflicts = info.conflicts.length
     ? `<h5>冲突双方</h5><ul class="claim-list">${info.conflicts.map((row) => `<li><span class="mono">${esc(row.id || "")}</span><span>${esc(row.left || row.constraint || "")} ${row.right ? `↔ ${esc(row.right)}` : ""}${row.evidence ? ` · 证据：${esc(row.evidence)}` : ""}</span></li>`).join("")}</ul>`
     : "";
-  return `<div class="stage-kv">${rows.join("")}</div>${issues}${conflicts}`;
+  const previous = info.previousFailure;
+  const previousHtml = previous
+    ? `<details class="stage-details" data-detail-key="previous-failure"><summary>上次失败（历史）</summary><div class="stage-details-body"><div class="stage-kv">`
+      + `<div class="kv"><span>上次停止状态</span><b>${esc(previous.stop_status || previous.stop_reason || "—")}</b></div>`
+      + (previous.code ? `<div class="kv"><span>上次错误</span><b>${esc(previous.code)}${previous.message ? " · " + esc(previous.message) : ""}</b></div>` : "")
+      + (previous.next_action ? `<div class="kv"><span>上次建议</span><b>${esc(previous.next_action)}</b></div>` : "")
+      + `</div></div></details>`
+    : "";
+  return `<div class="stage-kv">${rows.join("")}</div>${previousHtml}${issues}${conflicts}`;
 }
 
 function jobFailureFooter(info) {

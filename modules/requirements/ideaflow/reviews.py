@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from .constraints import deadline_days
@@ -142,6 +143,11 @@ def _design_disagreements(draft: Draft, snapshot: Snapshot,
             row["module_ids"] = list(item.get("module_ids") or [])
         if item.get("type"):
             row["type"] = item.get("type")
+        for key in ("fix_hint", "allowed_resolutions", "cycle", "cycle_edges",
+                    "via_resources", "target", "target_modules", "required_interface",
+                    "existing_pages", "required_detail", "evidence"):
+            if item.get(key) not in (None, "", [], {}):
+                row[key] = deepcopy(item[key])
         rows.append(row)
     return rows
 
@@ -224,13 +230,21 @@ def review_draft(snapshot: Snapshot, draft: Draft) -> dict[str, Any]:
         row for row in disagreements
         if row.get("design_issue") and row.get("severity") == "blocking"
     ]
-    design_tasks = [{
-        "draft_id": draft.draft_id, "group": draft.group,
-        "type": row.get("type") or "",
-        "scope": row.get("scope") or "design",
-        "issue": row.get("issue") or "",
-        "requirement_ids": list(row.get("requirement_ids") or []),
-    } for row in eligibility_blockers]
+    design_tasks = []
+    for row in eligibility_blockers:
+        task = {
+            "draft_id": draft.draft_id, "group": draft.group,
+            "type": row.get("type") or "",
+            "scope": row.get("scope") or "design",
+            "issue": row.get("issue") or "",
+            "requirement_ids": list(row.get("requirement_ids") or []),
+        }
+        for key in ("module_ids", "fix_hint", "allowed_resolutions", "cycle",
+                    "cycle_edges", "via_resources", "target", "target_modules",
+                    "required_interface", "existing_pages", "required_detail", "evidence"):
+            if row.get(key) not in (None, "", [], {}):
+                task[key] = deepcopy(row[key])
+        design_tasks.append(task)
     return {
         "draft_id": draft.draft_id,
         "group": draft.group,

@@ -22,6 +22,7 @@ from .features import (claim_requirements, features_fingerprint,
                        inherit_features_for_derived_snapshot,
                        load_existing_features, read_features_state, synthesize)
 from .blackboard import Blackboard, EventLog
+from .call_ledger import dedupe_call_log, merge_call_log, unique_call_count
 from .pipeline import RunResult, run as run_discussion
 from .proposal import render_proposal
 from .prd import prd_ref, render_prd, save_prd, validate_prd
@@ -127,7 +128,8 @@ def classify_stop(code: str, detail: dict[str, Any] | None = None) -> dict[str, 
                   "ACCEPTANCE_CONFLICT", "ACCEPTANCE_SOURCE_INVALID"}:
         status = "acceptance_conversion_failed"
     elif code in {"SOURCE_BINDING_MISMATCH", "STALE_SNAPSHOT", "SNAPSHOT_MISMATCH",
-                  "STALE_VERSION", "STALE_STATE", "STALE_CHECKPOINT", "HASH_MISMATCH"}:
+                  "STALE_VERSION", "STALE_STATE", "STALE_CHECKPOINT", "HASH_MISMATCH",
+                  "STALE_PRD"}:
         status = "source_invalid"
     elif code in {"EXPORT_NOT_FOUND", "EXPORT_CORRUPT", "EXPORT_HASH_MISMATCH"}:
         status = "export_corrupt"
@@ -144,11 +146,15 @@ def classify_stop(code: str, detail: dict[str, Any] | None = None) -> dict[str, 
         status = "internal_error"
     else:
         status = "verification_failed"
+    next_action = NEXT_ACTIONS.get(status, "")
+    if code == "STALE_PRD":
+        next_action = ("保留已签核 PRD，复用已确认快照并从失败阶段继续；"
+                       "不要覆盖同版本 PRD 或重新构建旧快照。")
     return {
         "failure_class": status,
         "stop_reason": status,
         "stop_status": status,
-        "next_action": NEXT_ACTIONS.get(status, ""),
+        "next_action": next_action,
     }
 
 
@@ -253,9 +259,7 @@ def _merge_ai_calls(source: Path, destination: Path) -> None:
     log = source / "ai_calls.jsonl"
     if not log.exists():
         return
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("a", encoding="utf-8") as target:
-        target.write(log.read_text(encoding="utf-8"))
+    merge_call_log(log, destination)
 
 
 def load_case(name: str) -> str:
@@ -680,6 +684,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
         target.mkdir(parents=True, exist_ok=False)
     if on_run_dir is not None:
         on_run_dir(target)
+    if (target / "ai_calls.jsonl").is_file():
+        dedupe_call_log(target / "ai_calls.jsonl")
     if not (target / "replay.jsonl").exists():
         append_replay(target, "discussion", "run_created", "收到原始需求",
                       idea=raw_text, constraints=list(constraints or []))
@@ -972,11 +978,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
             files["prd"] = "prd.md"
         if (target / "proposal.md").is_file():
             files["proposal"] = "proposal.md"
-        ai_calls = 0
         log = target / "ai_calls.jsonl"
-        if log.exists():
-            ai_calls = len([line for line in log.read_text(encoding="utf-8").splitlines()
-                            if line.strip()])
+        ai_calls = unique_call_count(log)
         prd_preview_markdown = (
             render_prd(snapshot, draft=True) if not (target / "prd.md").is_file()
             else (target / "prd.md").read_text(encoding="utf-8"))
@@ -1448,10 +1451,7 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
     }
     markdown = saved["markdown_text"]
     log = target / "ai_calls.jsonl"
-    ai_calls = 0
-    if log.exists():
-        ai_calls = len([line for line in log.read_text(encoding="utf-8").splitlines()
-                        if line.strip()])
+    ai_calls = unique_call_count(log)
     payload = _payload(run_id, snapshot, race, reviews, spec, audits, question, files,
                        markdown, case_name, ai_calls=ai_calls, board=board,
                        discussion=discussion, prd_markdown=prd_markdown)
