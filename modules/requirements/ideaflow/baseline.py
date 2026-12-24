@@ -2796,6 +2796,26 @@ def _normalize_assumption_updates(rows: Any, path: str) -> list[dict[str, Any]]:
             item["verify_by"] = _text(row.get("verify_by"), f"{row_path}.verify_by", required=False) or "在实现或验收前验证"
             item["reason"] = str(row.get("reason") or "").strip()
         elif action == "update":
+            raw_status = str(row.get("status") or "").strip().lower()
+            raw_replaced_by = str(row.get("replaced_by") or row.get("superseded_by") or "").strip()
+            raw_text = str(row.get("text") or "").strip() if row.get("text") is not None else ""
+            supersede_match = re.search(
+                r"(?:已由|已被|由)\s*(BDEC-\d+|[A-Z]+-\d+)[^。\n]{0,24}(?:替代|取代|覆盖|关闭|作废)",
+                raw_text,
+            )
+            text_marks_superseded = bool(
+                supersede_match
+                or re.search(r"(?:已替代|已作废|已关闭).{0,16}(?:仅作历史记录|不再有效)", raw_text)
+            )
+            if (raw_status in {"superseded", "closed", "resolved", "removed", "obsolete"}
+                    or raw_replaced_by or text_marks_superseded):
+                item["action"] = "supersede"
+                item["replaced_by"] = raw_replaced_by or (supersede_match.group(1) if supersede_match else "")
+                item["reason"] = str(
+                    row.get("change_reason") or row.get("justification")
+                    or row.get("why") or row.get("reason") or raw_text).strip()
+                updates.append(item)
+                continue
             # 未修改字段由程序保留；模型只提交需要变更的字段和修改理由。
             changed_field = False
             if "text" in row and row.get("text") is not None:
