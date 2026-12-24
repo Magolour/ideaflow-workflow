@@ -13,10 +13,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from .contracts import ContractError
+from .contracts import ContractError, error_failure_category, failure_category
 from .drafts import DESIGN_PROTOCOL_VERSION, Draft, build_draft, validate_draft
 from .snapshot import Snapshot, load as load_snapshot
-from .storage import now_iso, read_json, write_json
+from .storage import content_hash, now_iso, read_json, write_json
 
 GROUP_STATES = ("pending", "running", "done", "failed")
 STATE_LABEL = {"pending": "待执行", "running": "执行中", "done": "成功", "failed": "失败"}
@@ -130,12 +130,17 @@ _TERMINAL_GROUP_ERRORS = {
 def _terminal_group_error(race: Race, group: str) -> bool:
     error = race.groups[group].error or {}
     code = str(error.get("code") or "")
-    return code in _TERMINAL_GROUP_ERRORS or code.startswith(("CLI_", "LLM_", "MODEL_"))
+    category = str(error.get("failure_class") or "") or failure_category(
+        code, message=str(error.get("message") or ""),
+        detail=error.get("detail"), cause=error.get("cause"))
+    if category == "provider":
+        return code not in {"LLM_BAD_JSON", "LLM_BAD_OUTPUT", "CLI_BAD_OUTPUT"}
+    return code in {"DRAFT_DESIGN_INCOMPLETE", "DRAFT_DESIGN_MISSING"}
 
 
-def _preserved_resume_draft(state: GroupState, snapshot: Snapshot,
-                            expected_fingerprint: str = "") -> Draft | None:
-    error = state.error if isinstance(state.error, dict) else {}
+def _draft_from_preserved_error(state: GroupState, error: dict[str, Any],
+                                snapshot: Snapshot,
+                                expected_fingerprint: str = "") -> Draft | None:
     detail = error.get("detail") if isinstance(error.get("detail"), dict) else {}
     preserved = detail.get("preserved") if isinstance(detail.get("preserved"), dict) else {}
     payload = preserved.get("draft") if isinstance(preserved.get("draft"), dict) else None
@@ -176,7 +181,56 @@ def _preserved_resume_draft(state: GroupState, snapshot: Snapshot,
         return None
     if expected_fingerprint and draft.features_fingerprint != expected_fingerprint:
         return None
+    candidates: list[dict[str, Any]] = []
+    if isinstance(detail.get("working_candidate"), dict):
+        candidates.append(detail["working_candidate"])
+    for row in reversed(detail.get("rejected_candidates") or []):
+        if isinstance(row, dict) and isinstance(row.get("candidate"), dict):
+            candidates.append({"design": row["candidate"],
+                               "hash": row.get("candidate_hash"),
+                               "snapshot_ref": row.get("snapshot_ref")})
+    for candidate in candidates:
+        design = candidate.get("design")
+        if not isinstance(design, dict):
+            continue
+        expected_hash = str(candidate.get("hash") or "")
+        if expected_hash and content_hash(design) != expected_hash:
+            continue
+        reference = candidate.get("snapshot_ref") if isinstance(
+            candidate.get("snapshot_ref"), dict) else {}
+        if reference and (
+                str(reference.get("snapshot_id") or "") != str(snapshot.snapshot_id)
+                or int(reference.get("version") or 0) != int(snapshot.version)
+                or str(reference.get("hash") or "") != snapshot.hash):
+            continue
+        draft.design = deepcopy(design)
+        break
     return draft
+
+
+def _preserved_resume_draft(state: GroupState, snapshot: Snapshot,
+                            expected_fingerprint: str = "",
+                            race: Race | None = None) -> Draft | None:
+    errors: list[dict[str, Any]] = []
+    current = state.error if isinstance(state.error, dict) else {}
+    if current:
+        errors.append(current)
+    if race is not None:
+        for row in reversed(race.attempts or []):
+            if row.get("group") != state.group:
+                continue
+            error = row.get("error")
+            if isinstance(error, dict):
+                errors.append(error)
+    seen: set[int] = set()
+    for error in errors:
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        draft = _draft_from_preserved_error(state, error, snapshot, expected_fingerprint)
+        if draft is not None:
+            return draft
+    return None
 
 
 def _repair_resumed_draft(draft: Draft, snapshot: Snapshot, group: str,
@@ -221,7 +275,8 @@ def _attempt(race: Race, snapshot: Snapshot, group: str, attempt: int,
              *, simulate_failure: bool = False, agent: Any | None = None,
              features: dict[str, Any] | None = None,
              notify: Any | None = None,
-             resume_draft: Draft | None = None) -> None:
+             resume_draft: Draft | None = None,
+             directory: str | Path | None = None) -> None:
     state = race.groups[group]
     state.state = "running"
     state.attempts = attempt
@@ -237,19 +292,24 @@ def _attempt(race: Race, snapshot: Snapshot, group: str, attempt: int,
                 resume_draft, snapshot, group, agent, features, attempt)
         else:
             draft = build_draft(snapshot, group, attempt=attempt, agent=agent,
-                                features=features, notify=notify)
+                                features=features, notify=notify, directory=directory)
     except ContractError as error:
         state.state = "failed"
-        state.error = {"code": error.code, "message": error.message, "path": error.path}
+        category = error_failure_category(error)
+        state.error = {"code": error.code, "message": error.message, "path": error.path,
+                       "failure_class": category}
         if error.detail is not None:
             state.error["detail"] = error.detail
+        if error.cause is not None:
+            state.error["cause"] = deepcopy(error.cause)
         if error.stage:
             state.error["stage"] = error.stage
         outcome = {"state": "failed", "error": state.error}
     except Exception as error:  # noqa: BLE001 - 任何异常都归到组级失败，不中断其他组
         state.state = "failed"
         state.error = {"code": "INTERNAL_ERROR",
-                       "message": f"{type(error).__name__}: {error}", "path": ""}
+                       "message": f"{type(error).__name__}: {error}", "path": "",
+                       "failure_class": "internal"}
         outcome = {"state": "failed", "error": state.error}
     else:
         state.state = "done"
@@ -294,7 +354,7 @@ def run_race(snapshot: Snapshot, *, groups: tuple[str, ...] = ("A", "B"),
             if simulate:
                 remaining[group] -= 1
             _attempt(race, snapshot, group, attempt, simulate_failure=simulate,
-                     agent=agent, features=features, notify=notify)
+                     agent=agent, features=features, notify=notify, directory=directory)
             if directory is not None:
                 save_race(race, directory)
             if on_attempt is not None:
@@ -556,9 +616,9 @@ def retry_failed(directory: str | Path, *, max_attempts: int = 1,
         start_attempt = race.groups[group].attempts + 1
         for attempt in range(start_attempt, start_attempt + max_attempts):
             state = race.groups[group]
-            resume_draft = _preserved_resume_draft(state, snapshot, expected_fingerprint)
+            resume_draft = _preserved_resume_draft(state, snapshot, expected_fingerprint, race=race)
             _attempt(race, snapshot, group, attempt, agent=agent, features=features,
-                     notify=notify, resume_draft=resume_draft)
+                     notify=notify, resume_draft=resume_draft, directory=root)
             save_race(race, root)
             if race.groups[group].state == "done":
                 break

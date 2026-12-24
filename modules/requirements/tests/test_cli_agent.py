@@ -167,6 +167,15 @@ class CliAgentTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "CLI_AUTH_REQUIRED")
         self.assertIn("/login", caught.exception.message)
 
+    def test_workbuddy_top_level_error_event_is_not_bad_output(self):
+        from ideaflow.contracts import ContractError
+        output = json.dumps({"type": "error",
+                             "error": "EPERM: operation not permitted, mkdir 'C:\\\\x'"})
+        with self.assertRaises(ContractError) as caught:
+            _workbuddy_output(output)
+        self.assertEqual(caught.exception.code, "CLI_TURN_FAILED")
+        self.assertIn("EPERM", caught.exception.message)
+
     def test_opencode_stream_output(self):
         output = "\n".join(json.dumps(row) for row in [
             {"type": "step_start", "sessionID": "oc-session"},

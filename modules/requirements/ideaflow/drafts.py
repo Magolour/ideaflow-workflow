@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from collections.abc import Iterable
 from copy import deepcopy
@@ -21,7 +22,7 @@ from .contracts import ContractError
 from .estimate import pert
 from .roles import Role
 from .snapshot import Snapshot
-from .storage import content_hash, now_iso
+from .storage import content_hash, now_iso, read_json, write_json
 
 SATISFIES = ("full", "partial", "declined")
 DESIGN_PROTOCOL_VERSION = "engineering-v1"
@@ -167,6 +168,12 @@ def group_context(snapshot: Snapshot, profile: GroupProfile,
             "已登记运行能力见 runtime_capabilities：设计必须在现有模块/接口中显式满足，不能满足时写入 design_gaps，不能等待转换阶段另补默认模块",
         ],
         "delivery_contract": delivery_contract,
+        "reference_ids": {
+            "requirement_ids": [str(item["id"]) for item in snapshot.items
+                                if item.get("type") == "requirement"],
+            "constraint_refs": [str(item["id"]) for item in snapshot.items
+                                if item.get("type") == "constraint"],
+        },
         "snapshot": {
             "snapshot_id": snapshot.snapshot_id,
             "version": snapshot.version,
@@ -238,6 +245,360 @@ def normalize_design(raw: dict[str, Any] | None) -> dict[str, Any]:
             for key, row in design["shared_resources"].items()
         ]
     return design
+
+
+def _design_module_key(row: dict[str, Any], index: int = 1) -> str:
+    for field in ("module_key", "module_id", "group_key", "component_key"):
+        value = row.get(field)
+        if str(value or "").strip():
+            return str(value).strip()
+    value = str(row.get("name") or row.get("module_name") or "").strip()
+    return value or f"__design_module_{index}"
+
+
+def _design_module_index(design: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    index: dict[str, dict[str, Any]] = {}
+    modules = design.get("modules") if isinstance(design, dict) else []
+    for position, row in enumerate(modules or [], 1):
+        if not isinstance(row, dict):
+            continue
+        key = _design_module_key(row, position)
+        index[key.casefold()] = row
+    return index
+
+
+def design_reference_catalog(design: dict[str, Any]) -> dict[str, Any]:
+    """记录稳定 module_key 与公开接口目录；引用只能按目录精确解析。"""
+    modules = design.get("modules") if isinstance(design, dict) else []
+    rows = []
+    keys: list[str] = []
+    seen: set[str] = set()
+    for position, row in enumerate(modules or [], 1):
+        if not isinstance(row, dict):
+            raise ContractError("INVALID_FIELD", f"第 {position} 个设计模块必须是对象", "modules")
+        key = _design_module_key(row, position)
+        folded = key.casefold()
+        if folded in seen:
+            raise ContractError("DESIGN_DUPLICATE_MODULE_KEY",
+                                f"设计模块键重复：{key}", "modules")
+        seen.add(folded)
+        keys.append(key)
+        interfaces = []
+        for item in row.get("interfaces") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("interface_id") or "").strip()
+            if name:
+                interfaces.append({
+                    "name": name,
+                    "interface_id": str(item.get("interface_id") or f"{key}:{name}"),
+                })
+        rows.append({
+            "module_key": key,
+            "name": str(row.get("name") or key),
+            "kind": str(row.get("kind") or row.get("module_kind") or "business"),
+            "public_interfaces": interfaces,
+        })
+    return {"modules": rows, "module_keys": keys}
+
+
+def _patch_path_allowed(allowed_paths: Iterable[str] | None, path: str) -> bool:
+    allowed = [str(item).strip() for item in (allowed_paths or []) if str(item).strip()]
+    if not allowed:
+        return True
+    return any(path == item or path.startswith(item + ".") or item.startswith(path + ".")
+               for item in allowed)
+
+
+def _merge_dict(base: Any, patch: dict[str, Any]) -> dict[str, Any]:
+    merged = deepcopy(base) if isinstance(base, dict) else {}
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_dict(merged[key], value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
+
+
+def _rename_module_refs(design: dict[str, Any], old: str, new: str) -> None:
+    old_folded = old.casefold()
+
+    def replace_value(value: Any) -> Any:
+        if isinstance(value, str):
+            return new if value.casefold() == old_folded else value
+        if isinstance(value, list):
+            return [replace_value(item) for item in value]
+        if isinstance(value, dict):
+            return {key: replace_value(item) for key, item in value.items()}
+        return value
+
+    for row in design.get("modules") or []:
+        if isinstance(row, dict):
+            if _design_module_key(row).casefold() == old_folded:
+                row["module_key"] = new
+            for field in ("calls", "depends_on"):
+                if isinstance(row.get(field), list):
+                    row[field] = [new if str(item).casefold() == old_folded else item
+                                  for item in row[field]]
+    for resource in design.get("shared_resources") or []:
+        if not isinstance(resource, dict):
+            continue
+        for field in ("owner_module", "owner", "maintainer", "provider", "consumer_module"):
+            value = resource.get(field)
+            if isinstance(value, str) and value.casefold() == old_folded:
+                resource[field] = new
+        for field in ("consumers", "consumer_modules"):
+            value = resource.get(field)
+            if isinstance(value, list):
+                resource[field] = [new if str(item).casefold() == old_folded else item
+                                   for item in value]
+    deliverables = design.get("deliverables")
+    if isinstance(deliverables, dict):
+        design["deliverables"] = replace_value(deliverables)
+    catalog = design.get("reference_catalog")
+    if isinstance(catalog, dict):
+        for row in catalog.get("modules") or []:
+            if isinstance(row, dict) and str(row.get("module_key") or "").casefold() == old_folded:
+                row["module_key"] = new
+        catalog["module_keys"] = [
+            new if str(key).casefold() == old_folded else key
+            for key in catalog.get("module_keys") or []
+        ]
+
+
+def apply_design_patch(current_design: dict[str, Any] | None,
+                       patch: dict[str, Any], *,
+                       allowed_paths: Iterable[str] | None = None) -> dict[str, Any]:
+    """按 module_key/resource_id 应用局部补丁；未提及字段保持原值。"""
+    if not isinstance(patch, dict):
+        raise ContractError("INVALID_OUTPUT", "设计补丁必须是 JSON 对象", "design_patch")
+    candidate = deepcopy(current_design) if isinstance(current_design, dict) else {}
+    modules = candidate.get("modules")
+    if not isinstance(modules, list):
+        modules = []
+        candidate["modules"] = modules
+    allowed = list(allowed_paths or [])
+
+    def require(path: str) -> None:
+        if not _patch_path_allowed(allowed, path):
+            raise ContractError("PATCH_PATH_NOT_ALLOWED",
+                                f"设计补丁试图修改未授权路径：{path}", path)
+
+    renames = patch.get("rename_modules") or patch.get("module_renames") or []
+    if renames:
+        require("design.modules")
+        if not isinstance(renames, list):
+            raise ContractError("INVALID_FIELD", "rename_modules 必须是数组", "rename_modules")
+        for item in renames:
+            if not isinstance(item, dict):
+                raise ContractError("INVALID_FIELD", "模块改名项必须是对象", "rename_modules")
+            old = str(item.get("from") or item.get("module_key") or item.get("old_key") or "").strip()
+            new = str(item.get("to") or item.get("new_module_key") or item.get("new_key") or "").strip()
+            if not old or not new:
+                raise ContractError("INVALID_FIELD", "模块改名必须提供 from 与 to", "rename_modules")
+            index = _design_module_index(candidate)
+            if old.casefold() not in index:
+                raise ContractError("UNKNOWN_MODULE_REF",
+                                    f"模块改名引用了目录外模块：{old}", "rename_modules")
+            if new.casefold() in index and new.casefold() != old.casefold():
+                raise ContractError("INVALID_FIELD", f"目标模块键已存在：{new}", "rename_modules")
+            _rename_module_refs(candidate, old, new)
+
+    added = patch.get("add_modules") or []
+    if added:
+        require("design.modules")
+        if not isinstance(added, list):
+            raise ContractError("INVALID_FIELD", "add_modules 必须是数组", "add_modules")
+        index = _design_module_index(candidate)
+        for item in added:
+            if not isinstance(item, dict):
+                raise ContractError("INVALID_FIELD", "新增模块必须是对象", "add_modules")
+            key = _design_module_key(item)
+            if not str(item.get("module_key") or "").strip():
+                raise ContractError("INVALID_FIELD", "新增模块必须显式提供 module_key", "add_modules")
+            if key.casefold() in index:
+                raise ContractError("DESIGN_DUPLICATE_MODULE_KEY",
+                                    f"模块键已存在：{key}", "add_modules")
+            modules.append(deepcopy(item))
+            index[key.casefold()] = modules[-1]
+
+    updates = patch.get("modules") or []
+    if updates:
+        if not isinstance(updates, list):
+            raise ContractError("INVALID_FIELD", "modules 补丁必须是数组", "modules")
+        index = _design_module_index(candidate)
+        for position, item in enumerate(updates, 1):
+            if not isinstance(item, dict):
+                raise ContractError("INVALID_FIELD", "模块补丁项必须是对象", f"modules[{position}]")
+            key = str(item.get("module_key") or "").strip()
+            if not key:
+                raise ContractError("INVALID_FIELD", "模块补丁项必须提供 module_key",
+                                    f"modules[{position}].module_key")
+            target = index.get(key.casefold())
+            if target is None:
+                raise ContractError("UNKNOWN_MODULE_REF",
+                                    f"模块补丁引用了目录外模块：{key}", f"modules[{position}]")
+            for field, value in item.items():
+                if field == "module_key":
+                    continue
+                require(f"design.modules.{field}")
+                target[field] = deepcopy(value)
+
+    removed = patch.get("remove_modules") or []
+    if removed:
+        require("design.modules")
+        if not isinstance(removed, list):
+            raise ContractError("INVALID_FIELD", "remove_modules 必须是数组", "remove_modules")
+        old_keys = {str(item.get("module_key") if isinstance(item, dict) else item).strip().casefold()
+                    for item in removed if str(item).strip()}
+        kept = []
+        for row in modules:
+            if isinstance(row, dict) and _design_module_key(row).casefold() in old_keys:
+                continue
+            kept.append(row)
+        candidate["modules"] = modules = kept
+        for row in modules:
+            if not isinstance(row, dict):
+                continue
+            for field in ("calls", "depends_on"):
+                if isinstance(row.get(field), list):
+                    row[field] = [item for item in row[field]
+                                  if str(item).casefold() not in old_keys]
+        resources = []
+        for resource in candidate.get("shared_resources") or []:
+            if not isinstance(resource, dict):
+                continue
+            owner = str(resource.get("owner_module") or "").casefold()
+            if owner and owner in old_keys:
+                continue
+            for field in ("consumers", "consumer_modules"):
+                if isinstance(resource.get(field), list):
+                    resource[field] = [item for item in resource[field]
+                                       if str(item).casefold() not in old_keys]
+            resources.append(resource)
+        candidate["shared_resources"] = resources
+
+    resource_updates = patch.get("shared_resources")
+    if resource_updates is not None:
+        require("design.shared_resources")
+        if not isinstance(resource_updates, list):
+            raise ContractError("INVALID_FIELD", "shared_resources 补丁必须是数组",
+                                "shared_resources")
+        resources = candidate.get("shared_resources")
+        if not isinstance(resources, list):
+            resources = []
+            candidate["shared_resources"] = resources
+        by_id = {str(row.get("id") or row.get("resource_id") or "").casefold(): row
+                 for row in resources if isinstance(row, dict)}
+        for position, item in enumerate(resource_updates, 1):
+            if not isinstance(item, dict):
+                raise ContractError("INVALID_FIELD", "共享资源补丁项必须是对象",
+                                    f"shared_resources[{position}]")
+            rid = str(item.get("id") or item.get("resource_id") or "").strip()
+            if not rid:
+                raise ContractError("INVALID_FIELD", "共享资源补丁项必须提供资源 id",
+                                    f"shared_resources[{position}].id")
+            target = by_id.get(rid.casefold())
+            if target is None:
+                target = {"id": rid}
+                resources.append(target)
+                by_id[rid.casefold()] = target
+            for field, value in item.items():
+                if field in {"id", "resource_id"}:
+                    continue
+                target[field] = deepcopy(value)
+
+    if "deliverables" in patch:
+        deliverables_patch = patch.get("deliverables")
+        if not isinstance(deliverables_patch, dict):
+            raise ContractError("INVALID_FIELD", "deliverables 补丁必须是对象", "deliverables")
+        for subkey, value in deliverables_patch.items():
+            require(f"design.deliverables.{subkey}")
+        existing = candidate.get("deliverables")
+        candidate["deliverables"] = _merge_dict(existing, deliverables_patch)
+
+    if "design_gaps" in patch:
+        require("design.design_gaps")
+        gaps = patch.get("design_gaps")
+        if not isinstance(gaps, list):
+            raise ContractError("INVALID_FIELD", "design_gaps 必须是数组", "design_gaps")
+        candidate["design_gaps"] = deepcopy(gaps)
+
+    handled = {"modules", "add_modules", "rename_modules", "module_renames",
+               "remove_modules", "shared_resources", "deliverables", "design_gaps"}
+    for key, value in patch.items():
+        if key in handled or key in {"mode", "replace_design"}:
+            continue
+        require(f"design.{key}")
+        if isinstance(value, dict) and isinstance(candidate.get(key), dict):
+            candidate[key] = _merge_dict(candidate[key], value)
+        else:
+            candidate[key] = deepcopy(value)
+    candidate["reference_catalog"] = design_reference_catalog(candidate)
+    return candidate
+
+
+def _validate_full_design(design: dict[str, Any], current_design: dict[str, Any],
+                          raw: dict[str, Any]) -> None:
+    modules = design.get("modules")
+    if not isinstance(modules, list) or not modules:
+        raise ContractError("INVALID_FIELD", "完整设计替换缺少 modules 数组", "modules")
+    seen: set[str] = set()
+    keys: list[str] = []
+    for index, row in enumerate(modules, 1):
+        if not isinstance(row, dict):
+            raise ContractError("INVALID_FIELD", f"第 {index} 个模块必须是对象", "modules")
+        key = str(row.get("module_key") or "").strip()
+        if not key:
+            raise ContractError("INVALID_FIELD", "完整设计模块缺少 module_key", "modules")
+        folded = key.casefold()
+        if folded in seen:
+            raise ContractError("DESIGN_DUPLICATE_MODULE_KEY", f"模块键重复：{key}", "modules")
+        seen.add(folded)
+        keys.append(key)
+        if not str(row.get("name") or "").strip():
+            raise ContractError("INVALID_FIELD", f"模块 {key} 缺少名称", "modules")
+        if not str(row.get("responsibility") or "").strip():
+            raise ContractError("INVALID_FIELD", f"模块 {key} 缺少职责", "modules")
+    old_keys = {_design_module_key(row, index).casefold()
+                for index, row in enumerate(current_design.get("modules") or [], 1)
+                if isinstance(row, dict)}
+    new_keys = {key.casefold() for key in keys}
+    declared = bool(raw.get("declare_module_changes") or raw.get("module_changes")
+                    or design.get("module_changes"))
+    if old_keys and old_keys != new_keys and not declared:
+        raise ContractError(
+            "MODULE_CHANGE_UNDECLARED",
+            "完整设计替换改变了模块集合，必须显式声明新增/删除/改名模块", "modules")
+
+
+def apply_design_response(current_design: dict[str, Any] | None, raw: Any, *,
+                          allowed_paths: Iterable[str] | None = None) -> tuple[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        raise ContractError("INVALID_OUTPUT", "设计补齐输出必须是 JSON 对象", "design")
+    patch = None
+    for key in ("design_patch", "patch"):
+        if isinstance(raw.get(key), dict):
+            patch = raw[key]
+            break
+    if patch is None and str(raw.get("mode") or "").casefold() == "patch" and isinstance(
+            raw.get("design"), dict):
+        patch = raw["design"]
+    if patch is not None:
+        return "patch", apply_design_patch(current_design, patch, allowed_paths=allowed_paths)
+    raw_design = raw.get("design") if isinstance(raw.get("design"), dict) else {}
+    if not raw_design:
+        raise ContractError("INVALID_FIELD", "design 补齐输出缺少 design 对象", "design")
+    if allowed_paths is not None and list(allowed_paths) and not _patch_path_allowed(
+            allowed_paths, "design.modules"):
+        raise ContractError("PATCH_PATH_NOT_ALLOWED",
+                            "当前允许路径不包含模块设计，不能完整替换 draft.design", "design")
+    design = normalize_design(raw)
+    if not design:
+        raise ContractError("INVALID_FIELD", "design 补齐输出缺少 design 对象", "design")
+    _validate_full_design(design, current_design or {}, raw)
+    design["reference_catalog"] = design_reference_catalog(design)
+    return "replace", design
 
 
 def _looks_like_path(value: Any) -> bool:
@@ -1064,55 +1425,83 @@ def design_contract_problems(draft: Draft, snapshot: Snapshot) -> list[dict[str,
 def _repair_draft_design(draft: Draft, snapshot: Snapshot, agent: Any,
                          view: dict[str, Any], group: str,
                          features: dict[str, Any] | None) -> None:
-    """草案阶段定向补齐设计；只改 design，保留决策、估算和其他组结果。"""
+    """草案阶段定向补齐设计；局部补丁按允许路径应用，验证通过才提交。"""
+    from .agents import CLI_NON_RETRYABLE_ERRORS
+    from .contracts import error_failure_category
+
     issues = design_contract_problems(draft, snapshot)
     if not issues:
         return
-    from .agents import CLI_NON_RETRYABLE_ERRORS
+    allowed_paths = ["design.modules", "design.modules.depends_on",
+                     "design.modules.calls", "design.modules.interfaces",
+                     "design.deliverables.pages", "design.deliverables.startup",
+                     "design.shared_resources", "design.design_gaps"]
     role = _group_role(GROUPS[group])
     errors: list[dict[str, Any]] = []
     last_format_error = ""
+    working_design = deepcopy(draft.design)
+    working_issues = deepcopy(issues)
+    working_hash = content_hash(working_design)
+    reference_ids = {
+        "requirement_ids": [str(row["id"]) for row in snapshot.requirements],
+        "constraint_refs": [str(row["id"]) for row in snapshot.constraints],
+    }
+    snapshot_ref = {"snapshot_id": snapshot.snapshot_id, "version": snapshot.version,
+                    "hash": snapshot.hash}
     for attempt in range(1, MAX_DESIGN_REPAIRS + 1):
+        try:
+            catalog = (working_design.get("reference_catalog")
+                       if isinstance(working_design, dict) else None)
+            if not isinstance(catalog, dict):
+                catalog = design_reference_catalog(working_design or {})
+        except ContractError:
+            catalog = {"modules": [], "module_keys": []}
         repair_context = deepcopy(view)
         repair_context["draft_task"] = "design_repair"
         repair_context["_retry_owner"] = "pipeline"
         repair_context["design_repair"] = {
             "attempt": attempt,
             "max_attempts": MAX_DESIGN_REPAIRS,
-            "tasks": deepcopy(issues),
-            "previous_design": deepcopy(draft.design),
+            "tasks": deepcopy(working_issues),
+            "previous_design": deepcopy(working_design),
+            "previous_design_hash": working_hash,
+            "reference_catalog": deepcopy(catalog),
+            "reference_ids": deepcopy(reference_ids),
             "decisions": deepcopy(draft.decisions),
             "estimate": deepcopy(draft.estimate),
             "format_error": last_format_error,
-            "allowed_paths": ["design.modules", "design.modules.depends_on",
-                              "design.modules.calls", "design.deliverables.pages",
-                              "design.deliverables.startup", "design.shared_resources",
-                              "design.design_gaps"],
+            "allowed_paths": allowed_paths,
             "instruction": (
-                "只补齐或修正 design（模块职责、接口契约、共享资源唯一维护方与访问方式、"
-                "真实依赖、交付入口与实际路径、design_gaps），不要改写已有 decisions、"
-                "claims、packages 或 estimate。必须保留有效需求决定和其他组结果，"
-                "不得用 handleNN(str)->str 占位接口或无依据契约冒充设计。"
+                "只补齐或修正 design，不要改写 decisions、claims、packages 或 estimate。"
+                "局部修改请返回 design_patch 对象（只包含要改的字段），"
+                "modules 项必须按 reference_catalog 的 module_key 精确指定，"
+                "shared_resources 项必须按 id 精确指定，省略字段会保留原值。"
+                "只有确实需要完整替换时，才返回 replace_design=true 与完整 design "
+                "并保持模块集合完整；新增/删除/改名必须用 add_modules/remove_modules/rename_modules 显式声明。"
+                "无参接口必须显式写 parameters: []；requirement_ids 只放真实 R 编号，"
+                "约束放 constraint_refs；共享接口引用使用 reference_catalog 的 module_key + interface_id。"
+                "只返回本任务补丁，禁止按名称相似或子串猜测模块。不得用 handleNN(str)->str 占位接口或无依据契约冒充设计。"
                 "若 tasks 包含 DESIGN_CAPABILITY_GAP，必须使用 target_module(s) 指定的现有模块，"
-                "并按 required_interface 补全或修正 handle_request 接口（参数顺序、类型、返回二元组）。"
-                "若 tasks 包含 MULTIPAGE_NOT_DESIGNED，必须使用 existing_pages 中的页面 ID/路由，"
-                "在对应页面的 navigation 中写明起点、终点和访问入口，不得编造不存在的页面 ID。"
-                "若 tasks 包含 MODULE_DEPENDENCY_INVALID 且指出依赖环：不得仅删除依赖边、"
-                "清空 consumers 或放宽检查来放行。优先将数据访问层与 HTTP 路由/分发拆成单向依赖模块；"
-                "或完整声明回调注入契约（注入方、被注入接口、参数、注册/调用时机与方向），"
-                "并同步修正 calls、depends_on、shared_resources.owner_module/consumers，"
-                "使依赖图无环并真实反映实际调用。"
+                "并按 required_interface 补全或修正 handle_request 接口。"
+                "若 tasks 包含 MULTIPAGE_NOT_DESIGNED，必须使用 existing_pages 中的页面 ID/路由。"
+                "若 tasks 指出依赖环，不得仅删除依赖边或清空 consumers 放行。"
             ),
         }
         try:
             raw = agent.respond("draft", role, repair_context)
         except ContractError as error:
-            if error.code in _DESIGN_PROVIDER_CODES or error.code in CLI_NON_RETRYABLE_ERRORS:
+            category = error_failure_category(error)
+            if category == "provider" or error.code in CLI_NON_RETRYABLE_ERRORS:
                 error.with_context(detail={
                     "stage": "design_pending",
                     "draft_id": draft.draft_id,
-                    "design_repair_tasks": deepcopy(issues),
+                    "design_repair_tasks": deepcopy(working_issues),
                     "attempts": errors,
+                    "failure_class": category,
+                    "working_candidate": {
+                        "design": deepcopy(working_design), "hash": working_hash,
+                        "problems": deepcopy(working_issues), "snapshot_ref": snapshot_ref,
+                    },
                     "preserved": {
                         "draft": draft.to_json(),
                         "decisions": deepcopy(draft.decisions),
@@ -1123,42 +1512,72 @@ def _repair_draft_design(draft: Draft, snapshot: Snapshot, agent: Any,
                     },
                 })
                 raise
-            if error.code in _DESIGN_FORMAT_CODES or str(error.code).startswith("CLI_"):
-                last_format_error = f"{error.code}: {error.message}"
-                errors.append({"attempt": attempt, "kind": "format_error",
-                               "code": error.code, "message": error.message})
-                continue
-            raise
+            last_format_error = f"{error.code}: {error.message}"
+            errors.append({
+                "attempt": attempt,
+                "kind": "format_error" if category == "format" else "repair_error",
+                "failure_class": category,
+                "code": error.code, "message": error.message,
+                "raw_output": deepcopy(getattr(error, "raw_output", None)),
+            })
+            continue
         if not isinstance(raw, dict):
             last_format_error = "design 补齐输出必须是 JSON 对象"
             errors.append({"attempt": attempt, "kind": "format_error",
-                           "code": "INVALID_OUTPUT", "message": last_format_error})
+                           "failure_class": "format", "code": "INVALID_OUTPUT",
+                           "message": last_format_error, "candidate": deepcopy(raw)})
             continue
-        new_design = normalize_design(raw)
-        if not new_design:
-            last_format_error = "design 补齐输出缺少 design 对象"
-            errors.append({"attempt": attempt, "kind": "format_error",
-                           "code": "INVALID_FIELD", "message": last_format_error})
+        try:
+            mode, candidate_design = apply_design_response(
+                working_design, raw, allowed_paths=allowed_paths)
+        except ContractError as error:
+            category = error_failure_category(error)
+            if category == "provider":
+                raise
+            last_format_error = f"{error.code}: {error.message}"
+            errors.append({
+                "attempt": attempt, "kind": "invalid_patch",
+                "failure_class": category, "code": error.code,
+                "message": error.message, "candidate": deepcopy(raw),
+                "mode": "patch" if isinstance(raw.get("design_patch") or raw.get("patch"), dict)
+                else "replace",
+            })
             continue
-        draft.design = new_design
-        issues = design_contract_problems(draft, snapshot)
-        if not issues:
+        candidate = deepcopy(draft)
+        candidate.design = candidate_design
+        candidate_issues = design_contract_problems(candidate, snapshot)
+        candidate_hash = content_hash(candidate_design)
+        if not candidate_issues:
+            draft.design = candidate_design
             return
         last_format_error = ""
         errors.append({
             "attempt": attempt, "kind": "design_incomplete",
-            "tasks": [str(row.get("issue") or "") for row in issues],
+            "failure_class": "design", "mode": mode,
+            "tasks": [str(row.get("issue") or "") for row in candidate_issues],
+            "candidate": deepcopy(candidate_design),
+            "candidate_hash": candidate_hash,
+            "snapshot_ref": snapshot_ref,
         })
+        working_design = candidate_design
+        working_issues = candidate_issues
+        working_hash = candidate_hash
+    rejected = [row for row in errors if row.get("candidate") is not None]
     raise ContractError(
         "DRAFT_DESIGN_INCOMPLETE",
         "草案设计在有限补齐预算内仍未满足工程交接要求："
-        + "；".join(str(row.get("issue") or "") for row in issues[:4]),
+        + "；".join(str(row.get("issue") or "") for row in working_issues[:4]),
         "design",
         detail={
             "stage": "design_pending",
             "draft_id": draft.draft_id,
-            "design_repair_tasks": deepcopy(issues),
+            "design_repair_tasks": deepcopy(working_issues),
             "attempts": errors,
+            "rejected_candidates": deepcopy(rejected),
+            "working_candidate": {
+                "design": deepcopy(working_design), "hash": working_hash,
+                "problems": deepcopy(working_issues), "snapshot_ref": snapshot_ref,
+            },
             "preserved": {
                 "draft": draft.to_json(),
                 "decisions": deepcopy(draft.decisions),
@@ -1172,54 +1591,222 @@ def _repair_draft_design(draft: Draft, snapshot: Snapshot, agent: Any,
     )
 
 
+def _draft_work_dir(directory: str | Path | None, group: str) -> Path | None:
+    if directory is None:
+        return None
+    return Path(directory) / "draft_work" / f"DRAFT-{group}"
+
+
+def _batch_source(snapshot: Snapshot, features: dict[str, Any] | None, group: str) -> dict[str, Any]:
+    return {
+        "snapshot_id": snapshot.snapshot_id, "snapshot_version": snapshot.version,
+        "snapshot_hash": snapshot.hash, "features_fingerprint": _draft_features_fingerprint(features),
+        "group": group, "protocol_version": DESIGN_PROTOCOL_VERSION,
+    }
+
+
+def _stage_record(path: Path | None) -> dict[str, Any] | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = read_json(path)
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _save_stage(path: Path | None, payload: dict[str, Any]) -> None:
+    if path is not None:
+        write_json(path, payload)
+
+
+def _parse_position(message: str) -> dict[str, Any]:
+    match = re.search(r"line\s+(\d+)\s+column\s+(\d+)", str(message or ""))
+    if not match:
+        return {}
+    return {"line": int(match.group(1)), "column": int(match.group(2))}
+
+
 def _draft_design_in_modules(snapshot: Snapshot, agent: Any, role: Any,
-                             view: dict[str, Any], notify: Any | None = None) -> dict[str, Any]:
+                             view: dict[str, Any], notify: Any | None = None, *,
+                             directory: str | Path | None = None,
+                             features: dict[str, Any] | None = None,
+                             group: str | None = None) -> dict[str, Any]:
+    from .contracts import error_failure_category
+
     note = notify or (lambda _message: None)
-    """整份草案输出被截断时：先出决策计划，再按模块分批生成接口并合并设计。"""
-    plan_ctx = deepcopy(view)
-    plan_ctx["draft_task"] = "draft_plan"
-    plan_ctx["_retry_owner"] = "pipeline"
-    note(f"生成 {role.id} 决策计划")
-    raw = agent.respond("draft", role, plan_ctx)
-    raw = deepcopy(raw) if isinstance(raw, dict) else {}
-    skeleton_ctx = deepcopy(view)
-    skeleton_ctx["draft_task"] = "design_skeleton"
-    skeleton_ctx["_retry_owner"] = "pipeline"
-    note(f"生成 {role.id} 设计骨架")
-    skeleton = agent.respond("draft", role, skeleton_ctx)
-    design = normalize_design(skeleton)
-    if not design:
-        raise ContractError("INVALID_FIELD", "模块化设计骨架缺少 design 对象", "design")
+    group_id = str(group or role.id)
+    work = _draft_work_dir(directory, group_id)
+    source = _batch_source(snapshot, features, group_id)
+
+    def load_done(name: str) -> dict[str, Any] | None:
+        record = _stage_record(work / name if work is not None else None)
+        if record and record.get("status") == "done" and record.get("source") == source:
+            return record
+        return None
+
+    plan_record = load_done("plan.json")
+    if plan_record is not None and isinstance(plan_record.get("output"), dict):
+        raw = deepcopy(plan_record["output"])
+        note(f"复用 {role.id} 决策计划检查点")
+    else:
+        plan_ctx = deepcopy(view)
+        plan_ctx["draft_task"] = "draft_plan"
+        plan_ctx["_retry_owner"] = "pipeline"
+        note(f"生成 {role.id} 决策计划")
+        raw = agent.respond("draft", role, plan_ctx)
+        raw = deepcopy(raw) if isinstance(raw, dict) else {}
+        _save_stage(work / "plan.json" if work is not None else None, {
+            "stage": "draft_plan", "source": source, "status": "done",
+            "output": deepcopy(raw), "saved_at": now_iso()})
+
+    skeleton_record = load_done("skeleton.json")
+    if skeleton_record is not None and isinstance(skeleton_record.get("design"), dict):
+        design = deepcopy(skeleton_record["design"])
+        note(f"复用 {role.id} 设计骨架检查点")
+    else:
+        skeleton_ctx = deepcopy(view)
+        skeleton_ctx["draft_task"] = "design_skeleton"
+        skeleton_ctx["_retry_owner"] = "pipeline"
+        note(f"生成 {role.id} 设计骨架")
+        skeleton = agent.respond("draft", role, skeleton_ctx)
+        design = normalize_design(skeleton)
+        if not design:
+            raise ContractError("INVALID_FIELD", "模块化设计骨架缺少 design 对象", "design")
+    design["reference_catalog"] = design_reference_catalog(design)
+    catalog = deepcopy(design["reference_catalog"])
+    _save_stage(work / "skeleton.json" if work is not None else None, {
+        "stage": "design_skeleton", "source": source, "status": "done",
+        "output": deepcopy(design), "design": deepcopy(design), "catalog": catalog,
+        "saved_at": now_iso()})
+    _save_stage(work / "catalog.json" if work is not None else None, {
+        "stage": "design_catalog", "source": source, "status": "done",
+        "catalog": deepcopy(catalog), "saved_at": now_iso()})
+
     modules = design.get("modules") if isinstance(design.get("modules"), list) else []
+    catalog_keys = {str(row.get("module_key") or "").casefold()
+                    for row in catalog.get("modules") or [] if isinstance(row, dict)}
     batch_size = 2
     for start in range(0, len(modules), batch_size):
         batch = modules[start:start + batch_size]
-        batch_ctx = deepcopy(view)
-        batch_ctx["draft_task"] = "design_module_batch"
-        batch_ctx["_retry_owner"] = "pipeline"
-        batch_ctx["design_module_targets"] = deepcopy(batch)
-        batch_names = "、".join(str(row.get("module_key") or row.get("name") or "")
-                                 for row in batch)
-        note(f"生成 {role.id} 模块接口批次 {start // batch_size + 1}：{batch_names}")
-        result = agent.respond("draft", role, batch_ctx)
-        rows = (result or {}).get("modules") if isinstance(result, dict) else None
-        if not isinstance(rows, list):
-            raise ContractError("INVALID_FIELD", "模块接口补齐输出缺少 modules", "modules")
-        by_key = {str(row.get("module_key") or row.get("name") or "").casefold(): row
-                  for row in rows if isinstance(row, dict)}
-        for target in batch:
-            key = str(target.get("module_key") or target.get("name") or "").casefold()
-            detail = by_key.get(key) or next(
-                (row for k, row in by_key.items()
-                 if k and (k in key or key in k)), None)
-            if detail is None:
+        batch_index = start // batch_size + 1
+        batch_file = work / "batches" / f"batch-{batch_index:02d}.json" if work is not None else None
+        target_keys = [str(row.get("module_key") or row.get("name") or "").strip() for row in batch]
+        done = load_done(f"batches/batch-{batch_index:02d}.json")
+        if done is not None and done.get("module_keys") == target_keys and isinstance(done.get("modules"), dict):
+            by_key = {str(key).casefold(): deepcopy(value)
+                      for key, value in done["modules"].items()}
+            for target in batch:
+                key = str(target.get("module_key") or target.get("name") or "").strip()
+                detail = by_key.get(key.casefold()) or {}
+                for field, value in detail.items():
+                    if field != "module_key" and value not in (None, [], ""):
+                        target[field] = deepcopy(value)
+            note(f"复用 {role.id} 模块接口批次 {batch_index} 检查点")
+            continue
+
+        batch_ctx_base = deepcopy(view)
+        batch_ctx_base["draft_task"] = "design_module_batch"
+        batch_ctx_base["_retry_owner"] = "pipeline"
+        batch_ctx_base["design_module_targets"] = deepcopy(batch)
+        batch_ctx_base["reference_catalog"] = deepcopy(catalog)
+        batch_names = "、".join(target_keys)
+        failures: list[dict[str, Any]] = []
+        raw_result: Any = None
+        detail_by_key: dict[str, dict[str, Any]] = {}
+        parsed_ok = False
+        for attempt in range(1, 3):
+            batch_ctx = deepcopy(batch_ctx_base)
+            if failures:
+                batch_ctx["format_error"] = deepcopy(failures[-1])
+                batch_ctx["previous_raw_output"] = raw_result
+            note(f"生成 {role.id} 模块接口批次 {batch_index}：{batch_names}"
+                 + (f"（格式恢复第 {attempt} 次）" if attempt > 1 else ""))
+            try:
+                result = agent.respond("draft", role, batch_ctx)
+            except ContractError as error:
+                category = error_failure_category(error)
+                raw_result = getattr(error, "raw_output", raw_result)
+                if category == "provider":
+                    raise
+                failures.append({
+                    "attempt": attempt, "code": error.code, "message": error.message,
+                    "failure_class": category, "path": error.path,
+                    "position": _parse_position(error.message),
+                    "raw_output": deepcopy(raw_result),
+                })
                 continue
-            if isinstance(detail.get("interfaces"), list):
-                target["interfaces"] = deepcopy(detail["interfaces"])
-            for field in ("responsibility", "write_paths", "calls", "depends_on"):
-                if detail.get(field) not in (None, [], "") and field not in {
-                        "responsibility"}:
+            raw_result = result
+            rows = (result or {}).get("modules") if isinstance(result, dict) else None
+            if not isinstance(rows, list):
+                failures.append({
+                    "attempt": attempt, "code": "INVALID_FIELD",
+                    "message": "模块接口补齐输出缺少 modules", "failure_class": "format",
+                    "path": "modules", "raw_output": deepcopy(raw_result)})
+                continue
+            unknown = []
+            row_by_key: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                key = str(row.get("module_key") or "").strip()
+                if not key or key.casefold() not in {k.casefold() for k in target_keys} or key.casefold() not in catalog_keys:
+                    unknown.append(key or "（缺少 module_key）")
+                    continue
+                row_by_key[key.casefold()] = row
+            missing = [key for key in target_keys if key.casefold() not in row_by_key]
+            if unknown or missing:
+                failures.append({
+                    "attempt": attempt, "code": "UNKNOWN_MODULE_REF" if unknown else "INVALID_FIELD",
+                    "message": ("模块接口批次返回目录外模块：" + "、".join(unknown))
+                    if unknown else ("模块接口批次缺少模块：" + "、".join(missing)),
+                    "failure_class": "design" if unknown else "format",
+                    "raw_output": deepcopy(raw_result)})
+                continue
+            detail_by_key = row_by_key
+            parsed_ok = True
+            break
+        if not parsed_ok:
+            if work is not None:
+                _save_stage(batch_file, {
+                    "stage": "design_module_batch", "batch": batch_index,
+                    "module_keys": target_keys, "source": source, "status": "failed",
+                    "raw_output": deepcopy(raw_result), "attempts": deepcopy(failures),
+                    "saved_at": now_iso()})
+            last = failures[-1] if failures else {}
+            raise ContractError(
+                str(last.get("code") or "INVALID_OUTPUT"),
+                f"模块接口批次 {batch_index} 解析失败：" + str(last.get("message") or ""),
+                str(last.get("path") or "modules"),
+                detail={
+                    "stage": "module_batch", "group": role.id, "batch": batch_index,
+                    "module_keys": target_keys, "failure_class": last.get("failure_class"),
+                    "parse_position": last.get("position") or {},
+                    "raw_output": deepcopy(raw_result),
+                    "attempts": deepcopy(failures),
+                    "preserved_batches": list(range(1, batch_index)),
+                })
+        for target in batch:
+            key = str(target.get("module_key") or target.get("name") or "").strip()
+            detail = detail_by_key.get(key.casefold()) or {}
+            for field in ("interfaces", "responsibility", "write_paths", "calls",
+                          "depends_on", "kind", "necessity", "source"):
+                if field in detail and detail.get(field) not in (None, [], ""):
                     target[field] = deepcopy(detail[field])
+        modules_after = design_reference_catalog(design)
+        design["reference_catalog"] = modules_after
+        catalog = deepcopy(modules_after)
+        _save_stage(work / "catalog.json" if work is not None else None, {
+            "stage": "design_catalog", "source": source, "status": "done",
+            "catalog": deepcopy(catalog), "saved_at": now_iso()})
+        _save_stage(batch_file, {
+            "stage": "design_module_batch", "batch": batch_index,
+            "module_keys": target_keys, "source": source, "status": "done",
+            "output": deepcopy(raw_result), "modules": {
+                str(row.get("module_key") or row.get("name")): deepcopy(row)
+                for row in detail_by_key.values()},
+            "attempts": deepcopy(failures), "saved_at": now_iso()})
+    design["reference_catalog"] = design_reference_catalog(design)
     raw["design"] = design
     return raw
 
@@ -1228,7 +1815,8 @@ def build_draft(snapshot: Snapshot, group: str, *, attempt: int = 1,
                 context: dict[str, Any] | None = None,
                 agent: Any | None = None,
                 features: dict[str, Any] | None = None,
-                notify: Any | None = None) -> Draft:
+                notify: Any | None = None,
+                directory: str | Path | None = None) -> Draft:
     if group not in GROUPS:
         raise ContractError("UNKNOWN_GROUP", f"未知方案组 {group}", "group")
     profile = GROUPS[group]
@@ -1252,7 +1840,8 @@ def build_draft(snapshot: Snapshot, group: str, *, attempt: int = 1,
             if getattr(error, "truncated", False) or error.code in {
                     "LLM_BAD_JSON", "INVALID_OUTPUT"}:
                 note(f"生成 {group} 组整份草案输出被截断，切换按模块生成")
-                raw = _draft_design_in_modules(snapshot, agent, role, view, notify=notify)
+                raw = _draft_design_in_modules(snapshot, agent, role, view, notify=notify,
+                                               directory=directory, features=features, group=group)
             else:
                 raise
         decisions = _decisions_from_agent(group, raw, requirements)

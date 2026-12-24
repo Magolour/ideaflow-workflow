@@ -504,3 +504,82 @@ def validate_synthesis(payload: Any, *, known_claims: set[str]) -> dict[str, Any
     return {"options": options, "decisions": decisions, "not_adopted": not_adopted,
             "non_goals": non_goals, "narrative": narrative,
             "work_packages": packages, "open_questions": questions}
+
+
+PROVIDER_FAILURE_CODES = {
+    "CLI_TIMEOUT", "CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "CLI_START_FAILED",
+    "CLI_EXIT_FAILED", "CLI_TURN_FAILED", "CLI_SESSION_EXPIRED", "CLI_CLEANUP_FAILED",
+    "MODEL_AUTH_REQUIRED", "MODEL_AUTH_FAILED", "MODEL_QUOTA",
+    "LLM_NOT_CONFIGURED", "LLM_UNAVAILABLE", "LLM_REQUEST_FAILED", "LLM_AUTH_REQUIRED",
+}
+FORMAT_FAILURE_CODES = {
+    "LLM_BAD_JSON", "LLM_BAD_OUTPUT", "LLM_BAD_RESPONSE", "CLI_BAD_OUTPUT",
+    "INVALID_OUTPUT", "INVALID_JSON", "INVALID_FIELD", "INVALID_ENUM",
+    "EMPTY_DRAFT", "DRAFT_FIELD_MISSING",
+}
+DESIGN_FAILURE_CODES = {
+    "DRAFT_DESIGN_INCOMPLETE", "DRAFT_DESIGN_MISSING", "DESIGN_CONTRACT_MISSING",
+    "DESIGN_GAP_UNRESOLVED", "DESIGN_MODULE_INCOMPLETE", "DESIGN_REFERENCE_INVALID",
+    "DESIGN_CAPABILITY_GAP", "DESIGN_CONVERSION_ERROR", "MULTIPAGE_NOT_DESIGNED",
+    "SHARED_RESOURCE_OWNER_MISSING", "SHARED_RESOURCE_CONFLICT",
+    "SHARED_RESOURCE_CONTRACT_CONFLICT", "SHARED_RESOURCE_CONTRACT_MISSING",
+    "SHARED_RESOURCE_INTERFACE_MISSING", "SHARED_RESOURCE_INTERFACE_INVALID",
+    "MODULE_DEPENDENCY_INVALID", "MODULE_DEPENDENCY_MISSING",
+    "INTERFACE_PLACEHOLDER", "INTERFACE_CONTRACT_INCOMPLETE",
+    "REQUIREMENT_DESIGN_UNBOUND", "REQUIREMENT_DETAIL_UNBOUND",
+}
+
+
+def _error_codes(payload, seen: set[int] | None = None) -> list[str]:
+    seen = seen if seen is not None else set()
+    if id(payload) in seen:
+        return []
+    seen.add(id(payload))
+    codes: list[str] = []
+    if isinstance(payload, ContractError):
+        if payload.code:
+            codes.append(str(payload.code))
+        codes.extend(_error_codes(payload.cause, seen))
+        codes.extend(_error_codes(payload.detail, seen))
+    elif isinstance(payload, dict):
+        if payload.get("code"):
+            codes.append(str(payload["code"]))
+        for key in ("cause", "detail", "error", "errors", "failed_groups", "last_error"):
+            if key in payload:
+                codes.extend(_error_codes(payload[key], seen))
+    elif isinstance(payload, (list, tuple)):
+        for item in payload:
+            codes.extend(_error_codes(item, seen))
+    return list(dict.fromkeys(code for code in codes if code))
+
+
+def failure_category(code: str = "", *, message: str = "",
+                     detail: Any = None, cause: Any = None) -> str:
+    """按底层 code/原因区分 provider、design、format，不以 LLM_ 前缀粗分。"""
+    payload = {"code": code, "detail": detail, "cause": cause}
+    codes = _error_codes(payload)
+    if any(item in PROVIDER_FAILURE_CODES for item in codes):
+        return "provider"
+    if any(item in DESIGN_FAILURE_CODES or item.startswith(
+            ("DESIGN_", "SHARED_RESOURCE_", "MODULE_", "INTERFACE_", "MULTIPAGE_",
+             "REQUIREMENT_DESIGN_", "REQUIREMENT_DETAIL_")) for item in codes):
+        return "design"
+    if any(item in FORMAT_FAILURE_CODES for item in codes):
+        return "format"
+    text = str(message or "").lower()
+    if "json 解析失败" in text or "jsondecode" in text or "expecting " in text:
+        return "format"
+    if "设计" in text and ("失败" in text or "缺少" in text or "无法解析" in text):
+        return "design"
+    return "other"
+
+
+def error_failure_category(error: Any) -> str:
+    if isinstance(error, ContractError):
+        return failure_category(error.code, message=error.message,
+                                detail=error.detail, cause=error.cause)
+    if isinstance(error, dict):
+        return failure_category(str(error.get("code") or ""),
+                                message=str(error.get("message") or ""),
+                                detail=error.get("detail"), cause=error.get("cause"))
+    return "other"

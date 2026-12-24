@@ -587,6 +587,7 @@ class Job:
             "idea": self.idea,
             "constraints": list(self.constraints),
             "state_version": self.state_version,
+            "max_rounds": self.max_rounds,
             "pending_questions": [row for row in self.pending_questions
                                   if row["id"] not in self.received_answers],
             "answered_questions": list(self.answered_questions),
@@ -1325,7 +1326,8 @@ class JobStore:
                                        on_checkpoint=job.milestone,
                                        answer_gate=job.wait_for_answers if job.confirm_inputs else None,
                                        progress=lambda message: job.log(message, self),
-                                       on_progress_event=lambda event: job.apply_progress_event(event, self))
+                                       on_progress_event=lambda event: job.apply_progress_event(event, self),
+                                       max_rounds=job.max_rounds)
             payload = _result_payload(result)
         except ContractError as error:
             self._fail(job, error.code, error.message, error.path, error.detail)
@@ -1905,6 +1907,29 @@ def _document_artifact(folder: Path, artifact: str) -> Path | None:
     return None
 
 
+def _spec_markdown(folder: Path) -> str:
+    candidates: list[str] = []
+    bundle = _read_json(folder / "spec.bundle.json")
+    if isinstance(bundle, dict):
+        artifacts = bundle.get("artifacts") if isinstance(bundle.get("artifacts"), dict) else {}
+        name = artifacts.get("markdown")
+        if isinstance(name, str) and name:
+            candidates.append(name)
+    candidates.append("spec.md")
+    spec = _read_json(folder / "spec.json") or {}
+    version = spec.get("version") if isinstance(spec, dict) else None
+    if isinstance(version, int):
+        candidates.append(f"spec.v{version}.md")
+    for name in candidates:
+        path = (folder / name).resolve()
+        if path.parent == folder.resolve() and path.is_file():
+            try:
+                return path.read_text(encoding="utf-8")
+            except OSError:
+                return ""
+    return ""
+
+
 def _restore_tradeoffs(snapshot: Any, drafts: list[dict[str, Any]]) -> dict[str, Any] | None:
     if not isinstance(snapshot, dict):
         return None
@@ -2008,6 +2033,7 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
         "flow": flow,
         "files": {key: path.name for key in ("prd", "proposal")
                   if (path := _document_artifact(folder, key)) is not None},
+        "markdown": _spec_markdown(folder),
         "snapshot": snapshot,
         "drafts": drafts,
         "tradeoffs": _restore_tradeoffs(snapshot, drafts),
@@ -2671,17 +2697,44 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                         expected_version = payload.get("expected_state_version")
                     expected_bv = payload.get("expected_baseline_version") if isinstance(payload, dict) else None
                     expected_bh = payload.get("expected_baseline_hash") if isinstance(payload, dict) else None
+                    new_max_rounds = None
+                    if isinstance(payload, dict):
+                        raw_max = payload.get("max_rounds")
+                        raw_delta = payload.get("rounds_delta") or payload.get("add_rounds")
+                        if raw_max is not None:
+                            try:
+                                new_max_rounds = int(raw_max)
+                            except (TypeError, ValueError):
+                                raise ApiError(400, "INVALID_FIELD", "max_rounds 必须是整数")
+                        elif raw_delta is not None:
+                            try:
+                                delta = int(raw_delta)
+                            except (TypeError, ValueError):
+                                raise ApiError(400, "INVALID_FIELD", "rounds_delta 必须是整数")
+                            if not 1 <= delta <= 8:
+                                raise ApiError(400, "INVALID_FIELD", "每次最多增加 8 轮")
+                            new_max_rounds = int(job.max_rounds or 6) + delta
+                        if new_max_rounds is not None:
+                            if not 1 <= new_max_rounds <= 16:
+                                raise ApiError(400, "INVALID_FIELD", "讨论轮次上限应在 1—16 之间")
+                            if new_max_rounds < int(job.max_rounds or 6):
+                                raise ApiError(400, "INVALID_FIELD", "恢复时不能降低讨论轮次上限")
+                    previous_rounds = job.max_rounds
+                    if new_max_rounds is not None:
+                        job.max_rounds = new_max_rounds
                     try:
                         with store.operations:
                             store.retry(job, expected_state_version=expected_version,
                                         expected_baseline_version=expected_bv,
                                         expected_baseline_hash=expected_bh)
                     except ContractError as error:
+                        job.max_rounds = previous_rounds
                         status = 409 if error.code in {
                             "NOT_FAILED", "STALE_STATE", "STALE_CHECKPOINT"} else 400
                         raise ApiError(status, error.code, error.message) from error
                     self._send_json(200, {"job_id": job.id, "state": job.state,
-                                          "state_version": job.state_version})
+                                          "state_version": job.state_version,
+                                          "max_rounds": job.max_rounds})
                     return
                 if route.path in {"/api/job/pause", "/api/job/resume"}:
                     job_id = payload.get("job_id") if isinstance(payload, dict) else None

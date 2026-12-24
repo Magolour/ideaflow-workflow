@@ -16,7 +16,7 @@ from typing import Any, Callable
 from .agents import CLI_NON_RETRYABLE_ERRORS, MockAgent
 from .artifacts import deliver
 from .audit import audit_spec, save_audit
-from .contracts import CONSENSUS_LABEL, ContractError
+from .contracts import CONSENSUS_LABEL, ContractError, error_failure_category, failure_category
 from .convergence import key_opinions
 from .features import (claim_requirements, features_fingerprint,
                        inherit_features_for_derived_snapshot,
@@ -105,15 +105,23 @@ def classify_stop(code: str, detail: dict[str, Any] | None = None) -> dict[str, 
     detail = detail if isinstance(detail, dict) else {}
     stage = str(detail.get("stage") or "")
     tasks = detail.get("design_repair_tasks")
-    failed_codes = [str(row.get("code") or "")
-                    for row in (detail.get("failed_groups") or [])
-                    if isinstance(row, dict)]
-    provider_failed = any(
-        value.startswith(("CLI_", "LLM_", "MODEL_"))
-        or value in {"CLI_AUTH_REQUIRED", "MODEL_QUOTA", "LLM_NOT_CONFIGURED"}
-        for value in failed_codes)
+    failed_rows = [row for row in (detail.get("failed_groups") or [])
+                   if isinstance(row, dict)]
+    failed_categories = [
+        str(row.get("failure_class") or "") or failure_category(
+            str(row.get("code") or ""), message=str(row.get("message") or ""),
+            detail=row.get("detail"), cause=row.get("cause"))
+        for row in failed_rows]
+    provider_failed = "provider" in failed_categories
     if provider_failed:
         status = "provider_error"
+    elif code == "GROUP_FAILED" and failed_rows:
+        if "format" in failed_categories:
+            status = "draft_output_invalid"
+        elif "design" in failed_categories or tasks:
+            status = "design_pending"
+        else:
+            status = "draft_output_invalid"
     elif stage == "design_pending" or code in {"DRAFT_DESIGN_MISSING", "DRAFT_DESIGN_INCOMPLETE"}:
         status = "design_pending"
     elif code == "GROUP_FAILED" and tasks:
@@ -145,7 +153,16 @@ def classify_stop(code: str, detail: dict[str, Any] | None = None) -> dict[str, 
     elif code in {"INTERNAL_ERROR", "RESULT_ERROR"}:
         status = "internal_error"
     else:
-        status = "verification_failed"
+        fallback = failure_category(code, message=str(detail.get("message") or ""),
+                                    detail=detail)
+        if fallback == "provider":
+            status = "provider_error"
+        elif fallback == "format":
+            status = "draft_output_invalid"
+        elif fallback == "design":
+            status = "design_pending"
+        else:
+            status = "verification_failed"
     next_action = NEXT_ACTIONS.get(status, "")
     if code == "STALE_PRD":
         next_action = ("保留已签核 PRD，复用已确认快照并从失败阶段继续；"
@@ -212,9 +229,18 @@ def _failed_group_summary(race: Any) -> tuple[list[dict[str, Any]], list[dict[st
     tasks: list[dict[str, Any]] = []
     for group in race.failed_groups:
         error = race.groups[group].error or {}
-        failed.append({"group": group, "code": error.get("code"),
-                       "message": error.get("message"),
-                       "path": error.get("path")})
+        category = str(error.get("failure_class") or "") or failure_category(
+            str(error.get("code") or ""), message=str(error.get("message") or ""),
+            detail=error.get("detail"), cause=error.get("cause"))
+        row = {"group": group, "code": error.get("code"),
+               "message": error.get("message"),
+               "path": error.get("path"),
+               "failure_class": category}
+        if error.get("cause") is not None:
+            row["cause"] = deepcopy(error.get("cause"))
+        if error.get("detail") is not None:
+            row["detail"] = deepcopy(error.get("detail"))
+        failed.append(row)
         detail = error.get("detail") if isinstance(error.get("detail"), dict) else {}
         for task in detail.get("design_repair_tasks") or []:
             if isinstance(task, dict):
@@ -228,13 +254,12 @@ def _record_group_failure(target: Path, run_id: str, race: Any) -> ContractError
     failed, design_tasks = _failed_group_summary(race)
     messages = [f"{row['group']} {row['code'] or ''} {row['message'] or ''}".strip()
                 for row in failed]
-    provider_failed = any(
-        str(row.get("code") or "").startswith(("CLI_", "LLM_", "MODEL_"))
-        or str(row.get("code") or "") in {"CLI_AUTH_REQUIRED", "MODEL_QUOTA"}
-        for row in failed)
-    if provider_failed:
+    categories = {str(row.get("failure_class") or "") for row in failed}
+    if "provider" in categories:
         stop_status, stage = "provider_error", "provider"
-    elif design_tasks:
+    elif "format" in categories:
+        stop_status, stage = "draft_output_invalid", "draft"
+    elif design_tasks or "design" in categories:
         stop_status, stage = "design_pending", "design_pending"
     else:
         stop_status, stage = "draft_output_invalid", "draft"
@@ -732,7 +757,8 @@ def run(raw_text: str, constraints: list[str] | None = None, *,
                                            answers=answers, await_answers=needs_resolution,
                                            answer_gate=human_gate,
                                            gate_ledger_path=gate_ledger_path,
-                                           handoff_to_spec=True, change_request_root=target)
+                                           handoff_to_spec=True, change_request_root=target,
+                                           max_rounds=discuss_rounds)
         else:
             say("先跑需求讨论：澄清 → 独立发散 → 需求初稿 → 多角色审查 → 自动修订与复核 → 发布门禁")
             discussion = run_discussion(raw_text, constraints=constraints,
