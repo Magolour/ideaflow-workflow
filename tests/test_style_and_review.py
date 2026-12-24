@@ -123,6 +123,58 @@ class StyleGateTest(unittest.TestCase):
 
 
 class ReviewGateTest(unittest.TestCase):
+    def test_test_revision_guard_rejects_removal_skip_and_weakening(self):
+        module, scaffold, _ = greeter_setup()
+        original = CLEAN_TEST
+        good = original.replace('"hi a"', '"hi other"')
+        review_gate.validate_test_revision_edit(
+            original.encode(), good.encode(), module, scaffold)
+        for bad, reason in [
+            (original.replace('        self.assertEqual(hello("a"), "hi a")\n',
+                              '        pass\n'),
+             "TEST_ASSERT_REMOVED"),
+            (original.replace("    def test_hello(self):",
+                              "    @unittest.skip('x')\n    def test_hello(self):"),
+             "TEST_SKIP_ADDED"),
+            (original.replace("self.assertEqual(hello(\"a\"), \"hi a\")",
+                              "self.assertTrue(True)"), "TEST_ASSERT_WEAKENED"),
+            (original.replace("hello(\"a\")", "\"hi a\""), "TEST_ACTUAL_CHANGED"),
+        ]:
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(ValueError, reason):
+                    review_gate.validate_test_revision_edit(
+                        original.encode(), bad.encode(), module, scaffold)
+
+    def test_shared_acceptance_module_import_allowed_in_tests(self):
+        module, scaffold, _ = greeter_setup()
+        module["acceptance_ids"] = ["ACC-01"]
+        scaffold["modules"].append({
+            "module_id": "MOD-B", "import_path": "app.enroll", "allowed_imports": [],
+            "acceptance_ids": ["ACC-01"]})
+        source = ("import unittest\nimport app.greeter as g\nimport app.enroll\n\n"
+                  "class T(unittest.TestCase):\n"
+                  "    def test_one(self): self.assertEqual(g.hello('a'), 'hi a')\n")
+        problems = review_gate._test_quality(source, module, scaffold)
+        self.assertFalse(any("app.enroll" in row for row in problems), problems)
+
+    def test_expectation_edit_guard_only_allows_expected_changes(self):
+        module, scaffold, _ = greeter_setup()
+        original = CLEAN_TEST
+        good = original.replace('"hi a"', '"hi other"')
+        review_gate.validate_test_expectation_edit(
+            original.encode(), good.encode(), module, scaffold)
+        for bad, reason in [
+            (original.replace('self.assertEqual(hello("a"), "hi a")', 'pass'), "TEST_ASSERT_REMOVED"),
+            (original.replace('hello("a")', '"hi a"'), "TEST_ACTUAL_CHANGED"),
+            (original.replace('    def test_hello(self):',
+                              '    @unittest.skip("x")\n    def test_hello(self):'),
+             "TEST_SKIP_ADDED"),
+        ]:
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(ValueError, reason):
+                    review_gate.validate_test_expectation_edit(
+                        original.encode(), bad.encode(), module, scaffold)
+
     def test_package_imports_respect_direct_scaffold_dependencies(self):
         module, scaffold, _ = greeter_setup()
         module["allowed_imports"] = ["MOD-B"]

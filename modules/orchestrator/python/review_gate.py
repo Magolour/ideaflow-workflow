@@ -189,6 +189,184 @@ def validate_test_edit(original, candidate, module, scaffold):
         raise ValueError("TEST_QUALITY_FAILED")
 
 
+def _assert_method(call: ast.Call) -> str:
+    func = call.func
+    if isinstance(func, ast.Attribute) and func.attr.startswith("assert"):
+        return func.attr
+    return ""
+
+
+def _skip_markers(tree: ast.AST) -> list[str]:
+    markers: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for decorator in node.decorator_list:
+                dumped = ast.dump(decorator)
+                if any(token in dumped.lower() for token in ("skip", "expectedfailure")):
+                    markers.append(dumped)
+        elif isinstance(node, ast.Attribute) and node.attr in {
+                "skip", "skipTest", "skipIf", "skipUnless", "expectedFailure"}:
+            markers.append(ast.dump(node))
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else (
+                func.id if isinstance(func, ast.Name) else "")
+            if name in {"skip", "skipTest", "skipIf", "skipUnless"}:
+                markers.append(ast.dump(node))
+    return markers
+
+
+def validate_test_expectation_edit(original, candidate, module, scaffold):
+    """只允许修正测试期望值，冻结用例结构、步骤、导入和实际行为表达式。"""
+    def decode(data):
+        return data.decode("utf-8") if isinstance(data, bytes) else str(data)
+
+    old_source, new_source = decode(original), decode(candidate)
+    try:
+        old_tree, new_tree = ast.parse(old_source), ast.parse(new_source)
+    except SyntaxError as exc:
+        raise ValueError("TEST_SYNTAX_INVALID") from exc
+
+    def imports(tree):
+        return [ast.dump(node) for node in tree.body
+                if isinstance(node, (ast.Import, ast.ImportFrom))]
+
+    if imports(old_tree) != imports(new_tree):
+        raise ValueError("TEST_IMPORTS_CHANGED")
+    if len(_skip_markers(new_tree)) > len(_skip_markers(old_tree)):
+        raise ValueError("TEST_SKIP_ADDED")
+    old_other = [ast.dump(node) for node in old_tree.body
+                 if not isinstance(node, (ast.ClassDef, ast.Import, ast.ImportFrom))]
+    new_other = [ast.dump(node) for node in new_tree.body
+                 if not isinstance(node, (ast.ClassDef, ast.Import, ast.ImportFrom))]
+    if old_other != new_other:
+        raise ValueError("TEST_MODULE_CHANGED")
+    old_classes = [node for node in old_tree.body if isinstance(node, ast.ClassDef)]
+    new_classes = [node for node in new_tree.body if isinstance(node, ast.ClassDef)]
+    if len(old_classes) != len(new_classes):
+        raise ValueError("TEST_CLASSES_CHANGED")
+    for old_cls, new_cls in zip(old_classes, new_classes):
+        if (old_cls.name != new_cls.name
+                or [ast.dump(item) for item in old_cls.bases]
+                != [ast.dump(item) for item in new_cls.bases]
+                or [ast.dump(item) for item in old_cls.decorator_list]
+                != [ast.dump(item) for item in new_cls.decorator_list]):
+            raise ValueError("TEST_CLASSES_CHANGED")
+        old_static = [ast.dump(node) for node in old_cls.body
+                      if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        new_static = [ast.dump(node) for node in new_cls.body
+                      if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        if old_static != new_static:
+            raise ValueError("TEST_FIXTURE_CHANGED")
+        old_methods = {node.name: node for node in old_cls.body
+                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        new_methods = {node.name: node for node in new_cls.body
+                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        if set(old_methods) != set(new_methods):
+            raise ValueError("TEST_METHODS_CHANGED")
+        for name, old_fn in old_methods.items():
+            new_fn = new_methods[name]
+            if not name.startswith("test_"):
+                if ast.dump(old_fn) != ast.dump(new_fn):
+                    raise ValueError("TEST_FIXTURE_CHANGED")
+                continue
+            old_asserts = [node for node in ast.walk(old_fn)
+                           if isinstance(node, ast.Call) and _assert_method(node)]
+            new_asserts = [node for node in ast.walk(new_fn)
+                           if isinstance(node, ast.Call) and _assert_method(node)]
+            if len(new_asserts) < len(old_asserts):
+                raise ValueError("TEST_ASSERT_REMOVED")
+            if [_assert_method(node) for node in new_asserts[:len(old_asserts)]] != [
+                    _assert_method(node) for node in old_asserts]:
+                raise ValueError("TEST_ASSERT_WEAKENED")
+            for old_call, new_call in zip(old_asserts, new_asserts):
+                if old_call.args:
+                    if (not new_call.args
+                            or ast.dump(old_call.args[0]) != ast.dump(new_call.args[0])):
+                        raise ValueError("TEST_ACTUAL_CHANGED")
+    source = new_source
+    if style_gate.check_source(source, module["test_file"]) or _test_quality(source, module, scaffold):
+        raise ValueError("TEST_QUALITY_FAILED")
+
+
+def _expr_roots(node: ast.AST) -> set[str]:
+    return {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
+
+
+def validate_test_revision_edit(original, candidate, module, scaffold):
+    """受控测试修订：保留用例结构、断言数量与调用对象，允许修正测试辅助逻辑与 API 形状断言。"""
+    def decode(data):
+        return data.decode("utf-8") if isinstance(data, bytes) else str(data)
+
+    old_source, new_source = decode(original), decode(candidate)
+    try:
+        old_tree, new_tree = ast.parse(old_source), ast.parse(new_source)
+    except SyntaxError as exc:
+        raise ValueError("TEST_SYNTAX_INVALID") from exc
+
+    def imports(tree):
+        return [ast.dump(node) for node in tree.body
+                if isinstance(node, (ast.Import, ast.ImportFrom))]
+
+    if imports(old_tree) != imports(new_tree):
+        raise ValueError("TEST_IMPORTS_CHANGED")
+    if len(_skip_markers(new_tree)) > len(_skip_markers(old_tree)):
+        raise ValueError("TEST_SKIP_ADDED")
+    old_other = [ast.dump(node) for node in old_tree.body
+                 if not isinstance(node, (ast.ClassDef, ast.Import, ast.ImportFrom))]
+    new_other = [ast.dump(node) for node in new_tree.body
+                 if not isinstance(node, (ast.ClassDef, ast.Import, ast.ImportFrom))]
+    if old_other != new_other:
+        raise ValueError("TEST_MODULE_CHANGED")
+    old_classes = [node for node in old_tree.body if isinstance(node, ast.ClassDef)]
+    new_classes = [node for node in new_tree.body if isinstance(node, ast.ClassDef)]
+    if len(old_classes) != len(new_classes):
+        raise ValueError("TEST_CLASSES_CHANGED")
+    for old_cls, new_cls in zip(old_classes, new_classes):
+        if (old_cls.name != new_cls.name
+                or [ast.dump(item) for item in old_cls.bases]
+                != [ast.dump(item) for item in new_cls.bases]
+                or [ast.dump(item) for item in old_cls.decorator_list]
+                != [ast.dump(item) for item in new_cls.decorator_list]):
+            raise ValueError("TEST_CLASSES_CHANGED")
+        old_static = [ast.dump(node) for node in old_cls.body
+                      if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        new_static = [ast.dump(node) for node in new_cls.body
+                      if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        if old_static != new_static:
+            raise ValueError("TEST_FIXTURE_CHANGED")
+        old_methods = {node.name: node for node in old_cls.body
+                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        new_methods = {node.name: node for node in new_cls.body
+                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        if set(old_methods) != set(new_methods):
+            raise ValueError("TEST_METHODS_CHANGED")
+        for name, old_fn in old_methods.items():
+            if not name.startswith("test_"):
+                continue
+            new_fn = new_methods[name]
+            old_asserts = [node for node in ast.walk(old_fn)
+                           if isinstance(node, ast.Call) and _assert_method(node)]
+            new_asserts = [node for node in ast.walk(new_fn)
+                           if isinstance(node, ast.Call) and _assert_method(node)]
+            if len(new_asserts) < len(old_asserts):
+                raise ValueError("TEST_ASSERT_REMOVED")
+            if [_assert_method(node) for node in new_asserts[:len(old_asserts)]] != [
+                    _assert_method(node) for node in old_asserts]:
+                raise ValueError("TEST_ASSERT_WEAKENED")
+            for old_call, new_call in zip(old_asserts, new_asserts):
+                if old_call.args:
+                    if not new_call.args:
+                        raise ValueError("TEST_ACTUAL_CHANGED")
+                    old_roots = _expr_roots(old_call.args[0])
+                    new_roots = _expr_roots(new_call.args[0])
+                    if not old_roots <= new_roots:
+                        raise ValueError("TEST_ACTUAL_CHANGED")
+    if style_gate.check_source(new_source, module["test_file"]) or _test_quality(
+            new_source, module, scaffold):
+        raise ValueError("TEST_QUALITY_FAILED")
+
+
 def _test_quality(source: str, module: dict, scaffold: dict) -> list[str]:
     problems = codegen.validate_test_source_quality(source, module)
     try:
@@ -199,6 +377,20 @@ def _test_quality(source: str, module: dict, scaffold: dict) -> list[str]:
     paths = {item["module_id"]: item["import_path"] for item in scaffold.get("modules", [])}
     allowed = {module["import_path"]}
     allowed.update(paths[mid] for mid in module.get("allowed_imports") or [] if mid in paths)
+    test_file = str(module.get("test_file") or "").replace("\\", "/").casefold()
+    integration_file = str((scaffold.get("assembly") or {}).get("integration_test_file") or "").replace(
+        "\\", "/").casefold()
+    if integration_file and test_file == integration_file:
+        # 集成测试明确允许调用跨模块入口与协作者。
+        allowed.update(paths.values())
+    # 验收项由多个模块共同承担时，单测需要调用同一验收的协作者做前置/后置动作。
+    own_acceptance = set(module.get("acceptance_ids") or [])
+    for item in scaffold.get("modules", []):
+        mid = item.get("module_id")
+        if mid == module.get("module_id"):
+            continue
+        if own_acceptance & set(item.get("acceptance_ids") or []):
+            allowed.add(item.get("import_path"))
     packages = {path.rpartition(".")[0] for path in paths.values() if "." in path}
     business_roots = {path.split(".")[0] for path in paths.values()}
 

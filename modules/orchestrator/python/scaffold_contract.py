@@ -201,14 +201,23 @@ def _module_files(module: dict, package: str, app_type: str = "cli") -> list[str
     静态资源（例如多页面 HTML），由主文件与 additional_files 一并交付。
     """
     paths = _module_write_paths(module, app_type)
-    if len(paths) > 1 and any(p.lower().endswith(".py") for p in paths):
-        code = "MULTI_PYTHON_PATH" if all(p.lower().endswith(".py") for p in paths) else "MULTI_PATH"
+    python_paths = [p for p in paths if p.lower().endswith(".py")]
+    if len(python_paths) > 1:
         raise ScaffoldError(
-            code,
+            "MULTI_PYTHON_PATH",
+            f"模块 {module.get('id')} 绑定了多个 Python 文件（{'、'.join(python_paths)}）；"
+            "一个模块只能有一个 Python 源码文件，请先在规格里拆开",
+        )
+    if len(paths) > 1 and not (app_type == "web" and len(python_paths) <= 1):
+        raise ScaffoldError(
+            "MULTI_PATH",
             f"模块 {module.get('id')} 绑定了多个文件（{'、'.join(paths)}）；"
             "一个模块对应一个源码文件，请先在规格里拆开",
         )
     if paths:
+        if python_paths:
+            primary = python_paths[0]
+            return [primary, *[p for p in paths if p != primary]]
         if app_type != "web" and not paths[0].lower().endswith(".py"):
             raise ScaffoldError(
                 "UNSUPPORTED_FILE", f"模块 {module.get('id')} 只能绑定 .py 文件：{paths[0]}")
@@ -659,9 +668,27 @@ def python_entry_script(command) -> str:
     return ""
 
 
+def _concrete_entry_path(raw: object, suffix: str) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    if (not text or any(ch.isspace() for ch in text) or text.endswith("/")
+            or text.startswith("/") or re.match(r"^[A-Za-z]:", text)):
+        return ""
+    try:
+        cleaned = _clean_relative(text, "入口文件")
+    except ScaffoldError:
+        return ""
+    if not cleaned.lower().endswith(suffix):
+        return ""
+    return cleaned if "/" in cleaned or "." in cleaned.rsplit("/", 1)[-1] else ""
+
+
 def delivery_entry_file(contract: dict) -> str:
+    app_type = str(contract.get("app_type") or "")
+    static_web = app_type == "web" and not contract.get("allows_backend", False)
+    fallback = "index.html" if static_web else DEFAULT_ENTRY_FILE
     if not web_entry_url(contract):
-        return str(contract.get("entry") or DEFAULT_ENTRY_FILE)
+        candidate = _concrete_entry_path(contract.get("entry"), ".html" if static_web else ".py")
+        return candidate or fallback
     script = python_entry_script(contract.get("start"))
     if script:
         return script
@@ -671,7 +698,7 @@ def delivery_entry_file(contract: dict) -> str:
                 return _clean_relative(artifact, "入口文件")
             except ScaffoldError:
                 continue
-    return DEFAULT_ENTRY_FILE
+    return fallback
 
 
 def build_scaffold_contract(

@@ -155,8 +155,17 @@ def approve_upgrade(workspace, state, approved_by, reason):
 
 
 
+def baseline_drift(out_dir, baseline_path, spec_path=None) -> list[dict]:
+    """比较已冻结基线与当前工作区，返回具体漂移项。"""
+    tools = _baseline_tools()
+    workspace = Path(out_dir).resolve()
+    baseline = tools.load_baseline(baseline_path)
+    spec = Path(spec_path) if spec_path else workspace / "spec.json"
+    return tools.compare(baseline, workspace, spec_path=spec)
+
+
 def ensure_baseline(out_dir, spec_path=None, *, scope=None, parent_baseline_path=None,
-                    parent_hash=None) -> dict:
+                    parent_hash=None, approved_by=None, reason=None) -> dict:
     """自修前冻结可信基线；已冻结就复用，绝不写进被测工程。"""
     workspace = Path(out_dir).resolve()
     if parent_baseline_path is not None:
@@ -196,8 +205,8 @@ def ensure_baseline(out_dir, spec_path=None, *, scope=None, parent_baseline_path
                "--workspace", str(workspace),
                "--spec", str(spec),
                "--out", str(target),
-               "--approved-by", "human:成员4",
-               "--reason", "进入一级自修前冻结基线"]
+               "--approved-by", approved_by or "policy:ideaflow-auto-freeze",
+               "--reason", reason or "进入一级自修前按自动策略冻结基线"]
     code, _, stderr = _run_command(command, workspace.parent, 300)
     if code == EXIT_PASSED and target.is_file():
         return {"status": "frozen", "path": str(target), "reused": False,

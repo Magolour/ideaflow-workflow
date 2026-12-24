@@ -70,6 +70,7 @@ import scaffold_contract
 from scaffold_check import (check_scaffold, load_contract, test_fingerprint,
                             test_mutations)
 from spec_gate import SpecGateError, validate_spec_upgrade_continuity
+import t_acc_pipeline
 from t_acc_pipeline import MAX_T_ACC_REPAIR_ROUNDS, approve_upgrade, control_root, ensure_baseline, run_t_acc
 from win_process import hidden_process_kwargs
 
@@ -825,6 +826,7 @@ class RealtimeAgent:
         self._t_acc_round = 0
         self._final_review_round = 0
         self._tacc_baseline: dict | None = None
+        self.recovery_diagnostics: dict | None = None
         self._upgrade = None
         self._auto_thread: threading.Thread | None = None
         self.queue: queuelib.PriorityQueue = queuelib.PriorityQueue()
@@ -1137,6 +1139,49 @@ class RealtimeAgent:
             )
             self._delivery_checkpointed = state.get("delivery_checkpointed", False)
             self.delivery_seq = int(state.get("delivery_seq") or self._infer_delivery_seq())
+            build = getattr(self, "_build", None)
+            if (isinstance(build, dict) and build.get("mode") == "agentic"
+                    and isinstance(self.spec, dict) and self.out_dir):
+                old_scaffold = build.get("scaffold") if isinstance(
+                    build.get("scaffold"), dict) else {}
+                try:
+                    fresh = scaffold_contract.build_scaffold_contract(
+                        self.spec, created_at=old_scaffold.get("created_at"))
+                except Exception as exc:
+                    detail = f"{type(exc).__name__}: {exc}"
+                    self.recovery_diagnostics = {
+                        "status": "failed", "error": detail,
+                        "message": "恢复时无法核对旧骨架与当前代码生成结果",
+                    }
+                    self.delivery_checks = None
+                    self._verification_pin = None
+                    self.last_error = "RECOVERY_MIGRATION_FAILED: " + detail
+                    self.global_paused = True
+                else:
+                    old_hash = str(old_scaffold.get("contract_hash") or "")
+                    fresh_hash = str(fresh.get("contract_hash") or "")
+                    if old_hash and fresh_hash and old_hash != fresh_hash:
+                        changed = sorted(
+                            key for key in set(old_scaffold) | set(fresh)
+                            if old_scaffold.get(key) != fresh.get(key))
+                        self.recovery_diagnostics = {
+                            "status": "migration_required",
+                            "old_contract_hash": old_hash,
+                            "current_contract_hash": fresh_hash,
+                            "changed_fields": changed,
+                            "message": "恢复发现旧骨架绑定与当前代码生成结果不一致，需要受控迁移确认",
+                        }
+                        self.delivery_checks = None
+                        self._verification_pin = None
+                        self.global_paused = True
+                        self.last_error = (
+                            "SCAFFOLD_MIGRATION_REQUIRED: 旧绑定与当前代码生成结果不一致："
+                            + "、".join(changed[:12]))
+                    elif not old_hash:
+                        self.recovery_diagnostics = {
+                            "status": "legacy_binding",
+                            "message": "旧会话缺少骨架绑定哈希，保留旧绑定不自动更新",
+                        }
             self._recover_iterations()
 
     def close(self):
@@ -1200,6 +1245,28 @@ class RealtimeAgent:
         return bool(not self.mock and self.spec
                     and (self.spec.get("acceptance") or self.spec.get("modules")))
 
+    @staticmethod
+    def _final_review_has_blocking(review: dict) -> bool:
+        if not isinstance(review, dict):
+            return False
+        counts = review.get("counts")
+        if isinstance(counts, dict):
+            try:
+                if int(counts.get("blocking") or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return any(isinstance(row, dict) and row.get("severity") == "blocking"
+                   for row in review.get("findings") or [])
+
+    def _delivery_checks_reusable(self) -> bool:
+        if not isinstance(self.delivery_checks, dict) or not self.delivery_checks:
+            return False
+        try:
+            return bool(self.delivery_gate().get("technical_verified"))
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
     def delivery_gate(self):
         required = bool(not self.mock and (self.spec or self._assembled))
         result = execution.gate_status(self.out_dir, self.delivery_checks,
@@ -1209,14 +1276,16 @@ class RealtimeAgent:
                 self._check_inputs()
             except (OSError, ValueError) as exc:
                 result['reasons'].append(str(exc))
-            if self.pending_gates or any(t['status'] != 'done' for t in self.tasks.values()):
+            if self.pending_gates or any(t['status'] not in TERMINAL for t in self.tasks.values()):
                 result['reasons'].append('仍有未完成任务或人工门')
             if self._final_review_required():
                 review = (self.delivery_checks or {}).get('final_review') or {}
                 status = str(review.get('status') or '')
+                advisory_only = (status == 'issues_found'
+                                 and not self._final_review_has_blocking(review))
                 if not review:
                     result['reasons'].append('缺少最终语义评审结果')
-                elif status != 'passed':
+                elif status != 'passed' and not advisory_only:
                     detail = str(review.get('summary') or status or '未通过')
                     errors = review.get('errors') or []
                     if errors:
@@ -1228,6 +1297,10 @@ class RealtimeAgent:
                         result['reasons'].append('最终语义评审报告缺失')
                     elif _file_hash(report_path) != review.get('report_hash'):
                         result['reasons'].append('最终语义评审报告已变化，需要重新评审')
+                    elif advisory_only:
+                        result['advisory_only'] = True
+                        result['advisory_count'] = int(
+                            (review.get('counts') or {}).get('advisory') or 0)
             result['can_confirm'] = result['technical_verified'] = not result['reasons']
         return result
 
@@ -2980,10 +3053,11 @@ class RealtimeAgent:
             if all_terminal:
                 if self.delivery is None:
                     if not self.pending_gates:
-                        if not self._delivery_checkpointed and self.checkpoint_store:
-                            self._auto_checkpoint("pre_delivery")
-                            self._delivery_checkpointed = True
-                        self._run_delivery_checks()
+                        if not self._delivery_checks_reusable():
+                            if not self._delivery_checkpointed and self.checkpoint_store:
+                                self._auto_checkpoint("pre_delivery")
+                                self._delivery_checkpointed = True
+                            self._run_delivery_checks()
                     if self.pending_gates:
                         self.status = "waiting_human"
                         return
@@ -3282,16 +3356,47 @@ class RealtimeAgent:
                 if agentic:
                     model = "agentic"
                     build = self._build
-                    if task.get("repair_round") and task.get("last_error"):
+                    result = None
+                    latest = self._latest_evidence(task) or {}
+                    if str(latest.get("command") or "") == "assemble:agentic":
+                        module = agentic_executor.match_module(build["scaffold"], task)
+                        target = str((module or {}).get("file_path") or "")
+                        path = Path(self.out_dir) / target if target else None
+                        if path is not None and path.is_file():
+                            try:
+                                data = path.read_bytes()
+                                compile(data, target, "exec")
+                            except (OSError, SyntaxError, ValueError):
+                                data = b""
+                            if data:
+                                result = {
+                                    "path": target, "lines": len(data.splitlines()),
+                                    "content_hash": hashlib.sha256(data).hexdigest(),
+                                    "notes": "复用已生成文件，仅重新执行装配探测",
+                                    "changed_files": [], "changed": False,
+                                }
+                    if result is not None:
+                        pass
+                    elif task.get("repair_round") and task.get("last_error"):
                         result = agentic_executor.repair_task(
-                            self.out_dir, self.spec, build, task, self._latest_evidence(task) or {},
-                            runner=self._agentic_runner("repair", task["task_id"]))
+                            self.out_dir, self.spec, build, task, latest,
+                            runner=self._agentic_runner("repair", task["task_id"]),
+                            test_runner=self._agentic_runner("test_revision", task["task_id"]))
                     else:
-                        result = agentic_executor.execute_code_task(
-                            self.out_dir, self.spec, build, task,
-                            runner=self._agentic_runner("codegen", task["task_id"]))
-                    if result.get("status") in {"failed", "rejected"}:
-                        raise ValueError(result["detail"])
+                        try:
+                            result = agentic_executor.execute_code_task(
+                                self.out_dir, self.spec, build, task,
+                                runner=self._agentic_runner("codegen", task["task_id"]))
+                        except agentic_executor.AgenticExecutionError as exc:
+                            if getattr(exc, "code", "") != "SYNTAX_ERROR":
+                                raise
+                            result = agentic_executor.repair_task(
+                                self.out_dir, self.spec, build, task,
+                                {"command": "codegen:agentic", "stdout_tail": str(exc)},
+                                runner=self._agentic_runner("repair", task["task_id"]),
+                                test_runner=self._agentic_runner("test_revision", task["task_id"]))
+                    if result.get("status") in {"failed", "rejected", "stalled", "diagnosis"}:
+                        raise ValueError(result.get("failure_summary") or result["detail"])
                     generated = result
                 elif self._assembled:
                     generated = workbench_tacc.generate(
@@ -4302,7 +4407,7 @@ class RealtimeAgent:
             return
         task["status"] = "failed"
         output = str(evidence.get("stdout_tail") or "").strip()
-        summary = str(failure_detail or "").strip()
+        summary = str(failure_detail or evidence.get("failure_summary") or "").strip()
         if not summary or summary == "自动执行完成（--auto-exec）":
             summary = f"退出码 {evidence['exit_code']}"
             brief = self._summarize_failure_output(output)
@@ -4403,7 +4508,7 @@ class RealtimeAgent:
             previous = latest.get("candidate_repair") or {}
             if not latest or str(latest.get("command") or "") == "repair":
                 # 返修记录不能替代测试 traceback。重测已落盘，失败时沿用本次派发返修。
-                latest = self._execute_task(task)
+                latest = self._attach_test_result(self._execute_task(task))
                 if latest.get("exit_code") == 0:
                     self._finish_task(task, latest)
                     return
@@ -4421,7 +4526,8 @@ class RealtimeAgent:
                     self._check_inputs()
                     result = agentic_executor.repair_task(
                         self.out_dir, self.spec, self._build, task, latest,
-                        runner=self._agentic_runner("repair", task["task_id"]))
+                        runner=self._agentic_runner("repair", task["task_id"]),
+                        test_runner=self._agentic_runner("test_revision", task["task_id"]))
                 elif candidate:
                     self._check_inputs()
                     result = execution_loop.verify_candidate_repair(
@@ -4451,22 +4557,52 @@ class RealtimeAgent:
             finally:
                 if released:
                     self._reacquire_lock(self.lock, released)
+            if candidate and result.get("status") == "passed" and result.get("changed"):
+                if (self._build or {}).get("assembled"):
+                    try:
+                        agentic_executor.refresh_agentic_g1(self.out_dir)
+                    except Exception as exc:
+                        self.emit("system", "manifest", "G1", "g1_refresh_failed",
+                                  f"返修提交后刷新 G1 清单失败：{type(exc).__name__}: {exc}")
             if candidate and result["status"] not in {"passed", "unchanged"}:
-                fingerprint = result["failure_fingerprint"]
+                fingerprint = result.get("failure_fingerprint")
                 repeated = bool(fingerprint and fingerprint == previous.get("failure_fingerprint"))
-                if result["proposal"] is not None:
+                if result.get("proposal") is not None:
                     task["_repair_proposal"] = {"proposal": result["proposal"],
                                                 "failure": latest.get("stdout_tail", "")}
-                detail = ("连续两轮候选返修无进展：" if repeated else "候选返修未通过：") + result["detail"]
-                evidence = {"command": "repair", "exit_code": result["unit_test_exit_code"] or 1,
-                            "stdout_tail": detail, "candidate_repair": result}
+                detail = result.get("failure_summary") or result.get("detail") or "候选返修未通过"
+                prefix = "连续两轮候选返修无进展：" if repeated else "候选返修未通过："
+                if result.get("status") in {"stalled", "diagnosis", "rejected"}:
+                    prefix = ""
+                detail = prefix + detail
+                evidence = {"command": "repair",
+                            "exit_code": result.get("unit_test_exit_code") or 1,
+                            "stdout_tail": detail, "failure_summary": detail,
+                            "candidate_repair": result}
                 self._record_evidence(task, evidence)
-                self._finish_task(task, evidence, manual_failure=repeated or result["status"] != "failed",
+                self._finish_task(task, evidence,
+                                  manual_failure=repeated or result["status"] != "failed",
                                   failure_detail=detail)
                 return
             self._record_module_repair(result)
         evidence = self._execute_task(task, candidate_repair=result) if candidate else self._execute_task(task)
+        evidence = self._attach_test_result(evidence)
         self._finish_task(task, evidence)
+
+    def _attach_test_result(self, evidence: dict) -> dict:
+        if not isinstance(evidence, dict) or int(evidence.get("exit_code", 0)) == 0:
+            return evidence
+        output = str(evidence.get("stdout_tail") or "")
+        command = str(evidence.get("command") or "")
+        if "unittest" not in command and "FAIL:" not in output and "ERROR:" not in output:
+            return evidence
+        parsed = execution_loop.parse_unittest_output(output)
+        if parsed.get("failures"):
+            evidence["test_result"] = parsed
+            evidence["failure_summary"] = execution_loop.unittest_failure_summary(parsed)
+            reason = execution_loop.classify_unittest_result(parsed, {}, scaffold=None)
+            evidence["failure_identities"] = reason.get("failure_identities") or []
+        return evidence
 
     def enrich_progress(self, payload: dict) -> dict:
         """HTTP Progress 额外带命令原文与输出尾部，供前端展开证据。"""
@@ -4573,17 +4709,21 @@ class RealtimeAgent:
         with self.lock:
             self._guard_recovery()
             state = self._tacc_baseline or {}
-            if (iteration_id != self.iteration_id or not self._upgrade or self._active_tasks
+            if (iteration_id != self.iteration_id or self._active_tasks
                     or (self.waiting_on or {}).get('gate_type') != 'baseline_approval'
                     or state.get('status') != 'pending_approval'):
                 raise SpecGateError('BASELINE_APPROVAL_REQUIRED', '当前迭代没有待批基线', status=422)
-            self._check_inputs()
+            if not str(packet.get('approved_by') or '').strip() or not str(packet.get('reason') or '').strip():
+                raise SpecGateError('BASELINE_APPROVAL_REQUIRED', '必须提供批准人与理由', status=422,
+                                    details=state.get('diff_summary'))
             try:
                 approved = approve_upgrade(self.out_dir, state, packet.get('approved_by'), packet.get('reason'))
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 raise SpecGateError('BASELINE_APPROVAL_REQUIRED', str(exc), status=422,
-                                    details=state['diff_summary']) from exc
+                                    details=state.get('diff_summary')) from exc
             self._tacc_baseline = approved
+            self._verification_pin = None
+            self.delivery_checks = None
             self._gate_pop(packet['approved_by'])
             self.status = 'running'
             self.emit(packet['approved_by'], 't_acc', 'T-ACC', 'baseline_approved', packet['reason'])
@@ -4592,6 +4732,98 @@ class RealtimeAgent:
             self.save()
             return dict(baseline=approved, progress=self.snapshot())
 
+
+    def _approved_test_revisions(self, test_file: str, candidate_hash: str,
+                                 original_hash: str) -> list[dict]:
+        folder = control_root(self.out_dir) / "test-revisions"
+        rows = []
+        if not folder.is_dir():
+            return rows
+        for path in sorted(folder.glob("*/*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if (str(record.get("test_file") or "").replace("\\", "/") == test_file
+                    and str(record.get("candidate_hash") or "") == candidate_hash
+                    and str(record.get("original_hash") or "") == original_hash
+                    and record.get("status") in {"reviewed", "committed"}):
+                rows.append(record)
+        return rows
+
+    def _baseline_drift_review(self, baseline: dict) -> dict | None:
+        baseline_path = baseline.get("path")
+        if not baseline_path or baseline.get("status") != "frozen":
+            return None
+        try:
+            issues = t_acc_pipeline.baseline_drift(
+                self.out_dir, baseline_path, self.out_dir / "spec.json")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return {"status": "error", "detail": f"基线漂移检查失败：{type(exc).__name__}: {exc}"}
+        if not issues:
+            return None
+        changed = []
+        for issue in issues:
+            path = str(issue.get("path") or "").replace("\\", "/")
+            kind = str(issue.get("kind") or "")
+            if not path.startswith("tests/") or kind != "modified":
+                return {"status": "unreviewed",
+                        "detail": "基线漂移包含未审查变更：" + f"{path}({kind})",
+                        "issues": issues}
+            target = self.out_dir / path
+            if not target.is_file():
+                return {"status": "unreviewed", "detail": f"测试文件缺失：{path}", "issues": issues}
+            current_hash = _file_hash(target)
+            original_hash = str(issue.get("expected") or "")
+            records = self._approved_test_revisions(path, current_hash, original_hash)
+            if not records:
+                return {"status": "unreviewed",
+                        "detail": f"测试基线漂移缺少已复核修订记录：{path}",
+                        "issues": issues}
+            changed.append({"path": path, "expected": original_hash,
+                            "actual": current_hash, "revision": records[-1].get("version")})
+        try:
+            state = ensure_baseline(
+                self.out_dir, self.out_dir / "spec.json",
+                parent_baseline_path=baseline_path)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return {"status": "error", "detail": f"基线候选生成失败：{type(exc).__name__}: {exc}"}
+        state["changed_tests"] = changed
+        return state
+
+    def _classify_t_acc_failures(self, t_acc: dict) -> dict:
+        failures = [row for row in (t_acc.get("failures") or []) if isinstance(row, dict)]
+        groups = {"baseline": [], "environment": [], "contract": [], "coverage": [],
+                  "behavior": [], "integration": []}
+        for row in failures:
+            code = str(row.get("code") or "")
+            category = str(row.get("category") or "contract")
+            if code == "BASELINE_DRIFT" or "baseline" in code.lower():
+                groups["baseline"].append(row)
+            elif category in {"environment", "runner"} or code.startswith("WEB_"):
+                groups["environment"].append(row)
+            elif category == "coverage":
+                groups["coverage"].append(row)
+            elif category == "integration":
+                groups["integration"].append(row)
+            elif category == "behavior":
+                groups["behavior"].append(row)
+            else:
+                groups["contract"].append(row)
+        input_blockers = len(groups["baseline"]) + len(groups["environment"]) + len(
+            groups["contract"]) + len(groups["coverage"])
+        if not failures:
+            # 旧报告没有结构化失败明细时沿用原有返修路径；有明细时只按明确分类派发。
+            repairable = True
+        else:
+            repairable = bool(groups["behavior"] or groups["integration"]) and not input_blockers
+        return {
+            "groups": groups,
+            "input_blockers": input_blockers,
+            "code_repairable": repairable,
+            "summary": "；".join(
+                f"{name}={len(rows)}" for name, rows in groups.items() if rows),
+        }
 
     def _ensure_tacc_baseline(self) -> dict:
         """第一次自修前把可信基线冻结到工程外的控制区，整个 run 只冻一次。"""
@@ -4732,6 +4964,22 @@ class RealtimeAgent:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             self._open_gate('t_acc_input_error', 'T-ACC', str(exc), reason=str(exc))
             return
+        drift = self._baseline_drift_review(baseline)
+        if drift:
+            if drift.get("status") == "pending_approval":
+                self._tacc_baseline = drift
+                self.delivery_checks = dict(
+                    checks, scaffold=scaffold, manifest=manifest,
+                    baseline_candidate={key: drift.get(key) for key in
+                                        ("status", "error", "detail", "diff_summary",
+                                         "parent_path", "spec_path", "changed_tests")})
+                self._open_gate("baseline_approval", self.iteration_id,
+                                drift.get("detail") or "测试基线漂移待审批",
+                                reason=drift.get("error") or "BASELINE_APPROVAL_REQUIRED")
+                return
+            detail = str(drift.get("detail") or "测试基线漂移需要人工差异审查")
+            self._open_gate("t_acc_input_error", "T-ACC", detail, reason=detail)
+            return
         if baseline.get('status') == 'pending_approval':
             self.delivery_checks = dict(checks, scaffold=scaffold, manifest=manifest,
                                         t_acc={key: baseline[key] for key in
@@ -4790,6 +5038,13 @@ class RealtimeAgent:
                     }
                 review = self.delivery_checks.get("final_review") or {}
                 if (str(review.get("status") or "") == "issues_found"
+                        and not self._final_review_has_blocking(review)):
+                    review["advisory_only"] = True
+                    self.emit("system", "final_review", self.plan_id or self.instance_id,
+                              "final_review_advisory_recorded",
+                              f"最终语义评审仅含 {int((review.get('counts') or {}).get('advisory') or 0)} 条建议，"
+                              "不进入代码返修，报告保留并交由交付确认")
+                elif (str(review.get("status") or "") == "issues_found"
                         and self.auto_execute and self.codegen and self._build
                         and self._final_review_round < MAX_FINAL_REVIEW_REPAIR_ROUNDS):
                     self._final_review_round += 1
@@ -4807,10 +5062,41 @@ class RealtimeAgent:
             detail = "T-ACC 通过：run_t_acc.py 退出码 0，门禁报告已落盘"
         elif status == "failed" and t_acc.get("exit_code") == 1:
             detail = f"T-ACC 未通过（退出码 1）：{brief}"
+            classes = self._classify_t_acc_failures(t_acc)
+            self.emit("system", "t_acc", "T-ACC", "t_acc_failure_classified",
+                      f"失败分类：{classes['summary'] or brief}")
+            if classes["groups"]["baseline"]:
+                baseline_state = self._ensure_tacc_baseline()
+                drift = self._baseline_drift_review(baseline_state)
+                if drift and drift.get("status") == "pending_approval":
+                    self._tacc_baseline = drift
+                    self.delivery_checks = {**checks, "t_acc": t_acc,
+                                            "baseline_candidate": {
+                                                key: drift.get(key) for key in
+                                                ("status", "error", "detail", "diff_summary",
+                                                 "parent_path", "spec_path", "changed_tests")}}
+                    self._open_gate("baseline_approval", self.iteration_id,
+                                    drift.get("detail") or "测试基线漂移待审批",
+                                    reason=drift.get("error") or "BASELINE_APPROVAL_REQUIRED")
+                    return
+                detail = str((drift or {}).get("detail")
+                             or "测试基线漂移需要差异审查，未派发代码返修")
+                self.emit("system", "t_acc", "T-ACC", "t_acc_repair_skipped", detail)
+                self._open_gate("t_acc_input_error", "T-ACC", detail, reason=detail)
+                return
+            if classes["input_blockers"] or not classes["code_repairable"]:
+                gate = "t_acc_internal_error" if classes["groups"]["environment"] else "t_acc_input_error"
+                detail = (f"T-ACC 失败均为不可代码返修类别（{classes['summary']}）：{brief}；"
+                          "未创建 T-ACC 返修任务，不消耗模型返修额度")
+                self.emit("system", "t_acc", "T-ACC", "t_acc_repair_skipped", detail)
+                if classes["groups"]["contract"] or classes["groups"]["coverage"]:
+                    gate = "t_acc_failed"
+                self._open_gate(gate, "T-ACC", detail, reason=detail)
+                return
             if self._t_acc_round < MAX_T_ACC_REPAIR_ROUNDS:
                 self._t_acc_round += 1
                 self.emit("system", "t_acc", "T-ACC", "t_acc_failed", detail)
-                if self._schedule_t_acc_repair(detail):
+                if self._schedule_t_acc_repair(detail, t_acc=t_acc):
                     self._run_delivery_checks()
                 return
             else:
@@ -4835,6 +5121,11 @@ class RealtimeAgent:
         import repair as module_repair
         import web_project
 
+        if not self._final_review_has_blocking(review):
+            self.emit("system", "final_review", self.plan_id or self.instance_id,
+                      "final_review_advisory_recorded",
+                      "最终语义评审没有 blocking finding，仅记录建议，不派发代码返修")
+            return False
         task_key = f"FR-R{self._final_review_round}"
         if task_key in self.tasks:
             return False
@@ -5075,8 +5366,14 @@ class RealtimeAgent:
         return workbench_tacc.repair(self.out_dir, self.delivery_checks["t_acc"],
                                      (self._build or {}).get("profile", {}), self._provider)
 
-    def _schedule_t_acc_repair(self, detail: str) -> bool:
-        """二级自愈：把 T-ACC 失败明细生成返修任务，最多两轮，超限转人工门。"""
+    def _schedule_t_acc_repair(self, detail: str, *, t_acc: dict | None = None) -> bool:
+        """二级自愈：仅在确认属于实现缺陷时创建 T-ACC 返修任务。"""
+        if isinstance(t_acc, dict):
+            classes = self._classify_t_acc_failures(t_acc)
+            if classes["input_blockers"] or not classes["code_repairable"]:
+                self.emit("system", "t_acc", "T-ACC", "t_acc_repair_skipped",
+                          f"全部或存在阻断性非代码返修失败（{classes['summary']}），不创建返修任务")
+                return False
         task_id = f"T-ACC-R{self._t_acc_round}"
         if task_id in self.tasks:
             self._open_gate("t_acc_failed", "T-ACC", "返修任务编号冲突")
@@ -5495,6 +5792,23 @@ class RealtimeAgent:
                   for state in ["pending", "running", "done", "failed", "blocked", "skipped"]}
         terminal = counts["done"] + counts["skipped"]
         total = len(self.tasks)
+        baseline_state = self._tacc_baseline or {}
+        baseline_approval = None
+        if baseline_state.get("status") == "pending_approval":
+            baseline_approval = {key: baseline_state.get(key) for key in (
+                "status", "http_status", "error", "detail", "diff_summary",
+                "parent_path", "spec_path", "changed_tests", "summary")}
+            baseline_approval.update(required=True, iteration_id=self.iteration_id)
+            candidate = baseline_state.get("candidate")
+            if isinstance(candidate, dict):
+                baseline_approval["baseline_version"] = candidate.get("version")
+            diff = baseline_state.get("diff_summary")
+            if isinstance(diff, dict):
+                baseline_approval["modified_tests"] = list(diff.get("modified") or [])
+                baseline_approval["added_tests"] = list(diff.get("added") or [])
+                baseline_approval["changed_files"] = sorted({
+                    *(diff.get("added") or []), *(diff.get("modified") or []),
+                    *(diff.get("deleted") or [])})
         return {
             "instance_id": self.instance_id,
             "run_id": self.run_id or self.instance_id,
@@ -5524,6 +5838,7 @@ class RealtimeAgent:
             **self._progress_stats(),
             "analysis": self.analysis_summary,
             "last_error": self.last_error,
+            "recovery_diagnostics": self.recovery_diagnostics,
             "plan_generation": self.plan_generation,
             "tasks": [
                 {"task_id": t["task_id"], "name": t["name"], "status": t["status"],
@@ -5545,6 +5860,8 @@ class RealtimeAgent:
                  "execution": t.get('execution'),
                  "evidence_current": t.get('evidence_current', False),
                  "change_context": t.get('change_context'),
+                 "failure_diagnosis": t.get("failure_diagnosis"),
+                 "repair_state": t.get("repair_state"),
                  **({"estimate_days": t["estimate_days"]} if "estimate_days" in t else {})}
                 for t in self.tasks.values()
             ],
@@ -5562,8 +5879,7 @@ class RealtimeAgent:
             "feedback_status": feedback.get('status'),
             "iteration_id": self.iteration_id,
             "iteration_phase": self.iteration_phase,
-            "baseline_approval": ((self.delivery_checks or {}).get('t_acc')
-                                  if (self._tacc_baseline or {}).get('status') == 'pending_approval' else None),
+            "baseline_approval": baseline_approval,
             "iteration_start_seq": self.iteration_start_seq,
             "rollback_required": self._rollback_required,
             "change_previews": [{key: value for key, value in preview.items()

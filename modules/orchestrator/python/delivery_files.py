@@ -42,6 +42,9 @@ def allowed_product_files(contract: dict) -> set[str]:
             value = module.get(key)
             if isinstance(value, str) and value.strip():
                 allowed.add(Path(value.strip()).as_posix())
+        for value in module.get("additional_files") or []:
+            if isinstance(value, str) and value.strip():
+                allowed.add(Path(value.strip()).as_posix())
     assembly = contract.get("assembly") if isinstance(contract.get("assembly"), dict) else {}
     for key in ("entry_file", "entrypoint", "integration_test_file", "manifest_path"):
         value = assembly.get(key)

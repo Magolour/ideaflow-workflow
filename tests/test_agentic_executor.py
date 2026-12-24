@@ -177,7 +177,8 @@ class AgenticTest(unittest.TestCase):
             (out_dir / "extra.py").touch()
             return bad(out_dir)
         with self.assertRaisesRegex(executor.AgenticExecutionError, "PATH_VIOLATION"):
-            executor.repair_task(self.root, self.spec, self.build, self.task, {}, runner=escape)
+            executor.repair_task(self.root, self.spec, self.build, self.task,
+                                 {"stdout_tail": "another failure"}, runner=escape)
         self.assertFalse((self.root / "extra.py").exists())
         self.assertEqual(self.source.read_bytes(), b"pass")
 
@@ -239,6 +240,135 @@ class AgenticTest(unittest.TestCase):
         self.assertTrue(repaired["changed"])
         self.assertIn("text.split()", self.source.read_text())
 
+    def test_syntax_error_from_runner_rolls_back(self):
+        valid = b"def split_words(text):\n    return text.split()\n"
+        self.source.write_bytes(valid)
+
+        def broken(out_dir, prompt, timeout):
+            (out_dir / self.module["file_path"]).write_bytes(b"def split_words(:\n")
+            return {"exit_code": 0}
+
+        with self.assertRaisesRegex(executor.AgenticExecutionError, "SYNTAX_ERROR"):
+            self.execute(broken)
+        self.assertEqual(self.source.read_bytes(), valid)
+
+    def test_diagnosis_classifies_test_error_and_stalled_history_stops_call(self):
+        self.source.write_bytes(b"def split_words(text):\n    return text.split()\n")
+        test_path = self.root / self.module["test_file"]
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        test_path.write_text(
+            f"import unittest\nimport {self.module['import_path']} as m\n"
+            "class Check(unittest.TestCase):\n    def test_split(self):\n"
+            "        result = m.split_words('a b')\n"
+            "        self.assertEqual(result['x'], 'a')\n",
+            encoding="utf-8")
+        evidence = {
+            "command": "python -m unittest discover -s tests",
+            "stdout_tail": (
+                f"ERROR: test_split (tests/test_tokenizer.py)\n"
+                f"Traceback (most recent call last):\n"
+                f'  File "<candidate>/tests/test_tokenizer.py", line 6, in test_split\n'
+                "    self.assertEqual(result['x'], 'a')\n"
+                "TypeError: list indices must be integers or slices, not str\n"
+                "Ran 1 test in 0.001s\nFAILED (errors=1)"),
+        }
+        diagnosis = executor.diagnose_failure(self.module, self.build["scaffold"], evidence, self.spec)
+        self.assertEqual(diagnosis["category"], "test_error")
+        calls = []
+
+        def runner(out_dir, prompt, timeout):
+            calls.append(prompt)
+            return {"exit_code": 0}
+
+        task = dict(self.task, task_id="T1T", kind="test", repair_round=1)
+        first = executor.repair_task(self.root, self.spec, self.build, task, evidence, runner=runner)
+        self.assertEqual(first["status"], "failed")
+        self.assertEqual(len(calls), 1)
+        second = executor.repair_task(self.root, self.spec, self.build, task, evidence, runner=runner)
+        self.assertEqual(second["status"], "stalled")
+        self.assertIn("相同失败且源码/测试文件哈希未变", second["detail"])
+        self.assertEqual(len(calls), 1)
+
+    def test_joint_repair_fixes_source_syntax_and_test_bug_with_revision_record(self):
+        self.source.write_bytes(b"def split_words(text):\n    return (\n")
+        test_path = self.root / self.module["test_file"]
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        test_path.write_text(
+            f"import unittest\nimport {self.module['import_path']} as m\n"
+            "class Check(unittest.TestCase):\n    def test_split(self):\n"
+            "        result = m.split_words('a b')\n"
+            "        self.assertEqual(result['x'], 'a')\n",
+            encoding="utf-8")
+        evidence = {"command": "codegen:agentic",
+                    "stdout_tail": f"SYNTAX_ERROR: {self.module['file_path']}: invalid syntax"}
+        task = dict(self.task, task_id="T5", kind="code", repair_round=1)
+
+        def runner(out_dir, prompt, timeout):
+            if "仅修订冻结单测中的测试错误" in prompt:
+                (out_dir / self.module["test_file"]).write_text(
+                    f"import unittest\nimport {self.module['import_path']} as m\n"
+                    "class Check(unittest.TestCase):\n    def test_split(self):\n"
+                    "        result = m.split_words('a b')\n"
+                    "        self.assertEqual(result[0], 'a')\n",
+                    encoding="utf-8")
+            else:
+                (out_dir / self.module["file_path"]).write_text(
+                    "def split_words(text):\n    return text.split()\n", encoding="utf-8")
+            return {"exit_code": 0}
+
+        result = executor.repair_task(self.root, self.spec, self.build, task, evidence, runner=runner)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertIn("text.split()", self.source.read_text(encoding="utf-8"))
+        self.assertIn("result[0]", test_path.read_text(encoding="utf-8"))
+        from t_acc_pipeline import control_root
+        revisions = list((control_root(self.root) / "test-revisions" / "T5").glob("rev-*.json"))
+        self.assertEqual(len(revisions), 1)
+        record = json.loads(revisions[0].read_text(encoding="utf-8"))
+        self.assertIn("result['x']", record["original_source"])
+        self.assertTrue(record["reason"])
+        self.assertEqual(record["status"], "committed")
+        self.assertEqual(record["review_result"], "结构守卫通过且全量单测通过，已提交正式工程")
+        self.assertNotEqual(record["original_hash"], record["candidate_hash"])
+
+    def test_repair_falls_back_to_test_expectation_edit(self):
+        self.source.write_bytes(b"def split_words(text):\n    return text.split()\n")
+        test_path = self.root / self.module["test_file"]
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        test_path.write_text(
+            f"import unittest\nimport {self.module['import_path']} as m\n"
+            "class Check(unittest.TestCase):\n    def test_split(self):\n"
+            "        result = m.split_words('a b')\n"
+            "        self.assertEqual(result['x'], 'a')\n",
+            encoding="utf-8")
+        task = dict(self.task, task_id="T1T", kind="test", repair_round=1)
+        failure = {
+            "command": "python -m unittest discover -s tests",
+            "stdout_tail": (
+                f"ERROR: test_split ({self.module['test_file']})\n"
+                f"Traceback (most recent call last):\n"
+                f'  File "<candidate>/{self.module["test_file"]}", line 6, in test_split\n'
+                "    self.assertEqual(result['x'], 'a')\n"
+                "TypeError: list indices must be integers or slices, not str\n"
+                "Ran 1 test in 0.001s\nFAILED (errors=1)"),
+        }
+
+        def runner(out_dir, prompt, timeout):
+            if "仅修订冻结单测中的测试错误" in prompt:
+                (out_dir / self.module["test_file"]).write_text(
+                    f"import unittest\nimport {self.module['import_path']} as m\n"
+                    "class Check(unittest.TestCase):\n    def test_split(self):\n"
+                    "        result = m.split_words('a b')\n"
+                    "        self.assertEqual(result[0], 'a')\n",
+                    encoding="utf-8")
+            return {"exit_code": 0}
+
+        result = executor.repair_task(self.root, self.spec, self.build, task, failure, runner=runner)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["path"], self.module["test_file"])
+        self.assertIn("result[0]", test_path.read_text(encoding="utf-8"))
+        self.assertEqual(self.source.read_bytes(), b"def split_words(text):\n    return text.split()\n")
+
     def test_frozen_rollback_even_on_exception(self):
         original = (self.root / "scaffold_contract.json").read_bytes()
         def corrupt(out_dir, prompt, timeout):
@@ -261,7 +391,8 @@ class AgenticTest(unittest.TestCase):
 
     def test_custom_subprocess(self):
         command = [sys.executable, "-c",
-                   "import sys,pathlib; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())",
+                   "import sys,pathlib; pathlib.Path(sys.argv[1]).write_text("
+                   "'# 分词\\ndef split_words(text): return text.split()\\n', encoding='utf-8')",
                    self.module["file_path"]]
         with patch.dict(os.environ, IDEAFLOW_AGENTIC_CLI_CMD=json.dumps(command)):
             self.execute(None)
@@ -510,6 +641,302 @@ class School:
             probe = json.loads((self.root / "g1-probe.json").read_bytes())
             self.assertEqual(probe["url"], f"http://127.0.0.1:{int(argv[-1])}/api/health")
             self.assertEqual(next(c["status"] for c in checks if c["id"] == name), "passed")
+
+    def test_persistent_candidate_preserves_first_fix_and_does_not_rerun_passed(self):
+        self.source.write_text("def split_words(text):\n    return text.split()\n", encoding="utf-8")
+        test_path = self.root / self.module["test_file"]
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        buggy = (
+            f"import unittest\nimport {self.module['import_path']} as m\n"
+            "class Check(unittest.TestCase):\n"
+            "    def test_one(self):\n"
+            "        result = m.split_words('a b')\n"
+            "        self.assertEqual(result['x'], 'a')\n"
+            "    def test_two(self):\n"
+            "        result = m.split_words('a b')\n"
+            "        self.assertEqual(result['y'], 'b')\n"
+        )
+        test_path.write_text(buggy, encoding="utf-8")
+        evidence = {
+            "command": "python -m unittest discover -s tests",
+            "stdout_tail": (
+                f"ERROR: test_one (test_tokenizer.Check.test_one)\n"
+                "Traceback (most recent call last):\n"
+                f'  File "<candidate>/{self.module["test_file"]}", line 6, in test_one\n'
+                "TypeError: list indices must be integers or slices, not str\n"
+                "=" * 70 + "\n"
+                f"ERROR: test_two (test_tokenizer.Check.test_two)\n"
+                "Traceback (most recent call last):\n"
+                f'  File "<candidate>/{self.module["test_file"]}", line 9, in test_two\n'
+                "TypeError: list indices must be integers or slices, not str\n"
+                "Ran 2 tests in 0.001s\nFAILED (errors=2)"),
+        }
+        task = dict(self.task, task_id="T1T", kind="test", repair_round=1)
+        calls = []
+
+        def runner(out_dir, prompt, timeout):
+            calls.append(prompt)
+            content = (out_dir / self.module["test_file"]).read_text(encoding="utf-8")
+            if len(calls) == 1:
+                content = content.replace("result['x']", "result[0]")
+            else:
+                content = content.replace("result['y']", "result[1]")
+            (out_dir / self.module["test_file"]).write_text(content, encoding="utf-8")
+            return {"exit_code": 0}
+
+        first = executor.repair_task(self.root, self.spec, self.build, task, evidence, runner=runner)
+        self.assertTrue(first.get("candidate_updated"), first)
+        self.assertNotEqual(first["status"], "passed")
+        self.assertIn("result['x']", test_path.read_text(encoding="utf-8"),
+                      "正式工程在候选未通过时不得被修改")
+        from t_acc_pipeline import control_root
+        candidate_test = control_root(self.root) / "repair-candidates" / "T1T" / "workspace" / self.module["test_file"]
+        self.assertIn("result[0]", candidate_test.read_text(encoding="utf-8"))
+        revisions = sorted((control_root(self.root) / "test-revisions" / "T1T").glob("rev-*.json"))
+        self.assertEqual(len(revisions), 1)
+        candidate_record = json.loads(revisions[0].read_text(encoding="utf-8"))
+        self.assertEqual(candidate_record["status"], "candidate")
+        self.assertNotIn("已提交", candidate_record["review_result"])
+        second = executor.repair_task(self.root, self.spec, self.build, task, evidence, runner=runner)
+        self.assertEqual(second["status"], "passed", second)
+        final = test_path.read_text(encoding="utf-8")
+        self.assertIn("result[0]", final)
+        self.assertIn("result[1]", final)
+        revisions = sorted((control_root(self.root) / "test-revisions" / "T1T").glob("rev-*.json"))
+        self.assertEqual(len(revisions), 2)
+        self.assertEqual(json.loads(revisions[0].read_text(encoding="utf-8"))["status"], "candidate")
+        self.assertEqual(json.loads(revisions[1].read_text(encoding="utf-8"))["status"], "committed")
+        before_calls = len(calls)
+        third = executor.repair_task(self.root, self.spec, self.build, task, evidence, runner=runner)
+        self.assertEqual(third["status"], "unchanged")
+        self.assertEqual(len(calls), before_calls)
+
+    def test_revision_guard_rejection_keeps_official_unchanged(self):
+        self.source.write_text("def split_words(text):\n    return text.split()\n", encoding="utf-8")
+        test_path = self.root / self.module["test_file"]
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        original = (
+            f"import unittest\nimport {self.module['import_path']} as m\n"
+            "class Check(unittest.TestCase):\n    def test_split(self):\n"
+            "        result = m.split_words('a b')\n"
+            "        self.assertEqual(result['x'], 'a')\n"
+        )
+        test_path.write_text(original, encoding="utf-8")
+        evidence = {
+            "command": "python -m unittest discover -s tests",
+            "stdout_tail": (
+                f"ERROR: test_split (test_tokenizer.Check.test_split)\n"
+                "Traceback (most recent call last):\n"
+                f'  File "<candidate>/{self.module["test_file"]}", line 6, in test_split\n'
+                "TypeError: list indices must be integers or slices, not str\n"
+                "Ran 1 test in 0.001s\nFAILED (errors=1)"),
+        }
+        task = dict(self.task, task_id="T1T", kind="test", repair_round=1)
+
+        def weak_runner(out_dir, prompt, timeout):
+            (out_dir / self.module["test_file"]).write_text(
+                original.replace("self.assertEqual(result['x'], 'a')",
+                                 "self.assertTrue(True)"), encoding="utf-8")
+            return {"exit_code": 0}
+
+        result = executor.repair_task(self.root, self.spec, self.build, task, evidence,
+                                      runner=weak_runner)
+        self.assertEqual(result["status"], "rejected", result)
+        self.assertEqual(test_path.read_text(encoding="utf-8"), original)
+        from t_acc_pipeline import control_root
+        meta = json.loads((control_root(self.root) / "repair-candidates" / "T1T" / "meta.json")
+                          .read_text(encoding="utf-8"))
+        self.assertEqual(meta["version"], 0)
+        revisions = list((control_root(self.root) / "test-revisions" / "T1T").glob("rev-*.json"))
+        self.assertEqual(len(revisions), 1)
+        rejected = json.loads(revisions[0].read_text(encoding="utf-8"))
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertTrue(rejected["review_result"].startswith("rejected:"))
+
+    def test_binding_stale_rejects_commit_after_official_changed(self):
+        self.source.write_text("def split_words(text):\n    return text.split()\n", encoding="utf-8")
+        test_path = self.root / self.module["test_file"]
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        buggy = (
+            f"import unittest\nimport {self.module['import_path']} as m\n"
+            "class Check(unittest.TestCase):\n"
+            "    def test_one(self):\n"
+            "        result = m.split_words('a b')\n"
+            "        self.assertEqual(result['x'], 'a')\n"
+            "    def test_two(self):\n"
+            "        result = m.split_words('a b')\n"
+            "        self.assertEqual(result['y'], 'b')\n"
+        )
+        test_path.write_text(buggy, encoding="utf-8")
+        evidence = {
+            "stdout_tail": (
+                f"ERROR: test_one (test_tokenizer.Check.test_one)\nTraceback (most recent call last):\n"
+                f'  File "<candidate>/{self.module["test_file"]}", line 6, in test_one\n'
+                "TypeError: list indices must be integers or slices, not str\n"
+                + "=" * 70 + "\n"
+                f"ERROR: test_two (test_tokenizer.Check.test_two)\nTraceback (most recent call last):\n"
+                f'  File "<candidate>/{self.module["test_file"]}", line 9, in test_two\n'
+                "TypeError: list indices must be integers or slices, not str\n"
+                "Ran 2 tests in 0.001s\nFAILED (errors=2)"),
+        }
+        task = dict(self.task, task_id="T1T", kind="test", repair_round=1)
+        calls = []
+
+        def runner(out_dir, prompt, timeout):
+            calls.append(prompt)
+            content = (out_dir / self.module["test_file"]).read_text(encoding="utf-8")
+            if len(calls) == 1:
+                content = content.replace("result['x']", "result[0]")
+            else:
+                content = content.replace("result['y']", "result[1]")
+            (out_dir / self.module["test_file"]).write_text(content, encoding="utf-8")
+            return {"exit_code": 0}
+
+        first = executor.repair_task(self.root, self.spec, self.build, task, evidence, runner=runner)
+        self.assertTrue(first.get("candidate_updated"), first)
+        self.source.write_text("def split_words(text):\n    return text.split()\n# changed\n",
+                               encoding="utf-8")
+        second = executor.repair_task(self.root, self.spec, self.build, task, evidence, runner=runner)
+        self.assertEqual(second["status"], "rejected", second)
+        self.assertIn("BINDING_STALE", second["detail"])
+        self.assertNotIn("result[0]", test_path.read_text(encoding="utf-8"),
+                         "旧绑定失效时不得提交候选改动")
+
+    def test_no_progress_ignores_timing_and_temp_directories(self):
+        self.source.write_text("def split_words(text):\n    return text.split()\n", encoding="utf-8")
+        test_path = self.root / self.module["test_file"]
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        test_path.write_text(
+            f"import unittest\nimport {self.module['import_path']} as m\n"
+            "class Check(unittest.TestCase):\n    def test_split(self):\n"
+            "        result = m.split_words('a b')\n"
+            "        self.assertEqual(result['x'], 'a')\n", encoding="utf-8")
+        first_evidence = {
+            "stdout_tail": (
+                f"ERROR: test_split (test_tokenizer.Check.test_split)\nTraceback (most recent call last):\n"
+                f'  File "<candidate>/{self.module["test_file"]}", line 6, in test_split\n'
+                "TypeError: list indices must be integers or slices, not str\n"
+                "Ran 1 test in 0.001s\nFAILED (errors=1)"),
+        }
+        second_evidence = {
+            "stdout_tail": (
+                f"ERROR: test_split (test_tokenizer.Check.test_split)\nTraceback (most recent call last):\n"
+                f'  File "C:/Temp/another-run/{self.module["test_file"]}", line 6, in test_split\n'
+                "TypeError: list indices must be integers or slices, not str\n"
+                "Ran 1 test in 9.99s\nFAILED (errors=1)"),
+        }
+        calls = []
+
+        def runner(out_dir, prompt, timeout):
+            calls.append(prompt)
+            return {"exit_code": 0}
+
+        task = dict(self.task, task_id="T1T", kind="test", repair_round=1)
+        first = executor.repair_task(self.root, self.spec, self.build, task, first_evidence, runner=runner)
+        self.assertEqual(first["status"], "failed")
+        second = executor.repair_task(self.root, self.spec, self.build, task, second_evidence, runner=runner)
+        self.assertEqual(second["status"], "stalled")
+        self.assertEqual(len(calls), 1)
+
+    def test_diagnosis_per_failure_and_filename_in_body_not_traceback(self):
+        output = (
+            "ERROR: test_a (test_tokenizer.Check.test_a)\n"
+            "Traceback (most recent call last):\n"
+            f'  File "<candidate>/{self.module["test_file"]}", line 6, in test_a\n'
+            "    self.fail('server.py exploded')\n"
+            "TypeError: server.py exploded\n"
+            + "=" * 70 + "\n"
+            "FAIL: test_b (test_tokenizer.Check.test_b)\n"
+            "Traceback (most recent call last):\n"
+            f'  File "<candidate>/{self.module["file_path"]}", line 2, in split_words\n'
+            "    return []\n"
+            "AssertionError: [] != ['a']\n"
+            "Ran 2 tests in 0.001s\nFAILED (failures=1, errors=1)"
+        )
+        diagnosis = executor.diagnose_failure(
+            self.module, self.build["scaffold"], {"stdout_tail": output}, self.spec)
+        by_test = {row["test_id"]: row["category"] for row in diagnosis["failures"]}
+        self.assertEqual(by_test["test_tokenizer.Check.test_a"], "test_error")
+        self.assertEqual(by_test["test_tokenizer.Check.test_b"], "implementation_error")
+        self.assertEqual(len(diagnosis["failures"]), 2)
+        self.assertFalse(any(row["source_frames"] for row in diagnosis["failures"]
+                             if row["test_id"].endswith("test_a")))
+
+    def test_failure_summary_shows_real_failure_not_ok_line(self):
+        import execution_loop
+        output = (
+            "test_ok (tests.test_x.Case.test_ok) ... ok\n"
+            "test_bad (tests.test_x.Case.test_bad) ... ERROR\n"
+            "=" * 70 + "\n"
+            "ERROR: test_bad (tests.test_x.Case.test_bad)\n"
+            "Traceback (most recent call last):\n"
+            '  File "<candidate>/tests/test_x.py", line 9, in test_bad\n'
+            "TypeError: bad argument\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 2 tests in 0.001s\n"
+            "FAILED (errors=1)"
+        )
+        parsed = execution_loop.parse_unittest_output(output)
+        summary = execution_loop.unittest_failure_summary(parsed)
+        self.assertIn("test_bad", summary)
+        self.assertIn("TypeError", summary)
+        self.assertNotIn("ok", summary)
+        self.assertNotIn("test_ok", summary)
+
+    def test_probe_redirect_scenarios(self):
+        template = """
+import argparse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+ROUTES = %s
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        status, headers, body = ROUTES.get(self.path, (404, {}, 'missing'))
+        raw = body.encode('utf-8')
+        self.send_response(status)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+    def log_message(self, *args):
+        pass
+p = argparse.ArgumentParser()
+p.add_argument('--host')
+p.add_argument('--port', type=int)
+args = p.parse_args()
+HTTPServer((args.host, args.port), H).serve_forever()
+"""
+        health = (200, {}, "ok")
+        cases = [
+            ("home-200", {"/api/health": health, "/": (200, {}, "home")}, None),
+            ("redirect-login", {"/api/health": health,
+                                "/": (302, {"Location": "/login"}, ""),
+                                "/login": (200, {}, "login")}, None),
+            ("redirect-loop", {"/api/health": health,
+                               "/": (302, {"Location": "/a"}, ""),
+                               "/a": (302, {"Location": "/"}, "")}, "WEB_REDIRECT_LOOP"),
+            ("redirect-external", {"/api/health": health,
+                                   "/": (302, {"Location": "http://evil.example/"}, "")},
+             "WEB_REDIRECT_EXTERNAL"),
+            ("login-missing", {"/api/health": health,
+                               "/": (302, {"Location": "/login"}, "")}, "WEB_HEALTH_FAILED"),
+            ("health-failed", {"/api/health": (500, {}, "bad"), "/": (200, {}, "home")},
+             "WEB_HEALTH_FAILED"),
+        ]
+        for name, routes, expected in cases:
+            with self.subTest(name=name):
+                (self.root / "main.py").write_text(template % json.dumps(routes), encoding="utf-8")
+                if expected:
+                    with self.assertRaisesRegex(executor.AgenticExecutionError, expected):
+                        executor._probe(self.root, "main.py", 6)
+                else:
+                    result = executor._probe(self.root, "main.py", 6)
+                    self.assertEqual(result["status"], "passed")
+                    self.assertEqual(result["responses"]["/api/health"], 200)
+                    if name == "redirect-login":
+                        self.assertEqual(result["responses"]["/"], 302)
+                        self.assertEqual(result["responses"]["/login"], 200)
+                        self.assertEqual(result["entry"], "/login")
 
     def test_web_delivery(self):
         spec = json.loads((ROOT / "cases/specs/jiaowu.spec.json").read_bytes())
