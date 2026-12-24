@@ -399,7 +399,7 @@ def _migration(parent, candidate, authorization):
             or authorization.get('from_hash') != before['hash']
             or authorization.get('to_hash') != after['hash']
             or authorization.get('parent_hash') != candidate['parent_hash']):
-        raise ValueError('POLICY_MIGRATION_UNAUTHORIZED')
+        raise ValueError('POLICY_MIGRATION_UNAUTHORIZED: 不得更换考纲')
     resolve_policy(before)
     resolve_policy(after)
     candidate['policy_migration_hash'] = hashlib.sha256(json.dumps(

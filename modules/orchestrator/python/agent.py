@@ -4888,7 +4888,8 @@ class RealtimeAgent:
         try:
             state = ensure_baseline(
                 self.out_dir, self.out_dir / "spec.json",
-                parent_baseline_path=baseline_path)
+                parent_baseline_path=baseline_path,
+                legacy_same_spec=True)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             return {"status": "error", "detail": f"基线候选生成失败：{type(exc).__name__}: {exc}"}
         state["changed_tests"] = changed
@@ -6028,6 +6029,9 @@ class RealtimeAgent:
             candidate = baseline_state.get("candidate")
             if isinstance(candidate, dict):
                 baseline_approval["baseline_version"] = candidate.get("version")
+                baseline_approval["candidate_hash"] = candidate.get("candidate_hash")
+                if candidate.get("policy_migration_hash"):
+                    baseline_approval["policy_migration_hash"] = candidate.get("policy_migration_hash")
             diff = baseline_state.get("diff_summary")
             if isinstance(diff, dict):
                 baseline_approval["modified_tests"] = list(diff.get("modified") or [])

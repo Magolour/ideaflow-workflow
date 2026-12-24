@@ -156,7 +156,8 @@ def approve_upgrade(workspace, state, approved_by, reason):
     target = parent.with_name(f"baseline-v{candidate['version']}.json")
     baseline = tools.upgrade_baseline(workspace, parent_baseline_path=parent, approved_by=approved_by,
                                       reason=reason, expected_candidate=candidate,
-                                      spec_path=state['spec_path'], out_path=target, resume=True)
+                                      spec_path=state['spec_path'], out_path=target, resume=True,
+                                      legacy_same_spec=bool(state.get('legacy_same_spec')))
     return dict(status='frozen', path=str(target), reused=False, hash=tools.sha256_file(target),
                 version=baseline['version'], baseline_id=baseline['baseline_id'],
                 parent_hash=baseline['parent_hash'], diff_summary=baseline['diff_summary'])
@@ -173,17 +174,20 @@ def baseline_drift(out_dir, baseline_path, spec_path=None) -> list[dict]:
 
 
 def ensure_baseline(out_dir, spec_path=None, *, scope=None, parent_baseline_path=None,
-                    parent_hash=None, approved_by=None, reason=None) -> dict:
+                    parent_hash=None, approved_by=None, reason=None, legacy_same_spec=False) -> dict:
     """自修前冻结可信基线；已冻结就复用，绝不写进被测工程。"""
     workspace = Path(out_dir).resolve()
     if parent_baseline_path is not None:
         spec = Path(spec_path) if spec_path else workspace / 'spec.json'
         parent = Path(parent_baseline_path).resolve()
-        candidate = _baseline_tools().baseline_candidate(workspace, parent, spec_path=spec)
+        candidate = _baseline_tools().baseline_candidate(
+            workspace, parent, spec_path=spec, legacy_same_spec=legacy_same_spec)
         if parent_hash and parent_hash != candidate['parent_hash']:
             raise ValueError('父基线内容已变化')
         return dict(status='pending_approval', path=None, error='BASELINE_APPROVAL_REQUIRED',
                     http_status=422, detail='请由成员 6 审批新版测试基线', candidate=candidate,
+                    candidate_hash=candidate.get('candidate_hash'),
+                    legacy_same_spec=bool(legacy_same_spec),
                     spec_path=str(spec), parent_path=str(parent), diff_summary=candidate['diff_summary'])
     directory = control_root(workspace) / "baseline"
     if scope is not None:
