@@ -670,13 +670,14 @@ def python_entry_script(command) -> str:
 
 def _concrete_entry_path(raw: object, suffix: str) -> str:
     text = str(raw or "").strip().replace("\\", "/")
-    if (not text or any(ch.isspace() for ch in text) or text.endswith("/")
-            or text.startswith("/") or re.match(r"^[A-Za-z]:", text)):
+    if not text:
         return ""
-    try:
-        cleaned = _clean_relative(text, "入口文件")
-    except ScaffoldError:
+    if (text.startswith(("http://", "https://")) or text.startswith("/")
+            or re.match(r"^[A-Za-z]:", text)):
+        return text
+    if any(ch.isspace() for ch in text) or text.endswith("/"):
         return ""
+    cleaned = _clean_relative(text, "入口文件")
     if not cleaned.lower().endswith(suffix):
         return ""
     return cleaned if "/" in cleaned or "." in cleaned.rsplit("/", 1)[-1] else ""

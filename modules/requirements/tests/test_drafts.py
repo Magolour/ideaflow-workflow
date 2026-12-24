@@ -75,7 +75,7 @@ class GroupTest(unittest.TestCase):
         self.assertNotEqual(captured["A"]["objective"], captured["B"]["objective"])
         self.assertEqual(set(captured["A"]),
                          {"group", "objective", "posture", "rules", "snapshot",
-                          "delivery_contract", "runtime_capabilities"})
+                          "delivery_contract", "runtime_capabilities", "reference_ids"})
         self.assertNotIn("DRAFT-B", json.dumps(captured["A"], ensure_ascii=False))
         self.assertNotIn("DRAFT-A", json.dumps(captured["B"], ensure_ascii=False))
 

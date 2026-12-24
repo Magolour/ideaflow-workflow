@@ -1345,6 +1345,7 @@ def _probe(root, entry, timeout, health="/api/health", *, endpoints=None):
     argv = [sys.executable, "-B", entry, "--host", host, "--port", str(port)]
     deadline = time.monotonic() + timeout
     responses = {}
+    result = None
     with _process(argv, root) as proc:
         while time.monotonic() < deadline:
             if proc.poll() is not None:
@@ -1372,11 +1373,21 @@ def _probe(root, entry, timeout, health="/api/health", *, endpoints=None):
                             raise AgenticExecutionError('WEB_WIRING_FAILED', f'{method} {path}: HTTP {status}')
                     finally:
                         client.close()
-                return {"kind": "http", "status": "passed", "port": port,
-                        "responses": responses, "entry": final_path}
+                result = {"kind": "http", "status": "passed", "port": port,
+                          "responses": responses, "entry": final_path}
+                break
             except (OSError, HTTPException):
                 time.sleep(.1)
-    raise AgenticExecutionError("WEB_HEALTH_FAILED", str(responses or "启动超时"))
+    if result is None:
+        raise AgenticExecutionError("WEB_HEALTH_FAILED", str(responses or "启动超时"))
+    deadline_close = time.monotonic() + 2
+    while time.monotonic() < deadline_close:
+        with socket.socket() as probe:
+            probe.settimeout(.05)
+            if probe.connect_ex((host, port)) != 0:
+                break
+        time.sleep(.02)
+    return result
 
 
 def _entry_ok(root, entry):

@@ -4755,6 +4755,8 @@ class RealtimeAgent:
         baseline_path = baseline.get("path")
         if not baseline_path or baseline.get("status") != "frozen":
             return None
+        if not Path(baseline_path).is_file():
+            return None
         try:
             issues = t_acc_pipeline.baseline_drift(
                 self.out_dir, baseline_path, self.out_dir / "spec.json")

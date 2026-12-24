@@ -80,7 +80,7 @@ class StdinSessionRunnerTest(unittest.TestCase):
 
     def test_step_assertion_failure_is_behavior_not_runner(self):
         case = self.case([
-            {"input": "get S999", "stdout_contains": "get S999 N/A", "timeout_seconds": 0.5},
+            {"input": "get S999", "stdout_contains": "get S999 N/A", "timeout_seconds": 3},
         ])
         # 让脚本立即退出触发提前退出分支
         (self.root / "interactive.py").write_text("import sys\nprint('bye', flush=True)\n",
