@@ -540,6 +540,7 @@ def normalize_design_interface(raw: Any, *, module: dict[str, Any],
     if not name and not operation:
         return None
     parameters = _normalize_parameters(raw)
+    parameters_declared = any(key in raw for key in ("parameters", "params", "inputs"))
     returns = _normalize_returns(raw)
     errors, semantics, errors_defined = _normalize_errors(raw)
     caller = str(raw.get("caller") or raw.get("called_by") or raw.get("consumer")
@@ -547,6 +548,7 @@ def normalize_design_interface(raw: Any, *, module: dict[str, Any],
     refs = _str_list(raw.get("requirement_ids") or raw.get("requirement_refs"))
     if not refs:
         refs = _str_list(module.get("requirement_ids"))
+    constraint_refs = _str_list(raw.get("constraint_refs") or raw.get("constraint_ids"))
     acceptance_ids = _str_list(raw.get("acceptance_ids") or raw.get("acc_ids")
                                or raw.get("acceptance_refs"))
     if not acceptance_ids and acceptance_by_req:
@@ -562,6 +564,8 @@ def normalize_design_interface(raw: Any, *, module: dict[str, Any],
         input_text = ", ".join(
             f"{str(item.get('name') or '')}: {str(item.get('type') or '')}".strip(": ")
             for item in parameters)
+    elif not input_text and parameters_declared and not parameters:
+        input_text = "无参数"
     if not output_text and returns:
         output_text = str(returns.get("type") or returns.get("description")
                           or returns.get("structure") or returns)
@@ -569,7 +573,7 @@ def normalize_design_interface(raw: Any, *, module: dict[str, Any],
     output_contract = str(raw.get("output_contract") or "").strip() or str(
         (returns or {}).get("description") or output_text)
     signature = str(raw.get("signature") or "").strip()
-    if not signature and parameters:
+    if not signature and (parameters or parameters_declared):
         args = ", ".join(
             f"{str(item.get('name') or '')}: {str(item.get('type') or 'Any')}"
             if item.get("type") else str(item.get("name") or "")
@@ -595,8 +599,10 @@ def normalize_design_interface(raw: Any, *, module: dict[str, Any],
         "errors": errors,
         "error_semantics": semantics,
         "parameters": parameters,
+        "parameters_declared": parameters_declared,
         "returns": returns,
         "requirement_ids": refs,
+        "constraint_refs": constraint_refs,
         "acceptance_ids": acceptance_ids,
         "error_defined": errors_defined,
     }
@@ -1573,6 +1579,8 @@ def normalize_design_structure(design: dict[str, Any],
             "necessity": _design_necessity(row),
             "source": _design_support_source(row),
             "requirement_ids": refs,
+            "constraint_refs_raw": _str_list(row.get("constraint_refs")
+                                             or row.get("constraint_ids") or row.get("constraints")),
             "depends_on_raw": _design_dependency_refs(row),
             "write_paths": [_clean_path(path) for path in _str_list(
                 row.get("write_paths") or row.get("paths") or row.get("files"))
@@ -1625,6 +1633,8 @@ def convert_design_to_spec(
     aliases = normalized["aliases"]
     module_keys = {row["module_key"].casefold() for row in modules_raw}
     known_requirements = set(snapshot.ids("requirement")) if snapshot is not None else set()
+    known_constraints = set(snapshot.ids("constraint")) if snapshot is not None else set()
+    reference_migrations: list[dict[str, Any]] = []
     decisions = list(decisions or [])
     next_decision_index = 1 + max(
         [int(m.group(1)) for row in decisions
@@ -1642,17 +1652,33 @@ def convert_design_to_spec(
         module_id_by_key[key_folded] = m_id
         module_key_by_id[m_id] = row["module_key"]
         refs: list[str] = []
+        constraint_refs = list(row.get("constraint_refs_raw") or [])
         for ref in row["requirement_ids"]:
             if ref in known_requirements or not known_requirements:
                 if ref not in refs:
                     refs.append(ref)
+            elif ref in known_constraints:
+                if ref not in constraint_refs:
+                    constraint_refs.append(ref)
+                reference_migrations.append({
+                    "scope": "module", "module_key": row["module_key"],
+                    "from": "requirement_ids", "to": "constraint_refs", "ref": ref,
+                })
             else:
                 errors.append({
                     "code": "DESIGN_UNRESOLVED_REQUIREMENT_REF",
                     "message": f"设计模块 {row['module_key']} 引用了不存在的需求 {ref}",
                     "module_key": row["module_key"], "ref": ref,
                 })
+        for ref in constraint_refs:
+            if known_constraints and ref not in known_constraints:
+                errors.append({
+                    "code": "DESIGN_UNRESOLVED_CONSTRAINT_REF",
+                    "message": f"设计模块 {row['module_key']} 引用了不存在的约束 {ref}",
+                    "module_key": row["module_key"], "ref": ref,
+                })
         row["resolved_requirement_ids"] = refs
+        row["resolved_constraint_refs"] = list(dict.fromkeys(constraint_refs))
         name = _unique_module_name(row["name"], used_names)
         row["spec_id"] = m_id
         row["spec_name"] = name
@@ -1699,6 +1725,38 @@ def convert_design_to_spec(
             normalized_interface["module_key"] = row["module_key"]
             normalized_interface["module_id"] = m_id
             normalized_interface["caller_modules"] = []
+            clean_refs: list[str] = []
+            clean_constraints = list(_str_list(normalized_interface.get("constraint_refs")))
+            for ref in _str_list(normalized_interface.get("requirement_ids")):
+                if ref in known_requirements or not known_requirements:
+                    if ref not in clean_refs:
+                        clean_refs.append(ref)
+                elif ref in known_constraints:
+                    if ref not in clean_constraints:
+                        clean_constraints.append(ref)
+                    reference_migrations.append({
+                        "scope": "interface", "module_key": row["module_key"],
+                        "interface": normalized_interface.get("name"),
+                        "from": "requirement_ids", "to": "constraint_refs", "ref": ref,
+                    })
+                else:
+                    errors.append({
+                        "code": "DESIGN_UNRESOLVED_REQUIREMENT_REF",
+                        "message": (f"设计接口 {row['module_key']}.{normalized_interface.get('name')} "
+                                    f"引用了不存在的需求 {ref}"),
+                        "module_key": row["module_key"], "ref": ref,
+                    })
+            for ref in clean_constraints:
+                if known_constraints and ref not in known_constraints:
+                    errors.append({
+                        "code": "DESIGN_UNRESOLVED_CONSTRAINT_REF",
+                        "message": (f"设计接口 {row['module_key']}.{normalized_interface.get('name')} "
+                                    f"引用了不存在的约束 {ref}"),
+                        "module_key": row["module_key"], "interface": normalized_interface.get("name"),
+                        "ref": ref,
+                    })
+            normalized_interface["requirement_ids"] = clean_refs
+            normalized_interface["constraint_refs"] = list(dict.fromkeys(clean_constraints))
             interfaces.append(normalized_interface)
         row["interfaces"] = interfaces
         by_feature_name = [
@@ -1738,6 +1796,7 @@ def convert_design_to_spec(
             "name": row["spec_name"],
             "responsibility": row["responsibility"],
             "requirement_ids": list(refs),
+            "constraint_refs": list(row.get("resolved_constraint_refs") or []),
             "decision_ids": [str(item.get("id")) for item in matched_decisions if item.get("id")],
             "interfaces": interfaces,
             "estimate_days": float(estimate_days),
@@ -1966,21 +2025,84 @@ def convert_design_to_spec(
         if not text:
             return []
         if "(" in text or "/" in text or "、" in text or "；" in text or ":" in text or "：" in text:
-            names = re.findall(r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\(", text)
+            names = re.findall(
+                r"([A-Za-z_][A-Za-z0-9_]*(?:(?:\.|:)[A-Za-z_][A-Za-z0-9_]*)*)\s*\(",
+                text)
             return list(dict.fromkeys(names))
-        return [text] if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", text) else []
+        return [text] if re.match(
+            r"^[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|:)[A-Za-z_][A-Za-z0-9_]*)*$", text) else []
 
     module_interfaces: dict[str, dict[str, str]] = {}
+    module_ids_by_alias: dict[str, set[str]] = {}
+    catalog = design.get("reference_catalog") if isinstance(design, dict) else None
+    catalog_by_key: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(catalog, dict):
+        for row in catalog.get("modules") or []:
+            if isinstance(row, dict):
+                key = str(row.get("module_key") or "").casefold()
+                if key:
+                    catalog_by_key[key] = [
+                        item for item in (row.get("public_interfaces") or [])
+                        if isinstance(item, dict)]
     for module in modules:
         lookup: dict[str, str] = {}
+        module_id = str(module.get("id") or "")
+        module_key = str(module.get("module_key") or "")
+        for alias in (module_id, module_key, str(module.get("name") or "")):
+            if alias.strip():
+                module_ids_by_alias.setdefault(alias.strip().casefold(), set()).add(module_id)
+        interface_by_name = {}
         for interface in module.get("interfaces") or []:
             if not isinstance(interface, dict):
                 continue
             iface_id = str(interface.get("interface_id") or interface.get("name") or "")
-            for key in (interface.get("name"), iface_id):
+            name = str(interface.get("name") or "").strip()
+            if name:
+                interface_by_name[name.casefold()] = iface_id
+            for key in (name, iface_id,
+                        f"{module_key}:{name}" if module_key and name else "",
+                        f"{module_id}:{name}" if module_id and name else ""):
                 if str(key or "").strip():
-                    lookup[str(key).strip()] = iface_id
-        module_interfaces[str(module.get("id") or "")] = lookup
+                    lookup[str(key).strip().casefold()] = iface_id
+        for public in catalog_by_key.get(module_key.casefold(), []):
+            name = str(public.get("name") or "").strip()
+            catalog_id = str(public.get("interface_id") or "").strip()
+            iface_id = interface_by_name.get(name.casefold())
+            if not iface_id and catalog_id:
+                iface_id = catalog_id
+            if iface_id:
+                for alias in (catalog_id, f"{module_key}:{name}" if name else "",
+                              f"{module_key}.{name}" if name else ""):
+                    if alias.strip():
+                        lookup[alias.strip().casefold()] = iface_id
+        module_interfaces[module_id] = lookup
+
+    def resolve_resource_interface(raw_ref: str, owner_id: str) -> str | None:
+        lookup = module_interfaces.get(owner_id) or {}
+        text = str(raw_ref or "").strip()
+        if not text:
+            return None
+        direct = lookup.get(text.casefold())
+        if direct:
+            return direct
+        if "." not in text and ":" not in text:
+            return lookup.get(text.casefold())
+        sep = "." if "." in text else ":"
+        prefix, _, rest = text.partition(sep)
+        if not prefix or not rest:
+            return None
+        candidate_ids = module_ids_by_alias.get(prefix.casefold()) or set()
+        if len(candidate_ids) != 1:
+            return None
+        target_id = next(iter(candidate_ids))
+        if owner_id and target_id != owner_id:
+            return None
+        owner_key = str(module_key_by_id.get(owner_id) or "")
+        for qualified in (rest, f"{owner_key}:{rest}", f"{owner_id}:{rest}"):
+            found = lookup.get(str(qualified).strip().casefold())
+            if found:
+                return found
+        return None
 
     for resource in resources:
         definition = (resource.get("contract_definition")
@@ -2007,11 +2129,15 @@ def convert_design_to_spec(
         lookup = module_interfaces.get(owner_id) or {}
         if refs and ("(" in str(access_text) or "/" in str(access_text)
                      or "、" in str(access_text) or "；" in str(access_text)
-                     or ":" in str(access_text) or "：" in str(access_text)):
+                     or ":" in str(access_text) or "：" in str(access_text)
+                     or "." in str(access_text)):
             resolved_interfaces: list[str] = []
             unresolved_interfaces: list[str] = []
+            lookup = module_interfaces.get(owner_id) or {}
             for ref in refs:
-                iface_id = lookup.get(ref)
+                if not lookup and "." not in ref and ":" not in ref:
+                    continue
+                iface_id = resolve_resource_interface(ref, owner_id)
                 if iface_id:
                     if iface_id not in resolved_interfaces:
                         resolved_interfaces.append(iface_id)
@@ -2027,8 +2153,10 @@ def convert_design_to_spec(
                     "resource_id": resource.get("id"),
                 })
         elif refs:
-            resolved = [lookup[ref] for ref in refs if ref in lookup]
-            resource["interface_ids"] = list(dict.fromkeys(resolved))
+            resolved = [resolve_resource_interface(ref, owner_id) for ref in refs
+                        if "." in ref or ":" in ref]
+            resource["interface_ids"] = list(dict.fromkeys(
+                iface_id for iface_id in resolved if iface_id))
             resource["unresolved_interfaces"] = []
 
     # 交付物：类别、实际路径、产出模块、页面与启动关系。
@@ -2278,6 +2406,7 @@ def convert_design_to_spec(
         "deliverables": deepcopy(deliverables),
         "startup": deepcopy(startup),
         "acceptance_map": acceptance_map,
+        "reference_migrations": deepcopy(reference_migrations),
         "conversion_errors": deepcopy(errors),
     }
     return {
@@ -2293,6 +2422,7 @@ def convert_design_to_spec(
         "aliases": {key: list(value) for key, value in aliases.items()},
         "module_id_by_key": module_id_by_key,
         "errors": errors,
+        "reference_migrations": deepcopy(reference_migrations),
         "unresolved_calls": unresolved,
         "canonical": canonical,
     }
@@ -2660,9 +2790,19 @@ def _design_state_issues(snapshot: Snapshot, trial: dict[str, Any], *,
             if not interfaces:
                 problems.append("缺少接口契约")
             for interface in interfaces:
-                if not (str(interface.get("input") or "").strip()
-                        and str(interface.get("output") or "").strip()):
-                    problems.append("接口缺少输入/输出")
+                parameters = interface.get("parameters")
+                returns = interface.get("returns")
+                if (not interface.get("parameters_declared")
+                        or not isinstance(parameters, list)
+                        or not isinstance(returns, dict)
+                        or not (str(returns.get("type") or "").strip()
+                                or str(returns.get("description") or "").strip()
+                                or str(returns.get("structure") or "").strip()
+                                or returns.get("fields") or returns.get("properties"))
+                        or not (interface.get("error_defined") or "errors" in interface
+                                or "error_semantics" in interface)
+                        or not str(interface.get("caller") or "").strip()):
+                    problems.append("接口缺少结构化的参数/返回/错误/调用方契约")
                     break
             if problems:
                 add("SUPPORT_MODULE_INCOMPLETE",
@@ -2678,9 +2818,11 @@ def _design_state_issues(snapshot: Snapshot, trial: dict[str, Any], *,
             if not str(interface.get("operation") or "").strip():
                 interface_problems.append("缺少业务操作")
             parameters = interface.get("parameters")
-            if not isinstance(parameters, list) or not parameters:
-                interface_problems.append("缺少参数名称/类型/数据结构")
-            else:
+            if not interface.get("parameters_declared"):
+                interface_problems.append("缺少参数声明（无参请显式写 parameters: []）")
+            elif not isinstance(parameters, list):
+                interface_problems.append("参数声明必须是数组")
+            elif parameters:
                 for item in parameters:
                     if not isinstance(item, dict) or not str(item.get("name") or "").strip():
                         interface_problems.append("参数缺少名称")

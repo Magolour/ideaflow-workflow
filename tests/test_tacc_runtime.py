@@ -17,8 +17,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-from tacc.runtime import (RuntimeFailure, cleanup, lock_entries,
+from tacc.runtime import (RuntimeFailure, clean_env, cleanup, lock_entries,
                           prepare, run_command)
+
+
+class CleanEnvTest(unittest.TestCase):
+    def test_functional_children_decode_utf8_on_windows(self) -> None:
+        env = clean_env(Path(sys.executable))
+        self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(env["PYTHONUTF8"], "1")
 
 
 class LockRulesTest(unittest.TestCase):

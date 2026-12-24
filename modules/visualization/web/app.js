@@ -4647,6 +4647,7 @@ function jobFailureInfo(job) {
   const recoverable = err.recoverable === true || legacy;
   const remaining = Array.isArray(err.remaining_issues) ? err.remaining_issues : [];
   const conflicts = Array.isArray(err.conflicts) ? err.conflicts : [];
+  const failedGroups = Array.isArray(err.failed_groups) ? err.failed_groups : [];
   const stopReason = String(err.stop_reason || cls || code);
   const action = String(err.current_action || err.message || "需求模块执行失败");
   const recoveryTask = String(err.recovery_task || "");
@@ -4660,6 +4661,8 @@ function jobFailureInfo(job) {
   let title = "需求分析失败";
   if (cls === "internal_error") title = `内部错误（${code}）`;
   else if (cls === "provider_error") title = `模型/认证故障（${code}）`;
+  else if (cls === "draft_output_invalid") title = "草案输出格式错误";
+  else if (cls === "design_pending") title = "设计缺陷待修复";
   else if (cls === "external_blocked") title = "外部条件未落实";
   else if (conflicts.length) title = "需求约束/行为冲突";
   else if (cls === "candidate_pending") title = "候选复核未完成";
@@ -4673,7 +4676,7 @@ function jobFailureInfo(job) {
   else if (stopReason === "no_progress") title = "无有效进展";
   if (legacy) title = "需求分析失败";
   return {
-    title, cls, code, recoverable, retryAllowed, remaining, conflicts, stopReason, action,
+    title, cls, code, recoverable, retryAllowed, remaining, conflicts, failedGroups, stopReason, action,
     recoveryTask, recoveryReason, recoveryBlockedReason, failedStage, budgetExhausted,
     previousFailure: err.previous_failure && typeof err.previous_failure === "object"
       ? err.previous_failure : null,
@@ -4711,6 +4714,10 @@ function jobFailureDetailsHtml(info) {
   const conflicts = info.conflicts.length
     ? `<h5>冲突双方</h5><ul class="claim-list">${info.conflicts.map((row) => `<li><span class="mono">${esc(row.id || "")}</span><span>${esc(row.left || row.constraint || "")} ${row.right ? `↔ ${esc(row.right)}` : ""}${row.evidence ? ` · 证据：${esc(row.evidence)}` : ""}</span></li>`).join("")}</ul>`
     : "";
+  const groupLabels = {design: "设计缺陷", format: "输出格式错误", provider: "模型/认证/连接故障", internal: "内部错误"};
+  const failedGroupsHtml = (info.failedGroups || []).length
+    ? `<h5>各方案组失败原因（${info.failedGroups.length}）</h5><ul class="claim-list">${info.failedGroups.map((row) => `<li><span class="mono">${esc(row.group || "")}</span> <span class="badge tone-slate">${esc(groupLabels[row.failure_class] || row.failure_class || "未知")}</span> <span class="mono">${esc(row.code || "")}</span> ${esc(row.message || "")}</li>`).join("")}</ul>`
+    : "";
   const previous = info.previousFailure;
   const previousHtml = previous
     ? `<details class="stage-details" data-detail-key="previous-failure"><summary>上次失败（历史）</summary><div class="stage-details-body"><div class="stage-kv">`
@@ -4719,7 +4726,7 @@ function jobFailureDetailsHtml(info) {
       + (previous.next_action ? `<div class="kv"><span>上次建议</span><b>${esc(previous.next_action)}</b></div>` : "")
       + `</div></div></details>`
     : "";
-  return `<div class="stage-kv">${rows.join("")}</div>${previousHtml}${issues}${conflicts}`;
+  return `<div class="stage-kv">${rows.join("")}</div>${previousHtml}${failedGroupsHtml}${issues}${conflicts}`;
 }
 
 function jobFailureFooter(info) {
@@ -4740,8 +4747,15 @@ function jobFailureFooter(info) {
 
 function stageJobError(title, job, extraHtml = "") {
   const info = jobFailureInfo(job);
+  const currentRounds = Number(job && job.max_rounds);
+  const nextRounds = Number.isFinite(currentRounds) ? Math.min(16, currentRounds + 2) : null;
+  const canAddRounds = S.mode === "live" && info.retryAllowed && !info.budgetExhausted
+    && Number.isFinite(currentRounds) && nextRounds > currentRounds;
   const retryBtn = S.mode === "live" && info.retryAllowed
     ? `<button class="btn primary" data-retry-job>从检查点继续${info.recoveryTask ? " · " + esc(({protocol_repair:"协议修复",patch_repair:"补丁修复",missing_review:"缺失审查恢复",missing_verification:"缺失复核任务",rule_reevaluation:"规则重新评估"})[info.recoveryTask] || info.recoveryTask) : ""}</button>`
+    : "";
+  const addRoundsBtn = canAddRounds
+    ? `<button class="btn ghost" data-retry-more-rounds="${nextRounds}" title="从当前检查点继续，并把讨论轮次上限从 ${currentRounds} 提高到 ${nextRounds}">增加 2 轮并继续（${currentRounds} → ${nextRounds}）</button>`
     : "";
   const newRunBtn = S.mode === "live"
     ? `<button class="btn ghost" data-nr="idea">重新发起需求分析</button>`
@@ -4753,27 +4767,36 @@ function stageJobError(title, job, extraHtml = "") {
       <p style="white-space:pre-wrap">${esc(info.message)}</p>
       ${jobFailureDetailsHtml(info)}
       <p class="muted">${jobFailureFooter(info)}</p>
-      ${retryBtn || newRunBtn ? `<div class="row-actions">${retryBtn}${newRunBtn}</div>` : ""}
+      ${retryBtn || addRoundsBtn || newRunBtn ? `<div class="row-actions">${retryBtn}${addRoundsBtn}${newRunBtn}</div>` : ""}
     </div>
     ${extraHtml || ""}
   </div>`;
 }
 
-async function retryFailedJob() {
+async function retryFailedJob(roundsDelta = 0) {
   if (S.job && S.job.state === "error") {
     try {
+      const body = { job_id: S.job.id, expected_state_version: S.job.state_version };
+      if (roundsDelta) body.rounds_delta = roundsDelta;
       const response = await fetch("/api/job/retry", {
         method: "POST",
         headers: { "Content-Type": "application/json; charset=utf-8" },
-        body: JSON.stringify({ job_id: S.job.id, expected_state_version: S.job.state_version }),
+        body: JSON.stringify(body),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
         throw new Error(payload?.error?.message || `服务返回 ${response.status}`);
       }
-      const recoveryTask = String((S.job && S.job.error && S.job.error.recovery_task) || "");
-      const labels = {protocol_repair:"协议修复", patch_repair:"补丁修复", missing_review:"缺失审查恢复", missing_verification:"缺失复核任务", rule_reevaluation:"规则重新评估"};
-      toast(recoveryTask ? `正在执行恢复任务：${labels[recoveryTask] || recoveryTask}` : "已开始恢复：复用已完成步骤", "ok");
+      if (roundsDelta) {
+        const oldRounds = Number(S.job.max_rounds) || 6;
+        const newRounds = Number(payload.max_rounds) || oldRounds + roundsDelta;
+        S.job.max_rounds = newRounds;
+        toast(`讨论轮次上限已从 ${oldRounds} 提高到 ${newRounds}，正在从检查点继续`, "ok");
+      } else {
+        const recoveryTask = String((S.job && S.job.error && S.job.error.recovery_task) || "");
+        const labels = {protocol_repair:"协议修复", patch_repair:"补丁修复", missing_review:"缺失审查恢复", missing_verification:"缺失复核任务", rule_reevaluation:"规则重新评估"};
+        toast(recoveryTask ? `正在执行恢复任务：${labels[recoveryTask] || recoveryTask}` : "已开始恢复：复用已完成步骤", "ok");
+      }
     } catch (error) {
       toast(`重试失败：${error.message}`, "error");
       return;
@@ -7782,7 +7805,9 @@ function pageSpec() {
   const runId = (viewJobResult() && viewJobResult().run_id) || (viewRunDetail() && viewRunDetail().id);
   const specDocUrl = runId ? `/api/download?run_id=${encodeURIComponent(runId)}&artifact=spec-md` : "";
   const specJsonUrl = runId ? `/api/download?run_id=${encodeURIComponent(runId)}&artifact=spec-json` : "";
-  const specMarkdown = typeof viewJobResult()?.markdown === "string" ? viewJobResult().markdown : "";
+  const jobMarkdown = typeof viewJobResult()?.markdown === "string" ? viewJobResult().markdown : "";
+  const runMarkdown = typeof viewRunDetail()?.markdown === "string" ? viewRunDetail().markdown : "";
+  const specMarkdown = jobMarkdown || runMarkdown;
   const specDocBody = specMarkdown
     ? `<article class="md-doc">${renderMarkdownLite(specMarkdown)}</article>`
     : `<div class="doc-empty">${icon("file")}<b>设计规格文档</b><p>点击预览查看本次生成的设计规格 Markdown 正文，或直接下载。</p>${runId ? `<button class="btn ghost small" data-file-url="${specDocUrl}">预览 spec.md</button>` : ""}</div>`;
@@ -11936,6 +11961,13 @@ function bindStaticEvents() {
     if (recoverPlanBtn) { recoverPlanGeneration(); return; }
     const retryJobBtn = ev.target.closest("[data-retry-job]");
     if (retryJobBtn) { retryFailedJob(); return; }
+    const retryMoreRoundsBtn = ev.target.closest("[data-retry-more-rounds]");
+    if (retryMoreRoundsBtn) {
+      const targetRounds = Number(retryMoreRoundsBtn.dataset.retryMoreRounds);
+      const currentRounds = Number(S.job && S.job.max_rounds) || 6;
+      retryFailedJob(Math.max(1, (Number.isFinite(targetRounds) ? targetRounds : currentRounds + 2) - currentRounds));
+      return;
+    }
     const nrBtn = ev.target.closest("[data-nr]");
     if (nrBtn) { openNewRun(nrBtn.dataset.nr); return; }
     const taskRow = ev.target.closest("#view-process [data-task-row]");
@@ -12063,7 +12095,7 @@ function bindStaticEvents() {
       enterReplay();
     }
   });
-  $("#overlayRetry").addEventListener("click", retryFailedJob);
+  $("#overlayRetry").addEventListener("click", () => retryFailedJob());
   $("#modalCancel").addEventListener("click", closeModal);
   $("#modalOk").addEventListener("click", () => { if (modalHandler) modalHandler(); });
   $("#modal").addEventListener("click", (ev) => { if (ev.target.id === "modal") closeModal(); });

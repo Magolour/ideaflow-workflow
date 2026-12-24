@@ -2133,6 +2133,9 @@ FEATURES_SOURCE_REPAIR_RULE = (
 
 
 DESIGN_REPAIR_HINT = (
+    '{"design_patch":{"modules":[{"module_key":"模块键","interfaces":[],"calls":[],"depends_on":[]}],'
+    '"shared_resources":[{"id":"resource_id","owner_module":"模块键","consumers":["模块键"]}]}}'
+    '（局部补丁只写要改字段；也可用 {"replace_design":true,"design":{完整设计}}）模板：'
     '{"design":{"modules":[{"module_key":"模块键","name":"模块名",'
     '"kind":"business|support","necessity":"支撑模块必要性",'
     '"source":"支撑模块来源","responsibility":"职责与调用关系","requirement_ids":["R-01"],'
@@ -2161,7 +2164,8 @@ DESIGN_REPAIR_RULE = (
     "依赖或交付路径，只返回修正后的 design，不要改写已有 decisions、claims、packages "
     "或 estimate。必须保留已有有效需求决定和其他组结果；"
     "不得用 handleNN(str)->str 占位接口或无依据契约冒充设计。"
-    "只输出修正后的 design，不重抄 PRD 或全部 ACC；只修改任务指出的设计缺口，不改需求或伪造审查结果。"
+    "只返回本任务补丁（局部用 design_patch），不重抄 PRD 或全部 ACC；只修改任务指出的设计缺口，不改需求或伪造审查结果。"
+    "无参接口显式写 parameters: []；requirement_ids 只放 R 编号，约束放 constraint_refs；接口引用使用 reference_catalog 的 module_key + interface_id。"
     "若 tasks 指出依赖环，不得简单删除依赖边放行；必须拆分数据层与 HTTP 分发，"
     "或完整声明回调注入契约（注入方、被注入接口、参数、注册/调用时机与方向），"
     "并同步修正 calls、depends_on 与 shared_resources.consumers，使依赖图无环且真实反映调用。"
@@ -2750,7 +2754,19 @@ class LLMAgent:
             if not cleaned:
                 raise ContractError("INVALID_FIELD", "验收复核没有有效结论", "items")
             return {"items": cleaned}
-        if protocol_key in {"draft_design_repair", "design_skeleton"}:
+        if protocol_key == "draft_design_repair":
+            from .drafts import normalize_design
+            if (isinstance(data.get("design_patch"), dict)
+                    or isinstance(data.get("patch"), dict)
+                    or (str(data.get("mode") or "").casefold() == "patch"
+                        and isinstance(data.get("design"), dict))):
+                return data
+            design = normalize_design(data)
+            if not isinstance(design, dict) or not design:
+                raise ContractError("INVALID_FIELD",
+                                    "设计补齐输出必须包含 design 或 design_patch 对象", "design")
+            return {"design": design}
+        if protocol_key == "design_skeleton":
             from .drafts import normalize_design
             design = normalize_design(data)
             if not isinstance(design, dict) or not design:

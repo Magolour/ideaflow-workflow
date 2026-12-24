@@ -367,6 +367,17 @@ def _workbuddy_output(stdout: str) -> tuple[str, dict[str, Any], str | None]:
         if isinstance(sid, str) and sid:
             session_id = sid
         kind = str(event.get("type") or "")
+        if kind == "error":
+            raw_detail = event.get("error") or event.get("message") or "WorkBuddy CLI 返回错误"
+            detail = raw_detail if isinstance(raw_detail, str) else json.dumps(
+                raw_detail, ensure_ascii=False)
+            if re.search(r"authentication|login|unauthorized|未登录|登录", detail, re.I):
+                raise ContractError(
+                    "CLI_AUTH_REQUIRED",
+                    "WorkBuddy CLI 未登录，请先在该 CLI 中执行 /login", "transport")
+            if re.search(r"insufficient[_ ]quota|insufficient balance|余额不足|额度不足", detail, re.I):
+                raise ContractError("MODEL_QUOTA", detail[:300], "transport")
+            raise ContractError("CLI_TURN_FAILED", detail[:300], "transport")
         if kind == "assistant":
             message = event.get("message") or {}
             for block in message.get("content") or []:

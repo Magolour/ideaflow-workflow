@@ -136,7 +136,7 @@ class CLIBotAdapterTest(unittest.TestCase):
             self.addCleanup(adapter._cleanup_tree, Path(attempt["workspace"]).parent)
 
         with self.assertRaises(CLIBotTimeoutError):
-            run_cli_role(role("sleep", timeout_seconds=2, max_retries=2),
+            run_cli_role(role("sleep", timeout_seconds=8, max_retries=2),
                          prompt="Wait", context={}, schema=SCHEMA, validator=validate,
                          keep_workspace=True, on_attempt=capture)
         self.assertEqual(len(diagnostics), 1)

@@ -233,6 +233,79 @@ class ProjectReviewTest(unittest.TestCase):
         self.assertFalse(gate["can_confirm"])
         self.assertTrue(any("最终语义评审未通过" in item for item in gate["reasons"]))
 
+    def advisory_review_fixture(self):
+        report_file = self.root / "acceptance_report.json"
+        report_file.write_text(json.dumps({"status": "passed"}), encoding="utf-8")
+        review_file = self.root / "reviews/final-review.json"
+        review_file.parent.mkdir(parents=True, exist_ok=True)
+        review_file.write_text(json.dumps({
+            "schema_version": "1.0", "verdict": "issues_found", "status": "issues_found",
+            "summary": "advisory only",
+            "checked_acceptance": [
+                {"acceptance_id": "ACC-01", "status": "covered", "evidence": "src/app.py:1"},
+                {"acceptance_id": "ACC-02", "status": "missing", "evidence": "shard boundary"},
+            ],
+            "findings": [{
+                "severity": "advisory", "rule": "DOC-1", "file": "src/app.py", "line": 1,
+                "evidence": "suggestion only", "requirement_refs": ["R-01"],
+                "acceptance_refs": ["ACC-02"], "suggestion": "统一说明",
+            }],
+            "counts": {"blocking": 0, "advisory": 1, "total": 1},
+        }, ensure_ascii=False), encoding="utf-8")
+        review_hash = hashlib.sha256(review_file.read_bytes()).hexdigest()
+        pin = {
+            "workspace_hash": execution.digest(execution.workspace_files(self.root)),
+            "report_hash": hashlib.sha256(report_file.read_bytes()).hexdigest(),
+        }
+        checks = {
+            "t_acc": {"status": "passed", "exit_code": 0, "report_path": str(report_file)},
+            "final_review": {
+                "status": "issues_found", "verdict": "issues_found",
+                "summary": "advisory only", "counts": {"blocking": 0, "advisory": 1, "total": 1},
+                "checked_acceptance": [
+                    {"acceptance_id": "ACC-02", "status": "missing", "evidence": "shard boundary"}],
+                "findings": [{"severity": "advisory", "rule": "DOC-1"}],
+                "report_path": str(review_file), "report_hash": review_hash,
+            },
+        }
+        return pin, checks
+
+    def test_advisory_only_review_does_not_block_delivery_or_trigger_repair(self):
+        runtime = agent.RealtimeAgent(self.root, mock=False, auto_exec=True,
+                                      upload_path=self.root / "uploaded.json")
+        runtime.spec = SPEC
+        runtime.started = True
+        runtime.tasks = {
+            "T1": {"task_id": "T1", "name": "say hi", "kind": "code", "priority": 1,
+                   "suggested_role": "ai", "deliverable": "src/app.py", "acceptance_items": [],
+                   "status": "done", "attempts": 1, "last_error": "", "artifact_ids": [],
+                   "evidence": []},
+            "FR-R1": {"task_id": "FR-R1", "name": "final repair", "kind": "assembly",
+                      "priority": 1, "suggested_role": "ai", "deliverable": "repair",
+                      "acceptance_items": [], "status": "skipped", "attempts": 1,
+                      "last_error": "", "artifact_ids": [], "evidence": []},
+        }
+        pin, checks = self.advisory_review_fixture()
+        runtime._verification_pin = pin
+        runtime.delivery_checks = checks
+        runtime.delivery = {"delivery_id": "DLV-0001", "status": "draft", "items": []}
+        gate = runtime.delivery_gate()
+        self.assertTrue(gate["can_confirm"], gate)
+        self.assertTrue(gate.get("advisory_only"))
+        self.assertEqual(gate.get("advisory_count"), 1)
+        self.assertFalse(runtime._schedule_final_review_repair(checks["final_review"]))
+        self.assertFalse(runtime.pending_gates)
+
+        runtime.delivery = None
+        runtime.delivery_checks = checks
+        runtime._verification_pin = pin
+        called = []
+        runtime.provider = lambda *a, **kw: called.append(a) or {}
+        runtime._maybe_complete()
+        self.assertIsNotNone(runtime.delivery)
+        self.assertEqual(runtime.status, "delivery_pending")
+        self.assertEqual(called, [])
+
     def test_final_review_deterministic_doc_repair_skips_llm_and_refreshes_manifest(self):
         import workbench_tacc
 

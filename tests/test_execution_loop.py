@@ -77,7 +77,7 @@ class CandidateTest(unittest.TestCase):
         replace.assert_called_once()
         src, dst = map(Path, replace.call_args.args)
         self.assertEqual(src.parent, dst.parent)
-        self.assertEqual(dst, self.source.resolve())
+        self.assertEqual(dst.resolve(), self.source.resolve())
 
     def test_failure_preserves_source(self):
         result = self.verify(b"VALUE = 2\n")

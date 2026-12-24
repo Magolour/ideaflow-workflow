@@ -165,6 +165,124 @@ if __name__ == "__main__":
             codes = {issue["code"] for issue in result["issues"]}
             self.assertIn("MODULE_NOT_CALLED", codes)
 
+    def test_dispatch_table_with_getattr_counts_module_call(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            project = self.write(Path(folder), """import calc.core as core
+from calc import orphan
+
+ROUTES = {("GET", "/run"): (core, "add")}
+
+def dispatch(key):
+    module, name = ROUTES.get(key, (None, ""))
+    handler = getattr(module, name)
+    return handler(1, 2)
+
+print(dispatch(("GET", "/run")))
+""")
+            package = project / "src/calc"
+            (package / "core.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+            (package / "orphan.py").write_text("def unused(): return 0\n", encoding="utf-8")
+            scaffold = make_scaffold(["MOD-CORE"])
+            self.assertEqual("passed", anti_shell.check(
+                project, scaffold, "src/calc/cli.py")["status"])
+            scaffold["modules"].append(
+                {"module_id": "OTHER", "import_path": "calc.orphan"})
+            scaffold["assembly"]["must_import_modules"].append("OTHER")
+            result = anti_shell.check(project, scaffold, "src/calc/cli.py")
+            self.assertEqual([(i["module_id"], i["code"]) for i in result["issues"]],
+                             [("OTHER", "MODULE_NOT_CALLED")])
+
+    def test_unused_table_and_unrelated_getattr_do_not_count(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            project = self.write(Path(folder), """import calc.core as core
+
+ROUTES = {("GET", "/run"): (core, "add")}
+
+class Box:
+    value = 1
+
+def helper(box):
+    return getattr(box, "value")
+
+print(helper(Box()))
+""")
+            (project / "src/calc/core.py").write_text("def add(a, b): return a + b\n",
+                                                       encoding="utf-8")
+            result = anti_shell.check(project, make_scaffold(["MOD-CORE"]),
+                                      "src/calc/cli.py")
+            self.assertEqual("failed", result["status"])
+            self.assertIn("MODULE_NOT_CALLED",
+                          {issue["code"] for issue in result["issues"]})
+
+    def test_fetched_handler_without_call_does_not_count(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            project = self.write(Path(folder), """import calc.core as core
+
+ROUTES = {("GET", "/run"): (core, "add")}
+
+def dispatch(key):
+    module, name = ROUTES.get(key, (None, ""))
+    handler = getattr(module, name)
+    return handler
+
+print(dispatch(("GET", "/run")))
+""")
+            (project / "src/calc/core.py").write_text("def add(a, b): return a + b\n",
+                                                       encoding="utf-8")
+            result = anti_shell.check(project, make_scaffold(["MOD-CORE"]),
+                                      "src/calc/cli.py")
+            self.assertEqual("failed", result["status"])
+            self.assertIn("MODULE_NOT_CALLED",
+                          {issue["code"] for issue in result["issues"]})
+
+    def test_missing_export_is_reported_and_not_called(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            project = self.write(Path(folder), """import calc.core as core
+
+ROUTES = {("GET", "/run"): (core, "missing")}
+
+def dispatch(key):
+    module, name = ROUTES.get(key, (None, ""))
+    handler = getattr(module, name)
+    return handler(1, 2)
+
+print(dispatch(("GET", "/run")))
+""")
+            (project / "src/calc/core.py").write_text("def add(a, b): return a + b\n",
+                                                       encoding="utf-8")
+            result = anti_shell.check(project, make_scaffold(["MOD-CORE"]),
+                                      "src/calc/cli.py")
+            codes = {issue["code"] for issue in result["issues"]}
+            self.assertEqual("failed", result["status"])
+            self.assertIn("EXPORT_NOT_FOUND", codes)
+            self.assertIn("MODULE_NOT_CALLED", codes)
+
+    def test_unresolved_dispatch_needs_runtime_route_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            project = self.write(Path(folder), """import calc.core as core
+
+ROUTES = {("GET", "/run"): (core, "add")}
+
+def dispatch(key, name):
+    module, _ = ROUTES.get(key, (None, ""))
+    handler = getattr(module, name)
+    return handler(1, 2)
+
+print(dispatch(("GET", "/run"), "add"))
+""")
+            (project / "src/calc/core.py").write_text("def add(a, b): return a + b\n",
+                                                       encoding="utf-8")
+            scaffold = make_scaffold(["MOD-CORE"])
+            pending = anti_shell.check(project, scaffold, "src/calc/cli.py")
+            self.assertEqual("failed", pending["status"])
+            self.assertIn("DISPATCH_UNVERIFIED",
+                          {issue["code"] for issue in pending["issues"]})
+            self.assertTrue(pending["pending_verification"])
+            confirmed = anti_shell.check(
+                project, scaffold, "src/calc/cli.py",
+                runtime_evidence=[{"method": "GET", "path": "/run"}])
+            self.assertEqual("passed", confirmed["status"], confirmed["issues"])
+
     def test_dynamic_import_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             project = self.write(

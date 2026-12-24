@@ -151,6 +151,67 @@ class ScaffoldContractTest(unittest.TestCase):
                          ["web/admin.html", "web/student.html"])
         self.assertEqual([], sc.validate_contract(contract, "scaffold-contract.schema.json"))
 
+    def test_web_module_with_python_main_and_assets_keeps_additional_files(self):
+        spec = {
+            "spec_id": "SPEC-WEB-2",
+            "app_type": "web",
+            "delivery_contract": {
+                "app_type": "web", "interaction": "web", "delivery": "multi_file",
+                "launch": "http", "entry": "web/login.html", "allows_backend": True,
+                "offline": True, "allows_network": False,
+                "allows_external_dependencies": False,
+                "required_artifacts": ["server.py", "web/login.html", "web/admin.html"],
+                "source": "user_requirement",
+            },
+            "acceptance": [{"id": "ACC-01", "text": "页面可用", "module_ids": ["M-01"]}],
+            "modules": [{
+                "id": "M-01", "name": "运行入口",
+                "write_paths": ["start.sh", "server.py", "web/login.html",
+                                "web/admin.html", "web/app.js"],
+                "interfaces": [{
+                    "name": "handle_request",
+                    "signature": "handle_request(method: str, path: str, payload: dict) -> tuple[int, dict]",
+                    "input_contract": "method 为 HTTP 方法，path 为请求路径，payload 为 JSON 请求体",
+                    "output_contract": "返回 (status_code, json_body) 二元组",
+                    "errors": ["ValueError"],
+                    "caller": "start.sh",
+                }],
+            }],
+        }
+        contract = sc.build_scaffold_contract(spec)
+        module = contract["modules"][0]
+        self.assertEqual(module["file_path"], "server.py")
+        self.assertEqual(module["additional_files"],
+                         ["web/login.html", "web/admin.html", "web/app.js"])
+        self.assertEqual([], sc.validate_contract(contract, "scaffold-contract.schema.json"))
+
+    def test_web_natural_language_entry_falls_back_to_concrete_entry(self):
+        spec = {
+            "spec_id": "SPEC-WEB-3",
+            "app_type": "web",
+            "delivery_contract": {
+                "app_type": "web", "interaction": "web", "delivery": "multi_file",
+                "launch": "http", "entry": "前端登录页", "allows_backend": True,
+                "offline": True, "allows_network": False,
+                "allows_external_dependencies": False,
+                "required_artifacts": ["多页面前端源码", "本地后端源码"],
+                "source": "user_requirement",
+            },
+            "acceptance": [{"id": "ACC-01", "text": "服务可用", "module_ids": ["M-01"]}],
+            "modules": [{
+                "id": "M-01", "name": "运行入口", "write_paths": ["server.py"],
+                "interfaces": [{
+                    "name": "handle_request",
+                    "signature": "handle_request(method: str, path: str, payload: dict) -> tuple[int, dict]",
+                    "input_contract": "method/path/payload",
+                    "output_contract": "status 与 JSON",
+                    "errors": ["ValueError"], "caller": "main.py",
+                }],
+            }],
+        }
+        contract = sc.build_scaffold_contract(spec)
+        self.assertEqual(contract["assembly"]["entry_file"], "main.py")
+
     def test_unknown_dependency_rejected(self):
         spec = load_spec()
         spec["modules"][1]["depends_on"] = ["M-99"]

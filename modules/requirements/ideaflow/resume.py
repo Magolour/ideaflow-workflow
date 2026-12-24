@@ -38,7 +38,8 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
                           events: EventLog, *, agent: Agent,
                           progress: Callable[[str], None] | None = None,
                           on_progress_event: Callable[[dict[str, Any]], None] | None = None,
-                          change_request_root: Path | None = None) -> RunResult:
+                          change_request_root: Path | None = None,
+                          max_rounds: int | None = None) -> RunResult:
     """恢复路径继续未完成的基线审查/修订/复核，并同样经过发布门禁。"""
     import hashlib
     from .baseline import (Baseline, POLICY_TEXT, REVIEW_PROTOCOL_VERSION,
@@ -54,6 +55,14 @@ def _resume_with_baseline(target: Path, data: dict[str, Any], board: Blackboard,
 
     say = progress or (lambda message: None)
     baseline = Baseline.from_json(board.baseline)
+    if max_rounds is not None:
+        current_limit = int(baseline.budget.get("limit") or 6)
+        wanted_limit = int(max_rounds)
+        if wanted_limit > current_limit:
+            baseline.budget["limit"] = wanted_limit
+            baseline.budget["round_limit_extended"] = {
+                "from": current_limit, "to": wanted_limit, "at": now_iso()}
+            data["max_rounds"] = wanted_limit
     feedback_scope = baseline.budget.get("human_feedback_scope") or {}
     completed_substages = set() if feedback_scope else {
         row["stage"] for row in events.events if row.get("stage") and row["stage"] != "gate"}
@@ -1907,10 +1916,13 @@ def resume_final_gate(path: str | Path, *, agent: Agent | None = None,
                       handoff_to_spec: bool = False,
                       progress: Callable[[str], None] | None = None,
                       on_progress_event: Callable[[dict[str, Any]], None] | None = None,
-                      change_request_root: str | Path | None = None) -> RunResult:
+                      change_request_root: str | Path | None = None,
+                      max_rounds: int | None = None) -> RunResult:
     """加载最终门检查点，只重跑分诊、人工门、收敛和 Proposal。"""
     source = Path(path)
     data = load_checkpoint(source)
+    if max_rounds is not None and int(max_rounds) > int(data.get("max_rounds") or 6):
+        data["max_rounds"] = int(max_rounds)
     target = source.parent
     checkpoint_stage = str(data.get("stage") or "")
     board = Blackboard.from_snapshot(data["board"])
@@ -1936,7 +1948,8 @@ def resume_final_gate(path: str | Path, *, agent: Agent | None = None,
                            (target.parent.parent if target.parent.name == "discussion" else target))
             result = _resume_with_baseline(target, data, board, events, agent=agent,
                                            progress=progress, on_progress_event=on_progress_event,
-                                           change_request_root=change_root)
+                                           change_request_root=change_root,
+                                           max_rounds=max_rounds)
         except ContractError as error:
             if on_checkpoint and await_answers and answer_gate and error.code == "REQUIREMENT_GATE_FAILED":
                 on_checkpoint("req_discussion_gate", "需求发布门禁未通过")

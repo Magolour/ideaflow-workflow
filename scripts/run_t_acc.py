@@ -823,8 +823,26 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
         if static_web_manifest:
             anti = anti_shell.check_static(scaffold, cases, results)
         else:
+            case_by_id = {str(case.get("case_id")): case for case in cases}
+            runtime_routes = []
+            for row in results:
+                if row.get("status") != "passed":
+                    continue
+                case = case_by_id.get(str(row.get("case_id")))
+                if not case or str(case.get("executor") or "cli") not in {
+                        "http", "page", "browser"}:
+                    continue
+                execution = case.get("execution")
+                if not isinstance(execution, dict):
+                    continue
+                path = execution.get("path")
+                if isinstance(path, str) and path:
+                    runtime_routes.append({
+                        "method": str(execution.get("method") or "GET"),
+                        "path": path})
             anti = anti_shell.check(context.project_root, scaffold,
-                                    str(scaffold["assembly"]["entry_file"]))
+                                    str(scaffold["assembly"]["entry_file"]),
+                                    runtime_evidence=runtime_routes)
         anti_path = out_path.parent / "anti_shell.json"
         atomic_write_json(anti_path, anti)
         evidence.append(_evidence_entry(anti_path))

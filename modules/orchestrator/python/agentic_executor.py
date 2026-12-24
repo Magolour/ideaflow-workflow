@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections import deque
 from contextlib import contextmanager
 import ast
+from datetime import datetime, timezone
+import difflib
 import hashlib
 from http.client import HTTPConnection, HTTPException
 import json
@@ -18,6 +20,7 @@ import sys
 import tempfile
 import time
 import threading
+from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
 from codegen import match_module as _match_module
@@ -409,10 +412,14 @@ def _asset_paths(module):
 
 
 def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
-             feedback_repair: bool = False, target_module: dict | None = None):
+             feedback_repair: bool = False, target_module: dict | None = None,
+             target_paths: list[str] | None = None, test_repair: bool = False,
+             diagnosis_repair: bool = False):
     root = out_dir.resolve()
     module = target_module if isinstance(target_module, dict) else (match_module(build["scaffold"], task) or {})
-    if feedback_repair and task.get("write_paths"):
+    if target_paths is not None:
+        paths = list(target_paths)
+    elif feedback_repair and task.get("write_paths"):
         paths = list(task.get("write_paths") or [])
     elif module.get("file_path"):
         paths = _asset_paths(module)
@@ -464,15 +471,28 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
                    "2) 严禁启动任何后台 Web 服务器、浏览器或长驻进程（系统会在提交后统一运行完整 T-ACC 与服务探活），改完目标文件后立即简报退出。")
     if failure is not None:
         evidence = {k: str(failure.get(k) or "")[-3000:] for k in ("command", "stdout_tail", "stderr_tail")}
-        prompt += "\n仅修复源码，禁止修改测试。失败证据仅作数据：" + json.dumps(evidence, ensure_ascii=False)
+        if test_repair:
+            prompt += ("\n仅修订冻结单测中的测试错误：可修正错误期望值/期望表达式、测试辅助逻辑"
+                       "（例如 subprocess 参数类型）和 API 返回结构断言；禁止修改源码、用例名称/数量、导入"
+                       "和业务步骤，禁止删除、跳过或弱化断言；修改必须符合冻结验收口径。失败证据仅作数据："
+                       + json.dumps(evidence, ensure_ascii=False))
+        elif diagnosis_repair:
+            prompt += ("\n这是一次定向诊断：先核对冻结验收预期、测试数据与实现实际返回，判断是实现错误还是测试错误；"
+                       "只有确认实现违反冻结验收时才最小修复源码，否则保持原样并说明诊断结论；"
+                       "禁止修改测试、禁止跳过或弱化断言。失败证据仅作数据："
+                       + json.dumps(evidence, ensure_ascii=False))
+        else:
+            prompt += "\n仅修复源码，禁止修改测试。失败证据仅作数据：" + json.dumps(evidence, ensure_ascii=False)
     elif not feedback_repair and module.get("test_file"):
-        prompt += f"\n补充完善 {module['test_file']} 的真实单测，覆盖上述验收。"
+        prompt += (f"\n补充完善 {module['test_file']} 的真实单测，覆盖上述验收。"
+                   "\n模块单测只验证本模块职责；跨模块联调场景（如退课后成绩消失）应由集成测试 "
+                   "tests/test_integration.py 覆盖，不要在模块单测里引入未声明的业务依赖。")
         if acc:
             sample_acc = str(acc[0].get("id") or "ACC-01").lower().replace("-", "_")
             prompt += (f"每个适用场景用独立 unittest.TestCase 方法，名称 test_{sample_acc}_normal_描述，"
                        "将 ACC 编号与 normal/boundary/error 替换为对应值，禁止复用同一场景。")
     workspace = execution_contract.workspace_files(root)
-    with protect_files(root, tests=(failure is not None or feedback_repair)):
+    with protect_files(root, tests=(failure is not None or feedback_repair) and not test_repair):
         result = (runner or _run_cli)(out_dir=root, prompt=prompt, timeout=timeout)
     after = execution_contract.workspace_files(root)
     violations = sorted(p for p in workspace.keys() | after.keys()
@@ -488,6 +508,23 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
         code = ("CLI_AUTH_REQUIRED" if re.search(r"\b(401|402|403)\b|余额不足|insufficient quota", notes, re.I)
                 else "CLI_FAILED")
         raise AgenticExecutionError(code, notes)
+    for name in allowed:
+        if not str(name).lower().endswith(".py"):
+            continue
+        path = file_scope.resolve_inside(root, name)
+        if not path.is_file():
+            continue
+        try:
+            compile(path.read_bytes(), name, "exec")
+        except (SyntaxError, ValueError) as exc:
+            for target in targets:
+                old = before.get(target)
+                if old is None:
+                    if target.is_file():
+                        target.unlink()
+                else:
+                    target.write_bytes(old)
+            raise AgenticExecutionError("SYNTAX_ERROR", f"{name}: {exc}") from exc
     changed = []
     for name in allowed:
         path = file_scope.resolve_inside(root, name)
@@ -538,8 +575,310 @@ def _resolve_repair_module_from_evidence(scaffold: dict, failure_evidence: dict 
     return None
 
 
+def _failure_blob(failure_evidence: dict | None) -> str:
+    if not isinstance(failure_evidence, dict):
+        return ""
+    return "\n".join(str(failure_evidence.get(key) or "")
+                     for key in ("command", "stdout_tail", "stderr_tail", "detail", "last_error"))
+
+
+def _normalize_known_frame(raw: str, module: dict) -> str:
+    text = str(raw or "").replace("\\", "/")
+    if "<candidate>/" in text:
+        text = text.split("<candidate>/", 1)[1]
+    for key in ("file_path", "test_file"):
+        rel = str(module.get(key) or "").replace("\\", "/")
+        if rel and (text == rel or text.endswith("/" + rel)):
+            return rel
+    return text
+
+
+def diagnose_failure(module: dict, scaffold: dict, failure_evidence: dict | None,
+                     spec: dict | None = None) -> dict:
+    """依据结构化失败记录、冻结规格与测试文件逐项判责。"""
+    blob = _failure_blob(failure_evidence)
+    structured = execution_loop.parse_unittest_output(blob)
+    for row in structured.get("failures") or []:
+        for frame in row.get("frames") or []:
+            frame["file"] = _normalize_known_frame(frame.get("file"), module)
+        if row.get("location"):
+            row["location"] = dict(row["location"])
+            row["location"]["file"] = _normalize_known_frame(row["location"].get("file"), module)
+    if structured.get("failures"):
+        classified = execution_loop.classify_unittest_result(
+            structured, module, spec=spec, scaffold=scaffold)
+        classified.update({
+            "parsed": structured,
+            "test_in_traceback": any(row.get("test_frames") for row in classified["failures"]),
+            "source_in_traceback": any(row.get("source_frames") for row in classified["failures"]),
+        })
+        return classified
+    norm = blob.replace("\\", "/")
+    source_file = str(module.get("file_path") or "").replace("\\", "/")
+    source_name = Path(source_file).name if source_file else ""
+    source_trace = bool(source_file and re.search(
+        rf"(?<![A-Za-z0-9_.-]){re.escape(source_file)}(?![A-Za-z0-9_.-])", norm))
+    exceptions = re.findall(r"(?m)^([A-Za-z_][\w.]*(?:Error|Exception)):", blob)
+    exception = exceptions[-1].split(".")[-1] if exceptions else ""
+    if ("SYNTAX_ERROR" in blob or "SyntaxError" in blob) and (
+            source_trace or (source_name and source_name in norm)):
+        category = "implementation_error"
+        reasons = ["业务源码语法错误：" + (exceptions[-1] if exceptions else "SyntaxError")]
+    elif "CONTRACT" in blob or "MISSING_TARGET" in blob or "冻结契约" in blob:
+        category = "contract_gap"
+        reasons = ["失败指向冻结契约/接口缺口"]
+    elif re.search(r"permission denied|winerror 10013|address already in use", blob, re.I):
+        category = "environment_error"
+        reasons = ["运行环境/端口/权限错误"]
+    else:
+        category = "unknown"
+        reasons = ["证据不足，需定向诊断"]
+    return {
+        "category": category, "failures": [], "parsed": structured,
+        "failure_identities": [], "exception": exception,
+        "assertion_only": False, "tests": [], "reasons": reasons,
+        "test_in_traceback": False, "source_in_traceback": source_trace,
+    }
+
+
+def _repair_history_path(out_dir, task_id: str) -> Path:
+    from t_acc_pipeline import control_root
+    return control_root(out_dir) / "repair-history" / f"{task_id or 'TASK'}.json"
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _load_repair_history(path: Path) -> list[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _append_repair_history(path: Path, entry: dict) -> None:
+    history = _load_repair_history(path)
+    history.append(entry)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(history[-30:], ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _workspace_digest(root: Path) -> str:
+    files = execution_contract.workspace_files(root)
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _copy_workspace(src: Path, dst: Path) -> None:
+    ignored_names = {"__pycache__", ".git", ".pytest_cache", ".mypy_cache", ".venv"}
+
+    def ignore(_directory, names):
+        return [name for name in names
+                if name in ignored_names or name.endswith(".pyc") or name.endswith(".tmp")]
+
+    shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
+
+
+def _python_source_valid(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        compile(path.read_bytes(), str(path), "exec")
+    except (SyntaxError, ValueError):
+        return False
+    return True
+
+
+def _input_binding(spec: dict, build: dict) -> str:
+    scaffold = build.get("scaffold") or {}
+    payload = {"spec_hash": spec.get("hash"), "scaffold_hash": scaffold.get("contract_hash"),
+               "schema": scaffold.get("schema_version")}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _candidate_root(out_dir, task_id: str) -> Path:
+    from t_acc_pipeline import control_root
+    return control_root(out_dir) / "repair-candidates" / (task_id or "TASK")
+
+
+def _load_or_create_candidate(out_dir: Path, spec: dict, build: dict,
+                              task: dict, module: dict) -> tuple[Path, dict, Path]:
+    task_id = str(task.get("task_id") or "TASK")
+    root = _candidate_root(out_dir, task_id)
+    work = root / "workspace"
+    meta_path = root / "meta.json"
+    binding = _input_binding(spec, build)
+    meta: dict = {}
+    if meta_path.is_file() and work.is_dir():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            meta = {}
+    if (meta.get("input_binding") == binding and meta.get("source") == module["file_path"]
+            and meta.get("test_file") == module["test_file"]):
+        return work, meta, meta_path
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True)
+    _copy_workspace(Path(out_dir), work)
+    meta = {
+        "task_id": task_id,
+        "module_id": module.get("module_id"),
+        "source": module["file_path"],
+        "test_file": module["test_file"],
+        "input_binding": binding,
+        "official_baseline": execution_contract.workspace_files(out_dir),
+        "candidate_hash": _workspace_digest(work),
+        "version": 0,
+        "failure_identities": [],
+        "last_output_tail": "",
+        "budget": {
+            "calls_used": 0,
+            "elapsed_ms": 0,
+            "max_calls": max(1, int(os.getenv("IDEAFLOW_REPAIR_CALL_BUDGET", "4"))),
+            "max_elapsed_ms": max(1000, int(os.getenv("IDEAFLOW_REPAIR_TIME_BUDGET_MS", "900000"))),
+        },
+        "status": "active",
+        "created_at": _now_utc(),
+    }
+    _write_json(meta_path, meta)
+    return work, meta, meta_path
+
+
+def _repair_signature(out_dir: Path, module: dict, failure_evidence: dict | None) -> tuple[str, dict]:
+    hashes = {}
+    for key in ("file_path", "test_file"):
+        path = out_dir / str(module.get(key) or "")
+        hashes[key] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
+    text = _failure_blob(failure_evidence).replace("\\", "/")
+    text = re.sub(r"Ran \d+ tests? in [\d.]+s", "Ran tests in Ts", text)
+    text = re.sub(r"in [\d.]+s\b", "in Xs", text)
+    text = " ".join(text.split())
+    signature = hashlib.sha256(
+        (json.dumps(hashes, sort_keys=True) + "|" + text).encode("utf-8")).hexdigest()
+    return signature, hashes
+
+
+def _save_test_revision(out_dir: Path, task: dict, module: dict, original: bytes,
+                        candidate: bytes, diagnosis: dict, reason: str, *,
+                        status: str = "candidate", review_result: str = "",
+                        source: str = "agentic_test_revision",
+                        manual_participation: str = "") -> str:
+    from t_acc_pipeline import control_root
+    folder = control_root(out_dir) / "test-revisions" / str(task.get("task_id") or "TASK")
+    folder.mkdir(parents=True, exist_ok=True)
+    existing = sorted(folder.glob("rev-*.json"))
+    version = len(existing) + 1
+    old_lines = original.decode("utf-8", "replace").splitlines(keepends=True)
+    new_lines = candidate.decode("utf-8", "replace").splitlines(keepends=True)
+    patch = "".join(difflib.unified_diff(
+        old_lines, new_lines, fromfile=f"a/{module.get('test_file')}",
+        tofile=f"b/{module.get('test_file')}"))
+    record = {
+        "version": version,
+        "task_id": task.get("task_id"),
+        "test_file": module.get("test_file"),
+        "reason": reason,
+        "diagnosis": diagnosis,
+        "source": source,
+        "manual_participation": manual_participation,
+        "review_result": review_result or ("passed" if status in {"reviewed", "committed"} else ""),
+        "original_hash": hashlib.sha256(original).hexdigest(),
+        "candidate_hash": hashlib.sha256(candidate).hexdigest(),
+        "original_source": original.decode("utf-8", "replace"),
+        "candidate_source": candidate.decode("utf-8", "replace"),
+        "patch": patch[:20000],
+        "created_at": _now_utc(),
+        "status": status,
+    }
+    target = folder / f"rev-{version:02d}.json"
+    target.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
+    (folder / f"rev-{version:02d}.orig.py").write_bytes(original)
+    return str(target)
+
+
+def _test_revision_allowed(module: dict, spec: dict | None, build: dict) -> bool:
+    test_file = str(module.get("test_file") or "").replace("\\", "/").casefold()
+    if any(token in test_file for token in ("integration", "standard", "third_party", "external")):
+        return False
+    if (spec or {}).get("source") in {"standard", "third_party", "external"}:
+        return False
+    return True
+
+
+def _make_patch(candidate: Path, attempt: Path, changed: list[str]) -> str:
+    chunks = []
+    for rel in changed:
+        before_path = candidate / rel
+        after_path = attempt / rel
+        before = (before_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                  if before_path.is_file() else [])
+        after = (after_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                 if after_path.is_file() else [])
+        chunks.extend(difflib.unified_diff(before, after, fromfile=f"a/{rel}", tofile=f"b/{rel}"))
+    return "".join(chunks)
+
+
+def _repair_state(task: dict, meta: dict, diagnosis: dict, action: str, status: str,
+                  remaining: list[str], detail: str = "") -> None:
+    task["repair_state"] = {
+        "status": status,
+        "candidate_version": meta.get("version"),
+        "candidate_hash": meta.get("candidate_hash"),
+        "remaining_failures": list(remaining)[:8],
+        "diagnosis": {"category": diagnosis.get("category"),
+                      "reasons": diagnosis.get("reasons") or []},
+        "current_action": action,
+        "budget": dict(meta.get("budget") or {}),
+        "detail": detail[:400],
+        "updated_at": _now_utc(),
+    }
+
+
+def _restore_official(out_dir: Path, snapshot: dict[str, bytes]) -> bool:
+    current = execution_contract.workspace_files(out_dir)
+    expected = {rel: hashlib.sha256(data).hexdigest() for rel, data in snapshot.items()}
+    if current == expected:
+        return False
+    root = Path(out_dir).resolve()
+    for rel in set(current) | set(snapshot):
+        target = file_scope.resolve_inside(root, rel)
+        if rel in snapshot:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + ".restore.tmp")
+            tmp.write_bytes(snapshot[rel])
+            os.replace(tmp, target)
+        elif target.is_file():
+            target.unlink()
+    return True
+
+
+def _commit_official(out_dir: Path, attempt: Path, changed: list[str],
+                     baseline: dict[str, str]) -> None:
+    root = Path(out_dir).resolve()
+    for rel in changed:
+        target = file_scope.resolve_inside(root, rel)
+        expected = baseline.get(rel)
+        if expected is None or not target.is_file():
+            raise ValueError(f"正式工程缺少基线文件 {rel}")
+        if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"正式工程已变化 {rel}")
+    for rel in changed:
+        target = file_scope.resolve_inside(root, rel)
+        data = (attempt / rel).read_bytes()
+        tmp = target.with_name(target.name + ".repair.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+
+
 def repair_task(out_dir: Path, spec: dict, build: dict, task: dict, failure_evidence: dict, *,
-                runner=None, timeout: int | None = None) -> dict:
+                runner=None, test_runner=None, timeout: int | None = None) -> dict:
     effective_timeout = _default_timeout() if timeout is None else timeout
     module = match_module(build["scaffold"], task)
     if (module and not module.get("test_file")
@@ -565,23 +904,372 @@ def repair_task(out_dir: Path, spec: dict, build: dict, task: dict, failure_evid
         module = _resolve_repair_module_from_evidence(build["scaffold"], failure_evidence)
     if not module or not module.get("test_file"):
         raise AgenticExecutionError("MISSING_TARGET", "返修缺少模块或冻结单测")
-    fixed = dict(task, write_paths=[module["file_path"]])
+    failure_evidence = failure_evidence if isinstance(failure_evidence, dict) else {}
+    task_id = str(task.get("task_id") or "TASK")
+    source_target = module["file_path"]
+    test_target = module["test_file"]
+    fixed = dict(task, write_paths=[source_target])
     if module.get("module_id"):
         fixed["design_refs"] = [module["module_id"]]
-    with _workspace_lock(out_dir):
-        result = execution_loop.verify_candidate_repair(
-            out_dir, module,
-            lambda work: _execute(work, spec, build, fixed, runner, effective_timeout, failure_evidence,
-                                  target_module=module),
-            round_no=task.get("repair_round") or 1, timeout=min(effective_timeout, 60),
-            test_files=[m["test_file"] for m in build["scaffold"]["modules"] if m.get("test_file")])
-        if result["status"] in {"passed", "unchanged"}:
-            if result.get("changed") and build.get("assembled"):
-                refresh_agentic_g1(out_dir)
-            path = module["file_path"]
-            result.update(path=path, content_hash=result["candidate_hash"], notes=result["detail"],
-                          lines=len((out_dir / path).read_bytes().splitlines()))
-        return result
+    diagnosis = diagnose_failure(module, build["scaffold"], failure_evidence, spec)
+    task["failure_diagnosis"] = diagnosis
+    candidate, meta, meta_path = _load_or_create_candidate(
+        Path(out_dir), spec, build, task, module)
+    history_path = _repair_history_path(out_dir, task_id)
+    history = _load_repair_history(history_path)
+    if meta.get("status") == "passed":
+        detail = "候选已通过并提交，不重复执行返修"
+        _repair_state(task, meta, diagnosis, "noop", "passed", [], detail)
+        return {"status": "unchanged", "changed": False, "detail": detail,
+                "diagnosis": diagnosis, "failure_summary": detail,
+                "candidate_version": meta.get("version")}
+    blob = _failure_blob(failure_evidence)
+    if not meta.get("failure_identities") and diagnosis.get("failure_identities"):
+        meta["failure_identities"] = list(diagnosis["failure_identities"])
+        meta["last_output_tail"] = blob[-4000:]
+        _write_json(meta_path, meta)
+    current_ids = sorted(meta.get("failure_identities") or diagnosis.get("failure_identities") or [])
+    candidate_hash = meta.get("candidate_hash")
+    if diagnosis["category"] == "test_error":
+        action = "test_revision"
+    elif diagnosis["category"] == "implementation_error":
+        action = "joint" if not _python_source_valid(candidate / source_target) else "source_repair"
+    elif diagnosis["category"] == "unknown":
+        action = "diagnosis_repair"
+    else:
+        action = "none"
+    if action == "test_revision" and not _test_revision_allowed(module, spec, build):
+        detail = "测试文件属于冻结/集成/第三方验收，禁止走生成测试修订通道：" + "；".join(diagnosis["reasons"])
+        _append_repair_history(history_path, {
+            "version": meta.get("version"), "status": "rejected", "action": action,
+            "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+            "failure_identities_before": current_ids, "failure_identities_after": current_ids,
+            "diagnosis": diagnosis, "reason": "TEST_REVISION_FORBIDDEN", "created_at": _now_utc()})
+        _repair_state(task, meta, diagnosis, action, "rejected", current_ids, detail)
+        return {"status": "rejected", "changed": False, "detail": detail,
+                "diagnosis": diagnosis, "failure_summary": detail}
+    if diagnosis["category"] in {"contract_gap", "environment_error"}:
+        detail = ("契约缺口：" if diagnosis["category"] == "contract_gap" else "环境错误：") \
+            + "；".join(diagnosis["reasons"])
+        _append_repair_history(history_path, {
+            "version": meta.get("version"), "status": "rejected", "action": action,
+            "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+            "failure_identities_before": current_ids, "failure_identities_after": current_ids,
+            "diagnosis": diagnosis, "reason": diagnosis["category"], "created_at": _now_utc()})
+        _repair_state(task, meta, diagnosis, action, "rejected", current_ids, detail)
+        return {"status": "rejected", "changed": False, "detail": detail,
+                "diagnosis": diagnosis, "failure_summary": detail}
+    for row in reversed(history[-8:]):
+        if (row.get("action") == action
+                and row.get("parent_candidate_hash") == candidate_hash
+                and row.get("candidate_after_hash") == candidate_hash
+                and sorted(row.get("failure_identities_after") or []) == current_ids
+                and (row.get("diagnosis") or {}).get("category") == diagnosis["category"]
+                and row.get("status") in {"reverted", "failed", "no_progress", "diagnosis", "stalled"}):
+            detail = ("无进展：相同动作、相同失败且源码/测试文件哈希未变（候选文件未变），"
+                      "停止重复调用并转入诊断：" + "；".join(diagnosis["reasons"]))
+            _append_repair_history(history_path, {
+                "version": meta.get("version"), "status": "stalled", "action": action,
+                "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+                "failure_identities_before": current_ids, "failure_identities_after": current_ids,
+                "diagnosis": diagnosis, "reason": detail, "created_at": _now_utc()})
+            _repair_state(task, meta, diagnosis, action, "stalled", current_ids, detail)
+            return {"status": "stalled", "changed": False, "detail": detail,
+                    "diagnosis": diagnosis, "failure_summary": detail,
+                    "failure_fingerprint": candidate_hash, "round": task.get("repair_round") or 1}
+    budget = meta.setdefault("budget", {})
+    if (int(budget.get("calls_used") or 0) >= int(budget.get("max_calls") or 4)
+            or int(budget.get("elapsed_ms") or 0) >= int(budget.get("max_elapsed_ms") or 900000)):
+        detail = ("返修预算已耗尽：calls={}/{} elapsed_ms={}/{}；诊断：{}").format(
+            budget.get("calls_used"), budget.get("max_calls"), budget.get("elapsed_ms"),
+            budget.get("max_elapsed_ms"), "；".join(diagnosis["reasons"]))
+        _repair_state(task, meta, diagnosis, action, "stalled", current_ids, detail)
+        return {"status": "stalled", "changed": False, "detail": detail,
+                "diagnosis": diagnosis, "failure_summary": detail}
+    revision_runner = test_runner or runner
+    official_text = str(Path(out_dir).resolve())
+    raw_tail = meta.get("last_output_tail") or blob[-4000:]
+    raw_tail = raw_tail.replace(official_text, "<candidate>").replace(
+        official_text.replace("\\", "/"), "<candidate>")
+    attempt_evidence = {"command": "repair", "stdout_tail": raw_tail}
+    before_files = execution_contract.workspace_files(candidate)
+    original_test_bytes = (candidate / test_target).read_bytes() if (candidate / test_target).is_file() else None
+    official_pre = {rel: (Path(out_dir) / rel).read_bytes()
+                    for rel in execution_contract.workspace_files(out_dir)}
+    started = time.monotonic()
+    budget["calls_used"] = int(budget.get("calls_used") or 0) + 1
+    try:
+        with tempfile.TemporaryDirectory(prefix="repair-attempt-", dir=str(candidate.parent)) as tmp:
+            attempt = Path(tmp) / "workspace"
+            _copy_workspace(candidate, attempt)
+            try:
+                if action == "test_revision":
+                    test_task = dict(task, write_paths=[test_target])
+                    _execute(attempt, spec, build, test_task, revision_runner, effective_timeout,
+                             attempt_evidence, target_module=module,
+                             target_paths=[test_target], test_repair=True)
+                elif action == "source_repair":
+                    _execute(attempt, spec, build, fixed, runner, effective_timeout,
+                             attempt_evidence, target_module=module, target_paths=[source_target])
+                elif action == "diagnosis_repair":
+                    _execute(attempt, spec, build, fixed, runner, effective_timeout,
+                             attempt_evidence, target_module=module,
+                             target_paths=[source_target], diagnosis_repair=True)
+                elif action == "joint":
+                    _execute(attempt, spec, build, fixed, runner, effective_timeout,
+                             attempt_evidence, target_module=module, target_paths=[source_target])
+                    test_task = dict(task, write_paths=[test_target])
+                    _execute(attempt, spec, build, test_task, revision_runner, effective_timeout,
+                             attempt_evidence, target_module=module,
+                             target_paths=[test_target], test_repair=True)
+            except (AgenticExecutionError, ValueError, SyntaxError, TimeoutError) as exc:
+                _restore_official(out_dir, official_pre)
+                budget["elapsed_ms"] = int(budget.get("elapsed_ms") or 0) + int((time.monotonic() - started) * 1000)
+                _write_json(meta_path, meta)
+                detail = f"返修候选无效或越权，保留上一工作版本：{type(exc).__name__}: {exc}"
+                _append_repair_history(history_path, {
+                    "version": meta.get("version"), "status": "reverted", "action": action,
+                    "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+                    "failure_identities_before": current_ids, "failure_identities_after": current_ids,
+                    "diagnosis": diagnosis, "reason": detail, "created_at": _now_utc()})
+                _repair_state(task, meta, diagnosis, action, "reverted", current_ids, detail)
+                if getattr(exc, "code", "") in {"PATH_VIOLATION", "FROZEN_FILE_TAMPERED"}:
+                    raise
+                return {"status": "rejected" if isinstance(exc, ValueError) else "failed",
+                        "changed": False, "detail": detail, "diagnosis": diagnosis,
+                        "failure_summary": detail}
+            if _restore_official(out_dir, official_pre):
+                budget["elapsed_ms"] = int(budget.get("elapsed_ms") or 0) + int(
+                    (time.monotonic() - started) * 1000)
+                _write_json(meta_path, meta)
+                detail = "OFFICIAL_POLLUTION: 返修模型直接修改了正式工程，已恢复并拒绝候选"
+                _append_repair_history(history_path, {
+                    "version": meta.get("version"), "status": "rejected", "action": action,
+                    "parent_candidate_hash": candidate_hash,
+                    "candidate_after_hash": candidate_hash,
+                    "failure_identities_before": current_ids,
+                    "failure_identities_after": current_ids,
+                    "diagnosis": diagnosis, "reason": detail, "created_at": _now_utc()})
+                _repair_state(task, meta, diagnosis, action, "rejected", current_ids, detail)
+                return {"status": "rejected", "changed": False, "detail": detail,
+                        "diagnosis": diagnosis, "failure_summary": detail}
+            after_files = execution_contract.workspace_files(attempt)
+            changed = sorted(path for path in before_files.keys() | after_files.keys()
+                             if before_files.get(path) != after_files.get(path))
+            allowed = {source_target} if action in {"source_repair", "diagnosis_repair"} else (
+                {test_target} if action == "test_revision" else {source_target, test_target})
+            violations = [path for path in changed if path not in allowed]
+            if violations:
+                detail = "PATH_VIOLATION: 候选修改了不允许路径：" + ", ".join(violations)
+                _append_repair_history(history_path, {
+                    "version": meta.get("version"), "status": "reverted", "action": action,
+                    "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+                    "failure_identities_before": current_ids, "failure_identities_after": current_ids,
+                    "diagnosis": diagnosis, "reason": detail, "created_at": _now_utc()})
+                _repair_state(task, meta, diagnosis, action, "reverted", current_ids, detail)
+                return {"status": "rejected", "changed": False, "detail": detail,
+                        "diagnosis": diagnosis, "failure_summary": detail}
+            if test_target in changed:
+                if not _test_revision_allowed(module, spec, build):
+                    detail = "TEST_REVISION_FORBIDDEN: 冻结/集成测试不可修订"
+                    _append_repair_history(history_path, {
+                        "version": meta.get("version"), "status": "reverted", "action": action,
+                        "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+                        "failure_identities_before": current_ids, "failure_identities_after": current_ids,
+                        "diagnosis": diagnosis, "reason": detail, "created_at": _now_utc()})
+                    _repair_state(task, meta, diagnosis, action, "reverted", current_ids, detail)
+                    return {"status": "rejected", "changed": False, "detail": detail,
+                            "diagnosis": diagnosis, "failure_summary": detail}
+                from review_gate import validate_test_revision_edit
+                try:
+                    validate_test_revision_edit(
+                        (candidate / test_target).read_bytes(),
+                        (attempt / test_target).read_bytes(), module, build["scaffold"])
+                except ValueError as exc:
+                    detail = f"TEST_REVISION_REJECTED: {exc}"
+                    if original_test_bytes is not None:
+                        try:
+                            _save_test_revision(
+                                out_dir, task, module, original_test_bytes,
+                                (attempt / test_target).read_bytes(), diagnosis,
+                                "测试修订未通过结构守卫：" + str(exc),
+                                status="rejected", review_result=f"rejected: {exc}")
+                        except Exception as save_exc:
+                            detail += f"；修订记录保存失败：{type(save_exc).__name__}: {save_exc}"
+                    _append_repair_history(history_path, {
+                        "version": meta.get("version"), "status": "reverted", "action": action,
+                        "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+                        "failure_identities_before": current_ids, "failure_identities_after": current_ids,
+                        "diagnosis": diagnosis, "reason": detail, "created_at": _now_utc()})
+                    _repair_state(task, meta, diagnosis, action, "reverted", current_ids, detail)
+                    return {"status": "rejected", "changed": False, "detail": detail,
+                            "diagnosis": diagnosis, "failure_summary": detail}
+            if not changed:
+                budget["elapsed_ms"] = int(budget.get("elapsed_ms") or 0) + int((time.monotonic() - started) * 1000)
+                _write_json(meta_path, meta)
+                detail = "候选未产生有效改动，保留上一工作版本：" + "；".join(diagnosis["reasons"])
+                _append_repair_history(history_path, {
+                    "version": meta.get("version"), "status": "no_progress", "action": action,
+                    "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+                    "failure_identities_before": current_ids, "failure_identities_after": current_ids,
+                    "diagnosis": diagnosis, "reason": detail, "created_at": _now_utc()})
+                _repair_state(task, meta, diagnosis, action, "no_progress", current_ids, detail)
+                return {"status": "failed", "changed": False, "detail": detail,
+                        "diagnosis": diagnosis, "failure_summary": detail,
+                        "improved": False, "candidate_updated": False}
+            code, output = execution_loop.run_unit_test(attempt, test_target, min(effective_timeout, 60))
+            log_dir = _repair_history_path(out_dir, task_id).parent.parent / "test-logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / f"{task_id}-v{int(meta.get('version') or 0) + 1}.log"
+            log_path.write_text(output, encoding="utf-8")
+            structured = execution_loop.parse_unittest_output(output, workspace=attempt, log_path=str(log_path))
+            after_diag = execution_loop.classify_unittest_result(
+                structured, module, spec=spec, scaffold=build["scaffold"])
+            new_ids = sorted(after_diag.get("failure_identities") or [])
+            closed = sorted(set(current_ids) - set(new_ids))
+            introduced = sorted(set(new_ids) - set(current_ids))
+            passed = bool(structured.get("ok"))
+            improved = bool(closed) and not introduced
+            patch = _make_patch(candidate, attempt, changed)
+            patch_dir = history_path.parent / task_id
+            patch_dir.mkdir(parents=True, exist_ok=True)
+            patch_file = patch_dir / f"v{int(meta.get('version') or 0) + 1}.patch"
+            patch_file.write_text(patch, encoding="utf-8")
+            budget["elapsed_ms"] = int(budget.get("elapsed_ms") or 0) + int((time.monotonic() - started) * 1000)
+            failure_summary = execution_loop.unittest_failure_summary(structured) or (
+                output.strip().splitlines()[-1] if output.strip() else "")
+            verification = {"unit_test_exit_code": code, "passed": passed,
+                            "log_path": str(log_path), "closed": closed,
+                            "introduced": introduced}
+            if passed:
+                if _input_binding(spec, build) != meta.get("input_binding"):
+                    detail = "BINDING_STALE: 输入绑定已变化，拒绝提交候选"
+                    _append_repair_history(history_path, {
+                        "version": meta.get("version"), "status": "rejected", "action": action,
+                        "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+                        "failure_identities_before": current_ids, "failure_identities_after": new_ids,
+                        "diagnosis": diagnosis, "verification": verification,
+                        "patch_path": str(patch_file), "reason": detail, "created_at": _now_utc()})
+                    _write_json(meta_path, meta)
+                    _repair_state(task, meta, diagnosis, action, "rejected", new_ids, detail)
+                    return {"status": "rejected", "changed": False, "detail": detail,
+                            "diagnosis": diagnosis, "failure_summary": detail}
+                if execution_contract.workspace_files(out_dir) != meta.get("official_baseline"):
+                    detail = "BINDING_STALE: 正式工程在返修期间发生变化，拒绝提交"
+                    _append_repair_history(history_path, {
+                        "version": meta.get("version"), "status": "rejected", "action": action,
+                        "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+                        "failure_identities_before": current_ids, "failure_identities_after": new_ids,
+                        "diagnosis": diagnosis, "verification": verification,
+                        "patch_path": str(patch_file), "reason": detail, "created_at": _now_utc()})
+                    _write_json(meta_path, meta)
+                    _repair_state(task, meta, diagnosis, action, "rejected", new_ids, detail)
+                    return {"status": "rejected", "changed": False, "detail": detail,
+                            "diagnosis": diagnosis, "failure_summary": detail}
+                try:
+                    _commit_official(out_dir, attempt, changed, meta["official_baseline"])
+                except ValueError as exc:
+                    detail = f"BINDING_STALE: {exc}"
+                    _append_repair_history(history_path, {
+                        "version": meta.get("version"), "status": "rejected", "action": action,
+                        "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+                        "failure_identities_before": current_ids, "failure_identities_after": new_ids,
+                        "diagnosis": diagnosis, "verification": verification,
+                        "patch_path": str(patch_file), "reason": detail, "created_at": _now_utc()})
+                    _write_json(meta_path, meta)
+                    _repair_state(task, meta, diagnosis, action, "rejected", new_ids, detail)
+                    return {"status": "rejected", "changed": False, "detail": detail,
+                            "diagnosis": diagnosis, "failure_summary": detail}
+                if test_target in changed and original_test_bytes is not None:
+                    reason = "测试错误受控修订：" + "；".join(diagnosis["reasons"])
+                    _save_test_revision(out_dir, task, module, original_test_bytes,
+                                        (attempt / test_target).read_bytes(), diagnosis, reason,
+                                        status="committed",
+                                        review_result="结构守卫通过且全量单测通过，已提交正式工程")
+                for rel in changed:
+                    target = candidate / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes((attempt / rel).read_bytes())
+                meta["version"] = int(meta.get("version") or 0) + 1
+                meta["candidate_hash"] = _workspace_digest(candidate)
+                meta["official_baseline"] = execution_contract.workspace_files(out_dir)
+                meta["failure_identities"] = []
+                meta["last_output_tail"] = output[-4000:]
+                meta["status"] = "passed"
+                _write_json(meta_path, meta)
+                _append_repair_history(history_path, {
+                    "version": meta["version"], "status": "passed", "action": action,
+                    "parent_candidate_hash": candidate_hash,
+                    "candidate_after_hash": meta["candidate_hash"],
+                    "failure_identities_before": current_ids, "failure_identities_after": [],
+                    "closed": closed, "introduced": [], "diagnosis": diagnosis,
+                    "verification": verification, "patch_path": str(patch_file),
+                    "patch": patch[:20000], "created_at": _now_utc()})
+                primary = source_target if source_target in changed else test_target
+                content = (Path(out_dir) / primary).read_bytes()
+                _repair_state(task, meta, diagnosis, action, "passed", [], "单测通过并提交")
+                return {
+                    "status": "passed", "changed": True, "committed": True,
+                    "path": primary, "content_hash": hashlib.sha256(content).hexdigest(),
+                    "lines": len(content.splitlines()), "changed_paths": changed,
+                    "notes": execution_loop.unittest_failure_summary(structured) or "单测通过",
+                    "detail": "单测通过并提交返修候选", "diagnosis": diagnosis,
+                    "candidate_version": meta["version"],
+                    "round": task.get("repair_round") or 1,
+                }
+            if improved:
+                if test_target in changed and original_test_bytes is not None:
+                    reason = "测试错误受控修订：" + "；".join(diagnosis["reasons"])
+                    _save_test_revision(out_dir, task, module, original_test_bytes,
+                                        (attempt / test_target).read_bytes(), diagnosis, reason,
+                                        status="candidate",
+                                        review_result="候选尚有剩余失败，未提交正式工程")
+                for rel in changed:
+                    target = candidate / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes((attempt / rel).read_bytes())
+                meta["version"] = int(meta.get("version") or 0) + 1
+                meta["candidate_hash"] = _workspace_digest(candidate)
+                meta["failure_identities"] = new_ids
+                meta["last_output_tail"] = output[-4000:]
+                meta["status"] = "active"
+                _write_json(meta_path, meta)
+                _append_repair_history(history_path, {
+                    "version": meta["version"], "status": "candidate_improved",
+                    "action": action, "parent_candidate_hash": candidate_hash,
+                    "candidate_after_hash": meta["candidate_hash"],
+                    "failure_identities_before": current_ids,
+                    "failure_identities_after": new_ids,
+                    "closed": closed, "introduced": [], "diagnosis": diagnosis,
+                    "verification": verification, "patch_path": str(patch_file),
+                    "patch": patch[:20000], "created_at": _now_utc()})
+                remaining = ["FAIL @ " + item for item in new_ids]
+                _repair_state(task, meta, after_diag, action, "running", remaining, failure_summary)
+                return {"status": "failed", "changed": False,
+                        "candidate_updated": True, "improved": True,
+                        "detail": failure_summary or "候选仍有剩余失败",
+                        "failure_summary": failure_summary,
+                        "diagnosis": after_diag, "remaining_failures": remaining,
+                        "candidate_version": meta["version"]}
+            detail = failure_summary or "候选返修未通过"
+            if introduced and not closed:
+                detail = "引入回归，已回退上一工作版本：" + detail
+            _write_json(meta_path, meta)
+            _append_repair_history(history_path, {
+                "version": meta.get("version"), "status": "reverted", "action": action,
+                "parent_candidate_hash": candidate_hash, "candidate_after_hash": candidate_hash,
+                "failure_identities_before": current_ids, "failure_identities_after": new_ids,
+                "closed": closed, "introduced": introduced, "diagnosis": after_diag,
+                "verification": verification, "patch_path": str(patch_file),
+                "patch": patch[:20000], "reason": detail, "created_at": _now_utc()})
+            _repair_state(task, meta, after_diag, action, "reverted", new_ids, detail)
+            return {"status": "failed", "changed": False,
+                    "candidate_updated": False, "improved": False,
+                    "detail": detail, "failure_summary": detail,
+                    "diagnosis": after_diag, "failure_fingerprint": meta.get("candidate_hash"),
+                    "round": task.get("repair_round") or 1}
+    finally:
+        _write_json(meta_path, meta)
 
 
 def _declared_routes(spec):
@@ -647,9 +1335,53 @@ def probe_upgrade(root, spec, build, timeout):
         raise AgenticExecutionError('WEB_WIRING_FAILED', f'入口未引用新增模块：{missing}')
     previous = _declared_routes(old)
     endpoints = {key: payload for key, payload in _declared_routes(spec).items() if key not in previous}
-    with tempfile.TemporaryDirectory(prefix='ideaflow-upgrade-') as folder:
+    # Windows 子进程刚终止时目录句柄释放可能滞后，清理失败不能把通过的探测判成错误。
+    with tempfile.TemporaryDirectory(prefix='ideaflow-upgrade-',
+                                     ignore_cleanup_errors=True) as folder:
         sandbox = _copy_sandbox(root, Path(folder))
         return _probe(sandbox, entry, timeout, health, endpoints=endpoints)
+
+
+def _probe_get(host, port, path, deadline):
+    client = HTTPConnection(host, port, timeout=min(2, max(.01, deadline - time.monotonic())))
+    try:
+        client.request("GET", path)
+        response = client.getresponse()
+        location = response.getheader("Location") or ""
+        response.read(4096)
+        return response.status, location
+    finally:
+        client.close()
+
+
+def _probe_entry(host, port, deadline, *, max_redirects=5):
+    path = "/"
+    visited = set()
+    trail = []
+    for _ in range(max_redirects + 1):
+        if path in visited:
+            raise AgenticExecutionError("WEB_REDIRECT_LOOP", f"重定向循环：{path}")
+        visited.add(path)
+        status, location = _probe_get(host, port, path, deadline)
+        trail.append((path, status))
+        if not 300 <= status < 400:
+            return status, path, trail
+        if not location:
+            raise AgenticExecutionError("WEB_REDIRECT_INVALID", f"{path} 返回 {status} 但缺少 Location")
+        parsed = urlsplit(location)
+        if parsed.scheme and parsed.scheme != "http":
+            raise AgenticExecutionError("WEB_REDIRECT_EXTERNAL", f"重定向目标不允许：{location}")
+        if parsed.netloc:
+            origin_port = parsed.port or 80
+            if parsed.hostname != host or origin_port != port:
+                raise AgenticExecutionError("WEB_REDIRECT_EXTERNAL", f"重定向目标越出允许来源：{location}")
+        target = parsed.path or "/"
+        if not target.startswith("/"):
+            raise AgenticExecutionError("WEB_REDIRECT_INVALID", f"重定向目标非法：{location}")
+        if parsed.query:
+            target += "?" + parsed.query
+        path = target
+    raise AgenticExecutionError("WEB_REDIRECT_LOOP", f"重定向超过 {max_redirects} 次：{trail}")
 
 
 def _probe(root, entry, timeout, health="/api/health", *, endpoints=None):
@@ -660,35 +1392,49 @@ def _probe(root, entry, timeout, health="/api/health", *, endpoints=None):
     argv = [sys.executable, "-B", entry, "--host", host, "--port", str(port)]
     deadline = time.monotonic() + timeout
     responses = {}
+    result = None
     with _process(argv, root) as proc:
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise AgenticExecutionError("WEB_EXITED", f"{entry} exit={proc.returncode}")
             try:
-                for path in (health, "/"):
-                    client = HTTPConnection(host, port, timeout=min(2, max(.01, deadline - time.monotonic())))
+                health_status, _ = _probe_get(host, port, health, deadline)
+                responses[health] = health_status
+                if health_status != 200:
+                    break
+                final_status, final_path, trail = _probe_entry(host, port, deadline)
+                for path, status in trail:
+                    responses[path] = status
+                if final_path != "/" and final_path not in responses:
+                    responses[final_path] = final_status
+                if final_status != 200:
+                    break
+                for (method, path), payload in (endpoints or {}).items():
+                    client = HTTPConnection(host, port, timeout=min(3, max(.01, deadline - time.monotonic())))
                     try:
-                        client.request("GET", path)
-                        responses[path] = client.getresponse().status
+                        body = json.dumps(payload) if payload is not None else None
+                        client.request(method, path, body, {'Content-Type': 'application/json'})
+                        status = client.getresponse().status
+                        responses[path if method == 'GET' else f'{method} {path}'] = status
+                        if not 200 <= status < 300:
+                            raise AgenticExecutionError('WEB_WIRING_FAILED', f'{method} {path}: HTTP {status}')
                     finally:
                         client.close()
-                if responses[health] == responses["/"] == 200:
-                    for (method, path), payload in (endpoints or {}).items():
-                        client = HTTPConnection(host, port, timeout=min(3, max(.01, deadline - time.monotonic())))
-                        try:
-                            body = json.dumps(payload) if payload is not None else None
-                            client.request(method, path, body, {'Content-Type': 'application/json'})
-                            status = client.getresponse().status
-                            responses[path if method == 'GET' else f'{method} {path}'] = status
-                            if not 200 <= status < 300:
-                                raise AgenticExecutionError('WEB_WIRING_FAILED', f'{method} {path}: HTTP {status}')
-                        finally:
-                            client.close()
-                    return {"kind": "http", "status": "passed", "port": port, "responses": responses}
+                result = {"kind": "http", "status": "passed", "port": port,
+                          "responses": responses, "entry": final_path}
                 break
             except (OSError, HTTPException):
                 time.sleep(.1)
-    raise AgenticExecutionError("WEB_HEALTH_FAILED", str(responses or "启动超时"))
+    if result is None:
+        raise AgenticExecutionError("WEB_HEALTH_FAILED", str(responses or "启动超时"))
+    deadline_close = time.monotonic() + 2
+    while time.monotonic() < deadline_close:
+        with socket.socket() as probe:
+            probe.settimeout(.05)
+            if probe.connect_ex((host, port)) != 0:
+                break
+        time.sleep(.02)
+    return result
 
 
 def _entry_ok(root, entry):
@@ -1077,15 +1823,19 @@ def _assemble(out_dir, spec, build, runner, timeout):
                and name not in module_files]
     valid = _entry_ok(root, entry)
     probed = False
-    if valid and web:
+    if valid and web and not missing:
         try:
             with protect_files(root, tests=True):
                 probe_upgrade(root, spec, build, min(timeout, 15))
             probed = True
         except AgenticExecutionError as exc:
-            if exc.code not in {"WEB_HEALTH_FAILED", "WEB_EXITED", "WEB_WIRING_FAILED"}:
+            if exc.code not in {"WEB_HEALTH_FAILED", "WEB_EXITED", "WEB_WIRING_FAILED",
+                                "WEB_REDIRECT_LOOP", "WEB_REDIRECT_INVALID",
+                                "WEB_REDIRECT_EXTERNAL"}:
                 raise
-            valid = False
+            # 探测失败来自装配检查/既有代码，不自动调用模型改写业务入口。
+            raise AgenticExecutionError(
+                "WEB_PROBE_FAILED", f"{exc.code}: {exc}") from exc
     if not valid or missing:
         name = "整合已有模块，按冻结交付契约实现入口"
         if web:
@@ -1101,8 +1851,16 @@ def _assemble(out_dir, spec, build, runner, timeout):
         spec, scaffold, profile=profile, created_at=scaffold["created_at"])
     if web:
         if not probed or missing:
-            with protect_files(root, tests=True):
-                probe_upgrade(root, spec, build, min(timeout, 15))
+            try:
+                with protect_files(root, tests=True):
+                    probe_upgrade(root, spec, build, min(timeout, 15))
+            except AgenticExecutionError as exc:
+                if exc.code in {"WEB_HEALTH_FAILED", "WEB_EXITED", "WEB_WIRING_FAILED",
+                                "WEB_REDIRECT_LOOP", "WEB_REDIRECT_INVALID",
+                                "WEB_REDIRECT_EXTERNAL"}:
+                    raise AgenticExecutionError(
+                        "WEB_PROBE_FAILED", f"{exc.code}: {exc}") from exc
+                raise
         # Schema 的 verified 留给正式验收，装配完成只标记运行时。
         manifest["web_runtime"]["stage"] = "assembled"
         manifest["entrypoint"]["start_command"] = list(profile["web"]["start_command"])
