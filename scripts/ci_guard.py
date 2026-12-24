@@ -123,6 +123,8 @@ def run_group(group: Group, timeout: float = DEFAULT_TIMEOUT) -> dict:
         env = {key: value for key, value in os.environ.items()
                if not key.upper().startswith("GIT_CONFIG_")}
         env.update(PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+        # 测试用假 Key 只用于通过 live 配置检查；真正需要负向断言的用例会自行清空环境。
+        env.setdefault("AI_API_KEY", "ci-test-key")
         env["PYTHONPATH"] = str(group.cwd)
         try:
             proc = subprocess.run([sys.executable, str(RUNNER), str(result_path), *group.args],

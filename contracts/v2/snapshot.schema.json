@@ -32,6 +32,16 @@
     "hash": {
       "$ref": "enums.schema.json#/$defs/hash"
     },
+    "hash_version": {
+      "type": "integer",
+      "minimum": 2,
+      "description": "快照哈希口径版本；3 起冻结验收语义"
+    },
+    "acceptance_protocol_version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "冻结验收语义使用的解析协议版本"
+    },
     "created_at": {
       "$ref": "enums.schema.json#/$defs/timestamp"
     },
@@ -240,6 +250,81 @@
             "items": {
               "type": "string"
             }
+          },
+          "acceptance_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "稳定验收 ID 列表；与 acceptance 顺序一致"
+          },
+          "acceptance_protocol_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "acceptance_semantics": {
+            "type": "array",
+            "description": "随快照冻结的验收解析结果（前提、动作、预期与原文）",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source_id",
+                "body",
+                "raw",
+                "input",
+                "expected",
+                "action",
+                "preconditions",
+                "parse_status",
+                "ambiguity_reason"
+              ],
+              "properties": {
+                "source_id": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "raw": {
+                  "type": "string"
+                },
+                "input": {
+                  "type": "string"
+                },
+                "expected": {
+                  "type": "string"
+                },
+                "action": {
+                  "type": "string"
+                },
+                "preconditions": {
+                  "type": "string"
+                },
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "parse_status": {
+                  "type": "string",
+                  "enum": [
+                    "structured",
+                    "ambiguous",
+                    "needs_normalization",
+                    "conversion_failed"
+                  ]
+                },
+                "ambiguity_reason": {
+                  "type": "string"
+                },
+                "protocol_version": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
           }
         }
       }
@@ -271,6 +356,40 @@
           },
           "at": {
             "$ref": "enums.schema.json#/$defs/timestamp"
+          },
+          "parent_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parent_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "derivation": {
+            "type": "string"
+          },
+          "source_protocol_version": {
+            "type": "integer"
+          },
+          "acceptance_protocol_version": {
+            "type": "integer"
+          },
+          "change_request_id": {
+            "type": "string"
+          },
+          "feedback_id": {
+            "type": "string"
+          },
+          "review": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
           }
         }
       }

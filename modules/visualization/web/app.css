@@ -2401,6 +2401,14 @@ table.grid td { max-width: 460px; line-height: 1.65; }
 .live-role-chip.is-failed { background: #FEF2F2; border-color: #FECACA; color: #B91C1C; }
 
 .disc-feed { display: grid; gap: 12px; }
+.disc-room-card .disc-feed {
+  height: 62vh; max-height: 640px; min-height: 320px;
+  overflow-y: auto; overscroll-behavior: contain;
+  padding-right: 4px; align-content: start;
+}
+.disc-room-card .disc-feed::-webkit-scrollbar { width: 8px; }
+.disc-room-card .disc-feed::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 999px; }
+.disc-room-card .disc-feed::-webkit-scrollbar-track { background: transparent; }
 .disc-msg { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 11px; align-items: start; }
 .disc-avatar {
   width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center;
@@ -2411,6 +2419,8 @@ table.grid td { max-width: 460px; line-height: 1.65; }
   border: 1px solid #E6EBF3; border-radius: 4px 14px 14px 14px;
   background: #fff; box-shadow: 0 1px 2px rgba(15,23,42,.03), 0 8px 22px -20px rgba(15,23,42,.3);
 }
+.disc-avatar--human { background: #DCFCE7; color: #15803D; }
+.disc-msg--human .disc-bubble { border-color: #BBF7D0; background: #F0FDF4; }
 .disc-msg--objection .disc-bubble { border-color: #FDE68A; background: #FFFDF7; }
 .disc-msg--response .disc-bubble { border-color: #BBF7D0; background: #F8FFFB; }
 .disc-msg--decision .disc-bubble { border-color: #BFDBFE; background: #F8FBFF; }
@@ -2425,6 +2435,7 @@ table.grid td { max-width: 460px; line-height: 1.65; }
   background: #EEF2FF; border-radius: 5px; padding: 1px 6px;
 }
 .disc-time { margin-left: auto; font-size: 10.5px; color: #94A3B8; font-family: var(--mono); }
+.disc-stage { font-size: 10.5px; color: #4F46E5; background: #EEF2FF; border-radius: 999px; padding: 1px 7px; white-space: nowrap; }
 .disc-text { font-size: 13px; line-height: 1.75; color: #1E293B; white-space: pre-wrap; overflow-wrap: anywhere; }
 .disc-sub {
   margin-top: 8px; padding: 7px 10px; border-left: 3px solid #C7D2FE; border-radius: 0 8px 8px 0;
@@ -2432,6 +2443,9 @@ table.grid td { max-width: 460px; line-height: 1.65; }
   overflow-wrap: anywhere;
 }
 .disc-sub b { color: #334155; font-weight: 650; }
+.disc-more { margin-top: 8px; font-size: 12px; color: #475569; }
+.disc-more > summary { cursor: pointer; color: #4F46E5; font-weight: 600; }
+.disc-more[open] > summary { margin-bottom: 4px; }
 .disc-tags { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
 .disc-typing { display: flex; gap: 6px; align-items: center; color: #6366F1; font-size: 12px; font-weight: 550; }
 .typing-dots { display: inline-flex; gap: 3px; }
@@ -2492,11 +2506,13 @@ table.grid td { max-width: 460px; line-height: 1.65; }
   width: min(560px, 94vw); padding: 0; border-radius: 18px; border: 1px solid rgba(255,255,255,.6);
   box-shadow: 0 32px 80px -24px rgba(15,23,42,.5), 0 2px 8px rgba(15,23,42,.08);
   overflow: hidden;
+  max-height: min(92vh, calc(100vh - 32px));
+  display: flex; flex-direction: column;
 }
-.modal-card > header { padding: 18px 20px 14px; background: linear-gradient(180deg,#fff,#FAFBFE); border-bottom-color: #EEF2F7; }
+.modal-card > header { padding: 18px 20px 14px; background: linear-gradient(180deg,#fff,#FAFBFE); border-bottom-color: #EEF2F7; flex: 0 0 auto; }
 .modal-card > header h3 { font-size: 16px; font-weight: 700; }
-.modal-body { padding: 18px 20px; }
-.modal-card > footer { padding: 14px 20px; background: #FAFBFE; border-top-color: #EEF2F7; }
+.modal-body { padding: 18px 20px; overflow-y: auto; min-height: 0; flex: 1 1 auto; overscroll-behavior: contain; }
+.modal-card > footer { padding: 14px 20px; background: #FAFBFE; border-top-color: #EEF2F7; flex: 0 0 auto; }
 .modal-card.wide { width: min(940px, 94vw); }
 dialog {
   border: 1px solid #E5EAF3; border-radius: 18px; box-shadow: 0 32px 80px -24px rgba(15,23,42,.45);
@@ -2825,6 +2841,27 @@ dialog::backdrop { background: rgba(15,23,42,.45); backdrop-filter: blur(4px); }
 .feedback-record details { margin-top: 8px; }
 .feedback-record summary { cursor: pointer; }
 .feedback-record p { overflow-wrap: anywhere; white-space: pre-wrap; }
+.change-alignment {
+  margin: 0 0 10px; padding: 7px 10px; border-radius: 8px;
+  background: #F1F5F9; color: #475569; font-size: 12px; white-space: normal;
+}
+.change-alignment.is-pending { background: #FEF3C7; color: #92400E; }
+.change-alignment.is-blocked { background: #FEE2E2; color: #991B1B; }
+.change-tag {
+  display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px;
+  background: #EEF2FF; color: #4338CA; font-size: 11px; font-weight: 500; vertical-align: middle;
+}
+.change-status-note { color: #92400E; }
+.change-status-note.is-blocked { color: #991B1B; font-weight: 600; }
+.change-preview {
+  margin: 8px 0; padding: 9px 11px; border: 1px solid #E0E7FF;
+  border-radius: 9px; background: #F8FAFF; font-size: 12.5px;
+}
+.change-preview p { margin: 4px 0; }
+.change-preview ul { margin: 6px 0 6px 18px; padding: 0; }
+.change-preview li { margin: 3px 0; }
+.change-preview details { margin: 5px 0; }
+.change-preview summary { cursor: pointer; }
 .snap-item-list { max-height: 360px; overflow: auto; gap: 6px; }
 .snap-item-list li {
   display: grid; grid-template-columns: 58px minmax(0, 1fr) auto; gap: 8px; align-items: start;
@@ -3657,3 +3694,24 @@ table.tradeoff-grid td.tradeoff-cell { padding: 8px 0; border: 0; vertical-align
   max-width: 100%;
   overflow-wrap: anywhere;
 }
+
+/* 需求阶段结构化执行步骤 */
+.stage-progress-card h4 { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.stage-current { margin-left:auto; font-size:12px; font-weight:500; color:var(--muted,#667085); }
+.stage-steps { list-style:none; margin:12px 0; padding:0; display:flex; flex-direction:column; gap:8px; }
+.stage-step { display:flex; align-items:center; gap:10px; padding:10px 12px; border:1px solid var(--line,#e4e7ec); border-radius:10px; background:#fff; }
+.stage-step .step-marker { width:20px; text-align:center; font-weight:700; color:#98a2b3; }
+.stage-step.done { background:#f0fdf4; border-color:#bbf7d0; }
+.stage-step.done .step-marker { color:#16a34a; }
+.stage-step.running { border-color:#818cf8; box-shadow:0 0 0 2px rgba(99,102,241,.08); }
+.stage-step.running .step-marker { color:#4f46e5; }
+.stage-step .step-label { flex:1; min-width:0; }
+.stage-step .step-state { font-size:12px; color:#667085; white-space:nowrap; }
+.stage-step.running .step-state { color:#4f46e5; font-weight:600; }
+
+/* 设计规格验收标准：全宽卡片排版，避免窄表格逐字换行 */
+.spec-acceptance-list { display:flex; flex-direction:column; gap:10px; }
+.spec-acceptance-item { border:1px solid var(--line,#e4e7ec); border-radius:10px; padding:12px 14px; background:#fff; }
+.spec-acc-head { display:flex; align-items:center; gap:8px; margin-bottom:6px; flex-wrap:wrap; }
+.spec-acc-body { line-height:1.7; word-break:break-word; }
+.spec-acc-expected { margin-top:6px; color:#475467; line-height:1.6; word-break:break-word; }

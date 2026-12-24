@@ -26,5 +26,58 @@
     "buffer_low": 2.5,
     "buffer_high": 4.5
   },
-  "declined_requirements": []
+  "declined_requirements": [],
+  "design": {
+    "source": "example",
+    "modules": [
+      {
+        "module_key": "core",
+        "name": "核心模块",
+        "responsibility": "实现发布与搜索",
+        "requirement_ids": [
+          "R-01"
+        ],
+        "interfaces": [
+          {
+            "name": "publish",
+            "operation": "发布一条内容",
+            "caller": "发布页",
+            "parameters": [
+              {
+                "name": "payload",
+                "type": "dict"
+              }
+            ],
+            "returns": {
+              "type": "dict"
+            },
+            "errors": [
+              {
+                "condition": "输入非法",
+                "message": "返回错误"
+              }
+            ],
+            "requirement_ids": [
+              "R-01"
+            ]
+          }
+        ],
+        "write_paths": [
+          "main.py"
+        ]
+      }
+    ],
+    "deliverables": {
+      "entry": "main.py",
+      "required": [
+        {
+          "category": "用户启动入口",
+          "kind": "entry",
+          "path": "main.py"
+        }
+      ]
+    },
+    "shared_resources": [],
+    "design_gaps": []
+  }
 }

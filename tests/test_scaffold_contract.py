@@ -125,6 +125,32 @@ class ScaffoldContractTest(unittest.TestCase):
         with self.assertRaisesRegex(sc.ScaffoldError, "MULTI_PYTHON_PATH"):
             sc.build_scaffold_contract(spec)
 
+    def test_multi_file_web_asset_module_keeps_additional_files(self):
+        spec = {
+            "spec_id": "SPEC-WEB-1",
+            "app_type": "web",
+            "delivery_contract": {
+                "app_type": "web", "interaction": "web", "delivery": "multi_file",
+                "launch": "http", "entry": "web/index.html", "allows_backend": False,
+                "offline": True, "allows_network": False,
+                "allows_external_dependencies": False,
+                "required_artifacts": ["web/index.html", "web/admin.html", "web/student.html"],
+                "source": "user_requirement",
+            },
+            "acceptance": [{"id": "ACC-01", "text": "页面可用", "module_ids": ["M-01"]}],
+            "modules": [{
+                "id": "M-01", "name": "页面",
+                "write_paths": ["web/index.html", "web/admin.html", "web/student.html"],
+                "interfaces": [],
+            }],
+        }
+        contract = sc.build_scaffold_contract(spec)
+        module = contract["modules"][0]
+        self.assertEqual(module["file_path"], "web/index.html")
+        self.assertEqual(module.get("additional_files"),
+                         ["web/admin.html", "web/student.html"])
+        self.assertEqual([], sc.validate_contract(contract, "scaffold-contract.schema.json"))
+
     def test_unknown_dependency_rejected(self):
         spec = load_spec()
         spec["modules"][1]["depends_on"] = ["M-99"]

@@ -152,7 +152,8 @@ def cmd_race(args: argparse.Namespace) -> int:
     max_attempts = 1 if args.no_retry else args.max_attempts
 
     if args.json:
-        race = run_race(snapshot, fail_groups=fail_groups, max_attempts=max_attempts)
+        race = run_race(snapshot, fail_groups=fail_groups, max_attempts=max_attempts,
+                        directory=args.dir)
         save_race(race, args.dir)
         payload = {**race.to_json(),
                    "drafts": {group: draft.to_json() for group, draft in race.drafts.items()}}
@@ -165,6 +166,7 @@ def cmd_race(args: argparse.Namespace) -> int:
 
     race = run_race(
         snapshot, fail_groups=fail_groups, max_attempts=max_attempts,
+        directory=args.dir,
         on_attempt=lambda current, group, attempt: _print_attempt(current.attempts[-1]))
     print()
 

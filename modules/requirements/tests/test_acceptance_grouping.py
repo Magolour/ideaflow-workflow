@@ -9,6 +9,7 @@ from ideaflow.agents import revision_protocol
 from ideaflow.baseline import (
     Baseline, mock_baseline_output, normalize_baseline_output,
     normalize_requirement, normalize_review_output, normalize_revision_output,
+    normalize_revision_output_partial,
 )
 from ideaflow.contracts import ContractError
 
@@ -51,17 +52,18 @@ class AcceptancePreservationTest(unittest.TestCase):
                "reason": "修正乘号表示", "policy": "default", **extra}
         return normalize_revision_output({"revisions": [row]}, context=context)["revisions"]
 
-    def test_rev003_replacement_deleting_button_acceptance_is_rejected_before_apply(self):
+    def test_rev003_replacement_requires_review_instead_of_heuristic_rejection(self):
         baseline, issue = self._baseline()
-        before = json.loads(json.dumps(baseline.requirement("R-03"), ensure_ascii=False))
         version = baseline.version
         rows = self._revision(baseline, issue, {"acceptance": list(self.NEW)})
         result = baseline.apply_revisions(rows, round_no=1)
-        self.assertEqual(result["applied"], [])
-        self.assertEqual(result["rejected"][0]["code"], "ACCEPTANCE_COVERAGE_LOST")
-        self.assertEqual(baseline.version, version)
-        self.assertEqual(baseline.requirement("R-03"), before)
-        self.assertEqual(baseline.issue(issue["id"])["status"], "open")
+        self.assertEqual(result["applied"], [issue["id"]], result["rejected"])
+        self.assertEqual(baseline.version, version + 1)
+        stored = baseline.issue(issue["id"])
+        self.assertEqual(stored["status"], "pending_verification")
+        self.assertTrue(stored["guidance"]["acceptance_review_required"])
+        revision = next(row for row in baseline.revisions if row.get("issue_id") == issue["id"])
+        self.assertTrue(revision["acceptance_control"]["pending_independent_review"])
 
     def test_patch_fixing_multiplication_symbol_and_keeping_button_purpose_passes(self):
         baseline, issue = self._baseline()
@@ -198,24 +200,33 @@ class AcceptanceIdentityAndSemanticTest(unittest.TestCase):
         self.assertEqual(ids2[1], "ACC-R-03-03")
         self.assertEqual(ids2[2], "ACC-R-03-04")
 
-    def test_expected_value_change_7_to_5_is_rejected_even_with_mapping(self):
+    def test_expected_value_change_keeps_stable_id_and_enters_review(self):
         baseline, issue = self._baseline(["操作：点击按钮，预期结果为 7"])
         version = baseline.version
+        old_id = baseline.requirement("R-03")["acceptance_ids"][0]
         result = self._apply(baseline, issue, {"changes": {"acceptance": [
             "操作：点击按钮，预期结果为 5"]}})
-        self.assertEqual(result["applied"], [])
-        self.assertEqual(result["rejected"][0]["code"], "ACCEPTANCE_COVERAGE_LOST")
-        self.assertEqual(baseline.version, version)
-        # 只写 mapping 没有有效复核不能放行
+        self.assertEqual(result["applied"], [issue["id"]], result["rejected"])
+        self.assertEqual(baseline.version, version + 1)
+        updated = baseline.requirement("R-03")
+        self.assertEqual(updated["acceptance_ids"][0], old_id)
+        stored = baseline.issue(issue["id"])
+        self.assertEqual(stored["status"], "pending_verification")
+        self.assertTrue(stored["guidance"]["acceptance_review_required"])
+        revision = next(row for row in baseline.revisions if row.get("issue_id") == issue["id"])
+        self.assertTrue(revision["acceptance_control"]["pending_independent_review"])
+        # 仅凭 mapping 也不能伪造复核通过，仍需独立复核。
+        baseline2, issue2 = self._baseline(["操作：点击按钮，预期结果为 7"])
         mapping = {"acceptance_mapping": [{
             "from": "操作：点击按钮，预期结果为 7",
             "to": "操作：点击按钮，预期结果为 5",
             "reason": "模型自称等价"}]}
-        result = self._apply(baseline, issue, {
+        result2 = self._apply(baseline2, issue2, {
             "changes": {"acceptance": ["操作：点击按钮，预期结果为 5"]},
             **mapping})
-        self.assertEqual(result["applied"], [])
-        self.assertEqual(result["rejected"][0]["code"], "ACCEPTANCE_COVERAGE_LOST")
+        self.assertEqual(result2["applied"], [issue2["id"]])
+        stored2 = baseline2.issue(issue2["id"])
+        self.assertTrue(stored2["guidance"]["acceptance_review_required"])
 
     def test_reviewed_legitimate_acceptance_change_is_allowed(self):
         baseline, issue = self._baseline(["操作：点击按钮，预期结果为 7"])
@@ -492,14 +503,20 @@ class AcceptanceRevisionReliabilityTest(unittest.TestCase):
                 "issue_id": issue["id"], "action": "accept", "requirement_id": "R-07",
                 "acceptance_changes": [dict(op)], "reason": "统一口径", "policy": "default",
             }, dict(other_revision)]}
-            normalized = normalize_revision_output(raw, context=context)["revisions"]
             with self.subTest(case=index):
-                self.assertEqual(len(normalized), 2)
-                self.assertEqual(normalized[0]["acceptance_changes"][0]["id"], ids[4])
-                self.assertEqual(normalized[0]["acceptance_changes"][0]["action"], "remove")
-                self.assertEqual(normalized[1]["issue_id"], other["id"])
-                self.assertEqual(normalized[1]["changes"]["exceptions"],
+                # 非法验收 ID 不再被模糊映射到 ACC 编号；同批另一条合法修订必须保留。
+                partial = normalize_revision_output_partial(raw, context=context)
+                self.assertEqual(partial["accepted_issue_ids"], [other["id"]])
+                self.assertEqual(partial["missing_issue_ids"], [issue["id"]])
+                self.assertTrue(partial["row_errors"])
+                self.assertIn(
+                    partial["row_errors"][0]["code"],
+                    {"UNKNOWN_ACCEPTANCE_ITEM", "INVALID_FIELD"})
+                self.assertEqual(len(partial["revisions"]), 1)
+                self.assertEqual(partial["revisions"][0]["issue_id"], other["id"])
+                self.assertEqual(partial["revisions"][0]["changes"]["exceptions"],
                                  ["选课未开放时提示并禁用入口"])
+                self.assertNotIn(ids[4], json.dumps(partial["revisions"][0]))
 
     def test_saved_r4_conflict_acceptance_revision_requires_mapping_and_review(self):
         baseline, issue, other = self._baseline()

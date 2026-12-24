@@ -8,6 +8,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      AI_API_KEY: ci-test-key
     defaults:
       run:
         shell: bash

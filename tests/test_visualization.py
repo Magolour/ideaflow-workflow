@@ -281,29 +281,163 @@ const sendEvent = async packet => { sent.push(packet); };
             self.assertIn(token, self.js, f"OLD-03 缺少 {token}")
         self.assertIn("需求分析结果已不在服务端内存", self.js, "job 丢失时要区分入口而不是一律显示规格入口")
 
-    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证需求阶段自动跟随")
-    def test_req_phase_auto_follow_never_yanks_manual_navigation(self):
-        """讨论完成后不自动跳走；后续阶段推进时只跟随仍停在上一阶段页面的用户。"""
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证需求阶段不自动跳转")
+    def test_req_phase_does_not_auto_switch_stage(self):
+        """需求阶段推进只更新状态，不自动切换页面；由用户手动点击页签或左侧导航。"""
         js = self.js
-        start = js.index("let reqPhaseWatch =")
+        self.assertIn("页面不会随轮询自动跳转", js)
+        self.assertNotIn("selectStage(followedStage)", js)
+        start = js.index("function advanceReqPhaseWatch(")
         end = js.index("async function loadJob(", start)
         src = js[start:end]
-        self.assertIn("advanceReqPhaseWatch(S.job, S.view, S.stage)", js)
 
         script = r"""
 const assert = require("node:assert/strict");
 """ + src + r"""
 const job = (id, phase, state = "running") => ({ id, state, live_progress: { phase } });
+for (const [id, phase, stage] of [
+  ["job-1", "discussion", "discussion"], ["job-1", "snapshot", "discussion"],
+  ["job-2", "draft", "discussion"], ["job-2", "review", "draft"],
+  ["job-3", "spec", "review"],
+]) {
+  assert.equal(advanceReqPhaseWatch(job(id, phase), "process", stage), "");
+}
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
-assert.equal(advanceReqPhaseWatch(job("job-1", "discussion"), "process", "discussion"), "");
-assert.equal(advanceReqPhaseWatch(job("job-1", "discussion"), "process", "spec"), "");
-assert.equal(advanceReqPhaseWatch(job("job-1", "snapshot"), "process", "discussion"), "");
-assert.equal(advanceReqPhaseWatch(job("job-1", "snapshot"), "process", "snapshot"), "");
-assert.equal(advanceReqPhaseWatch(job("job-1", "draft"), "process", "spec"), "");
-assert.equal(advanceReqPhaseWatch(job("job-1", "review"), "overview", "snapshot"), "");
-assert.equal(advanceReqPhaseWatch(job("job-1", "spec"), "panorama", "review"), "");
-assert.equal(advanceReqPhaseWatch(job("job-2", "draft"), "process", "discussion"), "");
-assert.equal(advanceReqPhaseWatch(job("job-2", "review"), "process", "draft"), "review");
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证讨论现场精简展示")
+    def test_discussion_feed_concise_hides_technical_records(self):
+        js = self.js
+        start = js.index("function discussionFeedCard(")
+        end = js.index("function discussionTimelineEntries(", start)
+        src = js[start:end]
+        script = r"""
+const assert = require("node:assert/strict");
+const esc = (value) => String(value ?? "");
+const icon = () => "";
+const liveProgressOf = () => ({ active_roles: [] });
+const jobRunning = () => false;
+const discussionTranscript = () => [
+  { kind: "claim", role: "ba", id: "CLM-1", text: "教师需要查看班级" },
+  { kind: "objection", role: "risk", id: "OBJ-1", text: "缺课处理需明确" },
+  { kind: "decision", role: "synthesizer", id: "DEC-1", text: "默认按当前学期" },
+  { kind: "review", role: "tech", id: "ISS-1", text: "审查提出 1 个问题" },
+  { kind: "issue", role: "system", id: "ISS-1", text: "问题明细" },
+  { kind: "revision", role: "synthesizer", id: "REV-1", text: "修订记录" },
+  { kind: "human", role: "human", id: "CR-1", text: "人工变更" },
+  { kind: "event", role: "system", id: "EV-1", text: "系统事件" },
+];
+const discussionMessageHtml = (msg, data, opts = {}) =>
+  `<msg kind="${msg.kind}" concise="${opts.concise === true}">${msg.text}</msg>`;
+""" + src + r"""
+const html = discussionFeedCard({}, { feed_seq: 1 }, {}, { concise: true });
+assert.match(html, /kind="claim" concise="true"/);
+assert.match(html, /kind="objection" concise="true"/);
+assert.match(html, /kind="decision" concise="true"/);
+assert.doesNotMatch(html, /kind="review"/);
+assert.doesNotMatch(html, /kind="issue"/);
+assert.doesNotMatch(html, /kind="revision"/);
+assert.doesNotMatch(html, /kind="human"/);
+assert.doesNotMatch(html, /kind="event"/);
+assert.match(html, /3 条发言/);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证阶段页签始终存在")
+    def test_requirement_phase_tabs_are_progressive(self):
+        js = self.js
+        start = js.index("function phaseTabs(")
+        end = js.index("function nextActionInfo(", start)
+        src = js[start:end]
+        script = r"""
+const assert = require("node:assert/strict");
+const esc = (value) => String(value ?? "");
+const BUSINESS_PHASES = [
+  { key: "requirements", label: "需求澄清", stages: ["discussion", "snapshot"] },
+  { key: "solution", label: "方案与规格", stages: ["draft", "review", "spec"] },
+];
+const phaseOfStage = (key) => BUSINESS_PHASES.find((p) => p.stages.includes(key)) || BUSINESS_PHASES[0];
+let states = {};
+const displayStages = () => Object.entries(states).map(([key, state]) => ({ key, name: key, state }));
+""" + src + r"""
+states = { discussion: "running", snapshot: "pending", draft: "pending", review: "pending", spec: "pending" };
+let html = phaseTabs("discussion", "requirements");
+assert.match(html, /data-stage="discussion"/);
+assert.match(html, /data-stage="snapshot"/);
+states = { discussion: "done", snapshot: "waiting", draft: "pending", review: "pending", spec: "pending" };
+html = phaseTabs("snapshot", "requirements");
+assert.match(html, /data-stage="discussion"/);
+assert.match(html, /data-stage="snapshot"/);
+states = { discussion: "done", snapshot: "done", draft: "running", review: "pending", spec: "pending" };
+html = phaseTabs("draft", "solution");
+assert.match(html, /data-stage="draft"/);
+assert.match(html, /data-stage="review"/);
+assert.match(html, /data-stage="spec"/);
+states = { discussion: "done", snapshot: "done", draft: "done", review: "running", spec: "pending" };
+html = phaseTabs("review", "solution");
+assert.match(html, /data-stage="draft"/);
+assert.match(html, /data-stage="review"/);
+assert.match(html, /data-stage="spec"/);
+states = { discussion: "done", snapshot: "done", draft: "done", review: "done", spec: "running" };
+html = phaseTabs("spec", "solution");
+assert.match(html, /data-stage="spec"/);
+assert.match(html, /data-stage="review"/);
+assert.match(html, /data-stage="draft"/);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertIn("return `<div class=\"page\">${tabs}${html}</div>`", js)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证需求快照人工确认入口")
+    def test_snapshot_confirmation_gate_and_api_wiring(self):
+        js = self.js
+        for token in ("require_snapshot_confirmation: true", "/api/req/confirm_snapshot",
+                      "data-confirm-snapshot", "snapshotConfirmWaiting",
+                      "confirmSnapshot(", "snapshot_confirmation"):
+            self.assertIn(token, js)
+        start = js.index("function snapshotConfirmWaiting(")
+        end = js.index("function pageSnapshot(", start)
+        src = js[start:end]
+        script = r"""
+const assert = require("node:assert/strict");
+const esc = (value) => String(value ?? "");
+const icon = () => "";
+const fmtClock = (value) => String(value || "");
+const runIdOf = () => "run-1";
+let currentJob = null;
+let currentResult = null;
+const viewJob = () => currentJob;
+const viewJobResult = () => currentResult;
+let running = false;
+const jobRunning = () => running;
+""" + src + r"""
+currentJob = { state: "awaiting_human", waiting_type: "snapshot_confirmation" };
+currentResult = null;
+assert.equal(snapshotConfirmWaiting(), true);
+const banner = snapshotConfirmBanner({ version: 2, hash: "abc", status: "draft" }, "run-1");
+assert.match(banner, /确认需求快照/);
+assert.match(banner, /data-confirm-snapshot="run-1"/);
+assert.match(banner, /data-snapshot-version="2"/);
+assert.match(banner, /data-snapshot-hash="abc"/);
+currentJob = { state: "running", waiting_type: "" };
+running = true;
+assert.equal(snapshotConfirmWaiting(), false);
+assert.equal(snapshotConfirmBanner({ version: 2, hash: "abc", status: "draft" }, "run-1"), "");
+const confirmed = snapshotConfirmBanner({
+  version: 2, hash: "abc", status: "confirmed", confirmed_by: "human:tester",
+  confirmed_at: "2026-12-23T08:00:00+08:00", publication: { source: "human_confirmation" },
+}, "run-1");
+assert.match(confirmed, /需求快照人工核对确认 · 已确认/);
+assert.match(confirmed, /确认人 tester/);
+currentJob = null;
+running = false;
+currentResult = { status: "awaiting_human", waiting_type: "snapshot_confirmation" };
+assert.equal(snapshotConfirmWaiting(), true);
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
                                 capture_output=True, timeout=20)
@@ -353,6 +487,132 @@ assert.ok(msgs.find((msg) => msg.kind === "revision").text.includes("REV-001"));
                                 capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证发言阶段与完整发言")
+    def test_discussion_messages_show_stage_and_full_feed_is_not_filtered(self):
+        js = self.js
+        self.assertNotIn("discussionFeedCard(data, disc, res, { concise: true })", js)
+        self.assertNotIn("discussionFeedCard(data, disc, result, { concise: true })", js)
+        self.assertIn("function discussionMessageStage(msg)", js)
+        self.assertIn("disc-stage", js)
+        start = js.index("function discussionMessageStage(")
+        end = js.index("function discussionMessageHtml(", start)
+        src = js[start:end]
+        script = r"""
+const assert = require("node:assert/strict");
+const DISC_STAGE_LABELS = { clarify: "需求澄清", diverge: "独立发散", baseline: "需求初稿",
+  critique: "审查需求稿", respond: "修订与复核", gate: "门禁与发布" };
+""" + src + r"""
+assert.equal(discussionMessageStage({ kind: "claim", stage: "diverge" }), "独立发散");
+assert.equal(discussionMessageStage({ kind: "review", stage: "critique" }), "审查需求稿");
+assert.equal(discussionMessageStage({ kind: "revision" }), "修订与复核");
+assert.equal(discussionMessageStage({ kind: "objection" }), "独立发散");
+assert.equal(discussionMessageStage({ kind: "human", opts: { humanEvent: true } }), "人工介入");
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证空 reviews 不算已完成")
+    def test_empty_reviews_payload_does_not_mark_review_done(self):
+        js = self.js
+        self.assertNotIn("!!result.reviews || !!result.review", js)
+        self.assertIn("hasContent(result.reviews) || hasContent(result.review)", js)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证运行中合并最新产物清单")
+    def test_live_job_files_override_stale_run_detail_files(self):
+        js = self.js
+        start = js.index("const fullReplay = () =>")
+        end = js.index("const viewJob = ", start)
+        src = js[start:end]
+        script = r"""
+const assert = require("node:assert/strict");
+const S = { runDetail: null, jobResult: null, replay: null, mode: "live" };
+""" + src + r"""
+S.runDetail = { files: { proposal: "proposal.md", snapshot: "snapshot.json" } };
+S.jobResult = { files: { prd: "prd.md", proposal: "proposal.md" } };
+const files = mergedRunFiles();
+assert.equal(files.prd, "prd.md");
+assert.equal(files.proposal, "proposal.md");
+assert.equal(files.snapshot, "snapshot.json");
+S.jobResult = { files: { prd: "prd.md" } };
+S.runDetail = { files: { proposal: "proposal.md" } };
+assert.equal(mergedRunFiles().prd, "prd.md");
+assert.equal(mergedRunFiles().proposal, "proposal.md");
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证快照确认等待不算讨论运行中")
+    def test_snapshot_confirmation_waiting_is_not_running(self):
+        js = self.js
+        start = js.index("function jobRunning()")
+        end = js.index("function stageRunning(", start)
+        src = js[start:end]
+        script = r"""
+const assert = require("node:assert/strict");
+let currentJob = null;
+const viewJob = () => currentJob;
+""" + src + r"""
+currentJob = { state: "awaiting_human", waiting_type: "snapshot_confirmation", pending_questions: [] };
+assert.equal(jobRunning(), false);
+currentJob = { state: "awaiting_human", waiting_type: "change_preview", pending_questions: [] };
+assert.equal(jobRunning(), false);
+currentJob = { state: "awaiting_human", waiting_type: "", pending_questions: [{ id: "Q-1" }] };
+assert.equal(jobRunning(), false);
+currentJob = { state: "running", waiting_type: "", pending_questions: [] };
+assert.equal(jobRunning(), true);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证讨论时间回退")
+    def test_discussion_issue_and_objection_time_use_own_review_not_diverge_fallback(self):
+        js = self.js
+        start = js.index("function discussionTranscript(")
+        end = js.index("function discussionMessageHtml(", start)
+        src = js[start:end]
+        script = r"""
+const assert = require("node:assert/strict");
+""" + src + r"""
+const events = [
+  { ts: "2026-12-23T03:38:00+00:00", stage: "diverge", action: "claims_written", actor: "ba" },
+  { ts: "2026-12-23T03:44:11+00:00", stage: "baseline", action: "baseline_drafted", actor: "synthesizer" },
+];
+const baseline = {
+  reviews: [
+    { role: "ba", round: 1, issue_ids: ["ISS-001"], reviewed_at: "2026-12-23T11:44:11+08:00" },
+    { role: "ba", round: 2, issue_ids: ["ISS-002"], reviewed_at: "2026-12-23T11:47:49+08:00" },
+  ],
+  issues: [
+    { id: "ISS-001", role: "ba", round: 1, text: "第一轮问题", status: "open" },
+    { id: "ISS-002", role: "ba", round: 2, text: "第二轮问题", status: "open" },
+  ],
+  objections: [],
+  revisions: [],
+  claims: [], responses: [], options: [], decisions: [],
+  assumptions: [], open_questions: [],
+};
+const disc = {
+  ...baseline,
+  objections: [
+    { id: "OBJ-001", role: "ba", round: 2, issue_id: "ISS-002", target: "CLM-001",
+      text: "由第二轮问题生成的异议", consequence: "影响", severity: "major", status: "open" },
+  ],
+};
+const msgs = discussionTranscript({ events }, disc, {});
+assert.equal(msgs.find((m) => m.kind === "issue" && m.id === "ISS-001").time,
+  "2026-12-23T11:44:11+08:00");
+assert.equal(msgs.find((m) => m.kind === "issue" && m.id === "ISS-002").time,
+  "2026-12-23T11:47:49+08:00");
+assert.equal(msgs.find((m) => m.kind === "objection" && m.id === "OBJ-001").time,
+  "2026-12-23T11:47:49+08:00");
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证讨论时间线摘要")
     def test_discussion_timeline_modal_is_compact_and_grouped(self):
         js = self.js
@@ -384,6 +644,119 @@ assert.ok(entries.some((row) => row.action === "角色审查" && row.detail.incl
 assert.equal(entries[0].action, "创建运行");
 assert.equal(entries[entries.length - 1].action, "发布门禁");
 assert.ok(entries.every((row) => String(row.detail || "").length <= 110));
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证人工介入展示与时间线")
+    def test_discussion_shows_human_inputs_and_timeline_is_chronological(self):
+        js = self.js
+        transcript_start = js.index("function discussionTranscript(")
+        transcript_end = js.index("function discussionMessageHtml(", transcript_start)
+        timeline_start = js.index("function discussionTimelineEntries(")
+        timeline_end = js.index("function discussionTimelineButton(", timeline_start)
+        script = r"""
+const assert = require("node:assert/strict");
+const DISC_STAGE_LABELS = { clarify: "需求澄清", diverge: "独立发散", baseline: "需求初稿",
+  critique: "审查需求稿", respond: "修订与复核", gate: "门禁与发布" };
+const panClip = (text, limit = 110) => String(text || "").slice(0, limit);
+const textOf = (row) => row && (row.detail || row.summary) || "";
+const roleDisplayName = (id) => ({ ba: "需求分析", tech: "技术专家" }[id] || id);
+""" + js[transcript_start:transcript_end] + "\n" + js[timeline_start:timeline_end] + r"""
+const human = {
+  id: "CR-1", sequence: 1, category: "change", status: "applied", actor: "wxy",
+  text: "绩点要按五分制来算", reason: "不符合实际",
+  created_at: "2026-12-22T12:12:07+00:00", submitted_version: 0, applied_version: 1,
+  status_history: [
+    { status: "received", at: "2026-12-22T12:12:07+00:00", detail: "输入已接收" },
+    { status: "generating_preview", at: "2026-12-22T12:16:00+00:00", detail: "开始生成修改预览" },
+    { status: "pending_confirmation", at: "2026-12-22T12:16:30+00:00", detail: "预览已生成，等待人工确认" },
+    { status: "candidate_pending_review", at: "2026-12-22T12:16:40+00:00", detail: "人工确认，候选待复核" },
+    { status: "applied", at: "2026-12-22T12:16:59+00:00", detail: "已通过独立复核落实到基线 v1" },
+  ],
+  resolution: { via: "candidate_patch", version: 1, note: "已独立复核" },
+};
+const reviews = [
+  { role: "ba", round: 1, baseline_version: 1, issue_ids: ["ISS-1", "ISS-2"],
+    reviewed_at: "2026-12-22T12:18:00+00:00" },
+  { role: "tech", round: 1, baseline_version: 1, issue_ids: [], reviewed_at: "2026-12-22T12:18:01+00:00" },
+  { role: "ba", round: 1, baseline_version: 2, issue_ids: [], reviewed_at: "2026-12-22T12:20:00+00:00" },
+];
+const events = [
+  { ts: "2026-12-22T12:12:00+00:00", actor: "system", action: "run_created", detail: "实例创建", stage: "", round: 0 },
+  { ts: "2026-12-22T12:17:00+00:00", actor: "human", action: "change_request_rejected", detail: "旧格式受阻", stage: "critique", round: 1 },
+  { ts: "2026-12-22T12:22:00+00:00", actor: "host", action: "baseline_published", detail: "发布", stage: "critique", round: 1 },
+];
+const baseline = {
+  reviews, issues: [{ id: "ISS-1", text: "缺少异常" }, { id: "ISS-2", text: "缺少边界" }],
+};
+const disc = { baseline, reviews, issues: baseline.issues, human_inputs: [human], events };
+const msgs = discussionTranscript({}, disc, {});
+const humanMsg = msgs.find((msg) => msg.kind === "human");
+assert.ok(humanMsg);
+assert.ok(humanMsg.text.includes("绩点要按五分制来算"));
+assert.equal(humanMsg.opts.human.status, "applied");
+assert.ok(msgs.indexOf(humanMsg) < msgs.findIndex((msg) => msg.kind === "review"),
+  "人工介入应按时间出现在审查之前");
+
+const entries = discussionTimelineEntries({}, disc, {});
+assert.equal(entries[0].action, "创建运行");
+assert.ok(entries.some((row) => row.action === "提交人工变更" && row.actorRaw === "human:wxy"));
+assert.ok(entries.some((row) => row.action === "正在生成修改预览"));
+assert.ok(entries.some((row) => row.action === "修改预览待确认"));
+assert.ok(entries.some((row) => row.action === "候选基线待独立复核"));
+assert.ok(entries.some((row) => row.action === "人工变更已落实"));
+assert.ok(!entries.some((row) => row.action === "change_request_rejected"));
+const reviewEntries = entries.filter((row) => row.action === "角色审查");
+assert.equal(reviewEntries.length, 2);
+assert.ok(reviewEntries.some((row) => String(row.detail).includes("基线 v1")));
+assert.ok(reviewEntries.some((row) => String(row.detail).includes("基线 v2")));
+assert.ok(entries.every((row) => String(row.detail || "").length <= 110));
+const actor = discussionTimelineActor({ actorRaw: "human:wxy" }, {});
+assert.equal(actor.label, "人工 · wxy");
+assert.equal(actor.isHuman, true);
+
+const legacy = discussionTimelineEntries({}, { human_inputs: [{
+  id: "CR-old", sequence: 1, category: "change", status: "rejected", actor: "wxy",
+  text: "绩点要按五分制来算", created_at: "2026-12-22T12:12:07+00:00",
+  updated_at: "2026-12-22T12:16:36+00:00", error: "旧流程处理失败",
+}] }, {});
+assert.ok(legacy.some((row) => row.action === "提交人工变更"));
+assert.ok(legacy.some((row) => row.action === "人工输入处理受阻" && row.actorRaw === "human:wxy"));
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证人工预览等待状态提示")
+    def test_change_preview_waiting_state_and_confirm_resume_wiring(self):
+        js = self.js
+        self.assertIn("修改预览已生成，请确认、补充或撤回。", js)
+        self.assertIn("data-preview-id", js)
+        self.assertIn("data-source-version", js)
+        self.assertIn("data-source-hash", js)
+        self.assertIn("activateChangeResume", js)
+        self.assertIn("requestPayload.preview_id", js)
+        self.assertIn("requestPayload.source_version", js)
+        self.assertIn("requestPayload.source_hash", js)
+        self.assertNotIn("已确认修改预览，等待阶段边界应用", js)
+        start = js.index("function changePreviewWaitingBanner(")
+        end = js.index("function changeRequestListHtml(", start)
+        script = r"""
+const assert = require("node:assert/strict");
+const icon = () => "";
+const esc = (value) => String(value ?? "");
+let currentJob = { state: "awaiting_human", waiting_type: "change_preview",
+  waiting_message: "修改预览已生成，请确认、补充或撤回。" };
+const viewJob = () => currentJob;
+""" + js[start:end] + r"""
+const waitingHtml = changePreviewWaitingBanner();
+assert.ok(waitingHtml.includes("修改预览已生成，请确认、补充或撤回。"));
+currentJob = { state: "awaiting_human", waiting_type: "clarification" };
+assert.equal(changePreviewWaitingBanner(), "");
+currentJob = { state: "running" };
+assert.equal(changePreviewWaitingBanner(), "");
 """
         result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
                                 capture_output=True, timeout=20)
@@ -588,7 +961,9 @@ async function getJson(url) {
                     return name
             return None
 
-        for path in ("/api/job", "/api/job/answer", "/api/job/pause", "/api/job/resume"):
+        for path in ("/api/job", "/api/job/answer", "/api/job/pause", "/api/job/resume",
+                     "/api/job/resume_run", "/api/req/confirm_snapshot",
+                     "/api/req/checkpoints", "/api/req/suggestions"):
             self.assertEqual(resolve(path), "requirements", f"{path} 没落到需求模块")
 
     def test_requirement_pending_shows_in_rail_and_todo_chip(self):

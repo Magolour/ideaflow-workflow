@@ -25,6 +25,79 @@ def call_log_paths(target: Path) -> list[Path]:
     return seen
 
 
+def _call_row_key(row: dict[str, Any], fallback: str) -> str:
+    call_id = str(row.get("call_id") or "").strip()
+    attempt = row.get("attempt")
+    if call_id:
+        return f"{call_id}:{attempt}" if attempt not in (None, "") else call_id
+    return fallback
+
+
+def read_call_rows(path: str | Path) -> list[dict[str, Any]]:
+    target = Path(path)
+    if not target.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        for line in target.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+    except OSError:
+        return []
+    return rows
+
+
+def dedupe_call_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    unique: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        key = _call_row_key(row, f"row:{index}:{json.dumps(row, sort_keys=True, ensure_ascii=False)}")
+        if key not in unique:
+            order.append(key)
+        unique[key] = row
+    return [unique[key] for key in order]
+
+
+def dedupe_call_log(path: str | Path) -> int:
+    """原地去除同一 call_id+attempt 的重复行，返回去重后的行数。"""
+    target = Path(path)
+    if not target.is_file():
+        return 0
+    rows = dedupe_call_rows(read_call_rows(target))
+    try:
+        target.write_text("".join(json.dumps(row, ensure_ascii=False) + chr(10)
+                                  for row in rows), encoding="utf-8")
+    except OSError:
+        return len(rows)
+    return len(rows)
+
+
+def merge_call_log(source: str | Path, destination: str | Path) -> int:
+    """把来源日志合并到目标日志；同 call_id+attempt 不重复追加。"""
+    target = Path(destination)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rows = [*read_call_rows(target), *read_call_rows(source)]
+    merged = dedupe_call_rows(rows)
+    try:
+        target.write_text("".join(json.dumps(row, ensure_ascii=False) + chr(10)
+                                  for row in merged), encoding="utf-8")
+    except OSError:
+        pass
+    return len(merged)
+
+
+def unique_call_count(path: str | Path) -> int:
+    return len(dedupe_call_rows(read_call_rows(path)))
+
+
 def reconcile_call_ledger(paths: Iterable[Path], budget: dict[str, Any],
                           *, index_path: Path | None = None) -> dict[str, Any]:
     """按 call_id+attempt 去重日志中的实际请求，并与预算累计值对账。
@@ -47,9 +120,7 @@ def reconcile_call_ledger(paths: Iterable[Path], budget: dict[str, Any],
         for index, row in enumerate(lines):
             if not isinstance(row, dict):
                 continue
-            call_id = str(row.get("call_id") or f"{path}:{index}")
-            attempt = row.get("attempt")
-            key = f"{call_id}:{attempt}" if attempt not in (None, "") else call_id
+            key = _call_row_key(row, f"{path}:{index}")
             unique[key] = row
     unique_count = len(unique)
     by_stage: dict[str, int] = {}

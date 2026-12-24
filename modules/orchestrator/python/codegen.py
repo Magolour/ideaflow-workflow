@@ -440,7 +440,8 @@ def match_module(scaffold: dict | None, task: dict) -> dict | None:
     paths = {_clean_path(str(path)).casefold()
              for path in task.get("write_paths") or []}
     for module in modules:
-        if _clean_path(str(module.get("file_path") or "")).casefold() in paths:
+        module_paths = [module.get("file_path"), *(module.get("additional_files") or [])]
+        if any(_clean_path(str(path or "")).casefold() in paths for path in module_paths):
             return module
     return None
 

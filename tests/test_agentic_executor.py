@@ -659,19 +659,53 @@ class Check(unittest.TestCase):
             self.assertFalse(app.delivery_gate()["can_confirm"])
             self.assertTrue(all(t["status"] == "done" for t in app.tasks.values()))
 
-    def test_default_legacy(self):
-        app = agent.RealtimeAgent(self.root / "legacy", auto_exec=True, upload_path=self.root / "input")
+    def test_default_agentic_and_explicit_legacy(self):
+        build = {"mode": "agentic", "scaffold": self.build["scaffold"],
+                 "profile": self.build["profile"], "plan": {}, "cases": {"cases": []},
+                 "done": []}
+        app = agent.RealtimeAgent(self.root / "agentic", auto_exec=True,
+                                  upload_path=self.root / "input")
+        self.addCleanup(app.close)
         app.auto_deps = False
         app.provider = object()
         with patch.dict(os.environ, IDEAFLOW_EXECUTION_MODE=""), \
+                patch("agent.workbench_tacc.prepare", side_effect=AssertionError) as legacy, \
+                patch.object(executor, "prepare_agentic", return_value=build) as agentic:
+            self.assertTrue(executor.is_agentic_mode())
+            app.start(self.spec, self.raw)
+            with patch.object(app, "_start_auto_executor"):
+                app.process({"type": "human_op", "action": "approve"})
+            agentic.assert_called_once()
+            legacy.assert_not_called()
+
+        legacy_app = agent.RealtimeAgent(self.root / "legacy", auto_exec=True,
+                                         upload_path=self.root / "input")
+        self.addCleanup(legacy_app.close)
+        legacy_app.auto_deps = False
+        legacy_app.provider = object()
+        with patch.dict(os.environ, IDEAFLOW_EXECUTION_MODE="legacy"), \
                 patch("agent.workbench_tacc.prepare", side_effect=ValueError("legacy")) as legacy, \
                 patch.object(executor, "prepare_agentic") as agentic:
             self.assertFalse(executor.is_agentic_mode())
-            app.start(self.spec, self.raw)
-            app.process({"type": "human_op", "action": "approve"})
+            legacy_app.start(self.spec, self.raw)
+            legacy_app.process({"type": "human_op", "action": "approve"})
             legacy.assert_called_once()
             agentic.assert_not_called()
-            self.assertEqual(app.pending_gates[0]["gate_type"], "scaffold_failed")
+            self.assertEqual(legacy_app.pending_gates[0]["gate_type"], "scaffold_failed")
+
+    def test_agentic_cli_uses_configured_workbuddy_profile(self):
+        config = {"agentic_cli": {
+            "command": ["codebuddy", "-p", "--permission-mode", "acceptEdits"],
+            "model": "codebuddy"}}
+        with patch.dict(os.environ, IDEAFLOW_AGENTIC_MODEL="", IDEAFLOW_AGENTIC_CLI_CMD="",
+                        IDEAFLOW_CLI_CONFIG=""), \
+                patch.object(Path, "is_file", return_value=True), \
+                patch.object(Path, "read_text", return_value=json.dumps(config)), \
+                patch("agentic_executor.shutil.which", return_value="codebuddy"):
+            resolved = executor.resolve_agentic_cli(self.root)
+            self.assertEqual(resolved["model"], "codebuddy")
+            self.assertEqual(resolved["command"],
+                             ["codebuddy", "-p", "--permission-mode", "acceptEdits"])
 
     def test_module_path_overrides_plan_placeholder_and_env_timeout(self):
         captured = {}

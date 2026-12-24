@@ -54,6 +54,9 @@ _COMMON_PROFILE_PROTOCOL = (
     "required_categories/category_applicability/waived_categories/category_reasons 标明某类不适用，"
     "则只覆盖适用类别，且不得用重复用例或编造需求未规定的产品行为来凑覆盖。"
     "用例必须绑定可追溯的 oracle_ref 与 source_ref；不要复用同一测试/断言冒充多个类别。"
+    "同一模块的 unit_tests 中，相同的 setup_calls + call 只能对应唯一的 expect/raises 预期；"
+    "不得对同一调用写出不同预期；不同验收若指向同一调用，必须使用不同入参或 setup_calls 区分状态，"
+    "或只保留一个用例；expect 必须写导出函数 output_contract 的完整返回结构，不得只写字段子集。"
 )
 
 _CLI_PROFILE_SYSTEM_PROMPT = (
@@ -88,6 +91,10 @@ _WEB_PROFILE_RULES = testgen.CONTRACT_RULE + (
     '至少一条 browser 检查。'
     'Python 模块的 unit_tests 覆盖每个导出的适用类别，字段 category,name,export,call,'
     'expect 或 raises,acc；有状态用例可用 setup_calls。'
+    '每个模块的每个导出都必须覆盖该模块适用的全部类别（normal/boundary/error）；'
+    'error 用例必须按规格接口 errors 构造非法输入并断言 raises 或错误返回；'
+    '若某导出某类别确无验收依据，必须在模块项写 waivers:[{export,category,reason}]，'
+    '不得省略或只写备注，否则视为覆盖缺口。'
 )
 
 _WEB_PROFILE_SYSTEM_PROMPT = (
@@ -921,7 +928,7 @@ def _extract_retry_scope(error_text: str, profile: dict, scaffold_modules: list[
     prev = profile if isinstance(profile, dict) else {}
     prev_modules = prev.get("modules") if isinstance(prev.get("modules"), dict) else {}
 
-    matched_accs = set(re.findall(r"\bACC-\d+\b", text))
+    matched_accs = set(re.findall(r"\bACC-[A-Za-z0-9_-]+", text))
     matched_mods: list[str] = []
     for mod in scaffold_modules:
         mid = str(mod.get("module_id") or "")
@@ -944,7 +951,7 @@ def _extract_retry_scope(error_text: str, profile: dict, scaffold_modules: list[
         for key in ("cli", "external_cases", "usage_examples", "entrypoint"):
             if key in prev and key not in sections:
                 sections.append(key)
-    if any(tok in lower for tok in ("acc-", "coverage", "覆盖", "scenario", "场景", "test_ref")):
+    if any(tok in lower for tok in ("coverage", "覆盖", "scenario", "场景", "test_ref")):
         if "web" in prev and "web" not in sections:
             sections.append("web")
         if "external_cases" in prev and "external_cases" not in sections:

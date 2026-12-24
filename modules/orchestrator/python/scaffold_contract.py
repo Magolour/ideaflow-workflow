@@ -194,9 +194,14 @@ def _module_write_paths(module: dict, app_type: str) -> list[str]:
     return paths
 
 
-def _module_file_path(module: dict, package: str, app_type: str = "cli") -> str:
+def _module_files(module: dict, package: str, app_type: str = "cli") -> list[str]:
+    """模块绑定的文件清单：首个为主文件，其余为 Web 资源附加文件。
+
+    一个模块只能有一个 Python 源文件；Web 场景允许同一模块声明多个页面或
+    静态资源（例如多页面 HTML），由主文件与 additional_files 一并交付。
+    """
     paths = _module_write_paths(module, app_type)
-    if len(paths) > 1:
+    if len(paths) > 1 and any(p.lower().endswith(".py") for p in paths):
         code = "MULTI_PYTHON_PATH" if all(p.lower().endswith(".py") for p in paths) else "MULTI_PATH"
         raise ScaffoldError(
             code,
@@ -207,8 +212,8 @@ def _module_file_path(module: dict, package: str, app_type: str = "cli") -> str:
         if app_type != "web" and not paths[0].lower().endswith(".py"):
             raise ScaffoldError(
                 "UNSUPPORTED_FILE", f"模块 {module.get('id')} 只能绑定 .py 文件：{paths[0]}")
-        return paths[0]
-    return f"{DEFAULT_PACKAGE_ROOT}/{package}/{_slug(module.get('id') or module.get('name'))}.py"
+        return paths
+    return [f"{DEFAULT_PACKAGE_ROOT}/{package}/{_slug(module.get('id') or module.get('name'))}.py"]
 
 
 def _parse_interface(interface, module_label: str, module: dict | None = None,
@@ -660,7 +665,8 @@ def build_scaffold_contract(
     strict_interfaces = not trusted_legacy
     modules: list[dict] = []
     for index, module in enumerate(spec_modules):
-        file_path = _module_file_path(module, package_name, app_type)
+        module_files = _module_files(module, package_name, app_type)
+        file_path = module_files[0]
         language = _module_language(file_path)
         if app_type == "web" and not file_path.lower().endswith((".py", ".html", ".css", ".js")):
             raise ScaffoldError(
@@ -708,6 +714,8 @@ def build_scaffold_contract(
             "exports": exports,
             "allowed_imports": [_module_id(item) for item in depends_on],
         }
+        if len(module_files) > 1:
+            module_row["additional_files"] = list(module_files[1:])
         if isinstance(module.get("logical_units"), list):
             module_row["logical_units"] = copy.deepcopy(module["logical_units"])
         if isinstance(module.get("state_changes"), list):
@@ -733,7 +741,8 @@ def build_scaffold_contract(
 
     _check_import_graph(modules)
 
-    file_paths = [module["file_path"] for module in modules]
+    file_paths = [path for module in modules
+                  for path in [module["file_path"], *(module.get("additional_files") or [])]]
     scaffold = {
         "schema_version": SCHEMA_VERSION,
         "scaffold_id": f"SCF-{spec_id[len('SPEC-'):]}",

@@ -469,7 +469,34 @@ class SpecSemanticReviewWiringTest(unittest.TestCase):
                             "reason": "满足需求", "cost_days": 1.0,
                             "satisfies": "full", "risk": "低",
                         })
-                    return {"decisions": decisions, "claims": [], "assumptions": [], "risks": []}
+                    requirement_ids = [item["id"] for item in items]
+                    design = {
+                        "source": "test_agent",
+                        "modules": [{
+                            "module_key": "core", "name": "核心模块",
+                            "responsibility": "实现快照中的全部业务操作",
+                            "requirement_ids": requirement_ids,
+                            "interfaces": [{
+                                "name": "apply", "operation": "执行核心业务操作",
+                                "caller": "用户入口",
+                                "parameters": [{"name": "payload", "type": "str",
+                                                "description": "用户输入"}],
+                                "returns": {"type": "str", "description": "执行结果"},
+                                "errors": [{"condition": "输入非法",
+                                            "message": "返回明确错误提示"}],
+                                "requirement_ids": requirement_ids,
+                            }],
+                            "write_paths": ["main.py"],
+                        }],
+                        "deliverables": {
+                            "entry": "main.py",
+                            "required": [{"category": "用户启动入口", "kind": "entry",
+                                          "path": "main.py"}],
+                        },
+                        "shared_resources": [], "design_gaps": [],
+                    }
+                    return {"decisions": decisions, "claims": [], "assumptions": [],
+                            "risks": [], "design": design}
                 return self.delegate.respond(stage, role, context)
 
         agent = RecordingAgent()

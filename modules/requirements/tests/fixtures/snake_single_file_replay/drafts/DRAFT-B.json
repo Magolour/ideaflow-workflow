@@ -1,0 +1,782 @@
+{
+  "draft_id": "DRAFT-B",
+  "group": "B",
+  "group_name": "体验优先",
+  "objective": "把关键路径压到 3 步内，体验项一次做到位",
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-001",
+    "version": 5,
+    "hash": "0ad40a1039cc4aac5afcd4c740492f6fabee89fdceab77d40f36fb2984ab42ad"
+  },
+  "summary": "体验优先：5 条需求决策，承诺 11.8 天",
+  "hash": "52a011d96703677c3cdaa6b77abae2560744b0be462e9604a2b92780f5d8b91a",
+  "created_at": "2026-12-24T09:55:55+08:00",
+  "attempt": 1,
+  "decisions": [
+    {
+      "id": "B-DEC-01",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "scope": "交付单个 index.html 文件，内联 CSS 与 JS，双击以 file:// 直接打开即可运行，不依赖构建工具、联网资源、后端或第三方库。首屏呈现 12×12 棋盘、初始长度 3 格的蛇、单份食物、分数与操作提示；页面加载后蛇静止待机，窗口获焦即可接收键盘输入，方向键与空格不触发页面滚动，无需额外点击聚焦。",
+      "choice": "单文件 index.html 内联 CSS/JS，window 级 keydown 拦截方向键与空格默认滚动，首屏渲染 12×12 棋盘、3 格蛇、单份食物、分数 0 与提示，加载后静止待机",
+      "reason": "双击 file:// 直开即玩，关键路径压至「打开→按方向键→游玩」2 步；内联资源无构建、无请求，满足体验项一次到位",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "不同浏览器对 file:// 下 window 获焦与 keydown 的时序略有差异，需用 ACC-R-01-03 验证"
+    },
+    {
+      "id": "B-DEC-02",
+      "requirement_ids": [
+        "R-02"
+      ],
+      "scope": "棋盘为 12×12 离散网格，蛇初始长度 3 格，每步移动 1 格、恒定步长不随得分变化。用户通过方向键或 WASD 控制转向；转向相对上一次已生效方向校验，反向键忽略，同一步长内连续输入仅缓冲最后一次有效转向。暂停与重开的操作方式见 R-05。",
+      "choice": "恒定步长定时器，首键定初始方向并重排蛇身且首步不判自撞；转向相对上次已生效方向校验，反向忽略，同一步长仅缓冲最后一次有效转向",
+      "reason": "避免开局自行指定方向与掉头致死，单步缓冲保证上/下连按的可预期性，速度不随得分变化",
+      "cost_days": 1.5,
+      "satisfies": "full",
+      "risk": "首步与后续步长共用同一状态快照，若重排与推进顺序颠倒会影响 ACC-R-02-01"
+    },
+    {
+      "id": "B-DEC-03",
+      "requirement_ids": [
+        "R-03"
+      ],
+      "scope": "蛇头进入食物所在格时吃掉该食物，本局得分加 10 分、蛇身增加 1 格，并在空格生成下一份食物；得分与蛇长仅在本局累计，重新开始后归零（重开规则见 R-05）。",
+      "choice": "蛇头入食物格加 10 分、尾端增 1 格，在空格随机生成新食物；得分与蛇长存于单局状态，重开归零",
+      "reason": "分数与蛇身在同一状态提交中同步更新，避免显示与逻辑不一致",
+      "cost_days": 0.5,
+      "satisfies": "full",
+      "risk": "空格耗尽边界未在需求中定义，本版按空格非空保证，仅全盘填满时返回无空格错误"
+    },
+    {
+      "id": "B-DEC-04",
+      "requirement_ids": [
+        "R-04"
+      ],
+      "scope": "蛇头撞到棋盘边界或自身身体时本局立即结束，蛇停止移动并显示本局最终得分与结束提示；结束后仅可通过重新开始（R-05）进入新一局。",
+      "choice": "每步先判越界再判自撞（排除本步释放尾格），命中即置结束态、停定时器、显示结束提示与最终得分，结束后方向键与空格无效",
+      "reason": "立即结算且只认重开进入新局，符合 ACC-R-04-01～03，不引入额外复活或自动重开步骤",
+      "cost_days": 0.5,
+      "satisfies": "full",
+      "risk": "尾格释放判定若先删尾再检测，会误判紧跟尾格为安全，需严格按快照顺序实现"
+    },
+    {
+      "id": "B-DEC-05",
+      "requirement_ids": [
+        "R-05"
+      ],
+      "scope": "玩家可在对局进行中通过空格键或页面暂停按钮暂停与继续，通过回车键或页面重开按钮重新开始；暂停时棋盘冻结、输入与计时冻结并显示暂停提示，恢复后从冻结位置继续；重开原子重置蛇、食物、分数、移动循环与暂停标志，回到待机初始状态，分数归零。",
+      "choice": "单一状态机管理 idle/running/paused/over 与唯一 setInterval；空格或暂停按钮切换冻结/恢复，暂停期清空缓冲输入；回车或重开按钮原子重置状态与计时器回待机",
+      "reason": "唯一计时器与原子重置消除多循环加速和残留，暂停/重开各一键到位，关键路径不超过 3 步",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "回调注入与定时器清理需严格配对，否则连续暂停重开会残留循环"
+    }
+  ],
+  "claims": [
+    {
+      "id": "B-01",
+      "text": "交付契约已冻结为单文件、file:// 双击打开、离线、无后端、无外部依赖、唯一入口 index.html",
+      "evidence": "fact",
+      "requirement_ids": [
+        "R-01",
+        "C-01",
+        "C-02"
+      ]
+    },
+    {
+      "id": "B-02",
+      "text": "features 给出三个功能模块边界：单页界面模块(F-01)、核心玩法模块(F-02/F-03/F-04)、对局状态模块(F-05)",
+      "evidence": "fact",
+      "requirement_ids": [
+        "R-01",
+        "R-02",
+        "R-03",
+        "R-04",
+        "R-05"
+      ]
+    },
+    {
+      "id": "B-03",
+      "text": "设计采用单向模块依赖 单页界面模块→对局状态模块→核心玩法模块，并以回调注入满足状态变更后的即时渲染，无环",
+      "evidence": "rule",
+      "requirement_ids": [
+        "R-01",
+        "R-05"
+      ]
+    },
+    {
+      "id": "B-04",
+      "text": "冻结约束与本组方案无冲突：无登录/后端/数据库/联网/第三方库/随分提速/触屏",
+      "evidence": "rule",
+      "requirement_ids": [
+        "C-01",
+        "C-02",
+        "C-03"
+      ]
+    },
+    {
+      "id": "B-05",
+      "text": "恒定步长取 160ms，属设计选定值而非需求硬性数值，仅须保证不随得分变化",
+      "evidence": "value",
+      "requirement_ids": [
+        "R-02",
+        "C-03"
+      ]
+    }
+  ],
+  "assumptions": [
+    {
+      "text": "浏览器窗口获焦即可由 window 捕获 keydown，且 preventDefault 可阻止方向键与空格滚动",
+      "verify_by": "file:// 打开 index.html 不点击页面直接按方向键/空格，核对 ACC-R-01-03 与页面滚动位置"
+    },
+    {
+      "text": "160ms 恒定步长在空闲与高分状态下均保持一致，无需随分提速",
+      "verify_by": "分别于分数 0 与分数≥10 时计时多步，核对 ACC-R-02-03 与 ACC-R-05-02"
+    }
+  ],
+  "risks": [
+    "暂停期若未清空缓冲转向，恢复后方向可能突变，须由 ACC-R-05-03 覆盖",
+    "回调注入注册晚于首次定时器启动会导致首屏不刷新，需固定初始化顺序",
+    "首步移动与自撞判定顺序错误会破坏 ACC-R-02-01"
+  ],
+  "constraints_checked": [
+    {
+      "constraint_id": "C-01",
+      "note": "按约束执行",
+      "complies": true
+    },
+    {
+      "constraint_id": "C-02",
+      "note": "按约束执行",
+      "complies": true
+    },
+    {
+      "constraint_id": "C-03",
+      "note": "按约束执行",
+      "complies": true
+    }
+  ],
+  "packages": [
+    {
+      "name": "实现 R-01",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "实现 R-02",
+      "optimistic": 1.2,
+      "likely": 1.5,
+      "pessimistic": 2.4
+    },
+    {
+      "name": "实现 R-03",
+      "optimistic": 0.4,
+      "likely": 0.5,
+      "pessimistic": 0.8
+    },
+    {
+      "name": "实现 R-04",
+      "optimistic": 0.4,
+      "likely": 0.5,
+      "pessimistic": 0.8
+    },
+    {
+      "name": "实现 R-05",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "联调、验收与演示准备",
+      "optimistic": 4.0,
+      "likely": 6.0,
+      "pessimistic": 9.0
+    }
+  ],
+  "estimate": {
+    "rows": [
+      {
+        "name": "实现 R-01",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-02",
+        "optimistic": 1.2,
+        "likely": 1.5,
+        "pessimistic": 2.4,
+        "expected": 1.6,
+        "deviation": 0.2
+      },
+      {
+        "name": "实现 R-03",
+        "optimistic": 0.4,
+        "likely": 0.5,
+        "pessimistic": 0.8,
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-04",
+        "optimistic": 0.4,
+        "likely": 0.5,
+        "pessimistic": 0.8,
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-05",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "联调、验收与演示准备",
+        "optimistic": 4.0,
+        "likely": 6.0,
+        "pessimistic": 9.0,
+        "expected": 6.2,
+        "deviation": 0.8
+      }
+    ],
+    "expected_total": 11.0,
+    "deviation_total": 0.9,
+    "commit_days": 11.8,
+    "buffer_low": 1.1,
+    "buffer_high": 2.2
+  },
+  "declined_requirements": [],
+  "features_fingerprint": "b67e2e5120cbefc08f3013f43aae27727aa5efc0807070c242bdb1018544b9fd",
+  "protocol_version": "engineering-v1",
+  "design": {
+    "modules": [
+      {
+        "module_key": "单页界面模块",
+        "name": "单页界面模块",
+        "kind": "business",
+        "necessity": "单文件交付的唯一界面与输入适配模块",
+        "source": "F-01",
+        "responsibility": "页面初始化时构建 12×12 棋盘与提示/按钮 DOM，绑定 window keydown 与暂停/重开按钮并拦截方向键与空格滚动；将按键规范化后调用对局状态模块；实现 render_view 并注册为渲染回调，按状态快照绘制棋盘、蛇、食物、分数与提示",
+        "requirement_ids": [
+          "R-01",
+          "R-05"
+        ],
+        "calls": [
+          "对局状态模块"
+        ],
+        "depends_on": [
+          "对局状态模块"
+        ],
+        "write_paths": [
+          "index.html"
+        ],
+        "interfaces": [
+          {
+            "name": "bind_input",
+            "operation": "页面加载时绑定 window keydown 与暂停/重开按钮 click，规范化方向键/WASD/空格/回车并调用对局状态模块.dispatch_input、toggle_pause、restart_round，阻止方向键与空格默认滚动",
+            "caller": "单页界面模块（页面初始化自调用）",
+            "parameters": [
+              {
+                "name": "target",
+                "type": "dict",
+                "description": "{window_object:Window, board_element:HTMLElement, buttons:{pause:HTMLElement, restart:HTMLElement}}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{bound:true, intercepted_keys:['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space']}"
+            },
+            "errors": [
+              {
+                "condition": "按钮节点缺失",
+                "message": "仅绑定已存在节点并保留键盘通路，不影响首屏渲染"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-05"
+            ],
+            "acceptance_ids": [
+              "ACC-R-01-03",
+              "ACC-R-05-02",
+              "ACC-R-05-04"
+            ]
+          },
+          {
+            "name": "render_view",
+            "operation": "按状态快照绘制棋盘格、蛇身、单份食物、分数、待机/暂停/结束提示与按钮文案；作为回调由单页界面模块注入对局状态模块，在状态变更与每步推进后被同步调用",
+            "caller": "对局状态模块（经 view_render_callback 运行时回调注入）",
+            "parameters": [
+              {
+                "name": "view",
+                "type": "dict",
+                "description": "{phase:'idle'|'running'|'paused'|'over', board_size:12, snake:[{x:int,y:int}], food:{x:int,y:int}, score:int, final_score:int|null, message:str}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{rendered:true, phase:str}"
+            },
+            "errors": [
+              {
+                "condition": "view 缺少必要字段或 phase 非法",
+                "message": "保持上一帧画面并记录控制台错误，不抛出未捕获异常"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-04",
+              "R-05"
+            ],
+            "acceptance_ids": [
+              "ACC-R-01-01",
+              "ACC-R-04-01",
+              "ACC-R-05-01",
+              "ACC-R-05-04"
+            ]
+          }
+        ]
+      },
+      {
+        "module_key": "对局状态模块",
+        "name": "对局状态模块",
+        "kind": "business",
+        "necessity": "单局状态机与唯一计时器的唯一维护模块",
+        "source": "F-05",
+        "responsibility": "唯一维护 round_state 与 idle/running/paused/over 状态机及唯一 setInterval 计时器，并维护注入的渲染回调槽位；接收规范化指令，待机首键调用核心玩法模块.create_round 与 advance_step 执行首步并启动计时，进行中调用 resolve_turn 与 advance_step，暂停冻结输入与计时，结束停计时；每次状态变更同步调用注入的 render_view（运行时回调注入，不构成对单页界面模块的静态依赖）",
+        "requirement_ids": [
+          "R-01",
+          "R-02",
+          "R-03",
+          "R-04",
+          "R-05"
+        ],
+        "calls": [
+          "核心玩法模块"
+        ],
+        "depends_on": [
+          "核心玩法模块"
+        ],
+        "write_paths": [
+          "index.html"
+        ],
+        "interfaces": [
+          {
+            "name": "register_renderer",
+            "operation": "接收单页界面模块注入的 render_view 回调并保存于回调槽位，注册完成后立即以初始 view 调用一次以渲染首屏",
+            "caller": "单页界面模块",
+            "parameters": [
+              {
+                "name": "callback",
+                "type": "function",
+                "description": "签名为 render_view(view:dict) -> dict"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{registered:true, initial_view:dict}"
+            },
+            "errors": [
+              {
+                "condition": "callback 非函数",
+                "message": "返回 registered=false，不注册，保持待机画面"
+              }
+            ],
+            "requirement_ids": [
+              "R-01"
+            ],
+            "acceptance_ids": [
+              "ACC-R-01-01",
+              "ACC-R-01-02"
+            ]
+          },
+          {
+            "name": "get_view_state",
+            "operation": "返回当前 round_state 的只读视图快照，用于首屏与调试核对",
+            "caller": "单页界面模块",
+            "parameters": [
+              {
+                "name": "query",
+                "type": "dict",
+                "description": "只读查询上下文 {consumer:'单页界面模块'}；不含写入字段，仅用于获取 view 快照"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{phase:str, board_size:12, snake:[{x:int,y:int}], food:{x:int,y:int}, score:int, final_score:int|null, message:str}"
+            },
+            "errors": [
+              {
+                "condition": "query 含写入字段或状态尚未初始化",
+                "message": "忽略写入字段；状态尚未初始化时返回 phase='idle' 与 null 蛇/食物，不抛异常"
+              }
+            ],
+            "requirement_ids": [
+              "R-01"
+            ],
+            "acceptance_ids": [
+              "ACC-R-01-01",
+              "ACC-R-01-02"
+            ]
+          },
+          {
+            "name": "dispatch_input",
+            "operation": "按 phase 分派方向/WASD/空格/回车：idle 时以首键调用核心玩法模块.create_round(12, first_direction) 重排蛇身并调用 advance_step 执行首步后启动唯一计时器；running 时方向键经 resolve_turn 缓冲，空格转 paused；paused 时冻结输入；over 时忽略方向键与空格",
+            "caller": "单页界面模块",
+            "parameters": [
+              {
+                "name": "command",
+                "type": "str",
+                "description": "'up'|'down'|'left'|'right'|'space'|'enter'"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{accepted:bool, phase:str, view:dict}"
+            },
+            "errors": [
+              {
+                "condition": "command 非合法指令或处于 paused/over 的忽略态",
+                "message": "返回 accepted=false 与当前 view，状态不变"
+              }
+            ],
+            "requirement_ids": [
+              "R-02",
+              "R-04",
+              "R-05"
+            ],
+            "acceptance_ids": [
+              "ACC-R-02-01",
+              "ACC-R-02-02",
+              "ACC-R-02-03",
+              "ACC-R-04-03",
+              "ACC-R-05-03",
+              "ACC-R-05-06"
+            ]
+          },
+          {
+            "name": "toggle_pause",
+            "operation": "在 running 与 paused 间切换：进入暂停清除唯一计时器并清空缓冲输入，恢复时从冻结位置按原方向以同一 160ms 步长重建唯一计时器",
+            "caller": "单页界面模块",
+            "parameters": [
+              {
+                "name": "source",
+                "type": "str",
+                "description": "'key'|'button'"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{accepted:bool, phase:str, view:dict}"
+            },
+            "errors": [
+              {
+                "condition": "phase 为 idle 或 over",
+                "message": "返回 accepted=false，保持结束态或待机态不变"
+              }
+            ],
+            "requirement_ids": [
+              "R-05"
+            ],
+            "acceptance_ids": [
+              "ACC-R-05-01",
+              "ACC-R-05-02",
+              "ACC-R-05-03",
+              "ACC-R-05-06"
+            ]
+          },
+          {
+            "name": "restart_round",
+            "operation": "原子重置：先清除唯一计时器，再调用核心玩法模块.create_round(12, null) 重建蛇/食物/分数与缓冲，置 phase='idle' 并渲染待机提示",
+            "caller": "单页界面模块",
+            "parameters": [
+              {
+                "name": "command",
+                "type": "dict",
+                "description": "重开触发上下文 {source:'key'|'button'}；回车键为 'key'，重开按钮为 'button'，二者执行同一原子重置"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{phase:'idle', view:dict}"
+            },
+            "errors": [
+              {
+                "condition": "重置过程中无可用空格",
+                "message": "保持当前已清除计时器状态并返回 error='no_free_cell'"
+              }
+            ],
+            "requirement_ids": [
+              "R-03",
+              "R-05"
+            ],
+            "acceptance_ids": [
+              "ACC-R-03-02",
+              "ACC-R-05-04",
+              "ACC-R-05-05",
+              "ACC-R-05-06"
+            ]
+          },
+          {
+            "name": "advance_tick",
+            "operation": "由唯一 setInterval 每 160ms 触发，调用核心玩法模块.advance_step 提交本步结果；if outcome='collided' 清除计时器并置 phase='over'，否则更新 view 并调用注入的渲染回调",
+            "caller": "对局状态模块（唯一计时器自调用）",
+            "parameters": [
+              {
+                "name": "tick_id",
+                "type": "int",
+                "description": "单调递增步长序号，用于丢弃过期回调"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{phase:str, view:dict, outcome:'running'|'ate'|'collided'}"
+            },
+            "errors": [
+              {
+                "condition": "tick_id 与当前循环序号不一致",
+                "message": "忽略该次 tick，不推进状态、不重复渲染"
+              }
+            ],
+            "requirement_ids": [
+              "R-02",
+              "R-03",
+              "R-04"
+            ],
+            "acceptance_ids": [
+              "ACC-R-02-01",
+              "ACC-R-03-01",
+              "ACC-R-03-03",
+              "ACC-R-04-01",
+              "ACC-R-04-02",
+              "ACC-R-05-05"
+            ]
+          }
+        ]
+      },
+      {
+        "module_key": "核心玩法模块",
+        "name": "核心玩法模块",
+        "kind": "business",
+        "necessity": "纯规则计算模块",
+        "source": "F-02",
+        "responsibility": "纯规则计算，不持有 DOM 与计时器，也不直接访问 round_state 共享资源：仅接收对局状态模块传入的不可变 state 参数并返回新快照；生成初始蛇/食物与首键重排、相对上次生效方向校验转向并缓冲最后一次有效输入、按固定步长推进一格并判定进食加分生长与越界/自撞碰撞",
+        "requirement_ids": [
+          "R-02",
+          "R-03",
+          "R-04"
+        ],
+        "calls": [],
+        "depends_on": [],
+        "write_paths": [
+          "index.html"
+        ],
+        "interfaces": [
+          {
+            "name": "create_round",
+            "operation": "在 12×12 网格生成零分单局快照；first_direction 为 null 时产出长度 3 的待机初始蛇与单份空格食物，非 null 时以该方向重排蛇身为蛇头在前、身体沿反方向延伸并置 running",
+            "caller": "对局状态模块",
+            "parameters": [
+              {
+                "name": "board_size",
+                "type": "int",
+                "description": "固定 12"
+              },
+              {
+                "name": "first_direction",
+                "type": "str|null",
+                "description": "'up'|'down'|'left'|'right'|null"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{snake:[{x:int,y:int}], food:{x:int,y:int}, direction:str|null, buffered_direction:str|null, score:0, phase:'idle'|'running'}"
+            },
+            "errors": [
+              {
+                "condition": "棋盘空格不足以放置单份食物",
+                "message": "返回 error='no_free_cell'，不修改已有状态"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-02",
+              "R-03"
+            ],
+            "acceptance_ids": [
+              "ACC-R-01-01",
+              "ACC-R-02-01",
+              "ACC-R-03-02"
+            ]
+          },
+          {
+            "name": "resolve_turn",
+            "operation": "相对 current_direction 校验方向输入，反向键忽略，同一步长内多次有效输入仅保留最后一次 Buffered 方向",
+            "caller": "对局状态模块",
+            "parameters": [
+              {
+                "name": "current_direction",
+                "type": "str",
+                "description": "上次已生效方向 'up'|'down'|'left'|'right'"
+              },
+              {
+                "name": "buffered_direction",
+                "type": "str|null",
+                "description": "本步长已缓冲方向"
+              },
+              {
+                "name": "command",
+                "type": "str",
+                "description": "'up'|'down'|'left'|'right'"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{buffered_direction:str|null, ignored:bool}"
+            },
+            "errors": [
+              {
+                "condition": "command 与 current_direction 反向或非四方向",
+                "message": "返回 ignored=true 与原 buffered_direction，不产生掉头"
+              }
+            ],
+            "requirement_ids": [
+              "R-02",
+              "R-05"
+            ],
+            "acceptance_ids": [
+              "ACC-R-02-02",
+              "ACC-R-02-03",
+              "ACC-R-05-03"
+            ]
+          },
+          {
+            "name": "advance_step",
+            "operation": "按 buffered_direction（无则沿用 direction）推进一格，扣除本步释放尾格后判定越界与自撞；入食物格加 10 分且增 1 格并在空格生成新食物；未进食则分数与蛇长不变",
+            "caller": "对局状态模块",
+            "parameters": [
+              {
+                "name": "state",
+                "type": "dict",
+                "description": "{board_size:12, snake:[{x:int,y:int}], food:{x:int,y:int}, direction:str, buffered_direction:str|null, score:int}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{snake:[{x:int,y:int}], food:{x:int,y:int}, direction:str, score:int, outcome:'running'|'ate'|'collided', final_score:int}"
+            },
+            "errors": [
+              {
+                "condition": "蛇头下一步越过 12×12 边界或进入非本步释放尾格的身体格",
+                "message": "返回 outcome='collided' 与 final_score=当前得分，本局终结，不抛异常"
+              }
+            ],
+            "requirement_ids": [
+              "R-02",
+              "R-03",
+              "R-04"
+            ],
+            "acceptance_ids": [
+              "ACC-R-02-01",
+              "ACC-R-03-01",
+              "ACC-R-03-03",
+              "ACC-R-04-01",
+              "ACC-R-04-02"
+            ]
+          }
+        ]
+      }
+    ],
+    "shared_resources": [
+      {
+        "id": "round_state",
+        "owner_module": "对局状态模块",
+        "consumers": [
+          "单页界面模块"
+        ],
+        "contract_version": "v1",
+        "contract": {
+          "fields": {
+            "board_size": 12,
+            "buffered_direction": "'up'|'down'|'left'|'right'|null",
+            "direction": "'up'|'down'|'left'|'right'|null",
+            "final_score": "int|null",
+            "food": "{x:int,y:int}",
+            "message": "str",
+            "phase": "'idle'|'running'|'paused'|'over'",
+            "score": "int，进食加 10",
+            "snake": "头在前的 [{x:int,y:int}] 数组",
+            "step_ms": 160
+          },
+          "mutation_rule": "仅对局状态模块写；核心玩法模块不直接读写本资源，仅由对局状态模块以函数入参传入不可变 state 快照并以返回值接收新快照；单页界面模块仅通过 get_view_state 及 dispatch_input、toggle_pause、restart_round、advance_tick 返回的 view 字段只读访问"
+        },
+        "access_interface": "对局状态模块.get_view_state(query) 与 dispatch_input、toggle_pause、restart_round、advance_tick 返回的 view 字段"
+      },
+      {
+        "id": "view_render_callback",
+        "owner_module": "对局状态模块",
+        "consumers": [
+          "单页界面模块"
+        ],
+        "contract_version": "v1",
+        "contract": {
+          "callback_injection": {
+            "injector": "单页界面模块",
+            "registration_interface": "对局状态模块.register_renderer",
+            "injected_interface": "单页界面模块.render_view(view:dict)->dict",
+            "parameters": [
+              {
+                "name": "view",
+                "type": "dict",
+                "description": "round_state 的只读视图快照 {phase, board_size, snake, food, score, final_score, message, step_ms}"
+              }
+            ],
+            "returns": {
+              "type": "dict",
+              "description": "{rendered:true, phase:str}"
+            },
+            "registration_timing": "页面加载完成、棋盘与按钮 DOM 及键盘绑定就绪后，单页界面模块调用 对局状态模块.register_renderer 注入 render_view",
+            "invocation_timing": "注册完成后立即以初始 view 调用一次渲染首屏；其后每次 dispatch_input、toggle_pause、restart_round 与 advance_tick 产生状态变更后由对局状态模块同步调用",
+            "direction": "注入方向 单页界面模块→对局状态模块；回调调用方向 对局状态模块→单页界面模块，属运行时回调注入，不构成静态模块依赖边"
+          },
+          "mutation_rule": "仅对局状态模块持有并维护已注册的渲染函数引用，单页界面模块为注入方与唯一消费者"
+        },
+        "access_interface": "对局状态模块.register_renderer；单页界面模块经该公开接口注入渲染函数"
+      }
+    ],
+    "deliverables": {
+      "entry": "index.html",
+      "required": [
+        {
+          "category": "index.html",
+          "kind": "entry",
+          "path": "index.html",
+          "module_id": "单页界面模块"
+        }
+      ],
+      "pages": [
+        {
+          "path": "index.html",
+          "route": "/"
+        }
+      ],
+      "static_assets": [],
+      "seed_data": [],
+      "runtime_generated": [],
+      "startup": {
+        "entry_module": "单页界面模块",
+        "backend_module": "单页界面模块",
+        "connection": "双击 index.html 以 file:// 直接加载内联 CSS/JS；无 HTTP 后端与网络请求，启动入口与运行时处理同属单页界面模块，输入分派与规则计算在浏览器内存中经对局状态模块、核心玩法模块完成"
+      }
+    },
+    "design_gaps": []
+  }
+}

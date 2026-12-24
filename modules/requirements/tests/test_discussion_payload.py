@@ -52,6 +52,16 @@ class DiscussionPayloadTest(unittest.TestCase):
         self.assertIn(self.disc["consensus"]["state"],
                       ("consensus", "pending_verification", "no_consensus"))
 
+    def test_discussion_entities_carry_creation_timestamps(self) -> None:
+        for key in ("claims", "assumptions", "objections", "reviews",
+                    "issues", "revisions"):
+            rows = self.disc.get(key) or []
+            self.assertTrue(rows, key)
+            for row in rows:
+                stamp = (row.get("created_at") or row.get("reviewed_at")
+                         or row.get("opened_at") or row.get("ts"))
+                self.assertTrue(stamp, f"{key} 条目缺少时间戳: {row.get('id')}")
+
     def test_reviews_issues_revisions_and_events_are_exposed_in_payload_and_history(self) -> None:
         for key in ("events", "reviews", "issues", "revisions", "responses"):
             self.assertIn(key, self.disc)

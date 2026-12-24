@@ -1,0 +1,136 @@
+{
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-001",
+    "version": 4
+  },
+  "features": [
+    {
+      "name": "本地一键启动与文件库留存",
+      "description": "拉起后端与多页面前端并提供清晰导航，初始化五学期示例数据，后端持久化业务数据",
+      "source_refs": [
+        "R-01",
+        "R-08"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-01",
+        "R-08"
+      ],
+      "evidence_refs": [
+        "BDEC-001",
+        "CLM-005"
+      ],
+      "module_key": "运行与前端底座",
+      "module_name": "运行与前端底座",
+      "shared_resources": [
+        {
+          "id": "file_db",
+          "role": "owner",
+          "contract": "edu_db",
+          "contract_version": "v1",
+          "access_interface": "后端文件库接口"
+        }
+      ],
+      "id": "F-01"
+    },
+    {
+      "name": "预置账号切换与后端身份归属",
+      "description": "三类预置账号直接切换进入功能页，后端按声明身份限定教师本班与学生本人数据并拒绝越权",
+      "source_refs": [
+        "R-02"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-02"
+      ],
+      "evidence_refs": [
+        "BDEC-001",
+        "CLM-012"
+      ],
+      "module_key": "身份与数据归属",
+      "module_name": "身份与数据归属",
+      "id": "F-02"
+    },
+    {
+      "name": "课程排课开关与示例数据恢复",
+      "description": "管理员维护当前学期课程排课与选课开关、查看选课名单，二次确认后原子恢复示例基线",
+      "source_refs": [
+        "R-03",
+        "R-04"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-03",
+        "R-04"
+      ],
+      "evidence_refs": [
+        "BDEC-003",
+        "BDEC-005"
+      ],
+      "module_key": "教务配置管理",
+      "module_name": "教务配置管理",
+      "id": "F-03"
+    },
+    {
+      "name": "学生选退课与个人课表",
+      "description": "开关开放时浏览课程并选课退课，查看五学期个人课表，退课联动重算学分绩点与班级名单",
+      "source_refs": [
+        "R-05"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-05"
+      ],
+      "evidence_refs": [
+        "BDEC-003",
+        "CLM-010"
+      ],
+      "module_key": "选课与课表",
+      "module_name": "选课与课表",
+      "id": "F-04"
+    },
+    {
+      "name": "历年成绩与学分绩点核算",
+      "description": "按学期查看本人历年成绩、已修学分与加权绩点，按统一口径计算并随退课重算",
+      "source_refs": [
+        "R-06"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-06"
+      ],
+      "evidence_refs": [
+        "BDEC-004",
+        "CLM-006"
+      ],
+      "module_key": "成绩管理与核算",
+      "module_name": "成绩管理与核算",
+      "id": "F-05"
+    },
+    {
+      "name": "班级成绩录入与统计",
+      "description": "教师查看本人所教班级名单，录改当前学期成绩并展示平均分及格率与分数段，历史学期只读",
+      "source_refs": [
+        "R-07"
+      ],
+      "inferred": true,
+      "priority": "high",
+      "requirement_refs": [
+        "R-07"
+      ],
+      "evidence_refs": [
+        "BDEC-004",
+        "BDEC-014"
+      ],
+      "module_key": "成绩管理与核算",
+      "module_name": "成绩管理与核算",
+      "id": "F-06"
+    }
+  ],
+  "created_at": "2026-12-23T19:42:01+08:00"
+}

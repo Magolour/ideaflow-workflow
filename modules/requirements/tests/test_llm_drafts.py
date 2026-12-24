@@ -16,6 +16,65 @@ from ideaflow.specflow import load_case, run
 CASE = Path(__file__).resolve().parents[1] / "cases" / "campus-books.md"
 
 
+def _draft_design(items, web=False):
+    requirements = [item["id"] for item in items if item.get("type") == "requirement"]
+    design = {
+        "source": "test_agent",
+        "modules": [{
+            "module_key": "core",
+            "name": "核心模块",
+            "responsibility": "实现快照中的全部业务操作",
+            "requirement_ids": list(requirements),
+            "interfaces": [{
+                "name": "apply",
+                "operation": "执行核心业务操作",
+                "caller": "用户入口",
+                "parameters": [{"name": "payload", "type": "str",
+                                "description": "用户输入"}],
+                "returns": {"type": "str", "description": "执行结果"},
+                "errors": [{"condition": "输入非法", "message": "返回明确错误提示"}],
+                "requirement_ids": list(requirements),
+            }],
+            "write_paths": ["main.py"],
+        }],
+        "deliverables": {
+            "entry": "main.py",
+            "required": [{"category": "用户启动入口", "kind": "entry",
+                          "path": "main.py"}],
+        },
+        "shared_resources": [],
+        "design_gaps": [],
+    }
+    if web:
+        design["modules"].append({
+            "module_key": "backend",
+            "name": "Web 接口后端",
+            "kind": "support",
+            "necessity": "为 web_service 运行能力提供 HTTP 接口边界",
+            "source": "delivery_contract.capability=web_service",
+            "responsibility": "处理 HTTP 请求并分发到核心模块",
+            "requirement_ids": [],
+            "interfaces": [{
+                "name": "handle_request",
+                "operation": "处理 HTTP 请求",
+                "caller": "Web 入口",
+                "parameters": [{"name": "method", "type": "str"},
+                               {"name": "path", "type": "str"},
+                               {"name": "payload", "type": "dict"}],
+                "returns": {"type": "tuple[int, dict]", "description": "状态码与响应体"},
+                "errors": [{"condition": "请求非法", "message": "返回错误响应"}],
+                "requirement_ids": [], "acceptance_ids": [],
+            }],
+            "write_paths": ["web_backend.py"],
+            "calls": ["core"],
+        })
+        design["deliverables"]["startup"] = {
+            "entry_module": "core", "backend_module": "backend",
+            "connection": "main.py 启动并调用 web_backend.handle_request",
+        }
+    return design
+
+
 class FakeDraftAgent:
     name = "fake"
 
@@ -57,6 +116,7 @@ class FakeDraftAgent:
                         "evidence": "rule"}],
             "assumptions": [{"text": "学生愿意使用", "verify_by": "访谈 5 人"}],
             "risks": ["模型识别的风险"],
+            "design": _draft_design(items),
         }
 
 
@@ -104,6 +164,7 @@ class DraftAgentTest(unittest.TestCase):
                             "evidence": "rule"}],
                 "assumptions": [{"text": "假设", "verify_by": "访谈"}],
                 "risks": ["风险"],
+                "design": _draft_design(items, web=True),
             }, ensure_ascii=False)
             return content, {"prompt_tokens": 12, "completion_tokens": 8}
 
