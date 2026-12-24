@@ -998,9 +998,10 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
             actual = str(row.get("detail") or row.get("status"))
             if target != row["case_id"]:
                 actual = f"{row['case_id']}: {actual}"
+            raw_cat = _case_failure_category(str(row.get("code") or "CASE_FAILED"))
             failures.append({
                 "code": str(row.get("code") or "CASE_FAILED"),
-                "category": _case_failure_category(str(row.get("code") or "CASE_FAILED")),
+                "category": "environment" if raw_cat == "runner" else raw_cat,
                 "target": target,
                 "expected": "case 通过",
                 "actual": actual[:400],
@@ -1295,7 +1296,7 @@ def input_error_report(*, workspace: Path, spec_path: Path, policy_path: Path,
 
 def _case_failure_category(code: str) -> str:
     if code.startswith("RUNNER_"):
-        return "environment"
+        return "runner"
     if code in {"CASE_TIMEOUT", "CASE_EXEC_ERROR", "WEB_SESSION_UNAVAILABLE",
                 "WEB_EXEC_ERROR", "CHECK_BLOCKED"}:
         return "environment"
