@@ -91,12 +91,139 @@ def _call_path(node: ast.AST, aliases: dict[str, str]) -> str | None:
     return ".".join([base, *reversed(parts)])
 
 
+def _static_module_name(node: ast.AST, aliases: dict[str, str]) -> str | None:
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id, node.id)
+    if isinstance(node, ast.Attribute):
+        return _call_path(node, aliases)
+    return None
+
+
+def _route_key(node: ast.AST | None) -> tuple[str, ...] | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Tuple):
+        values: list[str] = []
+        for element in node.elts:
+            if not isinstance(element, ast.Constant):
+                return None
+            values.append(str(element.value))
+        if not values:
+            return None
+        if len(values) == 2:
+            values[0] = values[0].upper()
+        return tuple(values)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return (node.value,)
+    return None
+
+
+def _dispatch_tables(tree: ast.Module, aliases: dict[str, str]) -> dict[str, list[dict[str, Any]]]:
+    """模块级路由表：以 (模块对象, '导出名') 登记的条目及可选路由键。"""
+    tables: dict[str, list[dict[str, Any]]] = {}
+
+    def pair(node: ast.AST) -> tuple[str, str] | None:
+        if not isinstance(node, (ast.Tuple, ast.List)) or len(node.elts) < 2:
+            return None
+        module = _static_module_name(node.elts[0], aliases)
+        export = node.elts[1]
+        if module and isinstance(export, ast.Constant) and isinstance(export.value, str):
+            return module, export.value
+        return None
+
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            targets, value = statement.targets, statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            targets, value = [statement.target], statement.value
+        else:
+            continue
+        entries: list[dict[str, Any]] = []
+        if isinstance(value, ast.Dict):
+            for key, item in zip(value.keys, value.values):
+                found = pair(item)
+                if found:
+                    entries.append({"module": found[0], "export": found[1],
+                                    "route": _route_key(key)})
+        elif isinstance(value, (ast.Tuple, ast.List)):
+            for item in value.elts:
+                found = pair(item)
+                if found:
+                    entries.append({"module": found[0], "export": found[1],
+                                    "route": None})
+        if not entries:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                tables[target.id] = entries
+    return tables
+
+
+def _module_exports(tree: ast.Module) -> set[str]:
+    exports: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            exports.add(node.name)
+            if isinstance(node, ast.ClassDef):
+                for child in node.body:
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        exports.add(f"{node.name}.{child.name}")
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    exports.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            exports.add(node.target.id)
+    return exports
+
+
+def _normalize_runtime_evidence(runtime_evidence):
+    calls: set[str] = set()
+    routes: set[tuple[str, ...]] = set()
+    if not runtime_evidence:
+        return calls, routes
+    items = (runtime_evidence if isinstance(runtime_evidence, (list, tuple, set, frozenset))
+             else [runtime_evidence])
+    for item in items:
+        if isinstance(item, str):
+            if item.startswith("/"):
+                routes.add(("/", ) if item == "/" else (item,))
+            elif "." in item:
+                calls.add(item)
+        elif isinstance(item, dict):
+            module, export = item.get("module"), item.get("export")
+            if isinstance(module, str) and isinstance(export, str):
+                calls.add(f"{module}.{export}")
+            route = item.get("route")
+            if isinstance(route, (tuple, list)) and route:
+                routes.add(_route_key(ast.Constant(value=str(route[0]))) if len(route) == 1
+                           else tuple(str(part).upper() if index == 0 and len(route) == 2
+                                      else str(part) for index, part in enumerate(route)))
+            method, path = item.get("method"), item.get("path")
+            if isinstance(path, str) and path:
+                routes.add((str(method or "GET").upper(), path))
+        elif isinstance(item, (tuple, list)) and item:
+            if len(item) == 2:
+                routes.add((str(item[0]).upper(), str(item[1])))
+            elif len(item) == 1:
+                routes.add((str(item[0]),))
+    return calls, routes
+
+
 class _CallCollector(ast.NodeVisitor):
-    def __init__(self, aliases: dict[str, str], *, skip_defs: bool) -> None:
+    def __init__(self, aliases: dict[str, str], *, skip_defs: bool,
+                 tables: dict[str, list[dict[str, Any]]] | None = None) -> None:
         self.aliases = aliases
         self.skip_defs = skip_defs
+        self.tables = tables or {}
         self.paths: list[str] = []
         self.disabled = 0
+        self.table_vars: dict[str, str] = {}
+        self.handler_vars: dict[str, str] = {}
+        self.lookup_tables: set[str] = set()
+        self.called_tables: set[str] = set()
+        self.fetched_tables: set[str] = set()
+        self.unresolved_tables: set[str] = set()
 
     def _visit_def(self, node: ast.AST) -> None:
         if self.skip_defs:
@@ -136,8 +263,96 @@ class _CallCollector(ast.NodeVisitor):
         else:
             self.generic_visit(node)
 
+    def _lookup_table(self, node: ast.AST) -> str | None:
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.attr in {"get", "pop", "setdefault"}
+                and node.func.value.id in self.tables):
+            return node.func.value.id
+        if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                and node.value.id in self.tables):
+            return node.value.id
+        return None
+
+    def _find_getattr(self, node: ast.AST) -> tuple[str | None, str | None]:
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr" and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name) and isinstance(node.args[1], ast.Name)):
+            module_table = self.table_vars.get(node.args[0].id)
+            name_table = self.table_vars.get(node.args[1].id)
+            if module_table and module_table == name_table:
+                return "resolved", module_table
+            if module_table or name_table:
+                self.unresolved_tables.update(
+                    table for table in (module_table, name_table) if table)
+                return "unresolved", None
+            return None, None
+        status = None
+        table = None
+        for child in ast.iter_child_nodes(node):
+            child_status, child_table = self._find_getattr(child)
+            if child_status == "resolved":
+                return child_status, child_table
+            if child_status == "unresolved":
+                status = child_status
+        return status, table
+
+    def _set_table_vars(self, target: ast.AST, table: str) -> None:
+        if isinstance(target, ast.Name):
+            self.table_vars[target.id] = table
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for item in target.elts:
+                self._set_table_vars(item, table)
+
+    def _set_handler_vars(self, target: ast.AST, table: str) -> None:
+        if isinstance(target, ast.Name):
+            self.handler_vars[target.id] = table
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for item in target.elts:
+                self._set_handler_vars(item, table)
+
+    def _bind(self, target: ast.AST, value: ast.AST) -> None:
+        table = self._lookup_table(value)
+        if table:
+            self.lookup_tables.add(table)
+            self._set_table_vars(target, table)
+            return
+        if isinstance(value, ast.Name) and value.id in self.table_vars:
+            table = self.table_vars[value.id]
+            self.lookup_tables.add(table)
+            self._set_table_vars(target, table)
+            return
+        status, table = self._find_getattr(value)
+        if status == "resolved" and table:
+            self.fetched_tables.add(table)
+            self._set_handler_vars(target, table)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if self.disabled:
+            return
+        self.visit(node.value)
+        for target in node.targets:
+            self._bind(target, node.value)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if self.disabled or node.value is None:
+            return
+        self.visit(node.value)
+        self._bind(node.target, node.value)
+
     def visit_Call(self, node: ast.Call) -> None:
         if not self.disabled:
+            if (isinstance(node.func, ast.Name) and node.func.id == "getattr"
+                    and len(node.args) >= 2):
+                status, table = self._find_getattr(node)
+                if status == "resolved" and table:
+                    self.fetched_tables.add(table)
+            if isinstance(node.func, ast.Name) and node.func.id in self.handler_vars:
+                self.called_tables.add(self.handler_vars[node.func.id])
+            elif isinstance(node.func, ast.Call):
+                status, table = self._find_getattr(node.func)
+                if status == "resolved" and table:
+                    self.called_tables.add(table)
             path = _call_path(node.func, self.aliases)
             if path:
                 self.paths.append(path)
@@ -166,27 +381,39 @@ def _module_defs(tree: ast.Module) -> dict[str, ast.AST]:
     return defs
 
 
-def _reachable_calls(tree: ast.Module, aliases: dict[str, str], entry: str = "") -> list[str]:
+def _reachable_calls(tree: ast.Module, aliases: dict[str, str],
+                     entry: str = "") -> tuple[list[str], dict[str, Any]]:
     """Only calls reachable from module level or entry functions count."""
     defs = _module_defs(tree)
+    tables = _dispatch_tables(tree, aliases)
+    merged = {"called": set(), "fetched": set(), "lookup": set(), "unresolved": set()}
+
+    def merge(collector: _CallCollector) -> None:
+        merged["called"].update(collector.called_tables)
+        merged["fetched"].update(collector.fetched_tables)
+        merged["lookup"].update(collector.lookup_tables)
+        merged["unresolved"].update(collector.unresolved_tables)
+
     paths: list[str] = []
     pending: list[str] = [entry] if entry else []
+    module_collector = _CallCollector(aliases, skip_defs=True, tables=tables)
     for statement in tree.body:
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        collector = _CallCollector(aliases, skip_defs=True)
-        collector.visit(statement)
-        paths.extend(collector.paths)
-        for path in collector.paths:
-            if path in defs or path.endswith(".do_*"):
-                pending.append(path)
-            if f"{path}.__init__" in defs:
-                pending.append(f"{path}.__init__")
-            head = path.split(".", 1)[0]
-            if head in defs:
-                pending.append(head)
-            if f"{head}.__init__" in defs:
-                pending.append(f"{head}.__init__")
+        module_collector.visit(statement)
+    merge(module_collector)
+    module_paths = list(module_collector.paths)
+    paths.extend(module_paths)
+    for path in module_paths:
+        if path in defs or path.endswith(".do_*"):
+            pending.append(path)
+        if f"{path}.__init__" in defs:
+            pending.append(f"{path}.__init__")
+        head = path.split(".", 1)[0]
+        if head in defs:
+            pending.append(head)
+        if f"{head}.__init__" in defs:
+            pending.append(f"{head}.__init__")
     seen: set[str] = set()
     while pending:
         name = pending.pop()
@@ -201,9 +428,10 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str], entry: str = "")
             owner = name.rsplit(".", 1)[0]
             local_aliases["self"] = owner
             local_aliases["cls"] = owner
-        collector = _CallCollector(local_aliases, skip_defs=True)
+        collector = _CallCollector(local_aliases, skip_defs=True, tables=tables)
         for statement in getattr(defs[name], "body", []):
             collector.visit(statement)
+        merge(collector)
         paths.extend(collector.paths)
         for path in collector.paths:
             if (path in defs or path.endswith(".do_*")) and path not in seen:
@@ -215,17 +443,20 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str], entry: str = "")
                 pending.append(head)
             if f"{head}.__init__" in defs and f"{head}.__init__" not in seen:
                 pending.append(f"{head}.__init__")
-    return paths
+    return paths, {"tables": tables, **merged}
 
 
-def _project_calls(root, scaffold, tree, aliases, dynamic):
-    files = {}
+def _project_calls(root, scaffold, tree, aliases, dynamic, runtime_evidence=None):
+    files: dict[str, Path] = {}
+    module_ids: dict[str, str] = {}
     for module in scaffold.get("modules") or []:
         if not isinstance(module, dict):
             continue
         name = module.get("import_path")
         if not isinstance(name, str) or not all(p.isidentifier() for p in name.split(".")):
             continue
+        if isinstance(module.get("module_id"), str):
+            module_ids[name] = module["module_id"]
         rel = name.replace(".", "/") + ".py"
         declared = module.get("file_path")
         candidates = [declared] if declared else ["src/" + rel, rel]
@@ -235,33 +466,116 @@ def _project_calls(root, scaffold, tree, aliases, dynamic):
                 files[name] = source
                 break
 
+    runtime_calls, runtime_routes = _normalize_runtime_evidence(runtime_evidence)
     imported = set(aliases.values())
-    calls = set()
-    queue = deque(_reachable_calls(tree, aliases))
-    parsed = {}
-    while queue:
-        call = queue.popleft()
-        if call in calls:
-            continue
-        calls.add(call)
-        name, _, member = call.rpartition(".")
-        if name not in files:
-            continue
-        if name not in parsed:
-            try:
-                child = ast.parse(files[name].read_text(encoding="utf-8-sig"))
-            except (OSError, UnicodeError, SyntaxError):
+    calls: set[str] = set()
+    parsed: dict[str, tuple[ast.Module, dict[str, str]]] = {}
+    extra_issues: list[dict[str, Any]] = []
+    seen_issues: set[tuple[Any, ...]] = set()
+    pending_entries: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+    def add_issue(code: str, module: str, export: str | None, route, detail: str) -> None:
+        key = (code, module, export, route)
+        if key in seen_issues:
+            return
+        seen_issues.add(key)
+        row: dict[str, Any] = {"code": code, "module_id": module_ids.get(module, module),
+                               "module": module, "detail": detail}
+        if export:
+            row["export"] = export
+        if route is not None:
+            row["route"] = list(route)
+        extra_issues.append(row)
+
+    def ensure_parsed(module: str):
+        if module in parsed:
+            return parsed[module]
+        if module not in files:
+            return None
+        try:
+            child = ast.parse(files[module].read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, SyntaxError):
+            return None
+        bindings = _aliases(child, module.rpartition(".")[0], dynamic)
+        imported.update(bindings.values())
+        parsed[module] = child, bindings
+        return parsed[module]
+
+    queue: deque[str] = deque()
+    accepted: set[str] = set()
+
+    def accept(entry: dict[str, Any]) -> None:
+        module, export = entry["module"], entry["export"]
+        target = ensure_parsed(module)
+        if target is None:
+            return
+        if export not in _module_exports(target[0]):
+            add_issue("EXPORT_NOT_FOUND", module, export, entry.get("route"),
+                      f"路由表登记的导出不存在：{module}.{export}")
+            return
+        path = f"{module}.{export}"
+        if path in calls or path in accepted:
+            return
+        accepted.add(path)
+        queue.append(path)
+
+    def handle_dynamic(info: dict[str, Any]) -> None:
+        tables = info.get("tables") or {}
+        called = set(info.get("called") or ())
+        fetched = set(info.get("fetched") or ())
+        lookup = set(info.get("lookup") or ())
+        unresolved = set(info.get("unresolved") or ())
+        for table_name in sorted(called):
+            for entry in tables.get(table_name, []):
+                accept(entry)
+        fetched_only = fetched - called
+        pending = (lookup | unresolved) - called - fetched_only
+        for table_name in sorted(pending):
+            for entry in tables.get(table_name, []):
+                key = (entry["module"], entry["export"], entry.get("route"))
+                pending_entries.setdefault(key, entry)
+
+    def drain() -> None:
+        while queue:
+            call = queue.popleft()
+            if call in calls:
                 continue
-            bindings = _aliases(child, name.rpartition(".")[0], dynamic)
-            imported.update(bindings.values())
-            parsed[name] = child, bindings
-        child, bindings = parsed[name]
-        queue.extend(_reachable_calls(child, bindings, member))
-    return imported, calls
+            calls.add(call)
+            name, _, member = call.rpartition(".")
+            if name not in files:
+                continue
+            target = ensure_parsed(name)
+            if target is None:
+                continue
+            child, bindings = target
+            child_paths, child_info = _reachable_calls(child, bindings, member)
+            queue.extend(child_paths)
+            handle_dynamic(child_info)
+
+    paths, info = _reachable_calls(tree, aliases)
+    queue.extend(paths)
+    handle_dynamic(info)
+    drain()
+
+    pending_unverified: list[dict[str, Any]] = []
+    for entry in pending_entries.values():
+        confirmed = (f"{entry['module']}.{entry['export']}" in runtime_calls
+                     or (entry.get("route") is not None
+                         and tuple(entry["route"]) in runtime_routes))
+        if confirmed:
+            accept(entry)
+        else:
+            pending_unverified.append(entry)
+            add_issue("DISPATCH_UNVERIFIED", entry["module"], entry["export"],
+                      entry.get("route"),
+                      "无法静态确认动态分发且缺少真实路由运行证据："
+                      f"{entry['module']}.{entry['export']}")
+    drain()
+    return imported, calls, extra_issues, pending_unverified
 
 
 def check(project_root: str | Path, scaffold: dict[str, Any],
-          entry_rel: str) -> dict[str, Any]:
+          entry_rel: str, *, runtime_evidence=None) -> dict[str, Any]:
     root = Path(project_root)
     assembly = scaffold.get("assembly") or {}
     required_ids = [str(item) for item in assembly.get("must_import_modules") or []]
@@ -272,18 +586,21 @@ def check(project_root: str | Path, scaffold: dict[str, Any],
     if not entry.is_file():
         return {"status": "failed", "code": "ENTRY_MISSING",
                 "message": f"入口文件不存在：{entry_rel}", "issues": [],
-                "modules": []}
+                "modules": [], "pending_verification": []}
     try:
         source = entry.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(entry))
     except (OSError, UnicodeDecodeError, SyntaxError) as error:
         return {"status": "failed", "code": "ENTRY_UNREADABLE",
-                "message": f"入口不可解析：{error}", "issues": [], "modules": []}
+                "message": f"入口不可解析：{error}", "issues": [],
+                "modules": [], "pending_verification": []}
 
     package = _package_of(entry_rel, scaffold.get("root_package"))
     dynamic: list[str] = []
     aliases = _aliases(tree, package, dynamic)
-    imports, call_paths = _project_calls(root, scaffold, tree, aliases, dynamic)
+    imports, call_paths, extra_issues, pending_unverified = _project_calls(
+        root, scaffold, tree, aliases, dynamic, runtime_evidence=runtime_evidence)
+    issues.extend(extra_issues)
 
     module_rows = []
     for module_id in required_ids:
@@ -329,4 +646,5 @@ def check(project_root: str | Path, scaffold: dict[str, Any],
         "issues": issues,
         "modules": module_rows,
         "entry": entry_rel,
+        "pending_verification": pending_unverified,
     }

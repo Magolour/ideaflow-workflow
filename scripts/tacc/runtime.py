@@ -132,6 +132,7 @@ def clean_env(python: Path) -> dict[str, str]:
     }
     env.update(
         PYTHONIOENCODING="utf-8",
+        PYTHONUTF8="1",
         PYTHONUNBUFFERED="1",
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONNOUSERSITE="1",
