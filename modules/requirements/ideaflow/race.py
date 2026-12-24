@@ -550,7 +550,9 @@ def retry_failed(directory: str | Path, *, max_attempts: int = 1,
             state.draft_hash = None
     race.features_fingerprint = expected_fingerprint
     race.protocol_version = protocol_version
-    for group in race.failed_groups:
+    unfinished = [group for group, state in race.groups.items()
+                  if state.state != "done"]
+    for group in unfinished:
         start_attempt = race.groups[group].attempts + 1
         for attempt in range(start_attempt, start_attempt + max_attempts):
             state = race.groups[group]

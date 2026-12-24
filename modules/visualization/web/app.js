@@ -7443,6 +7443,24 @@ function pageSpec() {
       </div>`).join("")}</div>
   </div>` : "";
   const runId = (viewJobResult() && viewJobResult().run_id) || (viewRunDetail() && viewRunDetail().id);
+  const specDocUrl = runId ? `/api/download?run_id=${encodeURIComponent(runId)}&artifact=spec-md` : "";
+  const specJsonUrl = runId ? `/api/download?run_id=${encodeURIComponent(runId)}&artifact=spec-json` : "";
+  const specMarkdown = typeof viewJobResult()?.markdown === "string" ? viewJobResult().markdown : "";
+  const specDocBody = specMarkdown
+    ? `<article class="md-doc">${renderMarkdownLite(specMarkdown)}</article>`
+    : `<div class="doc-empty">${icon("file")}<b>设计规格文档</b><p>点击预览查看本次生成的设计规格 Markdown 正文，或直接下载。</p>${runId ? `<button class="btn ghost small" data-file-url="${specDocUrl}">预览 spec.md</button>` : ""}</div>`;
+  const specPreview = runId ? `<section class="card doc-reader-card spec-preview-card" data-spec-preview>
+    <header class="doc-reader-head">
+      <div><h4>${icon("file")}设计规格预览<span class="count">${esc(spec.spec_id || spec.id || "")} v${esc(spec.version || "")} · spec.md</span></h4>
+        <p class="muted">直接预览本次生成的设计规格正文，核对架构、模块、接口、共享资源与验收绑定。</p></div>
+      <div class="doc-reader-tools">
+        <button class="btn ghost small" data-file-url="${specDocUrl}">预览 spec.md</button>
+        <a class="btn ghost small" href="${specDocUrl}" download>${icon("download")}下载 Markdown</a>
+        <a class="btn ghost small" href="${specJsonUrl}" download>${icon("download")}下载 JSON</a>
+      </div>
+    </header>
+    <div class="doc-panes"><div class="doc-pane" data-doc-pane="spec">${specDocBody}</div></div>
+  </section>` : "";
   const signature = signatureOf(runId);
   const signatureLine = signature
     ? `<p class="sign-line">已签核：<b>${esc(signature.signer || "")}</b> · v${esc(signature.version ?? "—")} · ${esc(signature.at || "")}</p>`
@@ -7548,6 +7566,7 @@ function pageSpec() {
     <div class="stage-layout">
       <div class="stage-main">
         ${escalationCard}
+        ${specPreview}
         ${stageDataCard("整体架构", `<p class="stage-prose">${esc(detailText(spec.architecture))}</p>`)}
         ${stageDataCard("自审查明细", auditDetails({ collapsible: true, hasEscalation: Boolean(escalation) }))}
         <div class="card"><h4>${icon("box")}模块清单<span class="count">${modules.length} 个</span></h4><div class="stage-table-scroll"><table class="grid"><thead><tr><th>模块</th><th>名称</th><th>接口</th><th>估时</th><th>写路径</th><th>验收</th></tr></thead><tbody>${rows}</tbody></table></div></div>

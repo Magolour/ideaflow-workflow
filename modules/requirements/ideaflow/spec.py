@@ -3181,6 +3181,55 @@ def design_problems(snapshot: Snapshot, design: dict[str, Any], *,
     return issues, trial
 
 
+def _remap_collapsed_shared_resources(resources: Any, old_ids: set[str],
+                                      physical_id: str) -> None:
+    """单文件折叠后把资源和消费方引用收敛到唯一物理模块，悬空引用保持原样继续阻断。"""
+    if not isinstance(resources, list) or not physical_id:
+        return
+    for resource in resources:
+        if not isinstance(resource, dict):
+            continue
+        original_owner = str(resource.get("owner_module") or "")
+        if original_owner in old_ids:
+            resource["owner_module"] = physical_id
+            if original_owner != physical_id:
+                resource.setdefault("owner_logical_unit", original_owner)
+        for key in ("consumers", "consumer_modules"):
+            values = resource.get(key)
+            if not isinstance(values, list):
+                continue
+            mapped: list[str] = []
+            logical: list[str] = []
+            for value in values:
+                text = str(value)
+                if text in old_ids:
+                    if text != physical_id:
+                        logical.append(text)
+                    text = physical_id
+                if text and text not in mapped:
+                    mapped.append(text)
+            resource[key] = mapped
+            if logical:
+                resource.setdefault("consumer_logical_units", logical)
+
+
+def _remap_collapsed_single_file_design(converted: dict[str, Any],
+                                        modules: list[dict[str, Any]]) -> None:
+    if len(modules) != 1:
+        return
+    physical_id = str(modules[0].get("id") or "")
+    units = modules[0].get("logical_units") or []
+    old_ids = {str(unit.get("unit_id") or "") for unit in units
+               if isinstance(unit, dict) and unit.get("unit_id")}
+    if not physical_id or not old_ids:
+        return
+    _remap_collapsed_shared_resources(converted.get("shared_resources"), old_ids, physical_id)
+    canonical = converted.get("canonical")
+    if isinstance(canonical, dict):
+        _remap_collapsed_shared_resources(canonical.get("shared_resources"),
+                                          old_ids, physical_id)
+
+
 def _legacy_augment_web_spec(snapshot: Snapshot, decisions: list[dict[str, Any]],
                       modules: list[dict[str, Any]], mapping: list[dict[str, Any]],
                       acceptance: list[dict[str, Any]], base: Draft,
@@ -4497,6 +4546,7 @@ def _spec_from_features(snapshot: Snapshot, payload: dict[str, Any],
                 and contract.get("delivery") == "single_file"):
             _legacy_augment_web_spec(snapshot, decisions, modules, mapping,
                                      acceptance, base, app_type)
+            _remap_collapsed_single_file_design(converted, modules)
         if design or any(deliverables.get(key) for key in ("entry", "required", "pages",
                                                            "static_assets", "seed_data",
                                                            "runtime_generated")):

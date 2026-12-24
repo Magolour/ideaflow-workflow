@@ -413,7 +413,7 @@ def build_handoff_views(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
             if str(resource.get("owner_module") or "") == module_id
             or module_id in (resource.get("consumer_modules") or [])
         ]
-        module_views.append({
+        module_view = {
             "schema_version": "handoff-v1",
             "kind": "module",
             "source": source,
@@ -430,6 +430,8 @@ def build_handoff_views(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
                 "deliverable": module.get("deliverable"),
                 "deliverables": copy.deepcopy(module.get("deliverables") or []),
                 "estimate_days": module.get("estimate_days"),
+                **({"logical_units": copy.deepcopy(module.get("logical_units") or [])}
+                   if module.get("logical_units") else {}),
             },
             "requirements": [{
                 key: copy.deepcopy(row.get(key))
@@ -450,7 +452,8 @@ def build_handoff_views(spec: Spec, snapshot: Snapshot) -> dict[str, Any]:
                      or not row.get("impact"))],
             "acceptance_ids": acc_ids,
             "acceptance": acc_rows,
-        })
+        }
+        module_views.append(module_view)
     return {
         "schema_version": "handoff-v1",
         "source": source,

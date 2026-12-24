@@ -883,5 +883,65 @@ class SnapshotHistoricalCompatibilityTest(unittest.TestCase):
         self.assertTrue(spec_binding_problems(FakeSpec(), new))
 
 
+class SnakeSingleFileReplayTest(unittest.TestCase):
+    """贪吃蛇单文件静态网页：折叠模块后共享资源引用同步更新，悬空引用仍阻断。"""
+
+    def _load(self):
+        folder = Path(__file__).resolve().parent / "fixtures" / "snake_single_file_replay"
+        snapshot = Snapshot.from_json(json.loads(
+            (folder / "snapshot.json").read_text(encoding="utf-8")))
+        features = json.loads((folder / "features.json").read_text(encoding="utf-8"))
+        drafts = {
+            group: Draft.from_json(json.loads(
+                (folder / "drafts" / f"DRAFT-{group}.json").read_text(encoding="utf-8")))
+            for group in ("A", "B")
+        }
+        return snapshot, features, drafts
+
+    def test_collapsed_single_file_remaps_shared_resources_and_keeps_logical_units(self):
+        snapshot, features, drafts = self._load()
+        reviews = review_all(snapshot, drafts)
+        spec = build_spec(snapshot, drafts, reviews, features=features)
+        self.assertEqual([(m["id"], m["name"]) for m in spec.modules], [("M-01", "Web 单页")])
+        self.assertEqual(len(spec.modules[0].get("logical_units") or []), 3)
+        audit = audit_spec(spec, snapshot)
+        self.assertTrue(audit["passed"], audit["issues"])
+        self.assertEqual(audit["counts"]["blocking"], 0)
+        contract_resources = {row["id"]: row for row in
+                              spec.delivery_contract["shared_resources"]}
+        self.assertEqual(contract_resources["match_state"]["owner_module"], "M-01")
+        self.assertEqual(contract_resources["render_callback"]["owner_module"], "M-01")
+        design_resources = {row["id"]: row for row in
+                            spec.design_contract["shared_resources"]}
+        self.assertEqual(design_resources["match_state"]["owner_module"], "M-01")
+        self.assertEqual(design_resources["render_callback"]["owner_module"], "M-01")
+        self.assertTrue(all(not row.get("unresolved_interfaces")
+                            for row in design_resources.values()))
+        with tempfile.TemporaryDirectory() as folder:
+            export_spec(spec, snapshot, folder)
+            verified = verify_export(folder, spec.version)
+            self.assertTrue(verified["ok"], verified["checks"])
+            module_handoff = json.loads(
+                (Path(folder) / "handoff.modules.json").read_text(encoding="utf-8"))
+            logical = module_handoff["modules"][0]["module"].get("logical_units") or []
+            self.assertEqual(len(logical), 3)
+            global_handoff = json.loads(
+                (Path(folder) / "handoff.global.json").read_text(encoding="utf-8"))
+            resources = {row["id"]: row for row in global_handoff["shared_resources"]}
+            self.assertEqual(resources["match_state"]["owner_module"], "M-01")
+            self.assertEqual(resources["render_callback"]["owner_module"], "M-01")
+
+    def test_truly_dangling_resource_owner_still_blocks(self):
+        snapshot, features, drafts = self._load()
+        reviews = review_all(snapshot, drafts)
+        broken = copy.deepcopy(drafts)
+        broken["A"].design["shared_resources"][0]["owner_module"] = "不存在的维护方"
+        spec = build_spec(snapshot, broken, reviews, features=features)
+        audit = audit_spec(spec, snapshot)
+        self.assertFalse(audit["passed"])
+        self.assertIn("SHARED_RESOURCE_OWNER_MISSING",
+                      {row["type"] for row in audit["issues"]})
+
+
 if __name__ == "__main__":
     unittest.main()
