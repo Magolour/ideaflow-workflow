@@ -135,6 +135,7 @@ const STAGE_DONE_ACTION = {
 };
 const GATE_LABEL = {
   plan_approval: "计划审批", spec_approval: "规格审批", delivery_confirm: "交付确认",
+  baseline_approval: "测试基线升版审批",
   task_execution: "人工任务", task_failed: "任务失败接管", plan_review: "计划评审",
   scaffold_failed: "装配失败接管",
   t_acc_failed: "T-ACC 验收失败",
@@ -335,6 +336,12 @@ const S = {
     error: "",
     idempotencyKey: "",
     idempotencyChangeId: "",
+  },
+  baselineApprovalForm: {
+    approvedBy: "human:成员6",
+    reason: "",
+    submitting: false,
+    error: "",
   },
 };
 
@@ -901,7 +908,7 @@ function isDeliveryWaitingOn(waiting) {
   if (!waiting || typeof waiting !== "object") return false;
   const gt = String(waiting.gate_type || "").trim();
   const obj = String(waiting.object_id || "").trim();
-  if (gt === "delivery_confirm" || gt.startsWith("t_acc_") || gt.startsWith("final_review")) return true;
+  if (gt === "delivery_confirm" || gt === "baseline_approval" || gt.startsWith("t_acc_") || gt.startsWith("final_review")) return true;
   if (/^(T-ACC(?:$|-R)|FR-R)/i.test(obj)) return true;
   return false;
 }
@@ -2377,8 +2384,12 @@ function nextActionInfo() {
   if (waiting) {
     const gt = String(waiting.gate_type || "");
     if (gt === "plan_approval") return { label: "批准计划", hint: `计划 ${waiting.object_id || ""} 等待审批`, run: () => planOp("approve") };
+    if (gt === "baseline_approval") return { label: "审批测试基线", hint: `${humanGateTitle(gt)}：${waiting.object_id || ""}`, run: () => selectStage("delivery") };
     if (gt === "delivery_confirm" || (gt === "task_execution" && false)) return { label: "确认交付", hint: "交付清单等待人工确认", run: () => confirmDelivery(true) };
     return { label: "处理人工门", hint: `${humanGateTitle(gt)}：${waiting.object_id || ""}`, run: () => selectStage(gateStage(gt)) };
+  }
+  if (p.baseline_approval && p.baseline_approval.required) {
+    return { label: "审批测试基线", hint: "测试基线升版等待人工审批", run: () => selectStage("delivery") };
   }
   if (p.status === "delivery_pending") return { label: "确认交付", hint: "交付清单等待人工确认", run: () => confirmDelivery(true) };
   if (p.status === "blocked" && p.delivery && p.delivery.status === "rejected") {
@@ -2747,7 +2758,8 @@ function renderTopbar() {
       todo.hidden = false;
     } else if (waiting) {
       const label = { plan_approval: "执行前待审批", task_failed: "任务失败待处理",
-        task_execution: "人工节点待处理", delivery_confirm: "交付待确认" }[waiting.gate_type] || waiting.gate_type;
+        task_execution: "人工节点待处理", delivery_confirm: "交付待确认",
+        baseline_approval: "测试基线升版审批" }[waiting.gate_type] || waiting.gate_type;
       const pendingGates = progressStats().pendingGates;
       const queueText = pendingGates != null && pendingGates > 1 ? ` · 共 ${pendingGates} 项排队` : "";
       todo.textContent = `待处理：${label} · ${waiting.object_id}${queueText}`;
@@ -2974,7 +2986,8 @@ function renderSignature() {
   return [S.stage, S.view, p.paused, p.paused_tasks?.join(","), viewJob()?.paused, S.overviewMode, S.panZoom, S.handoffError,
     handoffTrack ? `${handoffTrack.stage}:${handoffTrack.done}:${handoffTrack.error || ""}` : "",
     JSON.stringify(models), S.mode, S.replay ? S.replay.seq : "",
-    p.status, p.waiting_on ? p.waiting_on.object_id : "",
+    p.status, p.waiting_on ? `${p.waiting_on.gate_type || ""}:${p.waiting_on.object_id || ""}` : "",
+    p.baseline_approval ? `${p.baseline_approval.required ? 1 : 0}:${p.baseline_approval.status || ""}:${p.baseline_approval.reason || ""}` : "",
     p.delivery ? `${p.delivery.delivery_id || ""}:${p.delivery.status || ""}` : "",
     p.delivery_gate ? (p.delivery_gate.evidence_hash || "") : "",
     p.feedback_revision ?? "", p.active_feedback_id || "", p.feedback_status || "",
@@ -3285,7 +3298,8 @@ function renderView() {
 
 function gateStage(type) {
   return {plan_approval: "graph", task_execution: "execution", task_failed: "execution",
-    scaffold_failed: "execution", delivery_confirm: "delivery"}[type]
+    scaffold_failed: "execution", delivery_confirm: "delivery",
+    baseline_approval: "delivery"}[type]
     || (String(type || "").startsWith("t_acc_") ? "execution" : "plan");
 }
 
@@ -3514,6 +3528,7 @@ function requestSpecRevision() {
 const FEEDBACK_STATUS_LABEL = {
   planning: "AI 规划中",
   ready: "变更计划待批准",
+  awaiting_plan_approval: "待新计划审批",
   executing: "局部返修执行中",
   verifying: "独立验收复核中",
   awaiting_user: "待确认新交付",
@@ -3609,8 +3624,9 @@ function renderFeedbackFormItems() {
         <label class="field">
           <span>类型</span>
           <select data-fb-field="kind" data-fb-idx="${idx}">
-            <option value="bug_fix"${item.kind !== "enhancement" ? " selected" : ""}>缺陷修复 (bug_fix)</option>
+            <option value="bug_fix"${item.kind !== "enhancement" && item.kind !== "new_feature" ? " selected" : ""}>缺陷修复 (bug_fix)</option>
             <option value="enhancement"${item.kind === "enhancement" ? " selected" : ""}>功能优化 (enhancement)</option>
+            <option value="new_feature"${item.kind === "new_feature" ? " selected" : ""}>新增功能（合规规格升版）</option>
           </select>
         </label>
         <label class="field">
@@ -3710,10 +3726,38 @@ function renderFeedbackDetailAndHistory() {
   } else {
     detailHost.hidden = false;
     const statusLabel = FEEDBACK_STATUS_LABEL[fb.status] || fb.status || "未知";
-    const tier = draft && draft.classification ? (draft.classification.tier || "repair") : "";
-    const tierReason = draft && draft.classification ? (draft.classification.reason || "") : "";
+    const isFeatureMode = Boolean(draft && draft.mode === "feature");
+    const tier = draft && draft.classification ? (draft.classification.tier || (isFeatureMode ? "feature" : "repair")) : "";
+    const tierReason = draft && draft.classification
+      ? (draft.classification.reason
+        || (Array.isArray(draft.classification.reasons) ? draft.classification.reasons.join("；") : ""))
+      : "";
+    const requiredApprovals = (draft && draft.classification && Array.isArray(draft.classification.required_approvals) && draft.classification.required_approvals.length)
+      ? draft.classification.required_approvals
+      : (isFeatureMode ? ["spec_review", "plan_approval", "baseline_approval"] : []);
+    const specDiff = (draft && draft.spec_diff && typeof draft.spec_diff === "object") ? draft.spec_diff : null;
+    const addedModules = (specDiff && Array.isArray(specDiff.added_modules)) ? specDiff.added_modules : [];
+    const modifiedModules = (specDiff && Array.isArray(specDiff.modified_modules)) ? specDiff.modified_modules : [];
+    const addedAcceptanceIds = (specDiff && Array.isArray(specDiff.added_acceptance_ids)) ? specDiff.added_acceptance_ids : [];
+    const preservedAcceptanceIds = (specDiff && Array.isArray(specDiff.preserved_acceptance_ids)) ? specDiff.preserved_acceptance_ids : [];
+    const addedTaskIds = (draft && draft.impact && Array.isArray(draft.impact.added_task_ids)) ? draft.impact.added_task_ids : [];
     const reopened = (draft && draft.impact && Array.isArray(draft.impact.reopened_task_ids)) ? draft.impact.reopened_task_ids : [];
     const retained = (draft && draft.impact && Array.isArray(draft.impact.retained_task_ids)) ? draft.impact.retained_task_ids : [];
+    const renumbered = (draft && draft.impact) ? draft.impact.renumbered : null;
+    const renumberedText = (() => {
+      if (!renumbered) return "";
+      if (Array.isArray(renumbered)) {
+        if (!renumbered.length) return "";
+        return renumbered.map((item) => (typeof item === "string" ? item
+          : (item && item.from && item.to ? `${item.from} → ${item.to}` : JSON.stringify(item)))).join("，");
+      }
+      if (typeof renumbered === "object") {
+        const entries = Object.entries(renumbered);
+        if (!entries.length) return "";
+        return entries.map(([k, v]) => `${k} → ${v}`).join("，");
+      }
+      return renumbered === true ? "新增任务将按现有最大编号顺移分配" : String(renumbered);
+    })();
     const allowedPaths = (draft && Array.isArray(draft.allowed_write_paths)) ? draft.allowed_write_paths : [];
     const protectedPaths = (draft && Array.isArray(draft.protected_paths)) ? draft.protected_paths : [];
     const risks = (draft && Array.isArray(draft.risks)) ? draft.risks : [];
@@ -3728,14 +3772,38 @@ function renderFeedbackDetailAndHistory() {
         ${txn.error_code ? `<div class="fb-txn-err"><strong>事务错误（${esc(txn.error_code)}）：</strong>${esc(feedbackErrorText(txn.error_code, txn.detail))}</div>` : ""}
       </div>` : "";
 
+    const featureBannerHtml = isFeatureMode ? `
+      <div class="fb-feature-banner" data-fb-feature-banner>
+        <div><span class="badge running">新增功能 · 规格升版</span> 确认后将先进入新计划审批（<code>awaiting_plan_approval</code>），批准新计划后再增量执行。</div>
+        <div class="fb-approval-chain">审批链：${esc(requiredApprovals.join(" → "))}</div>
+      </div>` : "";
+
+    const specDiffHtml = isFeatureMode && specDiff ? `
+      <div class="fb-meta-grid" data-fb-spec-diff>
+        <div class="fb-meta-box"><strong>新增模块 (${addedModules.length})</strong>
+          <div class="mono">${addedModules.length ? addedModules.map((m) => esc(typeof m === "string" ? m : (m.name || m.id || JSON.stringify(m)))).join(", ") : "无"}</div>
+          ${modifiedModules.length ? `<div class="muted" style="margin-top:4px">修改模块 (${modifiedModules.length})：${modifiedModules.map((m) => esc(typeof m === "string" ? m : (m.name || m.id || JSON.stringify(m)))).join(", ")}</div>` : ""}
+        </div>
+        <div class="fb-meta-box"><strong>新增验收项 (${addedAcceptanceIds.length})</strong>
+          <div class="mono">${addedAcceptanceIds.length ? addedAcceptanceIds.map((id) => esc(id)).join(", ") : "无"}</div>
+        </div>
+        <div class="fb-meta-box"><strong>保留旧验收项</strong>
+          <div><strong>${preservedAcceptanceIds.length}</strong> 项旧验收标准保持不变</div>
+        </div>
+      </div>` : "";
+
     const draftHtml = draft ? `
       <div style="margin-top:8px">
+        ${featureBannerHtml}
         <p style="margin:0 0 6px"><strong>变更摘要：</strong>${esc(draft.summary || "—")}</p>
+        ${specDiffHtml}
         <div class="fb-meta-grid">
           <div class="fb-meta-box"><strong>风险分级 / 模式</strong><div>${esc(tier || "—")} · ${esc(draft.mode || "repair")}</div>${tierReason ? `<div class="muted">${esc(tierReason)}</div>` : ""}</div>
+          ${isFeatureMode ? `<div class="fb-meta-box"><strong>新增任务 (${addedTaskIds.length})</strong><div class="mono">${addedTaskIds.length ? addedTaskIds.map((id) => esc(id)).join(", ") : "无"}</div>${renumberedText ? `<div class="muted" style="margin-top:4px">顺移编号：${esc(renumberedText)}</div>` : ""}</div>` : ""}
           <div class="fb-meta-box"><strong>受影响重开任务 (${reopened.length})</strong><div class="mono">${reopened.length ? reopened.map((id) => esc(id)).join(", ") : "无"}</div></div>
           <div class="fb-meta-box"><strong>保留任务 (${retained.length})</strong><div class="mono">${retained.length ? retained.map((id) => esc(id)).join(", ") : "无"}</div></div>
         </div>
+        ${!isFeatureMode && renumberedText ? `<div class="fb-meta-box" style="margin-top:8px"><strong>顺移编号提示：</strong>${esc(renumberedText)}</div>` : ""}
         <div class="fb-meta-grid">
           <div class="fb-meta-box"><strong>允许修改路径 (${allowedPaths.length})</strong>
             <ul class="fb-path-list">${allowedPaths.length ? allowedPaths.map((pth) => `<li>${esc(pth)}</li>`).join("") : "<li>—</li>"}</ul>
@@ -3774,17 +3842,21 @@ function renderFeedbackDetailAndHistory() {
       : (Array.isArray(fb.items) && fb.items.length
         ? fb.items.map((it, i) => `
             <li class="fb-check-item">
-              <div><strong>#${i + 1} ${esc(it.title || "")}</strong> <span class="badge tone-slate">${esc(it.kind === "enhancement" ? "优化" : "缺陷")}</span>
+              <div><strong>#${i + 1} ${esc(it.title || "")}</strong> <span class="badge tone-slate">${esc(it.kind === "new_feature" ? "新增功能" : (it.kind === "enhancement" ? "优化" : "缺陷"))}</span>
               ${it.page_or_route ? `<span class="mono muted"> ${esc(it.page_or_route)}</span>` : ""}
               <div class="muted">${esc(it.description || "")}</div></div>
               <span class="badge unverified">${fb.status === "completed" ? "已交付" : "待验收核对"}</span>
             </li>`).join("")
         : "");
 
+    const confirmBtnText = isFeatureMode
+      ? (S.feedbackForm.confirming ? "正在提交规格升版…" : "确认规格升版（随后进入新计划审批）")
+      : (S.feedbackForm.confirming ? "正在启动迭代…" : "批准并开始迭代（自动创建快照）");
+
     const actionBtns = [];
     if (fb.status === "ready" && draft) {
       actionBtns.push(
-        `<button class="btn primary" type="button" data-fb-confirm="1" ${S.feedbackForm.confirming ? "disabled" : ""}>${S.feedbackForm.confirming ? "正在启动迭代…" : "批准并开始迭代（自动创建快照）"}</button>`,
+        `<button class="btn primary" type="button" data-fb-confirm="1" ${S.feedbackForm.confirming ? "disabled" : ""}>${confirmBtnText}</button>`,
         `<button class="btn ghost" type="button" data-fb-discard="1" ${S.feedbackForm.discarding ? "disabled" : ""}>放弃草案</button>`,
       );
     } else if (fb.status === "planning") {
@@ -3920,7 +3992,7 @@ async function submitFeedbackPlan() {
   setFeedbackDrawerError("");
   const cleaned = (S.feedbackForm.items || []).map((it) => {
     const row = {
-      kind: it.kind === "enhancement" ? "enhancement" : "bug_fix",
+      kind: ["enhancement", "new_feature"].includes(it.kind) ? it.kind : "bug_fix",
       title: String(it.title || "").trim(),
       description: String(it.description || "").trim(),
     };
@@ -3977,7 +4049,12 @@ async function confirmActiveFeedback() {
   renderFeedbackDetailAndHistory();
   try {
     await postJson(`/api/feedback/${encodeURIComponent(fb.feedback_id)}/confirm`, payload);
-    toast("已批准变更计划，正在自动创建保护快照并启动迭代…", "ok");
+    toast(
+      draft.mode === "feature"
+        ? "已确认规格升版，正在生成新计划，请随后完成新计划审批…"
+        : "已批准变更计划，正在自动创建保护快照并启动迭代…",
+      "ok",
+    );
     await refreshFeedbackDrawer();
     void pollProgress();
   } catch (error) {
@@ -4051,6 +4128,103 @@ async function submitManualFeedbackRepair() {
     await pollProgress();
   } catch (error) {
     setFeedbackDrawerError(feedbackErrorText(errorCode(error), errorMessage(error)));
+  }
+}
+
+function isBaselineApprovalPending(p) {
+  const state = p || viewState() || {};
+  return Boolean(
+    state.waiting_on?.gate_type === "baseline_approval"
+    || state.baseline_approval?.required
+  );
+}
+
+function baselineApprovalCard(p) {
+  const state = p || viewState() || {};
+  if (!isBaselineApprovalPending(state)) return "";
+  const wait = state.waiting_on?.gate_type === "baseline_approval" ? state.waiting_on : null;
+  const ba = (state.baseline_approval && typeof state.baseline_approval === "object") ? state.baseline_approval : {};
+  const iterId = state.iteration_id || ba.iteration_id || wait?.object_id || "";
+  const reasons = [wait?.reason, wait?.detail, ba.reason, ba.summary, ba.diff_summary]
+    .map((v) => String(v || "").trim())
+    .filter((v, idx, arr) => v && arr.indexOf(v) === idx);
+  const changedFiles = Array.isArray(ba.changed_files) ? ba.changed_files
+    : (Array.isArray(ba.changed_test_files) ? ba.changed_test_files : []);
+  const addedTests = Array.isArray(ba.added_tests) ? ba.added_tests : [];
+  const modifiedTests = Array.isArray(ba.modified_tests) ? ba.modified_tests : [];
+  const form = S.baselineApprovalForm || { approvedBy: "human:成员6", reason: "", submitting: false, error: "" };
+  const readOnly = S.mode !== "live";
+  return `<section class="card baseline-approval-card" data-baseline-approval-card>
+    <h4>${icon("shield")}测试基线升版审批 <span class="badge blocked">待审批</span>${iterId ? ` <span class="mono muted">${esc(iterId)}</span>` : ""}</h4>
+    <p style="margin:6px 0 0">${reasons.length ? esc(reasons.join("；")) : "新功能迭代新增或修改了测试文件，需要人工确认后冻结新测试基线并重新验收。"}</p>
+    ${(changedFiles.length || addedTests.length || modifiedTests.length || ba.baseline_version != null) ? `<div class="baseline-meta">
+      ${changedFiles.length ? `<div class="baseline-box"><strong>变更测试文件 (${changedFiles.length})</strong><div class="mono">${changedFiles.map(esc).join(", ")}</div></div>` : ""}
+      ${addedTests.length ? `<div class="baseline-box"><strong>新增测试 (${addedTests.length})</strong><div class="mono">${addedTests.map(esc).join(", ")}</div></div>` : ""}
+      ${modifiedTests.length ? `<div class="baseline-box"><strong>修改测试 (${modifiedTests.length})</strong><div class="mono">${modifiedTests.map(esc).join(", ")}</div></div>` : ""}
+      ${ba.baseline_version != null ? `<div class="baseline-box"><strong>基线版本</strong><div class="mono">v${esc(ba.baseline_version)}</div></div>` : ""}
+    </div>` : ""}
+    <div class="baseline-form">
+      <label class="field">
+        <span>审批人（approved_by）</span>
+        <input type="text" id="baselineApprovedBy" data-baseline-approved-by value="${esc(form.approvedBy || "human:成员6")}" ${readOnly || form.submitting ? "disabled" : ""} />
+      </label>
+      <label class="field">
+        <span>审批理由（必填）</span>
+        <textarea id="baselineApprovalReason" data-baseline-reason rows="2" placeholder="写明核对测试变更后的批准理由（必填）" ${readOnly || form.submitting ? "disabled" : ""}>${esc(form.reason || "")}</textarea>
+      </label>
+      ${form.error ? `<p class="modal-error" data-baseline-error>${esc(form.error)}</p>` : ""}
+      <div class="baseline-actions">
+        <button type="button" class="btn primary" data-approve-baseline="1" ${readOnly || form.submitting ? "disabled" : ""}>${form.submitting ? "正在提交审批…" : "批准测试基线升版并重新验收"}</button>
+        ${readOnly ? '<span class="muted">回放只读模式下不可审批</span>' : ""}
+      </div>
+    </div>
+  </section>`;
+}
+
+async function submitBaselineApproval() {
+  if (S.mode !== "live") { toast("回放只读", "error"); return; }
+  const form = S.baselineApprovalForm;
+  if (form.submitting) return;
+  const p = viewState() || {};
+  const iterId = String(p.iteration_id || p.baseline_approval?.iteration_id || p.waiting_on?.object_id || "").trim();
+  const approvedByEl = $("#baselineApprovedBy");
+  const reasonEl = $("#baselineApprovalReason");
+  const approvedBy = String((approvedByEl ? approvedByEl.value : form.approvedBy) || "human:成员6").trim() || "human:成员6";
+  const reason = String((reasonEl ? reasonEl.value : form.reason) || "").trim();
+  form.approvedBy = approvedBy;
+  form.reason = reason;
+  if (!reason) {
+    form.error = "请填写批准测试基线升版的审批理由（必填）。";
+    toast(form.error, "warn");
+    render(true);
+    return;
+  }
+  if (!iterId) {
+    form.error = "缺少 iteration_id，无法提交测试基线升版审批。";
+    toast(form.error, "error");
+    render(true);
+    return;
+  }
+  form.error = "";
+  form.submitting = true;
+  render(true);
+  try {
+    await postJson(`/api/iterations/${encodeURIComponent(iterId)}/approve-baseline`, {
+      approved_by: approvedBy,
+      reason,
+    });
+    form.reason = "";
+    form.error = "";
+    S.betaLoaded = false;
+    toast("已批准测试基线升版，正在冻结新基线并重新验收…", "ok");
+    await pollProgress();
+    if (S.feedbackForm.open) void refreshFeedbackDrawer();
+  } catch (error) {
+    form.error = errorMessage(error);
+    toast(`测试基线升版审批失败：${form.error}`, "error");
+  } finally {
+    form.submitting = false;
+    render(true);
   }
 }
 
@@ -5547,13 +5721,25 @@ function specGateBanner(withButton = false, opts = {}) {
 function stageWaitingGate() {
   const p = viewState();
   if (p.waiting_on) return p.waiting_on;
+  if (p.baseline_approval && p.baseline_approval.required) {
+    return {
+      gate_type: "baseline_approval",
+      object_id: p.iteration_id || p.baseline_approval.iteration_id || "baseline",
+      reason: p.baseline_approval.reason || "",
+      detail: p.baseline_approval.detail || "",
+    };
+  }
   if (p.status === "delivery_pending")
     return {gate_type: "delivery_confirm", object_id: p.delivery?.delivery_id};
   return null;
 }
 
 function humanGateTitle(gateType) {
-  return {plan_approval: "硬门 2 · 执行前审批", delivery_confirm: "硬门 3 · 交付确认"}[gateType]
+  return {
+    plan_approval: "硬门 2 · 执行前审批",
+    delivery_confirm: "硬门 3 · 交付确认",
+    baseline_approval: "测试基线升版审批",
+  }[gateType]
     || GATE_LABEL[gateType] || gateType;
 }
 
@@ -6712,8 +6898,13 @@ function executionFocusCard(files, counts, evidenceDone) {
   const focusTask = waiting?.object_id ? taskById(waiting.object_id) : (all.find((t) => t.status === "running") || all.find((t) => t.status === "review"));
   const failedTasks = all.filter((t) => ["failed", "blocked"].includes(t.status));
   const nextPending = all.filter((t) => t.status === "pending").slice(0, 3);
-  const evs = viewEvents();
-  const lastReadyIdx = evs.map((e) => e.action).lastIndexOf("scaffold_ready");
+  const allEvs = viewEvents();
+  const iterStartSeq = Number(p.iteration_start_seq || 0);
+  const evs = iterStartSeq > 1 ? allEvs.filter((e) => Number(e.seq || 0) >= iterStartSeq) : allEvs;
+  const lastReadyIdx = Math.max(
+    evs.map((e) => e.action).lastIndexOf("scaffold_ready"),
+    evs.map((e) => e.action).lastIndexOf("task_dispatched")
+  );
   const recentScaffoldDiag = evs
     .slice(lastReadyIdx + 1)
     .filter((e) => ["profile_validation_failed", "scaffold_failed"].includes(e.action) && e.detail)
@@ -6936,6 +7127,7 @@ function pageExecution() {
     ${pageHero("执行与产物", `${tasks().filter((t) => t.status === "done").length}/${tasks().length} 完成 · 产物 ${files.length} 个`, "")}
     ${executionViewTabs("list")}
     ${stallBanner}
+    ${baselineApprovalCard()}
     ${S.retryError ? `<div class="gate-banner risk-banner" data-retry-error>${icon("alert")}<span>${esc(S.retryError)}</span></div>` : ""}
     ${S.retryingTask ? `<div class="gate-banner"><span>正在返修：<b>${esc(S.retryingTask)}</b> 已重新入队，等待执行结果…</span></div>` : ""}
     ${executionFocusCard(files, counts, evidenceDone)}
@@ -7328,7 +7520,8 @@ function pageDelivery() {
       ["人工确认交付", "核对成品、证据与风险后确认或退回"],
     ].map(([title, text], i) => `<div class="delivery-verify-step"><span class="step-no">${i + 1}</span><div><b>${esc(title)}</b><p>${esc(text)}</p></div></div>`).join("");
     const filesPane = `${projectRunCard(files, rootDir)}${guide}${fileCard}`;
-    const resultPane = `${!replay ? `<div class="stage-side" style="display:block">${deliveryGateCard()}</div>` : ""}
+    const resultPane = `${baselineApprovalCard()}
+      ${!replay ? `<div class="stage-side" style="display:block">${deliveryGateCard()}</div>` : ""}
       <section class="card delivery-center-card">
         <h4>${icon("flag")}还没有交付记录</h4>
         <p class="muted" style="margin:0 0 10px">计划批准、全部任务终态并完成交付检查后，系统会自动生成交付清单；在此之前可以先在「交付产物」查看文件、下载成品包或查看验收报告。</p>
@@ -7378,7 +7571,8 @@ function pageDelivery() {
   const itemCount = (dlv.items || []).length;
   const passedItems = (dlv.items || []).filter((it) => (it.acceptance || acceptanceOf(it, taskById(it.task_id))) === "passed").length;
   const filesPane = `${projectRunCard(files, rootDir)}${guide}${fileCard}`;
-  const resultPane = `${deliveryGateCard()}
+  const resultPane = `${baselineApprovalCard()}
+    ${deliveryGateCard()}
     ${riskText ? `<div class="gate-banner risk-banner">${icon("alert")}<span>交付风险：${esc(riskText)}。确认交付需二次确认。</span></div>` : ""}
     <div class="card"><h4>${icon("check-circle")}交付核对表<span class="count">${passedItems}/${itemCount} 项已通过</span></h4>
       <div class="stage-table-scroll"><table class="grid"><thead><tr><th>任务</th><th>名称</th><th>结论</th><th>产物</th><th>证据</th></tr></thead><tbody>${rows}</tbody></table></div></div>
@@ -10233,6 +10427,8 @@ function bindStaticEvents() {
     if (reopenBtn) { reopenTask(reopenBtn.dataset.reopen); return; }
     const openFbBtn = ev.target.closest("[data-open-feedback]");
     if (openFbBtn) { openFeedbackDrawer(); return; }
+    const approveBaselineBtn = ev.target.closest("[data-approve-baseline]");
+    if (approveBaselineBtn) { void submitBaselineApproval(); return; }
     const changeBtn = ev.target.closest("[data-change]");
     if (changeBtn) { requestChange(); return; }
     const submitBtn = ev.target.closest("[data-confirm-spec-handoff]");
@@ -10327,9 +10523,27 @@ function bindStaticEvents() {
     const row = ev.target.closest("[data-stage]");
     if (row) selectStage(row.dataset.stage);
   });
+  $("#view-process").addEventListener("input", (ev) => {
+    const target = ev.target;
+    if (!target || !target.dataset) return;
+    if (target.dataset.baselineApprovedBy !== undefined) {
+      S.baselineApprovalForm.approvedBy = target.value;
+    } else if (target.dataset.baselineReason !== undefined) {
+      S.baselineApprovalForm.reason = target.value;
+    }
+  });
   $("#view-graph").addEventListener("click", (ev) => {
     const row = ev.target.closest("[data-stage]");
     if (row) selectStage(row.dataset.stage);
+  });
+  $("#view-process").addEventListener("input", (ev) => {
+    const target = ev.target;
+    if (!target || !target.dataset) return;
+    if (target.dataset.baselineApprovedBy !== undefined) {
+      S.baselineApprovalForm.approvedBy = target.value;
+    } else if (target.dataset.baselineReason !== undefined) {
+      S.baselineApprovalForm.reason = target.value;
+    }
   });
   document.querySelector(".rail").addEventListener("click", (ev) => {
     const entry = ev.target.closest("[data-obs]");
@@ -10350,10 +10564,11 @@ function bindStaticEvents() {
     const reqPendingNow = (viewJob() && Array.isArray(viewJob().pending_questions))
       ? viewJob().pending_questions.filter((row) => row && row.id) : [];
     if (reqPendingNow.length) { selectStage("discussion"); return; }
-    const waiting = (viewState() || {}).waiting_on;
+    const waiting = stageWaitingGate();
     if (!waiting) { if (viewState().status === "delivery_pending") selectStage("delivery"); return; }
     const target = { plan_approval: "graph", task_failed: "execution",
-      task_execution: "execution", delivery_confirm: "delivery" }[waiting.gate_type] || "execution";
+      task_execution: "execution", delivery_confirm: "delivery",
+      baseline_approval: "delivery" }[waiting.gate_type] || "execution";
     selectStage(target);
   });
   $("#btnExport").addEventListener("click", exportReport);

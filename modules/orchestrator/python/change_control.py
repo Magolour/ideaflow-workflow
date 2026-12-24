@@ -2,10 +2,74 @@
 import ast
 from hashlib import sha256
 import json
+import posixpath
+import re
 from pathlib import Path
 
 from execution_contract import digest, workspace_files
 from file_scope import overlaps
+
+
+def stable_task_identity(task: dict) -> tuple[str, str, str]:
+    module = (task.get('design_refs') or [task.get('module_id') or ''])[0]
+    paths = sorted(posixpath.normpath(path.replace('\\', '/')) for path in task.get('write_paths') or [])
+    if paths == [str(task.get('task_id')).lower() + '.py']:
+        paths = []
+    name = task.get('segment_identity') or task.get('name') or task.get('deliverable') or ''
+    segment = re.sub(r'\bT\d+[TR]?\b', '', name, flags=re.I)
+    return str(module), task.get('kind') or 'code', '|'.join(paths) or ' '.join(segment.split()).casefold()
+
+
+def diff_task_graphs(old_tasks, old_edges, new_tasks, new_edges, *, changed_modules=(), changed_acceptance=()):
+    def graph(tasks, edges):
+        by_key, by_id = {}, {}
+        for task in tasks.values() if isinstance(tasks, dict) else tasks:
+            key = stable_task_identity(task)
+            if key in by_key or task['task_id'] in by_id:
+                raise ValueError(f'任务身份不唯一：{key}')
+            by_key[key] = task
+            by_id[task['task_id']] = key
+        links = {(by_id[edge['from']], by_id[edge['to']]) for edge in edges}
+        links.update((by_id[parent], key) for key, task in by_key.items()
+                     for parent in task.get('depends_on') or [])
+        return by_key, links
+
+    old, prior = graph(old_tasks, old_edges)
+    new, current = graph(new_tasks, new_edges)
+    shared = old.keys() & new.keys()
+    affected = old.keys() ^ new.keys()
+    affected.update(child for parent, child in prior ^ current)
+    for key in shared:
+        for task in (old[key], new[key]):
+            refs = set(task.get('acceptance_ids') or [])
+            refs.update(re.findall(r'\bACC-[\w-]+', str(task.get('acceptance_items') or [])))
+            if (key[0] in changed_modules or refs.intersection(changed_acceptance)
+                    or set(task.get('design_refs') or []).intersection(changed_modules)):
+                affected.add(key)
+    children = {}
+    for parent, child in prior | current:
+        children.setdefault(parent, set()).add(child)
+    pending = list(affected)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in affected:
+                pending.append(child)
+                affected.add(child)
+
+    def ids(table, keys):
+        return sorted(table[key]['task_id'] for key in keys)
+
+    def links(table, pairs):
+        return [{'from': table[parent]['task_id'], 'to': table[child]['task_id']}
+                for parent, child in sorted(pairs)]
+
+    return dict(retained=ids(new, shared - affected), reopened=ids(new, shared & affected),
+                added=ids(new, new.keys() - shared), removed=ids(old, old.keys() - shared),
+                renumbered={old[key]['task_id']: new[key]['task_id'] for key in sorted(shared)
+                            if old[key]['task_id'] != new[key]['task_id']},
+                invalidated_evidence=ids(old, affected & old.keys()),
+                added_edges=links(new, current - prior), removed_edges=links(old, prior - current))
+
 
 
 def classify(signals):

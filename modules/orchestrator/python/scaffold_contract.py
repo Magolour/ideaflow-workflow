@@ -714,6 +714,23 @@ def build_scaffold_contract(
             module_row["state_changes"] = list(module["state_changes"])
         modules.append(module_row)
 
+    # A3 规格升版新增的独立公共模块（无外部依赖，保证不形成环），自动放行给其他 Python 业务模块使用
+    shared_spec_ids = {
+        _module_id(str(raw.get("id") or ""))
+        for raw in (spec.get("modules") or [])
+        if isinstance(raw, dict) and raw.get("shared_upgrade_module")
+    }
+    shared_ids = [
+        m["module_id"] for m in modules
+        if m["module_id"] in shared_spec_ids and m.get("language") == "python" and not m.get("allowed_imports")
+    ]
+    if shared_ids:
+        for m in modules:
+            if m.get("language") == "python" and m["module_id"] not in shared_ids:
+                for sid in shared_ids:
+                    if sid not in m["allowed_imports"]:
+                        m["allowed_imports"].append(sid)
+
     _check_import_graph(modules)
 
     file_paths = [module["file_path"] for module in modules]

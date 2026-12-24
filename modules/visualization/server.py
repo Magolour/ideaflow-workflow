@@ -623,8 +623,8 @@ class Handler(BaseHTTPRequestHandler):
                                        or "application/json; charset=utf-8")
         request = urllib.request.Request(url, data=body or None, headers=headers,
                                          method=method)
-        timeout = 180.0 if (parsed.path.startswith(("/api/projects", "/api/feedback", "/api/iterations"))
-                            or parsed.path in {"/api/start", "/api/saves", "/api/saves/load"}) else Config.timeout
+        timeout = 180.0 if (parsed.path.startswith(("/api/projects", "/api/feedback", "/api/iterations", "/api/delivery"))
+                            or parsed.path in {"/api/start", "/api/saves", "/api/saves/load", "/api/human_op", "/api/packet"}) else Config.timeout
         try:
             with _NO_PROXY_OPENER.open(request, timeout=timeout) as response:
                 raw = response.read()

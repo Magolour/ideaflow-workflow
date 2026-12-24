@@ -56,6 +56,72 @@ class AgenticTest(unittest.TestCase):
             "class Check(unittest.TestCase):\n    def test_split(self):\n"
             "        self.assertEqual(m.split_words('a b'), ['a', 'b'])\n")
 
+    def static_retry(self, *, with_evidence=True):
+        app = agent.RealtimeAgent(self.root, upload_path=self.root / "input")
+        app._build, app.spec = self.build, self.spec
+        asset = dict(task_id="T17", module_id="MOD-HTML", file_path="web/index.html", test_file="")
+        self.build["scaffold"]["modules"].append(asset)
+        (self.root / "scaffold_contract.json").write_text(
+            json.dumps(self.build["scaffold"]), encoding="utf-8")
+        self.install_test()
+        task = dict(task_id="T17T", kind="test", name="HTML", write_paths=[asset["file_path"]],
+                    suggested_role="tester", priority="P1", deliverable="report", acceptance_items=[],
+                    status="failed", attempts=1, repair_round=1, last_error="MISSING_TARGET")
+        app.tasks[task["task_id"]] = task
+        if with_evidence:
+            app._record_evidence(task, dict(command="repair", exit_code=1, stdout_tail="MISSING_TARGET"))
+        return app, task
+
+    def test_static_retry_without_evidence_runs_tests(self):
+        app, task = self.static_retry(with_evidence=False)
+        self.source.write_text("def split_words(text): return text.split()\n")
+        app._run_task_with_command(task)
+        self.assertEqual(task["status"], "done")
+        self.assertIn("test_split", app._latest_evidence(task)["stdout_tail"])
+
+    def test_static_retry_passes_after_upstream_fix(self):
+        app, task = self.static_retry()
+        self.source.write_text("def split_words(text): return text.split()\n")
+        app._open_gate("task_failed", task["task_id"], task["last_error"])
+        with patch.object(app, "_dispatch_ready"):
+            app._human_op(dict(action="retry", task_id=task["task_id"]))
+        with patch.object(executor, "repair_task", wraps=executor.repair_task) as repair:
+            app._run_task_with_command(task)
+        repair.assert_not_called()
+        self.assertEqual(task["status"], "done")
+        self.assertIn("test_split", app._latest_evidence(task)["stdout_tail"])
+        self.assertEqual((task["attempts"], task["repair_round"]), (2, 1))
+
+    def test_static_retry_repairs_from_fresh_traceback(self):
+        app, task = self.static_retry()
+        self.source.write_text("def split_words(text): return []\n")
+
+        def fix(out_dir, prompt, timeout):
+            self.assertIn("AssertionError", prompt)
+            (out_dir / self.module["file_path"]).write_text("def split_words(text): return text.split()\n")
+            return {"exit_code": 0}
+
+        with patch.object(app, "_agentic_runner", return_value=fix), \
+                patch.object(executor, "repair_task", wraps=executor.repair_task) as repair:
+            app._run_task_with_command(task)
+        repair.assert_called_once()
+        failure = repair.call_args.args[4]
+        self.assertIn("Traceback", failure["stdout_tail"])
+        self.assertIn(Path(self.module["test_file"]).name, failure["stdout_tail"])
+        self.assertEqual(task["status"], "done", app._latest_evidence(task))
+        self.assertIn("text.split()", self.source.read_text())
+        self.assertEqual((task["attempts"], task["repair_round"]), (1, 1))
+
+    def test_repair_detail_prefers_test_over_source(self):
+        other = self.build["scaffold"]["modules"][1]
+        for key in ("error", "last_error", "detail", "candidate_repair"):
+            with self.subTest(key=key):
+                path = other["test_file"].replace("/", "\\")
+                evidence = {"stdout_tail": self.module["file_path"],
+                            key: {"detail": path} if key == "candidate_repair" else path}
+                self.assertIs(executor._resolve_repair_module_from_evidence(
+                    self.build["scaffold"], evidence), other)
+
     def test_parallel_workspace_and_runtime(self):
         ready = threading.Barrier(2)
         entered = threading.Event()
@@ -680,3 +746,123 @@ class Check(unittest.TestCase):
         doc = executor.build_agentic_case_mapping(self.root, spec, scaffold, profile, write=False)
         covered = {a for c in doc["cases"] for a in c["acceptance_ids"]}
         self.assertEqual(covered, {"ACC-R-01-01", "ACC-R-02-01"})
+
+    def test_repair_task_resolved_module_overrides_static_design_refs(self):
+        static_mod = {
+            "module_id": "M-11",
+            "file_path": "web/index.html",
+            "language": "html",
+            "test_file": "",
+        }
+        build = {
+            "mode": "agentic",
+            "scaffold": {"modules": [self.module, static_mod]},
+        }
+        (self.root / "web").mkdir(parents=True, exist_ok=True)
+        (self.root / "web/index.html").write_text("<html></html>\n", encoding="utf-8")
+        # 制造一个当前失败的源码
+        (self.root / self.module["file_path"]).write_text("def split_words(text):\n    return []\n", encoding="utf-8")
+        (self.root / self.module["test_file"]).write_text(
+            f"import unittest\nimport {self.module['import_path']} as m\n"
+            "class Check(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertEqual(m.split_words('Hello!'), ['hello'])\n",
+            encoding="utf-8",
+        )
+        task = {
+            "task_id": "T17T",
+            "name": "测试：Web 页面结构",
+            "design_refs": ["M-11"],
+            "write_paths": [],
+            "repair_round": 1,
+        }
+        evidence = {
+            "command": "python -m unittest discover -s tests -p test_*.py -v",
+            "stdout_tail": f"FAIL: test_ok ({self.module['test_file']})\nAssertionError: [] != ['hello']",
+        }
+        captured = {}
+
+        def runner(out_dir, prompt, timeout):
+            captured["allowed"] = json.loads(prompt.splitlines()[0].split("=", 1)[1])
+            (out_dir / self.module["file_path"]).write_text(
+                "import re\ndef split_words(text):\n    return re.findall(r'[a-z]+', text.lower())\n",
+                encoding="utf-8",
+            )
+            return {"exit_code": 0, "stdout_tail": "fixed"}
+
+        res = executor.repair_task(self.root, self.spec, build, task, evidence, runner=runner)
+        self.assertEqual(captured["allowed"], [self.module["file_path"]])
+        self.assertEqual(res["status"], "passed")
+        self.assertEqual(res["path"], self.module["file_path"])
+
+    def test_case_mapping_accepts_valid_spec_acc_across_module_reassignment(self):
+        spec = dict(
+            self.spec,
+            acceptance=[
+                {"id": "ACC-R-03-01", "requirement_id": "R-03",
+                 "criterion": "课程创建", "input": "创建课程", "expected": "成功", "categories": ["normal"],
+                 "category_reasons": {"boundary": "无", "error": "无"}},
+                {"id": "ACC-R-04-01", "requirement_id": "R-04",
+                 "criterion": "选课开关持久化", "input": "切换开关", "expected": "持久化", "categories": ["normal"],
+                 "category_reasons": {"boundary": "无", "error": "无"}},
+            ],
+        )
+        profile = {
+            "capability": "web_service",
+            "web": {"health_path": "/api/health"},
+            "delivery_contract": {"references": {"requirements": ["R-03", "R-04"]}},
+        }
+        (self.root / "tests/test_m_06.py").write_text(
+            "import unittest\nclass M6(unittest.TestCase):\n"
+            "    def test_acc_r_03_01_normal_course(self):\n        self.assertTrue(True)\n"
+            "    def test_acc_r_04_01_normal_switch(self):\n        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        scaffold = {
+            "modules": [
+                {"module_id": "MOD-M-06", "file_path": "m6.py", "test_file": "tests/test_m_06.py",
+                 "acceptance_ids": ["ACC-R-03-01"]},
+            ]
+        }
+        doc = executor.build_agentic_case_mapping(self.root, spec, scaffold, profile, write=False)
+        covered = {a for c in doc["cases"] for a in c["acceptance_ids"]}
+        self.assertEqual(covered, {"ACC-R-03-01", "ACC-R-04-01"})
+
+    def test_pending_gates_dedupe_and_prune_on_task_done(self):
+        app = agent.RealtimeAgent(self.root / "gates", mock=True, upload_path=self.root / "in")
+        app.tasks = {
+            "T17T": {"task_id": "T17T", "name": "测试", "status": "failed"},
+            "T19T": {"task_id": "T19T", "name": "测试2", "status": "failed"},
+        }
+        app._gate_start("task_failed", "T17T", reason="first")
+        app._gate_start("task_failed", "T17T", reason="second")
+        app._gate_start("task_failed", "T19T", reason="other")
+        self.assertEqual(len(app.pending_gates), 2)
+        self.assertEqual(app.pending_gates[0]["object_id"], "T17T")
+        self.assertEqual(app.pending_gates[0]["reason"], "second")
+        app.tasks["T17T"]["status"] = "done"
+        pruned = app._prune_stale_task_gates()
+        self.assertEqual(pruned, 1)
+        self.assertEqual([g["object_id"] for g in app.pending_gates], ["T19T"])
+        self.assertEqual(app.waiting_on["object_id"], "T19T")
+
+    def test_refresh_agentic_g1_syncs_stale_project_files_on_upgrade(self):
+        app_manifest = {
+            "app_type": "web",
+            "entrypoint": {"path": "app.py", "start_command": ["python", "app.py"]},
+            "health_check": {"command": ["python", "app.py"]},
+        }
+        (self.root / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        (self.root / "app_manifest.json").write_text(json.dumps(app_manifest), encoding="utf-8")
+        # 模拟 v1 遗留的旧 project_files.json，缺少 v2 新增的 spec.v2.json 与新模块
+        (self.root / "project_files.json").write_text(
+            json.dumps({"files": ["app.py", "app_manifest.json"]}), encoding="utf-8"
+        )
+        (self.root / "spec.v2.json").write_text("{}", encoding="utf-8")
+        (self.root / "src/m_auth.py").parent.mkdir(parents=True, exist_ok=True)
+        (self.root / "src/m_auth.py").write_text("def login():\n    return True\n", encoding="utf-8")
+        executor.refresh_agentic_g1(self.root)
+        manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
+        listed = {row["path"] for row in manifest["files"]}
+        self.assertIn("spec.v2.json", listed)
+        self.assertIn("src/m_auth.py", listed)

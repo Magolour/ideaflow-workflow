@@ -476,6 +476,35 @@ class ProjectReviewTest(unittest.TestCase):
         runtime._maybe_complete()
         self.assertEqual(runtime.status, "waiting_human")
 
+    def test_large_spec_context_stays_compact_with_evidence_first_and_source_priority(self):
+        big_spec = dict(
+            SPEC,
+            acceptance=[
+                {
+                    "id": f"ACC-{i:03d}",
+                    "requirement_id": "R-01",
+                    "criterion": f"验收标准 {i} " + ("长文本描述" * 80),
+                    "input": "输入示例 " + ("x" * 200),
+                    "expected": "期望结果 " + ("y" * 200),
+                }
+                for i in range(1, 81)
+            ],
+        )
+        (self.root / "tests").mkdir(exist_ok=True)
+        (self.root / "tests/test_huge.py").write_text("# pad\n" * 5000, encoding="utf-8")
+        (self.root / "src/m_auth.py").write_text("def login():\n    return True\n", encoding="utf-8")
+        ctx = project_review.build_context(
+            self.root, big_spec,
+            delivery_checks={"t_acc": {"status": "passed", "exit_code": 0}},
+        )
+        keys = list(ctx.keys())
+        self.assertLess(keys.index("deterministic_evidence"), keys.index("project"))
+        self.assertLess(keys.index("spec"), keys.index("project"))
+        raw_prompt = json.dumps(ctx, ensure_ascii=False).encode("utf-8")
+        self.assertLess(len(raw_prompt), 120_000)
+        file_paths = [f["path"] for f in ctx["project"]["files"]]
+        self.assertLess(file_paths.index("src/m_auth.py"), file_paths.index("tests/test_huge.py"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,8 +18,8 @@ from pathlib import Path
 from delivery_files import excluded as delivery_excluded
 
 REVIEW_VERSION = "final-review-v1"
-MAX_FILE_CHARS = 20000
-MAX_TOTAL_FILE_CHARS = 140000
+MAX_FILE_CHARS = 4500
+MAX_TOTAL_FILE_CHARS = 85000
 MAX_FILES = 160
 TEXT_SUFFIXES = {
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
@@ -147,17 +147,32 @@ def _is_redundant_metadata_file(relative: Path) -> bool:
     return bool(re.fullmatch(r"spec\.v\d+\.json", posix))
 
 
+def _path_priority(relative: Path) -> tuple[int, str]:
+    """核心入口与业务源码优先于前端与测试，避免大工程测试代码挤占源码配额。"""
+    posix = relative.as_posix()
+    if posix in {"app.py", "main.py", "web_backend.py", "README.md"}:
+        return (0, posix)
+    if posix.startswith("src/"):
+        return (1, posix)
+    if posix.startswith("web/"):
+        return (2, posix)
+    if posix.startswith("tests/"):
+        return (4, posix)
+    return (3, posix)
+
+
 def project_files(root) -> tuple[list[dict], dict]:
     root = Path(root).resolve()
     entries: list[dict] = []
     languages: dict[str, int] = {}
     total_chars = 0
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
+    candidates = [
+        path for path in root.rglob("*")
+        if path.is_file() and _is_product_file(path.relative_to(root), path)
+    ]
+    candidates.sort(key=lambda p: _path_priority(p.relative_to(root)))
+    for path in candidates:
         relative = path.relative_to(root)
-        if not _is_product_file(relative, path):
-            continue
         suffix = path.suffix.lower()
         language = LANGUAGE_BY_SUFFIX.get(suffix)
         if language:
@@ -210,12 +225,67 @@ def _known_ids(spec: dict) -> tuple[set[str], set[str]]:
     return requirements, acceptance
 
 
+def _clip_str(value, limit: int) -> str:
+    text = str(value or "").strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def _spec_summary(spec: dict) -> dict:
-    keys = ("spec_id", "version", "hash", "status", "app_type", "architecture",
-            "delivery_contract", "requirements", "constraints", "decisions",
-            "modules", "mapping", "acceptance", "non_goals", "open_items", "not_adopted",
-            "product", "escalation")
-    return {key: spec.get(key) for key in keys if key in spec and spec.get(key) is not None}
+    """面向最终语义评审的紧凑规格摘要：保留全部 ID 与核心语义，防止超大 spec 挤爆上下文。"""
+    out: dict = {}
+    for key in ("spec_id", "version", "hash", "status", "app_type", "architecture",
+                "delivery_contract", "constraints", "non_goals", "open_items",
+                "product", "escalation"):
+        if key in spec and spec.get(key) is not None:
+            out[key] = spec.get(key)
+    reqs = spec.get("requirements")
+    if isinstance(reqs, list):
+        out["requirements"] = [
+            {k: _clip_str(r.get(k), 160) for k in ("id", "title", "name", "summary", "text", "priority")
+             if r.get(k)}
+            if isinstance(r, dict) else r
+            for r in reqs
+        ]
+    decs = spec.get("decisions")
+    if isinstance(decs, list):
+        out["decisions"] = [
+            {
+                **({k: d.get(k) for k in ("id", "requirement_ids", "scope") if d.get(k)}),
+                **({"choice": _clip_str(d.get("choice"), 160)} if d.get("choice") else {}),
+            }
+            if isinstance(d, dict) else d
+            for d in decs
+        ]
+    mods = spec.get("modules")
+    if isinstance(mods, list):
+        out["modules"] = [
+            {
+                **({k: m.get(k) for k in ("id", "name", "requirement_ids", "file_path") if m.get(k)}),
+                **({"responsibility": _clip_str(m.get("responsibility") or m.get("summary"), 160)}
+                   if (m.get("responsibility") or m.get("summary")) else {}),
+                **({"interfaces": [
+                    (i.get("name") or _clip_str(i, 80)) if isinstance(i, dict) else _clip_str(i, 80)
+                    for i in (m.get("interfaces") or [])[:12]
+                ]} if m.get("interfaces") else {}),
+            }
+            if isinstance(m, dict) else m
+            for m in mods
+        ]
+    if isinstance(spec.get("mapping"), list):
+        out["mapping"] = spec["mapping"]
+    acc = spec.get("acceptance")
+    if isinstance(acc, list):
+        out["acceptance"] = [
+            {
+                **({k: a.get(k) for k in ("id", "requirement_id", "module_ids") if a.get(k)}),
+                **({"criterion": _clip_str(a.get("criterion"), 160)} if a.get("criterion") else {}),
+                **({"input": _clip_str(a.get("input"), 100)} if a.get("input") else {}),
+                **({"expected": _clip_str(a.get("expected"), 120)} if a.get("expected") else {}),
+            }
+            if isinstance(a, dict) else a
+            for a in acc
+        ]
+    return out
 
 
 def _read_json(path: Path) -> dict | None:
@@ -308,26 +378,19 @@ def build_context(root, spec: dict, *, plan: dict | None = None,
     t_acc_summary = _tacc_report_summary(t_acc)
     manifest_scaffold = {key: scaffold.get(key) for key in
                          ("modules", "assembly", "testing", "shared_exceptions") if key in scaffold}
+    compact_modules = [
+        {k: m.get(k) for k in ("module_id", "file_path", "test_file", "language",
+                               "requirement_ids", "exports", "responsibility") if m.get(k)}
+        if isinstance(m, dict) else m
+        for m in (manifest_scaffold.get("modules") or [])
+    ]
+    compact_tasks = [
+        {k: row.get(k) for k in ("task_id", "name", "kind", "status") if row.get(k)}
+        for row in task_rows
+    ]
+    # 关键证据与精简规格置前，庞大源码置后，防止 CLI 尾部截断挤掉 T-ACC 证据与验收列表。
     return {
         "review_version": REVIEW_VERSION,
-        "project": {
-            "name": root.name,
-            "project_type": project_type,
-            "stack": stack,
-            "manifest": manifest,
-            "modules": manifest_scaffold.get("modules") or [],
-            "assembly": manifest_scaffold.get("assembly") or {},
-            "testing": manifest_scaffold.get("testing") or {},
-            "files": files,
-        },
-        "spec": _spec_summary(spec or {}),
-        "delivery_contract": ((spec or {}).get("delivery_contract")
-                              if isinstance((spec or {}).get("delivery_contract"), dict)
-                              else (manifest.get("delivery_contract")
-                                    if isinstance(manifest.get("delivery_contract"), dict) else {})),
-        "plan": {"plan_id": (plan or {}).get("plan_id"),
-                 "version": (plan or {}).get("version"),
-                 "tasks": task_rows},
         "deterministic_evidence": {
             "t_acc": t_acc_summary,
             "accepted_task_count": sum(1 for row in task_rows if row.get("status") == "done"),
@@ -335,6 +398,24 @@ def build_context(root, spec: dict, *, plan: dict | None = None,
             "checks": {key: {k: value.get(k) for k in ("status", "issues")}
                        for key, value in (delivery_checks or {}).items()
                        if isinstance(value, dict) and key != "final_review"},
+        },
+        "delivery_contract": ((spec or {}).get("delivery_contract")
+                              if isinstance((spec or {}).get("delivery_contract"), dict)
+                              else (manifest.get("delivery_contract")
+                                    if isinstance(manifest.get("delivery_contract"), dict) else {})),
+        "spec": _spec_summary(spec or {}),
+        "plan": {"plan_id": (plan or {}).get("plan_id"),
+                 "version": (plan or {}).get("version"),
+                 "tasks": compact_tasks},
+        "project": {
+            "name": root.name,
+            "project_type": project_type,
+            "stack": stack,
+            "manifest": manifest,
+            "modules": compact_modules,
+            "assembly": manifest_scaffold.get("assembly") or {},
+            "testing": manifest_scaffold.get("testing") or {},
+            "files": files,
         },
     }
 

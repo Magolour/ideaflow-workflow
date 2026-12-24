@@ -8,13 +8,16 @@ from uuid import uuid4
 
 import change_control
 import execution_contract
+import feature_spec_reviser
 import file_scope
+import spec_gate
 
 SECRET_RE = re.compile(r"(?:sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|AIza[A-Za-z0-9_-]{35})")
 AUTH_ERROR_RE = re.compile(r"\b(401|402|403)\b|余额不足|insufficient[_\s]?quota|unauthorized|forbidden", re.I)
+DISALLOWED_REWRITE_KEYWORDS = ("更换技术栈", "重写整个系统", "change tech stack", "rewrite from scratch")
 FEATURE_KEYWORDS = (
-    "新增模块", "新表", "新增数据库", "数据表", "权限模型", "更换技术栈", "新增依赖",
-    "new module", "new database table", "migration", "change tech stack",
+    "新增模块", "新表", "新增数据库", "新增数据表", "新建数据表", "建表", "权限模型", "新增依赖",
+    "登录功能", "管理员账号", "创建账号", "new module", "new database table", "migration",
 )
 FROZEN_PROTECTED_PATHS = [
     "tests/**",
@@ -81,15 +84,23 @@ def _extract_product_files(out_dir: Path) -> list[str]:
     return sorted(p for p in files if not _is_frozen_path(p) and not p.startswith(("changes/", "deliveries/")))
 
 
-def _detect_unsupported_feature(items: list[dict]) -> str | None:
+def _detect_disallowed_rewrite(items: list[dict]) -> str | None:
+    for item in items:
+        blob = f"{item['title']} {item['description']}".lower()
+        for kw in DISALLOWED_REWRITE_KEYWORDS:
+            if kw in blob:
+                return f"意见 {item['id']} 涉及整体架构重写（{kw}），增量模式不支持，请新建工程"
+    return None
+
+
+def _is_feature_intent(items: list[dict]) -> bool:
     for item in items:
         if item["kind"] == "new_feature":
-            return f"意见 {item['id']}（{item['title']}）属于新增功能，当前 A1 阶段仅开放局部返修，规格升版将在 A2 阶段提供"
+            return True
         blob = f"{item['title']} {item['description']}".lower()
-        for kw in FEATURE_KEYWORDS:
-            if kw in blob:
-                return f"意见 {item['id']} 涉及高危/契约扩展（{kw}），当前 A1 阶段不支持局部返修"
-    return None
+        if any(kw in blob for kw in FEATURE_KEYWORDS):
+            return True
+    return False
 
 
 def _heuristic_plan(product_files: list[str], tasks: dict[str, dict], items: list[dict]) -> dict:
@@ -163,14 +174,23 @@ def _heuristic_plan(product_files: list[str], tasks: dict[str, dict], items: lis
 
 def plan_feedback(out_dir: Path, spec: dict | None, tasks: dict[str, dict], raw_items: list[dict], *,
                   feedback_id: str, feedback_revision: int, base_revision: dict,
-                  provider=None, budget_hook=None, audit_hook=None) -> dict:
-    """只读规划：产出带 draft_hash 的 ChangeDraft，不修改 workspace 任何文件。"""
+                  provider=None, reviser_provider=None, reviewer_provider=None,
+                  budget_hook=None, audit_hook=None) -> dict:
+    """只读规划：产出带 draft_hash 的 ChangeDraft（支持 repair 与合规 feature 升版），不修改 workspace 任何文件。"""
     root = Path(out_dir).resolve()
     items = sanitize_feedback_items(raw_items)
 
-    unsupported = _detect_unsupported_feature(items)
-    if unsupported:
-        raise PlannerError("UNSUPPORTED_CHANGE_SCOPE", unsupported, status=422)
+    disallowed = _detect_disallowed_rewrite(items)
+    if disallowed:
+        raise PlannerError("UNSUPPORTED_CHANGE_SCOPE", disallowed, status=422)
+
+    feature_intent = _is_feature_intent(items)
+    if feature_intent and not (isinstance(spec, dict) and spec.get("spec_id")):
+        raise PlannerError(
+            "UNSUPPORTED_CHANGE_SCOPE",
+            "该意见属于新增功能，但当前工程缺少可升版的有效 spec.json，无法执行合规规格升版",
+            status=422,
+        )
 
     product_files = _extract_product_files(root)
     active_tasks = {
@@ -179,7 +199,7 @@ def plan_feedback(out_dir: Path, spec: dict | None, tasks: dict[str, dict], raw_
     }
 
     plan_data: dict | None = None
-    if provider is not None:
+    if not feature_intent and provider is not None:
         if budget_hook is not None:
             budget_hook("feedback_planner")
         system_prompt = (
@@ -220,16 +240,68 @@ def plan_feedback(out_dir: Path, spec: dict | None, tasks: dict[str, dict], raw_
                 raise PlannerError("PROVIDER_UNAVAILABLE", f"规划模型不可用：{msg[:300]}", status=503) from exc
             raise PlannerError("PLANNER_FAILED", f"规划失败：{msg[:300]}", status=500) from exc
 
+    mode = "feature" if feature_intent else str((plan_data or {}).get("mode") or "repair").strip()
+    if mode == "feature":
+        if not (isinstance(spec, dict) and spec.get("spec_id")):
+            raise PlannerError(
+                "UNSUPPORTED_CHANGE_SCOPE",
+                "该意见涉及规格升版或新增功能，但当前工程缺少可升版的有效 spec.json",
+                status=422,
+            )
+        try:
+            proposed_spec, spec_diff = feature_spec_reviser.revise_and_review_spec(
+                spec, items,
+                reviser_provider=reviser_provider or provider,
+                reviewer_provider=reviewer_provider,
+                budget_hook=budget_hook,
+                audit_hook=audit_hook,
+                feedback_id=feedback_id,
+            )
+        except spec_gate.SpecGateError as exc:
+            raise PlannerError(exc.code, str(exc), status=exc.status) from exc
+        except Exception as exc:
+            msg = str(exc)
+            if AUTH_ERROR_RE.search(msg) or getattr(exc, "permanent", False) or getattr(exc, "code", "") == "CLI_AUTH_REQUIRED":
+                raise PlannerError("PROVIDER_UNAVAILABLE", f"规格修订模型不可用：{msg[:300]}", status=503) from exc
+            raise PlannerError("PLANNER_FAILED", f"规格修订失败：{msg[:300]}", status=500) from exc
+
+        classification = change_control.classify({
+            "origin": "existing",
+            "public_api": True,
+            "new_acceptance": True,
+            "modules_touched": max(1, len(spec_diff.get("added_modules") or []) + len(spec_diff.get("modified_modules") or [])),
+        })
+        classification["required_approvals"] = ["spec_review", "plan_approval", "baseline_approval"]
+        draft = {
+            "change_id": "CR-" + uuid4().hex,
+            "feedback_id": feedback_id,
+            "feedback_revision": feedback_revision,
+            "mode": "feature",
+            "status": "ready",
+            "summary": "；".join(i["title"] for i in items)[:1000],
+            "base_revision": base_revision,
+            "classification": classification,
+            "spec_diff": spec_diff,
+            "proposed_spec": proposed_spec,
+            "impact": {
+                "retained_task_ids": sorted(active_tasks),
+                "reopened_task_ids": [],
+                "added_task_ids": [f"MOD-{mid}" for mid in (spec_diff.get("added_modules") or [])],
+                "removed_task_ids": [],
+                "invalidated_evidence": [],
+                "reasons": {f"MOD-{mid}": "新增功能模块" for mid in (spec_diff.get("added_modules") or [])},
+            },
+            "allowed_write_paths": [],
+            "protected_paths": list(FROZEN_PROTECTED_PATHS),
+            "repair_instructions": [],
+            "risks": ["新增功能将升版 spec.json 并触发新计划审批（plan_approval）与测试基线升版审批（baseline_approval）"],
+            "required_approvals": ["spec_review", "plan_approval", "baseline_approval"],
+        }
+        draft["draft_hash"] = change_control.compute_draft_hash(draft)
+        return draft
+
     if not isinstance(plan_data, dict):
         plan_data = _heuristic_plan(product_files, active_tasks, items)
-
-    mode = str(plan_data.get("mode") or "repair").strip()
-    if mode != "repair":
-        raise PlannerError(
-            "UNSUPPORTED_CHANGE_SCOPE",
-            "该意见涉及规格升版或新增功能，当前 A1 阶段仅支持局部返修",
-            status=422,
-        )
 
     # 白名单与路径安全过滤
     allowed_paths = []

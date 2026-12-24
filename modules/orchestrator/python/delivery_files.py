@@ -23,6 +23,9 @@ def excluded(relative: Path) -> bool:
         return True
     if relative.parts[0] in ROOT_RUNTIME:
         return True
+    if (len(relative.parts) >= 2 and relative.parts[0] == "data"
+            and relative.suffix.lower() in {".json", ".jsonl"} | RUNTIME_DB_SUFFIXES):
+        return True
     if (len(relative.parts) == 1 and relative.suffix == ".png"
             and relative.name.startswith("task_flow")):
         return True

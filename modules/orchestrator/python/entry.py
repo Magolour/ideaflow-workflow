@@ -8,6 +8,7 @@ from pathlib import Path
 
 from plan_adapter import plan_from_spec, plan_from_spec_llm
 from spec_gate import SpecGateError, attach_local_review, validate_spec_review
+from spec_gate import validate_spec_upgrade_continuity
 from spec_markdown import spec_from_markdown
 import stage_context
 import testgen
@@ -202,7 +203,10 @@ def parse_start(data, requirements_output: Path, list_version: str,
     return StartEntry(tasks, spec_version, list_version, plan_id, plan, spec)
 
 
-def reviewed_replacement(current: dict, replacement: dict | None) -> dict:
+def reviewed_replacement(current: dict, replacement: dict | None, *, check_continuity: bool = False) -> dict:
+    if check_continuity:
+        validate_spec_upgrade_continuity(current, replacement)
+        return replacement
     if replacement is None:
         raise ValueError("退回规格需要提交已复审通过的下一版规格")
     if (not isinstance(replacement, dict) or replacement.get("spec_id") != current["spec_id"]
