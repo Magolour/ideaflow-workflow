@@ -96,24 +96,42 @@ def unittest_passed(code, output):
             and not re.search(r"skipped\s*=", summary) and summary.endswith("\nOK"))
 
 
-def _commit(root, target, data, expected):
+def _commit(root, target, data, expected, *, display_root=None):
     with _COMMIT_LOCK:
-        path = file_scope.resolve_inside(root, target)
-        if path.resolve() != root / target:
+        canonical_root = Path(root).resolve()
+        path = file_scope.resolve_inside(canonical_root, target)
+        if path.resolve() != (canonical_root / target).resolve():
             raise ValueError(f"UNSAFE_PATH: {target}")
-        stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        # Windows 短名工作区：校验使用规范路径，落盘路径保留调用方原始写法。
+        shown_root = Path(display_root).absolute() if display_root is not None else canonical_root
+        shown_path = shown_root / file_scope.normalize(target)
+        if shown_path.resolve() != path.resolve():
+            raise ValueError(f"UNSAFE_PATH: {target}")
+        stream = tempfile.NamedTemporaryFile(dir=shown_path.parent, delete=False)
         staged = Path(stream.name)
         try:
             with stream:
                 stream.write(data)
             for name, digest in expected.items():
-                current = file_scope.resolve_inside(root, name)
+                current = file_scope.resolve_inside(canonical_root, name)
                 _check_path(current)
-                if current.resolve() != root / name or _digest(current.read_bytes()) != digest:
+                if current.resolve() != (canonical_root / name).resolve() or _digest(current.read_bytes()) != digest:
                     raise ValueError(f"CONFLICT: 正式工作区已变化 {name}")
-            os.replace(staged, path)
+            os.replace(staged, shown_path)
         finally:
             staged.unlink(missing_ok=True)
+
+
+def _mask_workspace(text, work):
+    variants = {str(work), work.as_posix()}
+    try:
+        resolved = work.resolve()
+        variants.update({str(resolved), resolved.as_posix()})
+    except OSError:
+        pass
+    for variant in sorted((item for item in variants if item), key=len, reverse=True):
+        text = re.sub(re.escape(variant), "<candidate>", text, flags=re.IGNORECASE)
+    return text
 
 
 def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, timeout=30,
@@ -123,7 +141,8 @@ def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, ti
                   original_hash=None, candidate_hash=None, tests_unchanged=False,
                   unit_test_exit_code=None, committed=False, failure_fingerprint=None,
                   detail="", proposal=None)
-    root = Path(workspace).absolute()
+    workspace_path = Path(workspace).absolute()
+    root = workspace_path
     try:
         _check_path(root)
         # Windows 临时目录可能以 8.3 短名（RUNNER~1）给出；先校验根自身不是链接再规范化。
@@ -179,7 +198,7 @@ def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, ti
             if final != after:
                 paths = sorted(p for p in final.keys() | after.keys() if final.get(p) != after.get(p))
                 raise ValueError(f"PATH_VIOLATION: 测试期间修改文件 {paths}")
-            summary = output.replace(str(work), "<candidate>").replace(work.as_posix(), "<candidate>")
+            summary = _mask_workspace(output, work)
             if not unittest_passed(code, summary):
                 normalized = re.sub(r" in [\d.]+s\b", "", summary)
                 fingerprint = _digest(f"{after[target]}:{code}:{' '.join(normalized.split())}".encode())
@@ -190,7 +209,8 @@ def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, ti
         # Dispose of the copy before committing so cleanup errors cannot mask a write.
         if test_review and not can_edit_test():
             raise ValueError("TEST_EDIT_FORBIDDEN")
-        _commit(root, target, data, {**result["frozen_hashes"], target: before[target]})
+        _commit(root, target, data, {**result["frozen_hashes"], target: before[target]},
+                display_root=workspace_path)
         return dict(result, status="passed", changed=True, committed=True, path=target,
                     content_hash=after[target], detail=summary[-4000:])
     except (ValueError, OSError) as exc:

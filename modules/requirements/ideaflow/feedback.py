@@ -1,6 +1,7 @@
 """Version-bound human suggestions and isolated repair of their affected stages."""
 
 from copy import deepcopy
+import os
 from pathlib import Path
 import re
 from shutil import copyfile
@@ -26,6 +27,26 @@ def _required(payload, key, limit):
 
 def _ref(obj):
     return {"version": obj.version, "hash": obj.hash}
+
+
+def _short_windows_path(path: Path) -> Path:
+    if os.name != "nt":
+        return path
+    try:
+        import ctypes
+        current = Path(path)
+        missing: list[str] = []
+        while not current.exists() and current != current.parent:
+            missing.append(current.name)
+            current = current.parent
+        buffer = ctypes.create_unicode_buffer(1024)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(current), buffer, 1024)
+        base = Path(buffer.value) if length and buffer.value else current
+        for part in reversed(missing):
+            base = base / part
+        return base
+    except Exception:  # noqa: BLE001 - 无短名支持时退回原路径
+        return path
 
 
 def next_version(root, artifact, current):
@@ -287,7 +308,10 @@ class FeedbackStore:
     def _work_dir(self, result_run_id):
         target = self.checkpoints.target(result_run_id)
         # 临时工作目录保持短路径：结果运行名直接放在 .fbwork 下，避免长路径复制和归档失败。
-        work = _safe(self.checkpoints.base / ".fbwork" / target.name)
+        base = _short_windows_path(self.checkpoints.base)
+        if len(str(base)) > len(str(self.checkpoints.base)):
+            base = self.checkpoints.base
+        work = _safe(base / ".fbwork" / target.name)
         return target, work
 
     def _read(self, path):

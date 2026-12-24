@@ -640,7 +640,97 @@ class JobStore:
 
     def get(self, job_id: str) -> Job | None:
         with self.lock:
-            return self._jobs.get(job_id)
+            job = self._jobs.get(job_id)
+        if job is not None:
+            return job
+        return self._restore_job(job_id)
+
+    def _restore_job(self, job_id: str) -> Job | None:
+        """服务重启后按 job_meta 恢复最近失败/等待的任务，供恢复按钮继续使用。"""
+        if not isinstance(job_id, str) or not job_id:
+            return None
+        root = self.checkpoints.root
+        if not root.is_dir():
+            return None
+        for meta_path in root.glob("*/job_meta.json"):
+            try:
+                data = read_json(meta_path)
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(data, dict) or str(data.get("job_id") or "") != job_id:
+                continue
+            run_id = str(data.get("run_id") or meta_path.parent.name)
+            try:
+                target = self.checkpoints.target(run_id)
+            except ValueError:
+                continue
+            if not target.is_dir():
+                continue
+            state = str(data.get("state") or "error")
+            if state not in {"error", "awaiting_human", "done", "cancelled"}:
+                continue
+            checkpoint = max(
+                (target / "discussion").glob("*/checkpoint.json"),
+                key=lambda path: path.stat().st_mtime_ns, default=None)
+            if checkpoint is None and (target / "checkpoint.json").is_file():
+                checkpoint = target / "checkpoint.json"
+            cli_profiles = None
+            if str(data.get("backend") or "api") == "cli":
+                try:
+                    cli_profiles = cli_settings({}, probe=False)[0]
+                except ContractError:
+                    cli_profiles = None
+            job = Job(
+                id=job_id,
+                idea=str(data.get("idea") or ""),
+                constraints=list(data.get("constraints") or []),
+                answers=dict(data.get("answers") or {}),
+                max_rounds=int(data.get("max_rounds") or 6),
+                threshold=float(data.get("threshold") or 0.7),
+                flow=str(data.get("flow") or "proposal"),
+                case=data.get("case"),
+                confirmed_by=data.get("confirmed_by"),
+                live=bool(data.get("live")),
+                backend=str(data.get("backend") or "api"),
+                cli_profiles=cli_profiles,
+                await_answers=bool(data.get("await_answers")),
+                confirm_inputs=bool(data.get("confirm_inputs")),
+                require_snapshot_confirmation=bool(data.get("require_snapshot_confirmation")),
+                answer_timeout=float(data.get("answer_timeout") or 0.0),
+                state=state,
+                waiting_type=str(data.get("waiting_type") or ""),
+                waiting_message=str(data.get("waiting_message") or ""),
+                answered_questions=list(data.get("answered_questions") or []),
+                live_progress=dict(data.get("live_progress") or _default_live_progress()),
+                run_dir=target,
+                checkpoint=checkpoint if checkpoint and checkpoint.is_file() else None,
+                finished_at=time.time() if state in {"error", "done", "cancelled"} else None,
+                _lock=self.lock,
+                _store=self.checkpoints,
+                resume_artifacts=True,
+            )
+            if state == "error":
+                flow = read_json(target / "flow.json") if (target / "flow.json").is_file() else {}
+                flow = flow if isinstance(flow, dict) else {}
+                flow_error = flow.get("error") if isinstance(flow.get("error"), dict) else {}
+                code = str(flow_error.get("code") or "GROUP_FAILED")
+                message = str(flow_error.get("message") or "任务失败")
+                detail = flow.get("details") if isinstance(flow.get("details"), dict) else {}
+                if not detail:
+                    detail = {
+                        "stage": flow.get("failed_stage") or "",
+                        "design_repair_tasks": flow.get("design_repair_tasks") or [],
+                        "failed_groups": flow.get("failed_groups") or [],
+                    }
+                job.error = {
+                    "code": code, "message": message, "path": "",
+                    **self._failure_details(job, code, message, detail),
+                }
+            with self.lock:
+                self._jobs[job_id] = job
+                self._runs[run_id] = target
+            return job
+        return None
 
     def record_answers(self, job: Job) -> None:
         """把人工答复落到运行目录，并让清单与目录保持一致。"""
@@ -747,7 +837,20 @@ class JobStore:
 
     def jobs_for(self, target):
         with self.lock:
-            return [job for job in self._jobs.values() if job.run_dir == target]
+            return [job for job in self._jobs.values()
+                    if job.run_dir is not None and _same_path(job.run_dir, target)]
+
+    def shutdown_workers(self, timeout: float = 5.0) -> None:
+        jobs = list(self._jobs.values())
+        for job in jobs:
+            worker = job._worker
+            if worker is not None and worker.is_alive():
+                job.cancel()
+        deadline = time.monotonic() + timeout
+        for job in jobs:
+            worker = job._worker
+            if worker is not None and worker.is_alive():
+                worker.join(max(0.05, deadline - time.monotonic()))
 
     def rollback(self, target, cid):
         self.checkpoints.find(target.name, cid)
@@ -986,15 +1089,27 @@ class JobStore:
         details["failed_groups"] = [
             row for row in (error_detail.get("failed_groups") or []) if isinstance(row, dict)
         ]
-        if isinstance(flow_data.get("error"), dict) and str(flow_data.get("status")) == "error":
-            for key in ("failure_class", "stop_reason", "stop_status", "next_action",
-                        "valid_upstream", "design_repair_tasks", "failed_stage"):
-                value = flow_data.get(key)
-                if value not in (None, "", []):
-                    details[key] = deepcopy(value)
-            if isinstance(flow_data.get("details"), dict):
-                details["failed_groups"] = deepcopy(
-                    flow_data["details"].get("failed_groups") or details["failed_groups"])
+        if flow_data:
+            flow_error = flow_data.get("error") if isinstance(flow_data.get("error"), dict) else {}
+            previous = {
+                "stop_status": str(flow_data.get("stop_status") or flow_data.get("stop_reason") or ""),
+                "stop_reason": str(flow_data.get("stop_reason") or ""),
+                "failure_class": str(flow_data.get("failure_class") or ""),
+                "failed_stage": str(flow_data.get("failed_stage") or ""),
+                "code": str(flow_error.get("code") or ""),
+                "message": str(flow_error.get("message") or ""),
+                "next_action": str(flow_data.get("next_action") or ""),
+                "design_repair_tasks": deepcopy(flow_data.get("design_repair_tasks") or []),
+                "failed_groups": deepcopy(flow_data.get("failed_groups") or []),
+                "valid_upstream": deepcopy(flow_data.get("valid_upstream") or []),
+            }
+            same_as_current = (
+                previous["code"] == code
+                and previous["stop_status"] == classified["stop_status"])
+            if any(previous.values()) and not same_as_current:
+                details["previous_failure"] = previous
+            elif previous.get("valid_upstream"):
+                details["valid_upstream"] = previous["valid_upstream"]
         if code in {"REQUIREMENT_GATE_FAILED", "TECHNICAL_ERROR"}:
             details["failure_class"] = classified["failure_class"]
         if job.checkpoint is not None:
@@ -1015,8 +1130,13 @@ class JobStore:
                     } for row in open_issues[:8]]
                     details["repair_count"] = sum(
                         int(row.get("fix_attempts") or 0) for row in issues)
-                    details["stop_reason"] = str(baseline.get("stop_reason") or "")
-                    details["current_action"] = details["stop_reason"] or code
+                    baseline_stop = str(baseline.get("stop_reason") or "")
+                    if baseline_stop and classified["failure_class"] in {
+                            "verification_failed", "internal_error"}:
+                        details["stop_reason"] = baseline_stop
+                        details["current_action"] = baseline_stop
+                    elif not details["stop_reason"]:
+                        details["stop_reason"] = baseline_stop or details["stop_reason"]
                     details["baseline_version"] = baseline.get("version")
                     budget = baseline.get("budget") or {}
                     details["budget_exhausted"] = bool(
@@ -1044,7 +1164,8 @@ class JobStore:
                            if details.get("attempt_started_at") else 0.0))
                     gate = baseline.get("gate") or {}
                     classes = list((gate.get("failure_classes") or {}).values())
-                    if classes:
+                    if classes and classified["failure_class"] in {
+                            "verification_failed", "internal_error"}:
                         details["failure_class"] = classes[0]
                     conflicts = []
                     for row in open_issues:
@@ -1095,8 +1216,9 @@ class JobStore:
             details["stop_reason"] = details["failure_class"] or code
         if not details["stop_status"]:
             details["stop_status"] = details["failure_class"] or classified["stop_status"]
-        if str(flow_data.get("status")) == "error" and flow_data.get("next_action"):
-            details["current_action"] = str(flow_data["next_action"])
+        if (classified["failure_class"] not in {"verification_failed", "internal_error"}
+                and details["failure_class"] == classified["failure_class"]):
+            details["current_action"] = classified.get("next_action") or message[:160]
         if not details["current_action"]:
             details["current_action"] = details.get("next_action") or message[:160]
         if job.backend == "mock":
@@ -1157,6 +1279,8 @@ class JobStore:
             job.waiting_type = ""
             job.waiting_message = ""
             job.result = None
+            if job.flow == "spec":
+                job.resume_artifacts = True
             job.live_progress.pop("waiting_type", None)
             job.live_progress.pop("waiting_message", None)
             job.state_version += 1
@@ -1226,6 +1350,8 @@ class JobStore:
                               case_name=job.case, progress=lambda message: job.log(message, self),
                               agent=agent, confirm=job.confirmed_by, discuss=True, answers=job.answers,
                               await_answers=job.await_answers, confirm_inputs=job.confirm_inputs,
+                              require_snapshot_confirmation=job.require_snapshot_confirmation,
+                              resume_artifacts=True,
                               on_checkpoint=job.milestone,
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path),
@@ -1999,6 +2125,24 @@ def _create_repair_attempt(target: Path, repair: dict[str, Any], fingerprint: st
     return candidate
 
 
+def _same_path(left: Any, right: Any) -> bool:
+    """Windows 短名/长名与不同写法指向同一目录时必须视为同一运行。"""
+    if left is None or right is None:
+        return False
+    try:
+        return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(
+            str(Path(right).resolve()))
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(
+            os.path.abspath(str(right)))
+
+
+def _latest_finished_job(store, target):
+    jobs = [job for job in store.jobs_for(target)
+            if job.state in {"done", "error", "cancelled"}]
+    return max(jobs, key=lambda job: (job.finished_at or 0.0, job.started_at), default=None)
+
+
 def _resume_run(store, target, body, runtime):
     source = target
     rid = source.name
@@ -2012,7 +2156,8 @@ def _resume_run(store, target, body, runtime):
     attempt_meta = None
     if _finished(target):
         if repair is None:
-            return 200, dict(already_done=True, run_id=rid, run=load_run(store.runs_dir, rid))
+            return 200, dict(already_done=True, run_id=rid,
+                             run=load_run(store.runs_dir, rid))
         fingerprint = content_hash({"parent": target.name, "repair": repair})
         existing = _existing_repair_attempt(target, fingerprint)
         if existing is not None:
@@ -2076,6 +2221,19 @@ def _resume_run(store, target, body, runtime):
         response.update(parent_run_id=source.name, new_attempt=True,
                         attempt=attempt_meta)
     return 202, response
+
+
+class _JobHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_close(self) -> None:
+        store = getattr(self, "job_store", None)
+        if store is not None:
+            try:
+                store.shutdown_workers()
+            except Exception:
+                pass
+        super().server_close()
 
 
 def make_server(host: str, port: int, runs_dir: str | Path, *,
@@ -2228,7 +2386,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             status, result = _resume_run(store, target, dict(payload or {}), runtime)
             if isinstance(result, dict):
                 already = bool(result.get("already_done"))
-                return {
+                dispatch = {
                     "resumed": not already,
                     "existing": bool(result.get("existing")) or already,
                     "job_id": result.get("job_id"),
@@ -2236,6 +2394,12 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                     "waiting_type": "",
                     "waiting_message": "",
                 }
+                if already and not dispatch["job_id"]:
+                    finished = _latest_finished_job(store, target)
+                    if finished is not None:
+                        dispatch.update(job_id=finished.id, state=finished.state,
+                                        existing=True)
+                return dispatch
             return {"resumed": False, "existing": False, "job_id": None,
                     "state": "idle", "waiting_type": "", "waiting_message": ""}
 
@@ -2567,7 +2731,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                             raise ApiError(404, "UNKNOWN_RUN", "找不到要恢复的运行目录")
                         with store.lock:
                             active = next((row for row in store._jobs.values()
-                                           if row.run_dir == run_dir
+                                           if _same_path(row.run_dir, run_dir)
                                            and row.state in {"queued", "running", "awaiting_human"}),
                                           None)
                         if active is not None:
@@ -3054,9 +3218,8 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             if not quiet:
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] {fmt % args}", flush=True)
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = _JobHTTPServer((host, port), Handler)
     server.job_store = store
-    server.daemon_threads = True
     return server
 
 
