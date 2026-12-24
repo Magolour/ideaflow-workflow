@@ -1,0 +1,1355 @@
+{
+  "snapshot_id": "REQSET-001",
+  "version": 4,
+  "status": "confirmed",
+  "hash": "f3a3e8c04818b7e8062bd3528bbbf6990063665e8db6fd43af16ff71d32bef72",
+  "created_at": "2026-12-23T19:41:08+08:00",
+  "parent_version": null,
+  "confirmed_by": "自动验证",
+  "confirmed_at": "2026-12-23T19:43:55+08:00",
+  "retired_ids": [],
+  "counts": {
+    "requirement": 8,
+    "constraint": 3,
+    "open": 0
+  },
+  "source": {
+    "raw_text": "我想做一个本地运行的完整网页端教务管理系统，方便演示教务流程。它是一个多页面 Web 系统，不是单文件、单页面应用，包含多个前端页面和本地后端服务，使用本地文件数据库保存数据，本地一键启动后通过浏览器使用。\n\n系统里包含教务管理员、授课教师和学生三种身份，最好能在页面上直接切换预置账号来体验，不用每次重新注册登录；不同身份进入各自的功能页面。\n\n管理员可以管理课程和排课，控制当前学期是否开放选课，查看选课情况，也能一键恢复初始的示例数据方便重新演示。\n\n学生可以浏览当前学期的课程并选课或退课，查看当前和以往学期的个人课表，也能查历年成绩、已修学分和绩点。\n\n教师可以查看自己教的班级和学生名单，给当前学期的学生录入成绩并看到班级成绩统计。\n\n希望带一些多学期的示例数据，打开网页后操作结果能保留下来，刷新页面或重启系统后仍然存在。界面清晰好用，页面导航明确，本地一键启动就行，不需要外部数据库、云服务和复杂的生产级权限系统。",
+    "char_count": 415
+  },
+  "items": [
+    {
+      "id": "R-01",
+      "type": "requirement",
+      "text": "提供本地一键启动脚本，同时拉起后端与多页面前端并固定端口和文件库路径；首次启动自动初始化当前及此前4学期示例数据与预置账号，默认开放当前学期选课；后端唯一维护课程、班级、选课、成绩与开关并写本地文件库，刷新与重启后数据留存，无需外部数据库与云服务。",
+      "priority": "must",
+      "acceptance": [
+        "前提：干净本机首次启动且端口与文件库路径可用；操作：运行启动脚本并访问输出地址 → 预期：多页面前端与后端均可用，当前及此前4学期课程班级、往期选课成绩与预置账号可查，当前学期选课开关为开放。",
+        "前提：已通过学生选课和教师录成绩产生新增记录（R-05、R-07）；操作：刷新页面后停止服务并重新一键启动 → 预期：新增选课与成绩仍在，课表、名单及统计与重启前一致，未回退到示例基线。",
+        "前提：固定端口被占用或文件库路径不可写；操作：执行一键启动 → 预期：启动中止并明确提示原因，不产生部分初始化的文件库。"
+      ],
+      "acceptance_ids": [
+        "ACC-R-01-01",
+        "ACC-R-01-02",
+        "ACC-R-01-03"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "提供本地一键启动脚本，同时拉起后端与多页面前端并固定端口和文件库路径；首次启动自动初始化当前及此前4学期示例数据与预置账号，默认开放当前学期选课；后端唯一维护课程、班级、选课、成绩与开关并写本地文件库，刷新与重启后数据留存，无需外部数据库与",
+        "baseline_id": "BL-001",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      "name": "一键启动与文件库留存",
+      "user_goal": "演示者一次启动即可使用完整多页面教务系统，操作结果刷新和重启后不丢失。",
+      "actors": [
+        "演示者",
+        "本地后端"
+      ],
+      "preconditions": [
+        "本机具备本地后端运行时与浏览器",
+        "固定端口及文件库路径可写"
+      ],
+      "trigger": "运行一键启动脚本并在浏览器打开其输出地址",
+      "normal_flow": [
+        "脚本拉起后端与多页面前端，固定端口与文件库路径",
+        "首次启动后端初始化多学期示例数据与预置账号，当前学期默认开放选课",
+        "页面操作经后端写入本地文件库",
+        "刷新或重启后由文件库读回数据"
+      ],
+      "exceptions": [
+        "非首次启动不覆盖已有文件库，直接加载留存数据",
+        "端口占用或文件库不可写时中止启动并提示原因，不生成残缺文件库"
+      ],
+      "rules": [
+        "后端为课程、班级、选课、成绩与开关的唯一维护方，持久化不得依赖浏览器存储",
+        "仅本机访问，不依赖外部数据库、云服务与注册登录"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-02",
+      "type": "requirement",
+      "text": "页面提供预置账号切换器，管理员、教师、学生可直接切换进入各自功能页，无需注册登录；后端按声明身份限定数据归属，教师仅见本人所教当前学期班级名单与可录改成绩，并可查看本人所教历史学期只读成绩与统计；学生仅见本人课表与成绩，身份间不串用数据。",
+      "priority": "must",
+      "acceptance": [
+        "前提：系统已启动且预置账号已初始化（R-01）；操作：在切换器依次选择学生、教师、管理员账号 → 预期：分别进入各自功能页，学生仅见本人课表成绩、教师仅见本人所教班级名单、管理员进入课程与开关管理页，无上一身份残留数据。",
+        "前提：当前身份为学生或教师且已加载本人数据；操作：以该身份请求他人课程编号或他人成绩 → 预期：后端拒绝请求，不返回他人选课、名单或成绩，页面显示拒绝提示且文件库数据不变。"
+      ],
+      "acceptance_ids": [
+        "ACC-R-02-01",
+        "ACC-R-02-02"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "页面提供预置账号切换器，管理员、教师、学生可直接切换进入各自功能页，无需注册登录；后端按声明身份限定数据归属，教师仅见本人所教当前学期班级名单与可录改成绩，并可查看本人所教历史学期只读成绩与统计；学生仅见本人课表与成绩，身份间不串用数据。",
+        "baseline_id": "BL-001",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      "name": "账号切换与数据归属",
+      "user_goal": "演示者快速切换三类预置身份并确认当前操作归属与可见范围正确。",
+      "actors": [
+        "演示者",
+        "管理员",
+        "教师",
+        "学生",
+        "本地后端"
+      ],
+      "preconditions": [
+        "预置账号与示例数据已初始化（R-01）"
+      ],
+      "trigger": "在页面账号切换器选择预置账号",
+      "normal_flow": [
+        "页面提交所选账号身份并进入对应功能页",
+        "后端按声明身份返回归属范围内数据",
+        "用户在该身份下执行管理、选退课或成绩操作"
+      ],
+      "exceptions": [
+        "切换身份后清除上一身份的页面缓存，不沿用其课表、名单与成绩",
+        "请求他人归属的课程、班级或成绩时后端拒绝"
+      ],
+      "rules": [
+        "身份切换须向后端提交所选预置账号作为声明身份，后端据此限定数据归属；仅前端切页无效；不改变文件库归属关系",
+        "教师可查看与录改本人当前学期所教班级，并可查看本人所教历史学期只读成绩与统计；学生仅可查看本人课表与成绩",
+        "单机顺序操作，无并发写入冲突控制"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-03",
+      "type": "requirement",
+      "text": "管理员可维护课程与当前学期排课（课程信息、授课班级与任课教师），并设置当前学期是否开放选课；课程、班级与开关由后端统一维护并写入本地文件库，历史学期课程与排课只读。",
+      "priority": "must",
+      "acceptance": [
+        "前提：当前学期开关为开放且已以管理员身份进入排课页；操作：新增一门带班级与任课教师的课程并提交；预期：排课列表出现该课程，刷新及重启后仍存在，学生端当前学期课程浏览可见该课程。",
+        "前提：当前学期开关为开放；操作：管理员将其设为关闭并提交；预期：页面显示已关闭，随后学生执行选课或退课均被拒绝并提示选课未开放，文件库中的开关状态为关闭。",
+        "前提：当前学期开关为关闭；操作：管理员将其重新设为开放并提交；预期：页面显示已开放，学生可正常选课（见R-05）。",
+        "前提：进入历史学期课程列表；操作：管理员尝试修改任一历史学期课程或任课教师；预期：不提供可提交的修改入口且原有课程数据保持不变。"
+      ],
+      "acceptance_ids": [
+        "ACC-R-03-01",
+        "ACC-R-03-02",
+        "ACC-R-03-03",
+        "ACC-R-03-04"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "管理员可维护课程与当前学期排课（课程信息、授课班级与任课教师），并设置当前学期是否开放选课；课程、班级与开关由后端统一维护并写入本地文件库，历史学期课程与排课只读。",
+        "baseline_id": "BL-001",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      "name": "课程排课与选课开关",
+      "user_goal": "以管理员身份配置可演示的课程排课，并随时控制当前学期选课通道的开合。",
+      "actors": [
+        "教务管理员",
+        "本地后端"
+      ],
+      "preconditions": [
+        "首次启动已自动初始化当前及此前4学期课程、班级与预置账号（见R-01）",
+        "当前以管理员身份进入页面（见R-02）"
+      ],
+      "trigger": "管理员进入课程排课页或选课开关页提交操作",
+      "normal_flow": [
+        "查看当前学期课程与班级排课列表",
+        "新增或修改课程信息与班级任课教师并提交后端",
+        "在选课开关页设置当前学期开放或关闭选课并提交",
+        "后端保存至本地文件库并返回最新状态"
+      ],
+      "exceptions": [
+        "当前学期开关关闭时学生端选课与退课均被阻止（学生侧行为见R-05）",
+        "提交缺少课程名称、班级或任课教师时拒绝保存并提示补全",
+        "尝试修改此前4学期的课程或排课时只读、不可提交",
+        "文件库写入失败时提示失败且保留原有排课与开关状态"
+      ],
+      "rules": [
+        "仅当前学期课程、班级排课与选课开关可编辑，历史学期只读（决策2）",
+        "后端为课程、班级与开关的唯一维护方，数据落本地文件库（决策1）",
+        "开关同时约束选课与退课，退课后的联动重算见R-05、R-06、R-07（决策3）",
+        "不做名额上限、先修要求与上课时间冲突校验",
+        "新增课程与排课恢复时按决策5一并清除"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-04",
+      "type": "requirement",
+      "text": "管理员可查看当前学期选课名单与情况，并可经二次确认后一键恢复初始示例数据，以首次启动基线整体替换文件库，清除演示期新增课程、排课、选课与成绩并给出明确反馈。",
+      "priority": "must",
+      "acceptance": [
+        "前提：演示期间已有学生新增选课且教师录入当前学期成绩；操作：管理员打开选课情况页查看某课程班级名单；预期：名单与选课人数与该班级实际选课记录一致，且与教师端班级名单（见R-07）相同。",
+        "前提：管理员点击恢复初始示例数据并在确认弹窗中确认；操作：提交恢复；预期：页面给出恢复成功反馈，切换为学生与教师身份后新增选课与新增成绩消失，课表、学分绩点与班级统计回到预置示例状态。",
+        "前提：管理员点击恢复示例数据后在确认弹窗中取消；操作：关闭弹窗并刷新页面；预期：无恢复反馈，演示期间新增的选课与成绩仍保留。",
+        "前提：后端恢复写入中途失败；操作：触发一次失败恢复并重启系统检查数据；预期：提示恢复失败，重启后仍为恢复前的完整选课与成绩，无半替换的残留记录。"
+      ],
+      "acceptance_ids": [
+        "ACC-R-04-01",
+        "ACC-R-04-02",
+        "ACC-R-04-03",
+        "ACC-R-04-04"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "管理员可查看当前学期选课名单与情况，并可经二次确认后一键恢复初始示例数据，以首次启动基线整体替换文件库，清除演示期新增课程、排课、选课与成绩并给出明确反馈。",
+        "baseline_id": "BL-001",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      "name": "查看选课与恢复数据",
+      "user_goal": "掌握当前选课分布，并在需要重新演示时快速回到干净的示例数据状态。",
+      "actors": [
+        "教务管理员",
+        "本地后端"
+      ],
+      "preconditions": [
+        "已以管理员身份进入页面（见R-02）",
+        "文件库已完成示例数据初始化（见R-01）"
+      ],
+      "trigger": "管理员打开选课情况页或点击恢复示例数据并确认",
+      "normal_flow": [
+        "按课程与班级查看当前学期选课名单及选课人数",
+        "点击恢复初始示例数据并在二次确认弹窗中确认",
+        "后端以临时文件原子替换本地文件库并清理前端缓存",
+        "返回恢复成功反馈，页面按预置账号与示例数据重新展示"
+      ],
+      "exceptions": [
+        "二次确认中取消时不做任何改动，原有选课与成绩保持原样",
+        "原子替换过程中失败时回滚并提示恢复失败，不残留部分选课或成绩",
+        "恢复后前端旧缓存不继续展示恢复前的选课与成绩"
+      ],
+      "rules": [
+        "恢复按首次启动基线整体原子替换文件库，清除演示期新增课程、排课、选课与成绩（决策5）",
+        "恢复需二次确认、原子替换与清缓存，并给出成功或失败反馈（决策5）",
+        "单机顺序操作无并发锁；数据归属与越权拒绝见R-02，学生与教师侧展示见R-05、R-07"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-05",
+      "type": "requirement",
+      "text": "学生可在当前学期开放选课时浏览课程并执行选课、退课，查看当前及此前4个学期的个人课表；选退课由后端写入本地文件库，刷新或重启后保留，退课联动重算学分绩点与班级名单。",
+      "priority": "must",
+      "acceptance": [
+        "前提：当前学期开关开启且以学生A进入选课页；动作：选择一门未选课程提交；预期：课表与已选列表新增该课程，刷新页面及重启服务后仍存在。",
+        "前提：开关开启且学生A已选某门课；动作：对该课执行退课；预期：该课从个人课表消失，已修学分与绩点按剩余选课重算，班级名单同步移除，刷新后仍生效。",
+        "前提：管理员关闭当前学期开关；动作：学生A尝试选课与退课；预期：两项操作均被拒绝并给出开关关闭提示，选课记录与课表不变。",
+        "前提：切换至学生B；动作：查看个人课表与选课；预期：仅显示学生B本人各学期课表，不出现学生A的选课记录。"
+      ],
+      "acceptance_ids": [
+        "ACC-R-05-01",
+        "ACC-R-05-02",
+        "ACC-R-05-03",
+        "ACC-R-05-04"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "学生可在当前学期开放选课时浏览课程并执行选课、退课，查看当前及此前4个学期的个人课表；选退课由后端写入本地文件库，刷新或重启后保留，退课联动重算学分绩点与班级名单。",
+        "baseline_id": "BL-001",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      "name": "选退课与个人课表",
+      "user_goal": "完成当前学期选课调整并核对各学期个人课表。",
+      "actors": [
+        "学生"
+      ],
+      "preconditions": [
+        "首次启动已自动初始化当前及此前4学期示例数据、预置账号与当前学期默认开放选课开关",
+        "已通过页面账号切换器以学生身份进入"
+      ],
+      "trigger": "学生进入选课或个人课表页面执行浏览、选课、退课操作",
+      "normal_flow": [
+        "展示当前学期可选课程与已选课程列表",
+        "选择课程提交选课，后端校验当前学期开关后写入选课记录",
+        "对已选课程执行退课，后端删除选课记录并重算学分绩点",
+        "按学期切换查看当前及历史学期个人课表与选课结果"
+      ],
+      "exceptions": [
+        "当前学期选课开关关闭时，选课与退课均被拒绝并提示原因",
+        "重复选同一课程或退未选课程不产生重复记录或错误数据",
+        "历史学期课程仅可查看个人课表，不提供选课退课入口"
+      ],
+      "rules": [
+        "仅当前学期可选退课，历史学期只读",
+        "选退课均受管理员当前学期开关控制，无名额、先修与排课冲突校验",
+        "后端按声明身份限定学生仅查看本人课表与选课，数据写入本地文件库"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-06",
+      "type": "requirement",
+      "text": "学生可查看当前及此前4个学期的历年成绩、已修学分与绩点；成绩由教师录入后经后端按统一口径计算并写入文件库，刷新或重启后保留，退课联动重算。",
+      "priority": "must",
+      "acceptance": [
+        "前提：学生A存在往期及格与不及格成绩；动作：打开历年成绩页；预期：按学期列出本人成绩，及格课程计入已修学分并换算绩点，不及格课程显示分数但不计学分。",
+        "前提：教师已录入学生A当前学期某门课程成绩80分；动作：学生A刷新成绩页并重启服务后再次查看；预期：该成绩、对应绩点及累计已修学分均可见且一致。",
+        "前提：学生A已选课程且已有成绩；动作：学生A退课；预期：该课程不再计入个人成绩汇总，已修学分与绩点按剩余课程重算。",
+        "前提：切换至学生B；动作：查看成绩与学分绩点；预期：仅显示学生B本人成绩与汇总，不含学生A的记录。"
+      ],
+      "acceptance_ids": [
+        "ACC-R-06-01",
+        "ACC-R-06-02",
+        "ACC-R-06-03",
+        "ACC-R-06-04"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "学生可查看当前及此前4个学期的历年成绩、已修学分与绩点；成绩由教师录入后经后端按统一口径计算并写入文件库，刷新或重启后保留，退课联动重算。",
+        "baseline_id": "BL-001",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      "name": "历年成绩学分绩点",
+      "user_goal": "核对个人历年成绩、已修学分与绩点。",
+      "actors": [
+        "学生"
+      ],
+      "preconditions": [
+        "首次启动已初始化当前及此前4学期往期选课与成绩记录",
+        "当前学期教师已录入成绩或存在往期成绩",
+        "已通过页面账号切换器以学生身份进入成绩页面"
+      ],
+      "trigger": "学生打开成绩与学分绩点页面或按学期筛选成绩",
+      "normal_flow": [
+        "按学期列出本人各门课程成绩",
+        "展示按常用四分制换算的单科绩点与总平均绩点",
+        "统计仅及格课程累计的已修学分",
+        "切换学期查看往期成绩与汇总变化"
+      ],
+      "exceptions": [
+        "当前学期未录入成绩的课程不显示分数与绩点，不计入已修学分",
+        "不及格课程显示成绩但不计入已修学分",
+        "退课后该课程不再计入个人成绩汇总、已修学分与绩点"
+      ],
+      "rules": [
+        "按常用四分制换算绩点，仅及格课程计入已修学分",
+        "历史学期成绩只读，仅当前学期可录入和修改成绩",
+        "后端按声明身份限定学生仅查看本人成绩，依据本地文件库统一计算",
+        "绩点换算、及格线、空成绩与总平均绩点加权口径按决策4唯一标准执行"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-07",
+      "type": "requirement",
+      "text": "教师可在教师功能页查看本人所教当前学期班级及学生名单，为该班学生录入或修改当前学期成绩并保存至本地文件库，查看班级成绩统计；历史学期成绩只读，非本人授课班级及他人成绩不可读写。",
+      "priority": "must",
+      "acceptance": [
+        "前提：以预置教师身份进入教师页且当前学期所教班级已有选课学生；操作：选择该班级并录入一名学生成绩后提交；预期：页面提示保存成功，该生名单行显示新成绩，平均分、及格率与分数段分布同步更新。",
+        "前提：该班已存在教师录入的成绩；操作：修改其中一名学生成绩并提交，随后刷新页面并重启系统再以同一教师身份进入该班级；预期：修改后的成绩、绩点与班级统计与提交一致，未回退到示例基线。",
+        "前提：以预置教师身份操作且存在非本人授课班级；操作：尝试选择该班级或直接提交该班学生成绩请求；预期：页面不显示该班名单，后端拒绝请求，文件库中该班成绩保持不变。",
+        "前提：以预置教师身份进入页面且预置数据含历史学期；操作：切换到历史学期查看所教班级成绩；预期：展示只读成绩与统计，不出现录入或修改入口，提交修改请求被后端拒绝。",
+        "前提：当前学期某班一名学生已选课并录入成绩；操作：该学生退课后教师重新打开该班名单；预期：该生不再出现在名单中，平均分、及格率与分数段分布按剩余学生重算。"
+      ],
+      "acceptance_ids": [
+        "ACC-R-07-01",
+        "ACC-R-07-02",
+        "ACC-R-07-03",
+        "ACC-R-07-04",
+        "ACC-R-07-05"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "教师可在教师功能页查看本人所教当前学期班级及学生名单，为该班学生录入或修改当前学期成绩并保存至本地文件库，查看班级成绩统计；历史学期成绩只读，非本人授课班级及他人成绩不可读写。",
+        "baseline_id": "BL-001",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      "name": "班级名单成绩统计",
+      "user_goal": "教师完成当前学期所教班级的成绩录入与统计查看，演示成绩管理闭环。",
+      "actors": [
+        "授课教师"
+      ],
+      "preconditions": [
+        "已通过页面账号切换器以预置教师身份进入教师功能页",
+        "当前学期存在该教师所教班级及已选课学生",
+        "当前学期选课开关与恢复示例数据按决策1、5执行"
+      ],
+      "trigger": "教师选择本人当前学期班级进入名单与成绩页，或提交成绩录入/修改",
+      "normal_flow": [
+        "教师查看本人当前学期所教班级列表，选择班级展示学生名单与已有成绩",
+        "教师输入或调整该班学生成绩并提交后端写入本地文件库",
+        "系统按决策4口径换算绩点并重算班级统计，页面展示保存结果与平均分、及格率、分数段分布",
+        "刷新页面或重启系统后再次进入该班级，名单、成绩与统计仍与提交一致"
+      ],
+      "exceptions": [
+        "提交非本人授课班级或他人课程编号的成绩读写请求，后端按决策1拒绝且不改动数据",
+        "选择历史学期时仅展示只读成绩与统计，不提供录入或修改入口",
+        "成绩为空、非数值或超出合法分数范围时拒绝提交并提示，不写入文件库",
+        "演示期间管理员执行恢复示例数据后，教师新增或修改的成绩回到基线并按决策5反馈"
+      ],
+      "rules": [
+        "教师可查看与录改本人所教当前学期班级学生成绩，并可查看本人所教历史学期只读成绩与统计，按决策1、2、4执行",
+        "班级统计含平均分、及格率与分数段分布，绩点换算与仅及格课程计入已修学分按决策4执行",
+        "学生退课后不再计入班级名单与统计，按决策3执行",
+        "成绩提交统一经后端维护并写入本地文件库，按决策1执行",
+        "班级平均分、及格率与分数段分布按决策4五档口径执行"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-08",
+      "type": "requirement",
+      "text": "界面清晰好用，页面导航明确，本地一键启动就行，不需要外部数据库、云服务和复杂的生产级权限系统",
+      "priority": "must",
+      "acceptance": [
+        "操作：一键启动并打开输出地址、点击导航切换各功能页 → 预期：导航清晰、当前位置明确、无死链，且无需外部数据库与复杂权限"
+      ],
+      "acceptance_ids": [
+        "ACC-R-00-01"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "界面清晰好用，页面导航明确，本地一键启动就行，不需要外部数据库、云服务和复杂的生产级权限系统",
+        "baseline_id": "BL-001",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      "name": "界面与导航",
+      "user_goal": "清晰导航并顺畅演示教务流程",
+      "actors": [
+        "演示者"
+      ],
+      "preconditions": [],
+      "trigger": "一键启动后打开页面",
+      "normal_flow": [
+        "显示统一导航与功能菜单",
+        "点击导航进入对应功能页并显示当前位置"
+      ],
+      "exceptions": [
+        "导航目标不可用时提示原因"
+      ],
+      "rules": [
+        "导航仅指向已实现页面，不依赖外部资源；一键启动与免外部依赖、免复杂权限沿用R-01"
+      ],
+      "sources": [
+        "explicit:idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "C-01",
+      "type": "constraint",
+      "text": "本版不包含：注册登录与生产级权限",
+      "priority": "must",
+      "acceptance": [
+        "确认首版不实现 注册登录与生产级权限"
+      ],
+      "source": {
+        "section": "非目标",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "明确移出本版范围"
+      },
+      "label": "约束",
+      "priority_label": "必须"
+    },
+    {
+      "id": "C-02",
+      "type": "constraint",
+      "text": "本版不包含：并发冲突控制",
+      "priority": "must",
+      "acceptance": [
+        "确认首版不实现 并发冲突控制"
+      ],
+      "source": {
+        "section": "非目标",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "明确移出本版范围"
+      },
+      "label": "约束",
+      "priority_label": "必须"
+    },
+    {
+      "id": "C-03",
+      "type": "constraint",
+      "text": "本版不包含：名额先修与排课冲突校验",
+      "priority": "must",
+      "acceptance": [
+        "确认首版不实现 名额先修与排课冲突校验"
+      ],
+      "source": {
+        "section": "非目标",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "明确移出本版范围"
+      },
+      "label": "约束",
+      "priority_label": "必须"
+    }
+  ],
+  "history": [
+    {
+      "version": 4,
+      "hash": "f3a3e8c04818b7e8062bd3528bbbf6990063665e8db6fd43af16ff71d32bef72",
+      "reason": "由需求基线 BL-001 v4 生成",
+      "actor": "agent_consensus",
+      "at": "2026-12-23T19:41:08+08:00"
+    },
+    {
+      "version": 4,
+      "hash": "f3a3e8c04818b7e8062bd3528bbbf6990063665e8db6fd43af16ff71d32bef72",
+      "reason": "由 自动验证 确认",
+      "actor": "自动验证",
+      "at": "2026-12-23T19:43:55+08:00"
+    }
+  ],
+  "publication": {
+    "source": "human_confirmation",
+    "baseline_id": "BL-001",
+    "baseline_version": 4,
+    "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f",
+    "gate": {
+      "passed": true,
+      "stop": false,
+      "baseline_id": "BL-001",
+      "baseline_version": 4,
+      "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f",
+      "checks": [
+        {
+          "key": "baseline_present",
+          "label": "存在选定的需求基线",
+          "passed": true,
+          "detail": "8 条需求"
+        },
+        {
+          "key": "unique_scope",
+          "label": "已选定唯一本版产品范围",
+          "passed": true,
+          "detail": "基线需求即唯一正式范围"
+        },
+        {
+          "key": "explicit_coverage",
+          "label": "用户明确要求全部有对应落实",
+          "passed": true,
+          "detail": "全部明确要求已按覆盖待办核对"
+        },
+        {
+          "key": "flows_complete",
+          "label": "必要用户流程完整",
+          "passed": true,
+          "detail": "参与者、触发方式、正常流程与异常规则齐全"
+        },
+        {
+          "key": "acceptance_decidable",
+          "label": "各需求具备可判定的验收条件",
+          "passed": true,
+          "detail": "验收条件均含可观察结果"
+        },
+        {
+          "key": "hard_constraints",
+          "label": "每条硬约束候选都有对应的有效复核结论",
+          "passed": true,
+          "detail": "硬约束保持不变且无候选冲突"
+        },
+        {
+          "key": "unique_decisions",
+          "label": "每项有效决定只有一个生效值",
+          "passed": true,
+          "detail": "decision_key 均只有一个生效值"
+        },
+        {
+          "key": "contradictory_behaviors",
+          "label": "同一前提与动作没有互斥结论",
+          "passed": true,
+          "detail": "未发现冲突候选或互斥行为约定"
+        },
+        {
+          "key": "issues_closed",
+          "label": "没有未解决的核心/阻断问题",
+          "passed": true,
+          "detail": "阻断及核心行为问题均已修订并复核"
+        },
+        {
+          "key": "no_blocked",
+          "label": "没有无法满足的必要条件",
+          "passed": true,
+          "detail": "没有阻塞项"
+        },
+        {
+          "key": "handoff_ready",
+          "label": "转交工程任务的产品行为已唯一且可追溯",
+          "passed": true,
+          "detail": "转交项均有来源、关闭要求且不涉及未解决产品口径冲突"
+        },
+        {
+          "key": "facts_verified",
+          "label": "技术事实争议已有可核对证据",
+          "passed": true,
+          "detail": "事实争议均已核验或无事实待验证项"
+        },
+        {
+          "key": "no_human_pending_decisions",
+          "label": "没有留给人工裁决的待办取舍",
+          "passed": true,
+          "detail": "全部普通取舍已由协调者自动裁决"
+        },
+        {
+          "key": "references_valid",
+          "label": "需求引用编号均存在",
+          "passed": true,
+          "detail": "未发现悬空需求引用"
+        },
+        {
+          "key": "delivery_contract_valid",
+          "label": "交付契约类型与约束合法",
+          "passed": true,
+          "detail": "交付契约字段与类型合法"
+        },
+        {
+          "key": "delivery_contract_reviewed",
+          "label": "默认交付决定有当前版本审查依据",
+          "passed": true,
+          "detail": "交付契约来源清晰且有当前版本审查依据"
+        },
+        {
+          "key": "conditions_resolved",
+          "label": "开发所需外部依赖均已落实",
+          "passed": true,
+          "detail": "外部依赖均已落实或无需额外依赖"
+        },
+        {
+          "key": "human_inputs_aligned",
+          "label": "人工输入已对齐",
+          "passed": true,
+          "detail": "已对齐至输入 #0/0"
+        },
+        {
+          "key": "role_reviews",
+          "label": "必需角色完成当前版本审查",
+          "passed": true,
+          "detail": "全部必需角色已审查"
+        },
+        {
+          "key": "required_role_outputs",
+          "label": "必需角色输出完整且已恢复",
+          "passed": true,
+          "detail": "必需角色输出完整"
+        },
+        {
+          "key": "review_version_bound",
+          "label": "审查绑定的内容哈希匹配",
+          "passed": true,
+          "detail": "基线 v4 · de3131f23872"
+        },
+        {
+          "key": "stale_reviews_ignored",
+          "label": "旧版本评审不计入当前版本",
+          "passed": true,
+          "detail": "已忽略 18 条旧版本记录"
+        },
+        {
+          "key": "budget",
+          "label": "预算未耗尽或无需继续修订",
+          "passed": true,
+          "detail": "预算充足"
+        }
+      ],
+      "failures": [],
+      "failure_classes": {},
+      "next_action": "",
+      "reasons": [],
+      "checked_at": "2026-12-23T19:41:08+08:00"
+    },
+    "reviews": [
+      {
+        "role": "ba",
+        "baseline_version": 1,
+        "baseline_hash": "e85bfafccea4aa82210cf76a0039351ba578fdc71ce1e9de2e4b6e6e0a45bdec"
+      },
+      {
+        "role": "user",
+        "baseline_version": 1,
+        "baseline_hash": "e85bfafccea4aa82210cf76a0039351ba578fdc71ce1e9de2e4b6e6e0a45bdec"
+      },
+      {
+        "role": "tech",
+        "baseline_version": 1,
+        "baseline_hash": "e85bfafccea4aa82210cf76a0039351ba578fdc71ce1e9de2e4b6e6e0a45bdec"
+      },
+      {
+        "role": "innovation",
+        "baseline_version": 1,
+        "baseline_hash": "e85bfafccea4aa82210cf76a0039351ba578fdc71ce1e9de2e4b6e6e0a45bdec"
+      },
+      {
+        "role": "risk",
+        "baseline_version": 1,
+        "baseline_hash": "e85bfafccea4aa82210cf76a0039351ba578fdc71ce1e9de2e4b6e6e0a45bdec"
+      },
+      {
+        "role": "skeptic",
+        "baseline_version": 1,
+        "baseline_hash": "e85bfafccea4aa82210cf76a0039351ba578fdc71ce1e9de2e4b6e6e0a45bdec"
+      },
+      {
+        "role": "ba",
+        "baseline_version": 2,
+        "baseline_hash": "512117d1f28d4c009f70bc4b437894def613c23c7c0e67a1409bebbc5f7950d4"
+      },
+      {
+        "role": "user",
+        "baseline_version": 2,
+        "baseline_hash": "512117d1f28d4c009f70bc4b437894def613c23c7c0e67a1409bebbc5f7950d4"
+      },
+      {
+        "role": "tech",
+        "baseline_version": 2,
+        "baseline_hash": "512117d1f28d4c009f70bc4b437894def613c23c7c0e67a1409bebbc5f7950d4"
+      },
+      {
+        "role": "innovation",
+        "baseline_version": 2,
+        "baseline_hash": "512117d1f28d4c009f70bc4b437894def613c23c7c0e67a1409bebbc5f7950d4"
+      },
+      {
+        "role": "risk",
+        "baseline_version": 2,
+        "baseline_hash": "512117d1f28d4c009f70bc4b437894def613c23c7c0e67a1409bebbc5f7950d4"
+      },
+      {
+        "role": "skeptic",
+        "baseline_version": 2,
+        "baseline_hash": "512117d1f28d4c009f70bc4b437894def613c23c7c0e67a1409bebbc5f7950d4"
+      },
+      {
+        "role": "ba",
+        "baseline_version": 3,
+        "baseline_hash": "2a2116cb633341aa7d3f21f90b76601a451f061a1f19faacc89ed93e43b06000"
+      },
+      {
+        "role": "user",
+        "baseline_version": 3,
+        "baseline_hash": "2a2116cb633341aa7d3f21f90b76601a451f061a1f19faacc89ed93e43b06000"
+      },
+      {
+        "role": "tech",
+        "baseline_version": 3,
+        "baseline_hash": "2a2116cb633341aa7d3f21f90b76601a451f061a1f19faacc89ed93e43b06000"
+      },
+      {
+        "role": "innovation",
+        "baseline_version": 3,
+        "baseline_hash": "2a2116cb633341aa7d3f21f90b76601a451f061a1f19faacc89ed93e43b06000"
+      },
+      {
+        "role": "risk",
+        "baseline_version": 3,
+        "baseline_hash": "2a2116cb633341aa7d3f21f90b76601a451f061a1f19faacc89ed93e43b06000"
+      },
+      {
+        "role": "skeptic",
+        "baseline_version": 3,
+        "baseline_hash": "2a2116cb633341aa7d3f21f90b76601a451f061a1f19faacc89ed93e43b06000"
+      },
+      {
+        "role": "ba",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      {
+        "role": "user",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      {
+        "role": "tech",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      {
+        "role": "innovation",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      {
+        "role": "risk",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      },
+      {
+        "role": "skeptic",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f"
+      }
+    ]
+  },
+  "product": {
+    "goal": "本地一键启动的多页面教务演示系统，文件库留存多学期数据，覆盖三类角色全流程。",
+    "target_users": [
+      "演示者",
+      "管理员",
+      "教师",
+      "学生"
+    ],
+    "scenarios": [
+      "切换预置账号",
+      "管理员排课开关选课恢复",
+      "学生选退课与课表成绩绩点",
+      "教师名单成绩统计"
+    ],
+    "scenario_records": [
+      {
+        "id": "SCN-01",
+        "actor": "",
+        "trigger": "",
+        "action": "切换预置账号",
+        "outcome": "",
+        "qualifiers": [],
+        "source_refs": [
+          "legacy_text"
+        ],
+        "text": "切换预置账号",
+        "aliases": [],
+        "review_required": false,
+        "review_reasons": []
+      },
+      {
+        "id": "SCN-02",
+        "actor": "",
+        "trigger": "",
+        "action": "管理员排课开关选课恢复",
+        "outcome": "",
+        "qualifiers": [],
+        "source_refs": [
+          "legacy_text"
+        ],
+        "text": "管理员排课开关选课恢复",
+        "aliases": [],
+        "review_required": false,
+        "review_reasons": []
+      },
+      {
+        "id": "SCN-03",
+        "actor": "",
+        "trigger": "",
+        "action": "学生选退课与课表成绩绩点",
+        "outcome": "",
+        "qualifiers": [],
+        "source_refs": [
+          "legacy_text"
+        ],
+        "text": "学生选退课与课表成绩绩点",
+        "aliases": [],
+        "review_required": false,
+        "review_reasons": []
+      },
+      {
+        "id": "SCN-04",
+        "actor": "",
+        "trigger": "",
+        "action": "教师名单成绩统计",
+        "outcome": "",
+        "qualifiers": [],
+        "source_refs": [
+          "legacy_text"
+        ],
+        "text": "教师名单成绩统计",
+        "aliases": [],
+        "review_required": false,
+        "review_reasons": []
+      }
+    ],
+    "scenario_id_map": {},
+    "scenario_review_items": [],
+    "platform": [
+      "本地单机浏览器",
+      "本地后端与文件数据库"
+    ],
+    "non_goals": [
+      {
+        "item": "注册登录与生产级权限",
+        "reason": "明确移出本版范围"
+      },
+      {
+        "item": "并发冲突控制",
+        "reason": "明确移出本版范围"
+      },
+      {
+        "item": "名额先修与排课冲突校验",
+        "reason": "明确移出本版范围"
+      }
+    ],
+    "launch_conditions": [],
+    "delivery_contract": {
+      "app_type": "web",
+      "capability": "web_service",
+      "supported": true,
+      "interaction": "web",
+      "delivery": "multi_file",
+      "entry": "浏览器访问脚本输出的本地地址",
+      "start": "一键启动脚本拉起后端与多页面前端，固定端口与文件库路径",
+      "launch": "http",
+      "offline": true,
+      "allows_backend": true,
+      "allows_network": false,
+      "allows_external_dependencies": false,
+      "required_artifacts": [
+        "多页面前端",
+        "本地后端",
+        "文件库与示例数据",
+        "启动脚本"
+      ],
+      "user_io": {},
+      "error_semantics": "",
+      "references": {},
+      "source": "reviewed_default",
+      "declared_source": "",
+      "decisions": [
+        {
+          "field": "app_type",
+          "value": "web",
+          "source": "user_requirement",
+          "reason": "网页端"
+        },
+        {
+          "field": "interaction",
+          "value": "web",
+          "source": "reviewed_default",
+          "reason": "多页面切换；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+        },
+        {
+          "field": "delivery",
+          "value": "multi_file",
+          "source": "reviewed_default",
+          "reason": "多页面加后端；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+        },
+        {
+          "field": "launch",
+          "value": "http",
+          "source": "reviewed_default",
+          "reason": "一键启动；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+        },
+        {
+          "field": "entry",
+          "value": "浏览器访问脚本输出的本地地址",
+          "source": "reviewed_default",
+          "reason": "脚本输出地址"
+        },
+        {
+          "field": "allows_backend",
+          "value": true,
+          "source": "user_requirement",
+          "reason": "显式要求"
+        },
+        {
+          "field": "offline",
+          "value": true,
+          "source": "reviewed_default",
+          "reason": "无外部依赖；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+        },
+        {
+          "field": "allows_network",
+          "value": false,
+          "source": "reviewed_default",
+          "reason": "仅本机访问"
+        },
+        {
+          "field": "allows_external_dependencies",
+          "value": false,
+          "source": "reviewed_default",
+          "reason": "明确排除；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+        },
+        {
+          "field": "required_artifacts",
+          "value": [
+            "多页面前端",
+            "本地后端",
+            "文件库与示例数据",
+            "启动脚本"
+          ],
+          "source": "reviewed_default",
+          "reason": "可运行交付"
+        },
+        {
+          "field": "start",
+          "value": "一键启动脚本拉起后端与多页面前端，固定端口与文件库路径",
+          "source": "reviewed_default",
+          "reason": "固定端口路径"
+        }
+      ],
+      "reviewed": true,
+      "review_status": "reviewed",
+      "review": {
+        "baseline_id": "BL-001",
+        "baseline_version": 4,
+        "baseline_hash": "de3131f23872a8cfb34fa1864e42b575a3e09cf55b304915d36913a354f4ad5f",
+        "reviewed_by": [
+          "ba",
+          "innovation",
+          "risk",
+          "skeptic",
+          "tech",
+          "user"
+        ],
+        "reviewed_at": "2026-12-23T19:41:08+08:00"
+      }
+    },
+    "assumptions": [
+      {
+        "id": "ASM-001",
+        "text": "预置当前及此前4学期、1管理员2教师6学生与课程班级及往期选课成绩，首次启动自动初始化且当前学期默认开放选课。",
+        "verify_by": "首次启动核对账号、开放状态与历年成绩。",
+        "status": "unverified",
+        "source": "baseline"
+      },
+      {
+        "id": "ASM-002",
+        "text": "选退课受当前学期开关控制，无名额先修与冲突校验；四分制绩点、仅及格计学分，教师仅录改本人当前学期班级成绩；单机顺序操作，切换账号即后端声明身份，恢复需确认并原子替换清缓存。",
+        "verify_by": "走通流程并重启核对留存，越权拒绝，恢复回基线。",
+        "status": "unverified",
+        "source": "baseline"
+      },
+      {
+        "id": "ASM-003",
+        "text": "示例数据覆盖当前学期及此前4个学期，预置1名管理员、2名教师、6名学生及课程班级，并含往期选课与成绩记录，足够演示全流程。",
+        "verify_by": "启动后切换三种身份，核对课表、名单与历年成绩。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-004",
+        "text": "选课与退课均受管理员当前学期选课开关控制，不设名额上限、先修要求与上课时间冲突校验。",
+        "verify_by": "关闭开关后学生端选退课均被阻止，开启后可正常操作。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-005",
+        "text": "绩点按常用四分制换算，仅及格课程计入已修学分；教师可录入并修改本人当前学期班级学生成绩。",
+        "verify_by": "录入成绩后核对个人学分、绩点与班级统计。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-006",
+        "text": "一键恢复初始数据须经二次确认，由后端以首次启动基线临时文件原子替换整个文件库并清前端缓存，清除演示期间新增的课程、排课、选课与成绩，回到预置示例状态并给出成功或失败反馈。",
+        "verify_by": "执行恢复后切换身份核对数据回到初始。",
+        "status": "unverified",
+        "source": "coordinator"
+      },
+      {
+        "id": "ASM-007",
+        "text": "演示以单机单人顺序操作为前提，页面切换预置账号即代表身份切换，不要求并发选课冲突控制与生产级鉴权。",
+        "verify_by": "核对 idea 明确排除复杂生产级权限系统，并在启动演示中确认单人顺序操作可完成全部流程。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-008",
+        "text": "假设首次一键启动即自动初始化多学期示例数据与预置账号，学生打开页面即可浏览当前学期课程，无需先手动建课或注册。",
+        "verify_by": "首次启动后直接访问本地页面，检查预置账号、当前学期开放选课状态与历史学期成绩是否可直接查看。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-009",
+        "text": "本机具备可运行本地后端运行时与浏览器，且无需外部数据库、云服务或生产级权限系统即可完成全流程演示。",
+        "verify_by": "在干净本机执行一键启动脚本，逐项验证身份切换、选课、成绩录入与重启后数据留存",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-010",
+        "text": "演示为单机单用户顺序操作，不同身份不会同时写入同一文件数据库，无需并发锁与冲突合并。",
+        "verify_by": "在同一浏览器依次完成选课、录成绩、刷新与重启，检查数据是否保留且无覆盖冲突。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-011",
+        "text": "本地文件数据库为单进程串行写入，恢复采用临时文件原子替换；身份切换须向后端提交所选预置账号作为声明身份，由后端据此限定数据归属，仅前端切页无效。",
+        "verify_by": "重启服务后比对恢复前后课表与成绩，并在写入中途注入失败验证回滚与残留。",
+        "status": "unverified",
+        "source": "coordinator"
+      },
+      {
+        "id": "ASM-012",
+        "text": "预置账号切换即代表本地已认证身份，后端以该声明作为数据归属依据，系统仅单机本地访问、不考虑外部攻击。",
+        "verify_by": "分别用教师与学生账号操作，切换后核对列表仅含本人数据；直接调用成绩接口传入他人课程编号，确认是否被拒绝。",
+        "status": "unverified",
+        "source": "discussion"
+      }
+    ],
+    "decisions": [
+      {
+        "id": "BDEC-001",
+        "scope": "启动归属",
+        "choice": "一键启动拉起后端与多页面前端并固定端口和文件库路径；后端唯一维护课程/班级/选课/成绩/开关并写文件库实现刷新重启留存；账号切换须向后端提交所选预置账号作为声明身份，后端据此限归属，教师仅本班、学生仅本人；ASM-011“仅影响前端会话”作废",
+        "reason": "CLM-003/005/006/012",
+        "policy": "default",
+        "decision_key": "",
+        "requirement_id": "",
+        "issue_id": "ISS-006",
+        "at": "2026-12-23T19:35:51+08:00"
+      },
+      {
+        "id": "BDEC-002",
+        "scope": "示例学期",
+        "choice": "首次启动自动初始化当前及此前4学期数据与预置账号，当前学期默认开放选课；仅当前学期选课录成绩，历史学期只读",
+        "reason": "CLM-002",
+        "policy": "default",
+        "decision_key": "",
+        "requirement_id": "",
+        "issue_id": ""
+      },
+      {
+        "id": "BDEC-003",
+        "scope": "选课边界",
+        "choice": "选退课均受管理员当前学期开关控制，关闭后均阻止；无名额、先修与排课冲突校验；退课联动重算学分绩点与班级名单",
+        "reason": "CLM-010",
+        "policy": "default",
+        "decision_key": "",
+        "requirement_id": "",
+        "issue_id": ""
+      },
+      {
+        "id": "BDEC-004",
+        "scope": "成绩口径",
+        "choice": "教师录改本人当前学期班级成绩；60分（含）及格，空成绩不计学分与绩点；单科绩点90-100→4.0、80-89→3.0、70-79→2.0、60-69→1.0、<60→0.0；仅及格课程计已修学分，总平均绩点=Σ(绩点×学分)/Σ及格课程学分；班级统计含平均分（已录入成绩算术平均）、及格率（≥60人数/已录入人数）与分数段分布（90-100、80-89、70-79、60-69、<60五档）",
+        "reason": "CLM-002/006",
+        "policy": "default",
+        "decision_key": "",
+        "requirement_id": "",
+        "issue_id": "ISS-001",
+        "at": "2026-12-23T19:35:51+08:00"
+      },
+      {
+        "id": "BDEC-005",
+        "scope": "恢复范围",
+        "choice": "管理员二次确认后后端以首次启动基线临时文件原子替换整个文件库并清前端缓存，明确反馈，清除演示期新增课程、排课、选课与成绩回到基线；单机顺序操作无并发锁；完整多学期交付不分期；通用运行时入 platform 不列外部依赖",
+        "reason": "CLM-007/008/009/011",
+        "policy": "default",
+        "decision_key": "",
+        "requirement_id": "",
+        "issue_id": "ISS-004",
+        "at": "2026-12-23T19:35:51+08:00"
+      },
+      {
+        "id": "BDEC-006",
+        "scope": "问题 ISS-001",
+        "choice": "接受并修订当前需求稿",
+        "reason": "消除四分制与加权歧义，使ACC-R-06-01/02、ACC-R-07-01/02有唯一期望值。",
+        "policy": "default",
+        "issue_id": "ISS-001",
+        "requirement_id": "R-06",
+        "at": "2026-12-23T19:35:51+08:00"
+      },
+      {
+        "id": "BDEC-007",
+        "scope": "问题 ISS-001",
+        "choice": "接受并修订当前需求稿",
+        "reason": "消除四分制与加权歧义，使ACC-R-06-01/02、ACC-R-07-01/02有唯一期望值。",
+        "policy": "default",
+        "issue_id": "ISS-001",
+        "requirement_id": "R-07",
+        "at": "2026-12-23T19:35:51+08:00"
+      },
+      {
+        "id": "BDEC-008",
+        "scope": "问题 ISS-004",
+        "choice": "接受并修订当前需求稿",
+        "reason": "统一恢复范围，消除整体替换与局部覆盖互斥，使ACC-R-04-02可判定。",
+        "policy": "default",
+        "issue_id": "ISS-004",
+        "requirement_id": "R-04",
+        "at": "2026-12-23T19:35:51+08:00"
+      },
+      {
+        "id": "BDEC-009",
+        "scope": "问题 ISS-004",
+        "choice": "接受并修订当前需求稿",
+        "reason": "统一恢复范围，消除整体替换与局部覆盖互斥，使ACC-R-04-02可判定。",
+        "policy": "default",
+        "issue_id": "ISS-004",
+        "requirement_id": "R-03",
+        "at": "2026-12-23T19:35:51+08:00"
+      },
+      {
+        "id": "BDEC-010",
+        "scope": "问题 ISS-006",
+        "choice": "接受并修订当前需求稿",
+        "reason": "消除前端会话与后端身份归属矛盾，保证越权拒绝落地。",
+        "policy": "default",
+        "issue_id": "ISS-006",
+        "requirement_id": "R-02",
+        "at": "2026-12-23T19:35:51+08:00"
+      },
+      {
+        "id": "BDEC-011",
+        "scope": "问题 ISS-007",
+        "choice": "接受并修订当前需求稿",
+        "reason": "ASM-011.text残留BDEC-001已作废的前端会话表述，导致后端是否校验声明身份的实现分叉；修订假设文本即可消除与R-02.rules的冲突。",
+        "policy": "default",
+        "issue_id": "ISS-007",
+        "requirement_id": "R-02",
+        "at": "2026-12-23T19:38:09+08:00"
+      },
+      {
+        "id": "BDEC-012",
+        "scope": "问题 ISS-008",
+        "choice": "接受并修订当前需求稿",
+        "reason": "ASM-006.text的局部清空范围与BDEC-005、R-04.rules冲突，会使新增课程与排课残留，ACC-R-04-02不可判定。",
+        "policy": "default",
+        "issue_id": "ISS-008",
+        "requirement_id": "R-04",
+        "at": "2026-12-23T19:38:09+08:00"
+      },
+      {
+        "id": "BDEC-013",
+        "scope": "问题 ISS-010",
+        "choice": "接受并修订当前需求稿",
+        "reason": "原 R-02 与 R-07.rules 将可见范围限为当前学期，与 BDEC-002、decision_table.scope 及 ACC-R-07-04 的历史学期只读要求冲突，导致同一输入前后端判定相反；按既定决定收敛为读宽写窄。",
+        "policy": "default",
+        "issue_id": "ISS-010",
+        "requirement_id": "R-02",
+        "at": "2026-12-23T19:40:01+08:00"
+      },
+      {
+        "id": "BDEC-014",
+        "scope": "问题 ISS-010",
+        "choice": "接受并修订当前需求稿",
+        "reason": "原 R-02 与 R-07.rules 将可见范围限为当前学期，与 BDEC-002、decision_table.scope 及 ACC-R-07-04 的历史学期只读要求冲突，导致同一输入前后端判定相反；按既定决定收敛为读宽写窄。",
+        "policy": "default",
+        "issue_id": "ISS-010",
+        "requirement_id": "R-07",
+        "at": "2026-12-23T19:40:01+08:00"
+      }
+    ],
+    "decision_table": {
+      "input_form": "账号切换选身份；管理员排课/开关/恢复确认；学生选退课；教师录改成绩，均提交后端（决策1、3）",
+      "scope": "当前学期选课录成绩，当前及此前4学期查询统计；后端唯一维护课程/班级/选课/成绩（决策1、2）",
+      "error_handling": "关开关拒绝选退；越权拒绝；恢复二次确认、失败原子回滚并提示（决策1、5）",
+      "output_rules": "课表、名单、成绩、学分绩点与班级统计统一按决策4口径：60分及格，空成绩不计学分绩点，单科绩点90-100→4.0/80-89→3.0/70-79→2.0/60-69→1.0/<60→0.0，总平均按及格课程学分加权，班级平均分算术平均、及格率≥60占比、分数段五档；恢复明确反馈（决策2、4、5）",
+      "pending_facts": "无待裁决；无特定外部账号密钥资质，通用运行时入 platform（决策5）"
+    },
+    "history_suggestions": [
+      {
+        "kind": "decision",
+        "id": "BDEC-004",
+        "text": "成绩口径：教师录改本人当前学期班级成绩；常用四分制换算绩点，仅及格课程计入已修学分；班级统计含平均分、及格率与分数段分布",
+        "outcome": "superseded",
+        "reason": "原决策4未定义映射、及格线与加权口径，80/90分结果不唯一致R-06、R-07验收不可判定",
+        "replaced_by": "教师录改本人当前学期班级成绩；60分（含）及格，空成绩不计学分与绩点；单科绩点90-100→4.0、80-89→3.0、70-79→2.0、60-69→1.0、<60→0.0；仅及格课程计已修学分，总平均绩点=Σ(绩点×学分)/Σ及格课程学分；班级统计含平均分（已录入成绩算术平均）、及格率（≥60人数/已录入人数）与分数段分布（90-100、80-89、70-79、60-69、<60五档）",
+        "issue_id": "ISS-001",
+        "superseded_in_version": 2
+      },
+      {
+        "kind": "decision_table",
+        "key": "output_rules",
+        "text": "课表、名单、成绩、学分绩点与班级统计统一口径，恢复明确反馈（决策2、4、5）",
+        "outcome": "superseded",
+        "reason": "消除四分制与加权歧义，使ACC-R-06-01/02、ACC-R-07-01/02有唯一期望值。",
+        "replaced_by": "课表、名单、成绩、学分绩点与班级统计统一按决策4口径：60分及格，空成绩不计学分绩点，单科绩点90-100→4.0/80-89→3.0/70-79→2.0/60-69→1.0/<60→0.0，总平均按及格课程学分加权，班级平均分算术平均、及格率≥60占比、分数段五档；恢复明确反馈（决策2、4、5）",
+        "issue_id": "ISS-001",
+        "superseded_in_version": 2
+      },
+      {
+        "kind": "decision",
+        "id": "BDEC-005",
+        "text": "恢复范围：管理员二次确认后后端以临时文件原子替换文件库并清前端缓存，明确反馈，清空演示期新增选课成绩回到基线；单机顺序操作无并发锁；完整多学期交付不分期；通用运行时入 platform 不列外部依赖",
+        "outcome": "superseded",
+        "reason": "R-04正文与原子替换要求整体回基线，原选择仅覆盖新增选课成绩，与R-03新增课程持久化冲突",
+        "replaced_by": "管理员二次确认后后端以首次启动基线临时文件原子替换整个文件库并清前端缓存，明确反馈，清除演示期新增课程、排课、选课与成绩回到基线；单机顺序操作无并发锁；完整多学期交付不分期；通用运行时入 platform 不列外部依赖",
+        "issue_id": "ISS-004",
+        "superseded_in_version": 2
+      },
+      {
+        "kind": "decision",
+        "id": "BDEC-001",
+        "text": "启动归属：一键启动拉起后端与多页面前端并固定端口和文件库路径；后端唯一维护课程/班级/选课/成绩/开关并写文件库实现刷新重启留存；账号切换由后端按声明身份限归属，教师仅本班、学生仅本人",
+        "outcome": "superseded",
+        "reason": "ASM-011称仅影响前端会话与后端归属校验矛盾，不报后端将使ACC-R-02-02拒绝失败",
+        "replaced_by": "一键启动拉起后端与多页面前端并固定端口和文件库路径；后端唯一维护课程/班级/选课/成绩/开关并写文件库实现刷新重启留存；账号切换须向后端提交所选预置账号作为声明身份，后端据此限归属，教师仅本班、学生仅本人；ASM-011“仅影响前端会话”作废",
+        "issue_id": "ISS-006",
+        "superseded_in_version": 2
+      },
+      {
+        "kind": "assumption",
+        "id": "ASM-011",
+        "text": "本地文件数据库为单进程串行写入，恢复采用临时文件原子替换，身份切换仅影响前端会话。",
+        "outcome": "superseded",
+        "reason": "BDEC-001已作废“仅影响前端会话”，ASM-011.text与之及R-02.rules、ACC-R-02-02矛盾，按ISS-007消除残留旧假设。",
+        "replaced_by": "本地文件数据库为单进程串行写入，恢复采用临时文件原子替换；身份切换须向后端提交所选预置账号作为声明身份，由后端据此限定数据归属，仅前端切页无效。",
+        "issue_id": "ISS-007",
+        "superseded_in_version": 3
+      },
+      {
+        "kind": "assumption",
+        "id": "ASM-006",
+        "text": "一键恢复初始数据会清空演示期间新增的选课与成绩，回到预置示例状态。",
+        "outcome": "superseded",
+        "reason": "BDEC-005与R-04.rules要求整体原子替换并覆盖新增课程与排课，ASM-006.text仅写选课与成绩，按ISS-008对齐恢复范围。",
+        "replaced_by": "一键恢复初始数据须经二次确认，由后端以首次启动基线临时文件原子替换整个文件库并清前端缓存，清除演示期间新增的课程、排课、选课与成绩，回到预置示例状态并给出成功或失败反馈。",
+        "issue_id": "ISS-008",
+        "superseded_in_version": 3
+      }
+    ],
+    "fact_checks": [],
+    "engineering_tasks": []
+  }
+}

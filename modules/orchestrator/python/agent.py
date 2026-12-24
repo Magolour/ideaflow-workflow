@@ -59,7 +59,8 @@ from checkpoint_store import CheckpointStore
 from iteration_store import IterationStore
 from cli_provider import CLIError, backend_name, json_provider
 from codegen import CodegenError, generate as generate_code, generatable as codegen_generatable
-from codegen import match_module, target_path as codegen_target_path
+from codegen import target_path as codegen_target_path
+from agentic_executor import match_module
 from entry import (RequirementsUnavailable, normalize_tasks, parse_start,
                    reviewed_replacement, validate_imported_spec)
 from manifest_probe import probe_manifest
@@ -1079,7 +1080,8 @@ class RealtimeAgent:
             )
         if not ok_plan:
             return False
-        if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
+        lock_timeout = 2.0 if timeout == 0 else max(0, deadline - time.monotonic())
+        if not self.lock.acquire(timeout=lock_timeout):
             return False
         try:
             return self._idle.wait_for(
@@ -2434,15 +2436,15 @@ class RealtimeAgent:
                 self._prepare_revision = False
         except (Exception, SystemExit) as exc:
             if released:
-                self.lock.acquire()
-                released = False
+                self._reacquire_lock(self.lock, released)
+                released = 0
             detail = f"自动装配准备失败：{type(exc).__name__}: {exc}"[:400]
             self.emit("system", "scaffold", self.plan_id, "scaffold_failed", detail)
             self._open_gate("scaffold_failed", self.plan_id, detail, reason=detail)
             return
         finally:
             if released:
-                self.lock.acquire()
+                self._reacquire_lock(self.lock, released)
         self._build = build
         self._emit_test_policy(list(self.tasks.values()))
 
@@ -2875,6 +2877,10 @@ class RealtimeAgent:
         """启动时说明测试命令来源；无骨架契约时显式标记降级，不静默。"""
         if not any(str(task.get("kind") or "") == "test" for task in tasks):
             return
+        if self._static_web_contract() is not None:
+            self.emit("system", "task_list", f"TL-{self.list_version}", "test_command_bound",
+                      "静态资源检查后通过浏览器执行验收")
+            return
         commands = dict.fromkeys(self._unit_command(t) for t in tasks if t.get("kind") == "test")
         if all(commands):
             action, detail = "test_command_bound", "测试任务使用契约单测命令：" + "；".join(commands)
@@ -3191,12 +3197,36 @@ class RealtimeAgent:
         }
 
     @staticmethod
-    def _release_lock_if_owned(lock) -> bool:
-        """执行长命令时临时释放 RLock，避免阻塞 /api/progress。"""
-        owned = getattr(lock, "_is_owned", lambda: False)()
-        if owned:
+    def _release_lock_if_owned(lock) -> int:
+        """执行长耗时外部操作时完全释放当前线程持有的 RLock（含嵌套重入），避免阻塞 /api/progress。"""
+        is_owned = getattr(lock, "_is_owned", None)
+        if is_owned is None:
+            return 0
+        count = 0
+        while is_owned():
             lock.release()
-        return bool(owned)
+            count += 1
+        return count
+
+    @staticmethod
+    def _reacquire_lock(lock, count) -> None:
+        for _ in range(int(count or 0)):
+            lock.acquire()
+
+    @contextmanager
+    def _without_lock(self):
+        """在长耗时装配/验收/评审期间释放 self.lock，确保 /api/progress 轮询始终低延迟响应。"""
+        with self.lock:
+            self._active_tasks += 1
+        released = self._release_lock_if_owned(self.lock)
+        try:
+            yield
+        finally:
+            if released:
+                self._reacquire_lock(self.lock, released)
+            with self.lock:
+                self._active_tasks -= 1
+                self._idle.notify_all()
 
     def _execute_command(self, task: dict, command: str) -> dict:
         """执行命令并生成证据；路径越界、超时、启动失败统一记为 -1。"""
@@ -3234,7 +3264,7 @@ class RealtimeAgent:
                     shell_command, env=env, cwd=cwd, timeout=EXEC_TIMEOUT)
             finally:
                 if released:
-                    self.lock.acquire()
+                    self._reacquire_lock(self.lock, released)
             exit_code = int(completed.returncode)
             stdout = _decode_output(completed.stdout)
             stderr = _decode_output(completed.stderr)
@@ -3361,7 +3391,7 @@ class RealtimeAgent:
                     failure_category = str(getattr(exc, 'category', '') or type(exc).__name__)
         finally:
             if released:
-                self.lock.acquire()
+                self._reacquire_lock(self.lock, released)
         duration_ms = max(0, int((time.perf_counter() - started) * 1000))
         if generated is not None:
             output = (f"CODEGEN {generated['path']} lines={generated['lines']} "
@@ -3386,7 +3416,7 @@ class RealtimeAgent:
         if not self._build:
             return []
         scaffold = self._build.get("scaffold") or {}
-        modules = [item for item in (scaffold.get("modules") or []) if isinstance(item, dict)]
+        modules = agentic_executor.logical_modules(scaffold)
         refs: list[str] = []
         for key in ("review_targets", "artifact_targets", "target_modules", "design_refs"):
             for item in task.get(key) or []:
@@ -3514,12 +3544,16 @@ class RealtimeAgent:
                       f'审查未通过，定向返修第 {rounds} 轮')
             for module in targets:
                 language = str(module.get("language") or "python")
-                related_files = {str(module.get("file_path") or ""), str(module.get("test_file") or "")}
+                related_files = {module["file_path"], *module.get("additional_files", []),
+                                 *module.get("owned_paths", [])}
+                if module.get("test_file"):
+                    related_files.add(module["test_file"])
                 module_issues = [row for row in report.get("issues") or []
                                  if row.get("file") in related_files or not row.get("file")]
                 if not module_issues:
                     continue
-                test_issues = [row for row in module_issues if row.get("severity") == "blocking"
+                test_issues = [row for row in module_issues if module.get("test_file")
+                               and row.get("severity") == "blocking"
                                and row.get("file") == module.get("test_file")
                                and (row.get("rule", "").startswith("STYLE-")
                                     or row.get("rule") == "TEST-QUALITY")]
@@ -3528,19 +3562,21 @@ class RealtimeAgent:
                         if not self._can_edit_test():
                             repair_error = "TEST_EDIT_FORBIDDEN"
                             continue
-                        result = self._repair_review_test(module, test_issues, rounds, agentic)
+                        with self._without_lock():
+                            result = self._repair_review_test(module, test_issues, rounds, agentic)
                         if not result.get("changed"):
                             repair_error = result["detail"][:300]
                         changed_any |= result["changed"]
                         continue
                     if agentic:
-                        result = agentic_executor.repair_task(
-                            self.out_dir, self.spec, self._build,
-                            {"task_id": module["task_id"], "name": module["responsibility"],
-                             "write_paths": [module["file_path"]], "repair_round": rounds},
-                            {"command": "review:deterministic",
-                             "stdout_tail": json.dumps(module_issues, ensure_ascii=False)},
-                            runner=self._agentic_runner("review_repair", task_id))
+                        with self._without_lock():
+                            result = agentic_executor.repair_task(
+                                self.out_dir, self.spec, self._build,
+                                {"task_id": module["task_id"], "name": module["responsibility"],
+                                 "write_paths": agentic_executor._asset_paths(module), "repair_round": rounds},
+                                {"command": "review:deterministic",
+                                 "stdout_tail": json.dumps(module_issues, ensure_ascii=False)},
+                                runner=self._agentic_runner("review_repair", task_id))
                     elif language != "python":
                         import web_project
                         owner_profile = profile if isinstance(profile.get("web"), dict) else {}
@@ -3684,7 +3720,7 @@ class RealtimeAgent:
                                         "failure_kind": "integrity", "stdout_tail": str(exc)}
                         finally:
                             if released:
-                                self.lock.acquire()
+                                self._reacquire_lock(self.lock, released)
                     else:
                         evidence = self._execute_command(task, command)
                 elif (not manual_failure and task.get("kind") == "review"
@@ -3714,19 +3750,27 @@ class RealtimeAgent:
             scope = self._active_feedback_scope or {}
             allowed = scope.get("allowed_write_paths") or []
             baseline = scope.get("baseline_files")
-            with agentic_executor._workspace_lock(self.out_dir):
-                if allowed and isinstance(baseline, dict):
-                    agentic_executor.refresh_agentic_g1_controlled(
-                        self.out_dir, allowed, baseline)
-                else:
-                    agentic_executor.refresh_agentic_g1(self.out_dir)
+            out_dir = self.out_dir
+            with self._without_lock():
+                with agentic_executor._workspace_lock(out_dir):
+                    if allowed and isinstance(baseline, dict):
+                        agentic_executor.refresh_agentic_g1_controlled(
+                            out_dir, allowed, baseline)
+                    else:
+                        agentic_executor.refresh_agentic_g1(out_dir)
             self.assembly_dirty = False
             build["assembled"] = True
             return
-        if not build.get("assembled"):
-            agentic_executor.assemble_agentic(
-                self.out_dir, self.spec, build, self._agentic_runner("assembly", "ASSEMBLE"))
-            build["assembled"] = True
+        if not build.get("assembled") and not build.get("_assembling"):
+            build["_assembling"] = True
+            out_dir, spec = self.out_dir, self.spec
+            runner = self._agentic_runner("assembly", "ASSEMBLE")
+            try:
+                with self._without_lock():
+                    agentic_executor.assemble_agentic(out_dir, spec, build, runner)
+                build["assembled"] = True
+            finally:
+                build["_assembling"] = False
 
     def build_feedback_checks(self, items: list[dict], *, auto_results: dict | None = None) -> list[dict]:
         """为每条用户意见 FI-xx 生成独立验证记录，无自动脚本时显式标为 manual_pending(exit_code=-1)。"""
@@ -4482,8 +4526,8 @@ class RealtimeAgent:
                 if isinstance(exc, SystemExit) and not candidate:
                     raise
                 if released:
-                    self.lock.acquire()
-                    released = False
+                    self._reacquire_lock(self.lock, released)
+                    released = 0
                 reason = f"单模块返修失败：{exc}"[:400]
                 evidence = {"command": "repair", "exit_code": 1, "stdout_tail": reason}
                 if (agentic or candidate) and permanent(exc):
@@ -4494,7 +4538,7 @@ class RealtimeAgent:
                 return
             finally:
                 if released:
-                    self.lock.acquire()
+                    self._reacquire_lock(self.lock, released)
             if candidate and result["status"] not in {"passed", "unchanged"}:
                 fingerprint = result["failure_fingerprint"]
                 repeated = bool(fingerprint and fingerprint == previous.get("failure_fingerprint"))
@@ -4675,19 +4719,10 @@ class RealtimeAgent:
             scaffold=(self._build or {}).get("scaffold"),
             tasks=list(self.tasks.values()),
             delivery_checks=self.delivery_checks)
-        with self.lock:
-            self._active_tasks += 1
-        released = self._release_lock_if_owned(self.lock)
-        try:
+        with self._without_lock():
             summary, _report = project_review.run_review(
                 self._provider, self.out_dir, self.spec or {},
                 context=context, request_id="final_review")
-        finally:
-            if released:
-                self.lock.acquire()
-            with self.lock:
-                self._active_tasks -= 1
-                self._idle.notify_all()
         summary["duration_ms"] = max(0, int((time.perf_counter() - started) * 1000))
         summary["model_calls"] = self.model_calls - calls_before
         status = str(summary.get("status") or "manual_required")
@@ -4722,12 +4757,14 @@ class RealtimeAgent:
             self._verification_pin = None
             try:
                 self._check_inputs()
-                with agentic_executor._workspace_lock(self.out_dir):
-                    self._refresh_agentic_cases()
-                tested = execution.workspace_files(self.out_dir)
-                report = agentic_executor.verify_agentic_delivery(self.out_dir, self.spec, self._build)
-                if tested != execution.workspace_files(self.out_dir):
-                    raise ValueError("工程在验收期间变化，需重新验收")
+                out_dir, spec, build = self.out_dir, self.spec, self._build
+                with self._without_lock():
+                    with agentic_executor._workspace_lock(out_dir):
+                        self._refresh_agentic_cases()
+                    tested = execution.workspace_files(out_dir)
+                    report = agentic_executor.verify_agentic_delivery(out_dir, spec, build)
+                    if tested != execution.workspace_files(out_dir):
+                        raise ValueError("工程在验收期间变化，需重新验收")
             except (OSError, RuntimeError, ValueError) as exc:
                 report = {"status": "failed", "detail": str(exc)}
             checks["agentic"] = report
@@ -4738,16 +4775,21 @@ class RealtimeAgent:
             if status != "passed":
                 self._open_gate("t_acc_failed", "T-ACC", detail, reason=detail)
                 return
-        scaffold = check_scaffold(self.out_dir)
+        out_dir = self.out_dir
+        with self._without_lock():
+            scaffold = check_scaffold(out_dir)
         if (self._upgrade and 'agentic' not in checks and self._build
                 and self._build['scaffold'].get('app_type') == 'web'
                 and self._build['scaffold']['assembly']['entry_file'].endswith('.py')):
             try:
-                checks['upgrade_web'] = agentic_executor.probe_upgrade(self.out_dir, self.spec, self._build, 15)
+                spec_copy, build_copy = self.spec, self._build
+                with self._without_lock():
+                    checks['upgrade_web'] = agentic_executor.probe_upgrade(out_dir, spec_copy, build_copy, 15)
             except (RuntimeError, OSError, ValueError, SyntaxError) as exc:
                 self._open_gate('t_acc_failed', 'T-ACC', str(exc), reason=str(exc))
                 return
-        manifest = probe_manifest(self.out_dir)
+        with self._without_lock():
+            manifest = probe_manifest(out_dir)
         for kind, report, prefix in (
                 ("scaffold", scaffold, "scaffold_check"),
                 ("manifest", manifest, "manifest_probe")):
@@ -4807,15 +4849,17 @@ class RealtimeAgent:
         verification_inputs = {str(path.resolve()): _file_hash(path) for path in (
             workbench_tacc.POLICY_PATH, Path(baseline.get('path') or '__missing_baseline__'))
             if Path(path).is_file()}
-        self.tacc_attempt_number = self._t_acc_round + 1
+        attempt_no = self._t_acc_round + 1
+        self.tacc_attempt_number = attempt_no
         self.emit("system", "t_acc", "T-ACC", "t_acc_started",
-                  f"开始独立验收（attempt {self._t_acc_round + 1}）")
+                  f"开始独立验收（attempt {attempt_no}）")
         strict = (self._input_pin or {}).get("pin_version") == 2
         if strict:
             baseline = dict(baseline, coordinator_dir=str(self.iteration_store.root),
                             transition_pin=transition_pin, generation=self.iteration_id)
-        t_acc = run_t_acc(self.out_dir, spec_path=self.out_dir / "spec.json",
-                          attempt=self._t_acc_round + 1, baseline=baseline)
+        with self._without_lock():
+            t_acc = run_t_acc(out_dir, spec_path=out_dir / "spec.json",
+                              attempt=attempt_no, baseline=baseline)
         unchanged = execution.workspace_files(self.out_dir) == tested_files
         if strict:
             if not unchanged:
@@ -5075,7 +5119,7 @@ class RealtimeAgent:
                     except Exception:
                         result = module_repair.apply_module_repair(
                             work, module, scaffold, failure,
-                            lambda system, user, _rid=f"{task_id}:{identifier}": self._provider(
+                            lambda system, user, _rid=f"repair:{task_id}:{identifier}": self._provider(
                                 system, user, request_id=_rid),
                             round_no=self._final_review_round,
                             spec=self.spec, profile=profile)

@@ -41,19 +41,33 @@ def atomic_json(path, value):
 def workspace_files(root):
     root = Path(root).resolve()
     files = {}
-    for path in sorted(root.rglob('*')):
-        relative = path.relative_to(root)
-        if excluded(relative) or relative.parts[0] in CONTROL or path.name.endswith('.tmp'):
-            continue
-        if path.is_symlink():
-            raise ValueError('LINKED_PRODUCT_PATH: ' + relative.as_posix())
-        if not path.is_file():
-            continue
-        resolve_inside(root, relative.as_posix())
-        if relative.name == '.env' or relative.name.startswith('.env.'):
-            continue
-        files[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return files
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(root)
+        kept_dirs = []
+        for d in sorted(dirnames):
+            child_rel = rel_dir / d if rel_dir.parts else Path(d)
+            if excluded(child_rel) or child_rel.parts[0] in CONTROL or d.endswith('.tmp'):
+                continue
+            child_path = cur_dir / d
+            if child_path.is_symlink():
+                raise ValueError('LINKED_PRODUCT_PATH: ' + child_rel.as_posix())
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for name in sorted(filenames):
+            if name.endswith('.tmp') or name == '.env' or name.startswith('.env.'):
+                continue
+            relative = rel_dir / name if rel_dir.parts else Path(name)
+            if excluded(relative) or relative.parts[0] in CONTROL:
+                continue
+            path = cur_dir / name
+            if path.is_symlink():
+                raise ValueError('LINKED_PRODUCT_PATH: ' + relative.as_posix())
+            if not path.is_file():
+                continue
+            resolve_inside(root, relative.as_posix())
+            files[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return dict(sorted(files.items()))
 
 
 def execution_input_pin(spec, plan, scaffold, authorization=None, *, pin_version=2):

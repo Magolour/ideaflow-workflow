@@ -33,6 +33,24 @@ def _check_path(path):
     return info
 
 
+def _canonical_safe_root(workspace):
+    """校验工作区及其祖先链不含符号链接/重解析点，同时兼容 Windows 8.3 短路径（如 RUNNER~1）。"""
+    current = Path(workspace).absolute()
+    _check_path(current)
+    resolved = current.resolve()
+    if resolved != current:
+        for ancestor in (current, *current.parents):
+            if ancestor == ancestor.parent:
+                break
+            info = ancestor.lstat()
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError(f"UNSAFE_PATH: {current}")
+        if not os.path.samefile(current, resolved):
+            raise ValueError(f"UNSAFE_PATH: {current}")
+    return resolved
+
+
 def _snapshot(root, copy_to=None):
     """Skip caches only on input. Newly created files in the copy count as writes."""
     hashes = {}
@@ -81,7 +99,12 @@ def run_unit_test(workspace, test_file, timeout):
         proc = run_command(command, env=env, cwd=workspace, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         return -1, f"TIMEOUT after {timeout}s\n{_decode(exc.stdout)}\n{_decode(exc.stderr)}"
-    return proc.returncode, (_decode(proc.stdout) + "\n" + _decode(proc.stderr)).strip()
+    code = proc.returncode
+    output = (_decode(proc.stdout) + "\n" + _decode(proc.stderr)).strip()
+    # Python 3.13 makes unittest return 5 when no tests ran; 0 测试仍由 unittest_passed 判失败。
+    if code == 5 and "NO TESTS RAN" in output:
+        code = 0
+    return code, output
 
 
 def unittest_passed(code, output):
@@ -91,24 +114,42 @@ def unittest_passed(code, output):
             and not re.search(r"skipped\s*=", summary) and summary.endswith("\nOK"))
 
 
-def _commit(root, target, data, expected):
+def _commit(root, target, data, expected, *, display_root=None):
     with _COMMIT_LOCK:
-        path = file_scope.resolve_inside(root, target)
-        if path.resolve() != root / target:
+        canonical_root = Path(root).resolve()
+        path = file_scope.resolve_inside(canonical_root, target)
+        if path.resolve() != (canonical_root / target).resolve():
             raise ValueError(f"UNSAFE_PATH: {target}")
-        stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        # Windows 短名工作区：校验使用规范路径，落盘路径保留调用方原始写法。
+        shown_root = Path(display_root).absolute() if display_root is not None else canonical_root
+        shown_path = shown_root / file_scope.normalize(target)
+        if shown_path.resolve() != path.resolve():
+            raise ValueError(f"UNSAFE_PATH: {target}")
+        stream = tempfile.NamedTemporaryFile(dir=shown_path.parent, delete=False)
         staged = Path(stream.name)
         try:
             with stream:
                 stream.write(data)
             for name, digest in expected.items():
-                current = file_scope.resolve_inside(root, name)
+                current = file_scope.resolve_inside(canonical_root, name)
                 _check_path(current)
-                if current.resolve() != root / name or _digest(current.read_bytes()) != digest:
+                if current.resolve() != (canonical_root / name).resolve() or _digest(current.read_bytes()) != digest:
                     raise ValueError(f"CONFLICT: 正式工作区已变化 {name}")
-            os.replace(staged, path)
+            os.replace(staged, shown_path)
         finally:
             staged.unlink(missing_ok=True)
+
+
+def _mask_workspace(text, work):
+    variants = {str(work), work.as_posix()}
+    try:
+        resolved = work.resolve()
+        variants.update({str(resolved), resolved.as_posix()})
+    except OSError:
+        pass
+    for variant in sorted((item for item in variants if item), key=len, reverse=True):
+        text = re.sub(re.escape(variant), "<candidate>", text, flags=re.IGNORECASE)
+    return text
 
 
 def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, timeout=30,
@@ -118,11 +159,9 @@ def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, ti
                   original_hash=None, candidate_hash=None, tests_unchanged=False,
                   unit_test_exit_code=None, committed=False, failure_fingerprint=None,
                   detail="", proposal=None)
-    root = Path(workspace).absolute()
+    workspace_path = Path(workspace).absolute()
     try:
-        _check_path(root)
-        if root.resolve() != root:
-            raise ValueError(f"UNSAFE_PATH: {root}")
+        root = _canonical_safe_root(workspace)
         target = file_scope.normalize(module["file_path"])
         test = file_scope.normalize(module["test_file"])
         tests = {test, *(file_scope.normalize(p) for p in test_files)}
@@ -134,8 +173,8 @@ def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, ti
             target = test
             result["target"] = target
         with tempfile.TemporaryDirectory(prefix="repair-") as tmp:
-            work = Path(tmp)
-            if work.resolve().is_relative_to(root.resolve()):
+            work = _canonical_safe_root(tmp)
+            if work.is_relative_to(root):
                 raise ValueError("UNSAFE_PATH: temporary directory inside workspace")
             before = _snapshot(root, work)
             # Other tasks may not have generated their tests yet.
@@ -174,7 +213,7 @@ def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, ti
             if final != after:
                 paths = sorted(p for p in final.keys() | after.keys() if final.get(p) != after.get(p))
                 raise ValueError(f"PATH_VIOLATION: 测试期间修改文件 {paths}")
-            summary = output.replace(str(work), "<candidate>").replace(work.as_posix(), "<candidate>")
+            summary = _mask_workspace(output, work)
             if not unittest_passed(code, summary):
                 normalized = re.sub(r" in [\d.]+s\b", "", summary)
                 fingerprint = _digest(f"{after[target]}:{code}:{' '.join(normalized.split())}".encode())
@@ -185,7 +224,8 @@ def verify_candidate_repair(workspace, module, repair_candidate, *, round_no, ti
         # Dispose of the copy before committing so cleanup errors cannot mask a write.
         if test_review and not can_edit_test():
             raise ValueError("TEST_EDIT_FORBIDDEN")
-        _commit(root, target, data, {**result["frozen_hashes"], target: before[target]})
+        _commit(root, target, data, {**result["frozen_hashes"], target: before[target]},
+                display_root=workspace_path)
         return dict(result, status="passed", changed=True, committed=True, path=target,
                     content_hash=after[target], detail=summary[-4000:])
     except (ValueError, OSError) as exc:

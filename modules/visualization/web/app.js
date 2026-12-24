@@ -198,6 +198,8 @@ const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const MISSING = '<span class="badge missing">未提供</span>';
 const isBlank = (v) => v == null || v === "" || (Array.isArray(v) && !v.length);
+const hasContent = (v) => (Array.isArray(v) ? v.length > 0
+  : (v && typeof v === "object" ? Object.keys(v).length > 0 : Boolean(v)));
 const missingIf = (v) => (isBlank(v) ? MISSING : esc(v));
 const listIf = (arr, render) => (Array.isArray(arr) && arr.length
   ? arr.map(render).join("") : MISSING);
@@ -560,9 +562,19 @@ async function loadBetaArtifacts(force = false) {
       const body = await getJson("/api/file?path=" + encodeURIComponent(reportPath));
       try { report = JSON.parse(body.content); } catch { report = null; }
     }
-    S.beta = { manifest, report, pipeline: control?.pipeline, reportPath, files, rootDir, error: "" };
+    /* T-ACC 的 Web 运行证据（HTTP 地址 + 浏览器截图）由 /api/tacc/evidence 读取 */
+    let webEvidence = null;
+    const evidenceRows = Array.isArray(report?.evidence) ? report.evidence : [];
+    const webEntry = evidenceRows.find((row) => row && (row.kind === "web_evidence"
+      || /(?:^|[\\/])web_evidence\.json$/i.test(String(row.path || ""))));
+    if (webEntry && webEntry.path) {
+      try {
+        webEvidence = await getJson(`/api/tacc/evidence?path=${encodeURIComponent(webEntry.path)}`);
+      } catch { webEvidence = null; }
+    }
+    S.beta = { manifest, report, pipeline: control?.pipeline, reportPath, files, rootDir, webEvidence, error: "" };
   } catch (error) {
-    S.beta = { manifest: null, report: control?.report, pipeline: control?.pipeline, reportPath: "", files: [], error: errorMessage(error) };
+    S.beta = { manifest: null, report: control?.report, pipeline: control?.pipeline, reportPath: "", files: [], webEvidence: null, error: errorMessage(error) };
   } finally {
     S.betaLoaded = generation === workspaceGeneration && progress?.status === S.progress?.status
       && progress?.done === S.progress?.done;
@@ -866,21 +878,7 @@ let jobLoading = false;
 /* 需求 job 的 live_progress.phase 上一次观察值：只在阶段真正推进时跟随，不抢用户手动打开的页面 */
 let reqPhaseWatch = { jobId: "", stage: "" };
 function advanceReqPhaseWatch(job, view, stage) {
-  const livePhaseStage = {
-    discussion: "discussion", snapshot: "snapshot", draft: "draft", review: "review", spec: "spec",
-  }[(job && job.live_progress && job.live_progress.phase) || ""];
-  if (!job || !livePhaseStage) return "";
-  if (reqPhaseWatch.jobId !== job.id) {
-    reqPhaseWatch = { jobId: job.id, stage: livePhaseStage };
-    return "";
-  }
-  if (job.state === "running" && reqPhaseWatch.stage !== livePhaseStage) {
-    const previousStage = reqPhaseWatch.stage;
-    reqPhaseWatch.stage = livePhaseStage;
-    // 讨论完成后停留在讨论页展示完整记录，由用户手动进入快照/方案等后续阶段。
-    if (previousStage === "discussion") return "";
-    if (view === "process" && stage === previousStage) return livePhaseStage;
-  }
+  /* 手动导航优先：需求阶段推进只更新状态，不自动切换页面。 */
   return "";
 }
 function isExplicitEntry2Import(progress = null, proj = null) {
@@ -961,7 +959,9 @@ async function loadJob(force = true) {
   /* Job 终态且运行详情已就绪后停止重复读取。 */
   const alreadyTerminal = S.job && S.job.id === jobId
     && ["done", "error"].includes(S.job.state)
-    && (S.job.state === "error" || (S.jobResult && S.jobResult.run_id && S.runDetail && S.runDetail.id === S.jobResult.run_id));
+    && (S.job.state === "error"
+      ? (!S.job.run_id || Boolean(S.runDetail && S.runDetail.id === S.job.run_id))
+      : Boolean(S.jobResult && S.jobResult.run_id && S.runDetail && S.runDetail.id === S.jobResult.run_id));
   if (!force && (S.job?.detached || alreadyTerminal)) return;
   const wasPaused = S.job?.id === jobId && S.job.state === "awaiting_human";
   jobLoading = true;
@@ -973,22 +973,7 @@ async function loadJob(force = true) {
     S.jobId = (S.job && S.job.id) || jobId;
     S.jobResult = (S.job && (S.job.result || S.job.live_result)) || null;
     setError("job", null);
-    /* 需求分析进行中随 live_progress.phase 自动切到当前阶段，避免讨论结束后仍停在旧实时面板。
-       只在阶段真正推进、且用户仍停在上一阶段页面时跟随；用户主动翻到其他阶段、总览或记录页时
-       不把页面拽回去，否则需求运行期间其他页面会打不开或被弹走。 */
-    const followedStage = advanceReqPhaseWatch(S.job, S.view, S.stage);
-    if (followedStage) {
-      selectStage(followedStage);
-      return;
-    }
-    /* 刚进入暂停就把页面切到讨论页，否则答复入口不在当前视图里；只在状态跳变那一次切，
-       且不打断正在看总览/记录/全景的用户。 */
-    if (!wasPaused && S.job && S.job.state === "awaiting_human"
-        && pendingHumanItems().length && S.mode === "live"
-        && S.stage !== "discussion" && S.view === "process") {
-      selectStage("discussion");
-      return;
-    }
+    /* 页面不会随轮询自动跳转；阶段推进只更新状态，用户点页签或左侧导航才切换。 */
     /* 运行中使用任务提供的讨论和产物，完成后读取完整运行详情。 */
     const livePartial = Boolean(S.jobResult && S.jobResult === S.job?.live_result);
     const doneRunId = !livePartial && S.jobResult && S.jobResult.run_id;
@@ -999,6 +984,20 @@ async function loadJob(force = true) {
         S.runDetail = detail;
       } catch (error) {
         setError("run", error);
+      }
+      paint();
+      return;
+    }
+    const errorRunId = S.job && S.job.state === "error" && S.job.run_id
+      && !(S.runDetail && S.runDetail.id === S.job.run_id) ? S.job.run_id : "";
+    if (errorRunId) {
+      try {
+        const detail = await getJson(`/api/run?id=${encodeURIComponent(errorRunId)}`);
+        if (generation !== workspaceGeneration || S.mode === "replay") return;
+        S.runDetail = detail;
+        setError("run", null);
+      } catch (error) {
+        if (generation === workspaceGeneration) setError("run", error);
       }
       paint();
       return;
@@ -1111,17 +1110,33 @@ function planFailureInfo() {
 }
 
 async function requestPlanStart(binding, runId, useLiveModel) {
-  const headers = {
-    "X-IdeaFlow-Run-Id": encodeURIComponent(binding.runId || runId || ""),
-    "X-IdeaFlow-Spec-Id": binding.specId || "",
-    "X-IdeaFlow-Spec-Version": binding.specVersion == null ? "" : String(binding.specVersion),
-    "X-IdeaFlow-Spec-Hash": binding.specHash || "",
-    "X-IdeaFlow-Plan-Attempt": binding.attempt || "",
+  const buildHeaders = (epochOverride) => {
+    const headers = {
+      "X-IdeaFlow-Run-Id": encodeURIComponent(binding.runId || runId || ""),
+      "X-IdeaFlow-Spec-Id": binding.specId || "",
+      "X-IdeaFlow-Spec-Version": binding.specVersion == null ? "" : String(binding.specVersion),
+      "X-IdeaFlow-Spec-Hash": binding.specHash || "",
+      "X-IdeaFlow-Plan-Attempt": binding.attempt || "",
+    };
+    if (binding.projectId) headers["X-IdeaFlow-Project"] = String(binding.projectId);
+    const epoch = epochOverride != null ? epochOverride : binding.projectEpoch;
+    if (epoch != null) headers["X-IdeaFlow-Epoch"] = String(epoch);
+    return headers;
   };
-  if (binding.projectId) headers["X-IdeaFlow-Project"] = String(binding.projectId);
-  if (binding.projectEpoch != null) headers["X-IdeaFlow-Epoch"] = String(binding.projectEpoch);
-  return api(`/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`,
-    { method: "GET", headers });
+  const url = `/api/start-from-run?run_id=${encodeURIComponent(runId)}&codegen=${useLiveModel ? "on" : "off"}`;
+  try {
+    return await api(url, { method: "GET", headers: buildHeaders() });
+  } catch (error) {
+    const msg = String(error?.message || "");
+    const pid = binding.projectId || (S.progress && (S.progress.project_id || S.progress.active_project_id)) || "";
+    if (pid && (error?.status === 409 || msg.includes("请先恢复工程")) && msg.includes("请先恢复工程")) {
+      toast("工程重启后处于暂停状态，正在自动恢复并提交计划…", "ok");
+      const resumed = await postJson(`/api/projects/${encodeURIComponent(pid)}/resume`, {});
+      const nextEpoch = resumed && resumed.active_epoch != null ? resumed.active_epoch : binding.projectEpoch;
+      return await api(url, { method: "GET", headers: buildHeaders(nextEpoch) });
+    }
+    throw error;
+  }
 }
 
 function confirmSpecAndSubmit() {
@@ -1508,6 +1523,10 @@ const viewState = () => S.mode === "replay" && S.replay ? (S.replay.state || {})
 const viewRunDetail = () => fullReplay() ? S.replay.req_state : S.runDetail;
 const viewJobResult = () => fullReplay() ? null : S.jobResult;
 const getResult = () => viewJobResult() || viewRunDetail() || null;
+const mergedRunFiles = () => ({
+  ...(((viewRunDetail() || {}).files) || {}),
+  ...(((viewJobResult() || {}).files) || {}),
+});
 const viewJob = () => {
   if (!fullReplay()) return S.job;
   const req = S.replay.req_state;
@@ -1981,22 +2000,36 @@ function computeStages() {
       ? viewJob().pending_questions.filter((row) => row && row.id) : [];
     const reqBlocking = reqPending.filter((row) => row.blocking).length;
     const awaitingAnswer = ["awaiting_human", "waiting_answers"].includes(jobState) && reqPending.length > 0;
+    const previewWaiting = jobState === "awaiting_human"
+      && (viewJob()?.waiting_type === "change_preview");
+    const snapshotWaiting = jobState === "awaiting_human"
+      && (viewJob()?.waiting_type === "snapshot_confirmation");
     const discDone = snapshotDone || lpDoneSteps.has("discussion");
     const discRunning = !discDone && lpRunning && (lpStep === "discussion" || !lpStep || (lp && lp.phase === "discussion"));
+    const discSubLabel = {
+      clarify: "需求澄清", diverge: "独立发散", baseline: "需求初稿",
+      critique: "审查需求稿", respond: "修订与复核", gate: "门禁与发布",
+    };
+    const discSub = lp && lp.substage ? (discSubLabel[lp.substage] || lp.substage) : "";
     const discMeta = discDone
-      ? (snapshotResult ? "已生成快照" : "已完成")
-      : (errStage === "discussion" ? "失败"
-        : (awaitingAnswer
-          ? `待答 ${reqPending.length} 项（阻断 ${reqBlocking} 项）`
-          : (discRunning
-            ? ([lp && lp.substage, lpActiveRoles.length ? lpActiveRoles.join(",") : ""].filter(Boolean).join(" · ") || "进行中")
-            : "未开始")));
+      ? (previewWaiting ? "待确认修改预览" : (snapshotResult ? "已生成快照" : "已完成"))
+      : (previewWaiting ? "待确认修改预览"
+        : (errStage === "discussion" ? "失败"
+          : (awaitingAnswer
+            ? `待答 ${reqPending.length} 项（阻断 ${reqBlocking} 项）`
+            : (discRunning
+              ? (discSub
+                ? discSub + "中"
+                : ([lp && lp.substage, lpActiveRoles.length ? lpActiveRoles.join(",") : ""].filter(Boolean).join(" · ") || "进行中"))
+              : "未开始"))));
     Object.assign(by("discussion"), {
       state: jobState === "error" && !discDone && errStage === "discussion" ? "failed"
-        : (discDone ? "done" : (awaitingAnswer ? "waiting" : (discRunning ? "running" : "pending"))),
+        : (discDone ? "done" : (previewWaiting || awaitingAnswer ? "waiting" : (discRunning ? "running" : "pending"))),
       meta: discMeta,
       at: firstAt("snapshot_created"),
-      blocked: awaitingAnswer ? `等待人工处理：${reqPending.length} 项待答，阻断 ${reqBlocking} 项` : null,
+      blocked: previewWaiting
+        ? (viewJob()?.waiting_message || "修改预览已生成，请确认、补充或撤回。")
+        : (awaitingAnswer ? `等待人工处理：${reqPending.length} 项待答，阻断 ${reqBlocking} 项` : null),
     });
     /* 快照阶段先展示实际快照内容，再标记完成；后续步骤必须等待快照内容就绪。 */
     const snapStepDone = snapshotDone;
@@ -2004,8 +2037,11 @@ function computeStages() {
       && (lpStep === "snapshot" || lpStep === "features" || lpDoneSteps.has("snapshot")
           || (!lp && jobState === "running"));
     Object.assign(by("snapshot"), {
-      state: snapStepDone ? "done" : (errStage === "snapshot" ? "failed" : (snapStepRunning ? "running" : "pending")),
-      meta: snapshotResult ? `${items.length} 条目` : (snapStepDone ? "已完成" : (errStage === "snapshot" ? "失败" : (snapStepRunning ? "解析中" : "未开始"))),
+      state: snapshotWaiting ? "waiting" : (snapStepDone ? "done" : (errStage === "snapshot" ? "failed" : (snapStepRunning ? "running" : "pending"))),
+      meta: snapshotWaiting ? "待人工确认" : (snapshotResult ? `${items.length} 条目` : (snapStepDone ? "已完成" : (errStage === "snapshot" ? "失败" : (snapStepRunning ? "解析中" : "未开始")))),
+      blocked: snapshotWaiting
+        ? (viewJob()?.waiting_message || "需求快照已生成，请确认后继续生成方案与规格。")
+        : null,
       count: items.length, at: firstAt("snapshot_created"),
     });
     const draftDone = drafts.length >= 2 || (snapshotDone && lpDoneSteps.has("drafts")) || runCompletedUpstream;
@@ -2016,11 +2052,12 @@ function computeStages() {
       meta: drafts.length ? `${drafts.length} 组 · ${drafts.reduce((n, d) => n + (d.attempts || 0), 0)} 次重试` : (draftDone ? "已完成" : (errStage === "draft" ? "失败" : (draftRunning ? "出案中" : "未开始"))),
       at: null,
     });
-    const reviewDone = !!result.reviews || !!result.review || (snapshotDone && lpDoneSteps.has("review")) || runCompletedUpstream;
+    const reviewDone = hasContent(result.reviews) || hasContent(result.review)
+      || (snapshotDone && lpDoneSteps.has("review")) || runCompletedUpstream;
     const reviewRunning = !reviewDone && snapshotDone && (lpStep === "review" || (drafts.length >= 2 && lpRunning));
     Object.assign(by("review"), {
       state: reviewDone ? "done" : (errStage === "review" ? "failed" : (reviewRunning ? "running" : "pending")),
-      meta: (result.reviews || result.review || reviewDone) ? "已评审" : (errStage === "review" ? "失败" : (reviewRunning ? "评审中" : "未开始")),
+      meta: reviewDone ? "已评审" : (errStage === "review" ? "失败" : (reviewRunning ? "评审中" : "未开始")),
     });
     /* 规格状态以 Progress.spec 为准（编排器按当前 spec.json 装配），缺失时才回落到需求模块 */
     const liveSpec = progress.spec || null;
@@ -2367,8 +2404,9 @@ function phaseTabs(activeStage, phaseKey) {
   const stages = displayStages();
   const byKey = Object.fromEntries(stages.map((row) => [row.key, row]));
   const labels = { discussion: "讨论", snapshot: "需求快照", draft: "方案草案", review: "评审整合", spec: "设计规格", plan: "任务列表", graph: "依赖关系图" };
+  const visible = phase.stages;
   return `<div class="view-switch phase-tabs" role="tablist" aria-label="${esc(phase.label)}子页">
-    ${phase.stages.map((key) => {
+    ${visible.map((key) => {
       const row = byKey[key] || {};
       return `<button type="button" class="view-switch-btn${key === activeStage ? " on" : ""}" role="tab"
         aria-selected="${key === activeStage}" data-stage="${key}">${esc(labels[key] || row.name || key)}
@@ -2381,19 +2419,22 @@ function nextActionInfo() {
   const job = viewJob();
   const pending = (job && Array.isArray(job.pending_questions) ? job.pending_questions : []).filter((row) => row && row.id);
   if (pending.length) return { label: `回答问题（${pending.length}）`, hint: "需求讨论正在等待你的答复", run: () => selectStage("discussion") };
+  if (job && job.state === "awaiting_human" && job.waiting_type === "snapshot_confirmation") {
+    return { label: "确认需求快照", hint: "需求快照已生成，确认后才会继续生成方案与规格", run: () => selectStage("snapshot") };
+  }
   if (S.mode === "live" && specHumanGate().ready) return { label: "确认规格", hint: "设计规格已生成，等待人工核对签核", run: () => selectStage("spec") };
   const waiting = p.waiting_on || null;
   if (waiting) {
     const gt = String(waiting.gate_type || "");
     if (gt === "plan_approval") return { label: "批准计划", hint: `计划 ${waiting.object_id || ""} 等待审批`, run: () => planOp("approve") };
     if (gt === "baseline_approval") return { label: "审批测试基线", hint: `${humanGateTitle(gt)}：${waiting.object_id || ""}`, run: () => selectStage("delivery") };
-    if (gt === "delivery_confirm" || (gt === "task_execution" && false)) return { label: "确认交付", hint: "交付清单等待人工确认", run: () => confirmDelivery(true) };
+    if (gt === "delivery_confirm" || (gt === "task_execution" && false)) return deliveryNextAction(p);
     return { label: "处理人工门", hint: `${humanGateTitle(gt)}：${waiting.object_id || ""}`, run: () => selectStage(gateStage(gt)) };
   }
   if (p.baseline_approval && p.baseline_approval.required) {
     return { label: "审批测试基线", hint: "测试基线升版等待人工审批", run: () => selectStage("delivery") };
   }
-  if (p.status === "delivery_pending") return { label: "确认交付", hint: "交付清单等待人工确认", run: () => confirmDelivery(true) };
+  if (p.status === "delivery_pending") return deliveryNextAction(p);
   if (p.status === "blocked" && p.delivery && p.delivery.status === "rejected") {
     return { label: "修改现有工程", hint: "交付已驳回：重新打开受影响任务进行返修（不会自动返修）", run: () => requestChange() };
   }
@@ -2750,7 +2791,13 @@ function renderTopbar() {
     const reqPending = (viewJob() && viewJob().state !== "error" && Array.isArray(viewJob().pending_questions))
       ? viewJob().pending_questions.filter((row) => row && row.id) : [];
     const reqBlocking = reqPending.filter((row) => row.blocking).length;
-    if (S.mode === "live" && specHumanGate().ready) {
+    const jobNow = viewJob();
+    if (S.mode === "live" && jobNow && jobNow.state === "awaiting_human"
+        && jobNow.waiting_type === "snapshot_confirmation") {
+      todo.textContent = "待处理：确认需求快照";
+      todo.title = "需求快照已生成，确认后才会继续生成方案与规格";
+      todo.hidden = false;
+    } else if (S.mode === "live" && specHumanGate().ready) {
       todo.textContent = "待处理：规格待确认";
       todo.title = todo.textContent;
       todo.hidden = false;
@@ -2859,10 +2906,8 @@ function renderRail() {
   const percent = applicableCount ? Math.round((doneCount / applicableCount) * 100) : 0;
   const rp = $("#railProgress");
   if (rp) {
-    setHTMLIfChanged(rp, `
-      <div class="rp-head"><span class="rp-title">整体进度</span><span class="rp-value">${percent}<small>%</small></span></div>
-      <div class="rp-bar"><i style="width:${percent}%"></i></div>
-      <div class="rp-meta"><span><b>${doneCount}</b> / ${applicableCount} 阶段完成</span>${skippedCount ? `<span>· <b>${skippedCount}</b> 已跳过</span>` : ""}${activeCount ? `<span>· <b>${activeCount}</b> 项进行中</span>` : ""}</div>`);
+    rp.hidden = true;
+    rp.innerHTML = "";
   }
   const overviewBtn = $("#navOverview");
   if (overviewBtn) overviewBtn.setAttribute("aria-current", S.view === "overview" ? "true" : "false");
@@ -2881,8 +2926,7 @@ function renderRail() {
     const detail = rows.map((row) => `${row.name}：${labels[row.state] || row.state}`).join(" · ");
     return `<li><button class="stage-item phase-item" data-stage="${target}" data-state="${esc(state)}" aria-current="${active ? "true" : "false"}" title="${esc(detail)}">
       <span class="stage-icon">${state === "done" ? icon("check") : state === "skipped" ? icon("circle") : icon(phase.icon)}</span>
-      <span class="stage-main"><span class="stage-name">${esc(phase.label)}</span>
-        <span class="stage-meta">${esc(detail)}</span></span>
+      <span class="stage-main"><span class="stage-name">${esc(phase.label)}</span></span>
       <span class="phase-state ${esc(state)}">${esc(labels[state] || state)}</span>
     </button></li>`;
   }).join(""));
@@ -2938,6 +2982,10 @@ function renderMainHead() {
   $("#btnLive").classList.toggle("on", S.mode === "live");
   $("#btnReplayMode").classList.toggle("on", S.mode === "replay");
   const gates = gateSummary();
+  const gatesEl = $("#gatesMini");
+  if (gatesEl) {
+    gatesEl.hidden = ["discussion", "snapshot", "draft", "review"].includes(S.stage);
+  }
   setHTMLIfChanged($("#gatesMini"), `<span>${icon("shield")} 质量门禁</span>` + gates.map((g) => {
     const cls = g.state === "ok" ? "ok" : (g.state === "warn" ? "warn" : "");
     const mark = g.state === "ok" ? "✓" : (g.state === "warn" ? "△" : "?");
@@ -3295,6 +3343,10 @@ function renderView() {
       const feedbackRunId = stageHost.querySelector?.("[data-feedback-run]")?.dataset?.feedbackRun;
       if (feedbackRunId) void loadFeedback(feedbackRunId);
     }
+    if (S.stage === "discussion" && !fullReplay()) {
+      const feedbackRunId = runIdOf();
+      if (feedbackRunId) void loadFeedback(feedbackRunId);
+    }
   }
   renderOverlay();
 }
@@ -3453,12 +3505,10 @@ function renderStageHead() {
     const stallPill = execStall
       ? `<span class="pill blocked stall-pill" data-stall-pill title="${esc(executionStallMessage(execStall))}">疑似卡住 · ${execStall.minutes}分${execStall.seconds}秒</span>`
       : "";
-    const logic = STAGE_LOGIC[stage.key];
-    const logicTitle = logic ? `输入：${logic.input} → 处理：${logic.process} → 产出：${logic.output}` : "";
     html = `
       <div class="sh-main">
         <span class="sh-icon">${icon(STAGE_ICON[stage.key] || "file")}</span>
-        <div class="sh-text"><h2>${esc(stage.name)}<span class="stage-logic-chip" title="${esc(logicTitle)}">${icon("book")}本页说明</span></h2><p>${esc(stage.meta || "")}${S.editing ? " · 编辑中：只能改未开始的任务，已开始的任务请用变更重新入队" : ""}</p></div>
+        <div class="sh-text"><h2>${esc(stage.name)}</h2><p>${esc(stage.meta || "")}${S.editing ? " · 编辑中：只能改未开始的任务，已开始的任务请用变更重新入队" : ""}</p></div>
         <span class="pill ${stage.state}">${labels[stage.state] || stage.state}</span>
         ${stallPill}
       </div>
@@ -4435,9 +4485,18 @@ function stagePage(key) {
     case "delivery": html = pageDelivery(); break;
     default: html = pageDiscussion();
   }
-  if (["discussion", "snapshot"].includes(key)) html = html.replace('<div class="page">', `<div class="page">${phaseTabs(key, "requirements")}`);
-  if (["draft", "review", "spec"].includes(key)) html = html.replace('<div class="page">', `<div class="page">${phaseTabs(key, "solution")}`);
-  return html;
+  const phaseKey = ["discussion", "snapshot"].includes(key)
+    ? "requirements" : (["draft", "review", "spec"].includes(key) ? "solution" : "");
+  if (!phaseKey) return html;
+  const tabs = phaseTabs(key, phaseKey);
+  if (!tabs) return html;
+  if (html.includes('<div class="page">')) {
+    return html.replace('<div class="page">', `<div class="page">${tabs}`);
+  }
+  if (/<div class="page"[^>]*>/.test(html)) {
+    return html.replace(/<div class="page"[^>]*>/, (tag) => `${tag}${tabs}`);
+  }
+  return `<div class="page">${tabs}${html}</div>`;
 }
 
 const HERO_EYEBROW = {
@@ -4523,6 +4582,7 @@ function jobRunning() {
   if (!job) return false;
   if (["running", "queued", "pending", "starting", "resuming"].includes(job.state)) return true;
   if (["awaiting_human", "waiting_answers"].includes(job.state)) {
+    if (["snapshot_confirmation", "change_preview"].includes(job.waiting_type)) return false;
     const pending = Array.isArray(job.pending_questions)
       ? job.pending_questions.filter((row) => row && row.id)
       : [];
@@ -4531,16 +4591,51 @@ function jobRunning() {
   return false;
 }
 
-/* 需求分析进行中：把 job 日志当实时进度，别让页面看起来卡死 */
+/* 需求分析进行中：展示结构化的阶段步骤，而不是刷日志 */
 function stageRunning(title, extraHtml = "") {
+  const job = viewJob();
+  const lp = (job && job.live_progress) || {};
+  const phaseMap = {
+    "方案草案": { phase: "draft", steps: ["drafts"] },
+    "评审整合": { phase: "review", steps: ["review"] },
+    "设计规格": { phase: "spec", steps: ["spec", "audit"] },
+  };
+  const target = phaseMap[title] || null;
+  const allSteps = Array.isArray(lp.stage_steps) ? lp.stage_steps : [];
+  let steps = target
+    ? allSteps.filter((row) => row.phase === target.phase
+        || (target.steps.includes(row.spec_step)))
+    : allSteps;
+  // 只展示最近一个阶段窗口，避免历史步骤无限增长
+  if (target) {
+    const indices = steps.map((row) => allSteps.indexOf(row)).filter((i) => i >= 0);
+    if (indices.length) {
+      const first = Math.min(...indices);
+      steps = allSteps.slice(first).filter((row) => row.phase === target.phase
+        || (target.steps.includes(row.spec_step)));
+    }
+  }
+  const current = String(lp.current_action || "").trim();
   const logs = jobLogs();
-  const rows = logs.slice(-40).reverse().map((row) => `
+  const stepRows = steps.map((row, index) => {
+    const status = row.status === "done" ? "done" : "running";
+    return `<li class="stage-step ${status}">
+      <span class="step-marker">${status === "done" ? "✓" : index === steps.length - 1 ? "●" : "◌"}</span>
+      <span class="step-label">${esc(row.label || "")}</span>
+      <span class="step-state">${status === "done" ? "已完成" : "进行中"}</span>
+    </li>`;
+  }).join("");
+  const logRows = logs.slice(-8).reverse().map((row) => `
     <li><span class="mono">${row.at != null ? `${Math.round(row.at)}s` : ""}</span><span>${esc(row.text || "")}</span></li>`).join("");
+  const body = stepRows
+    ? `<ol class="stage-steps">${stepRows}</ol>`
+    : (logRows ? `<ul class="claim-list">${logRows}</ul>` : '<p class="muted">正在提交任务，等待第一条进度…</p>');
   return `<div class="page">
-    ${pageHero(title, "需求分析进行中 · 各阶段耗时取决于模型和问题数量，页面每 2 秒刷新", "")}
-    <div class="card"><h4>${icon("clock")}实时进度<span class="count">${logs.length} 条</span></h4>
-      ${rows ? `<ul class="claim-list">${rows}</ul>` : '<p class="muted">正在提交任务，等待第一条进度…</p>'}
-      <p class="muted">每个阶段结束会写进运行目录；全部完成后这里自动换成结果。</p>
+    ${pageHero(title, current || "需求分析进行中 · 页面每 2 秒同步最新步骤", "")}
+    <div class="card stage-progress-card">
+      <h4>${icon("clock")}执行步骤${current ? `<span class="stage-current">当前：${esc(current)}</span>` : ""}</h4>
+      ${body}
+      <p class="muted">阶段完成后会写入运行目录，并在这里自动切换为结果内容。</p>
     </div>${extraHtml || ""}</div>`;
 }
 
@@ -4580,6 +4675,8 @@ function jobFailureInfo(job) {
   return {
     title, cls, code, recoverable, retryAllowed, remaining, conflicts, stopReason, action,
     recoveryTask, recoveryReason, recoveryBlockedReason, failedStage, budgetExhausted,
+    previousFailure: err.previous_failure && typeof err.previous_failure === "object"
+      ? err.previous_failure : null,
     legacy,
     message: String(err.message || "需求模块执行失败"),
     repairCount: Number(err.repair_count || 0),
@@ -4614,7 +4711,15 @@ function jobFailureDetailsHtml(info) {
   const conflicts = info.conflicts.length
     ? `<h5>冲突双方</h5><ul class="claim-list">${info.conflicts.map((row) => `<li><span class="mono">${esc(row.id || "")}</span><span>${esc(row.left || row.constraint || "")} ${row.right ? `↔ ${esc(row.right)}` : ""}${row.evidence ? ` · 证据：${esc(row.evidence)}` : ""}</span></li>`).join("")}</ul>`
     : "";
-  return `<div class="stage-kv">${rows.join("")}</div>${issues}${conflicts}`;
+  const previous = info.previousFailure;
+  const previousHtml = previous
+    ? `<details class="stage-details" data-detail-key="previous-failure"><summary>上次失败（历史）</summary><div class="stage-details-body"><div class="stage-kv">`
+      + `<div class="kv"><span>上次停止状态</span><b>${esc(previous.stop_status || previous.stop_reason || "—")}</b></div>`
+      + (previous.code ? `<div class="kv"><span>上次错误</span><b>${esc(previous.code)}${previous.message ? " · " + esc(previous.message) : ""}</b></div>` : "")
+      + (previous.next_action ? `<div class="kv"><span>上次建议</span><b>${esc(previous.next_action)}</b></div>` : "")
+      + `</div></div></details>`
+    : "";
+  return `<div class="stage-kv">${rows.join("")}</div>${previousHtml}${issues}${conflicts}`;
 }
 
 function jobFailureFooter(info) {
@@ -4796,11 +4901,16 @@ function tradeoffTable(tradeoffs) {
   </table></div>`;
 }
 
-function disagreementBody(row) {
+function disagreementBody(row, eligible = true) {
+  const recordedOnly = eligible && String(row.severity || "").toLowerCase() === "blocking"
+    && !row.design_issue;
   return detailFields([
     ["编号", row.id],
     ["评审人", row.reviewer],
     ["严重度", htmlVal(severityBadge(row.severity))],
+    ["处理说明", recordedOnly
+      ? "已记录为评审候选分歧，未构成候选资格阻断；若后续复核确认冲突，会在规格自审/语义复核阶段阻断"
+      : "纳入评审结论"],
     ["分歧内容", quoteVal(row.issue)],
     ["关联主张", row.claim_id],
     ["关联需求", row.requirement_ids],
@@ -4812,16 +4922,20 @@ function disagreementDetails(rows) {
   return detailList("分歧明细", rows, disagreementBody, "无分歧");
 }
 
-function collapsibleDisagreements(group, rows) {
+function collapsibleDisagreements(group, rows, eligible = true) {
+  const recordedOnly = (row) => eligible
+    && String(row.severity || "").toLowerCase() === "blocking" && !row.design_issue;
   return collapsibleCard(
     `review-disagreements-${group}`,
-    "分歧明细",
+    eligible ? "分歧明细 · 已记录（不阻断候选资格）" : "分歧明细",
     rows,
     row => (row.id ? `<span class="mono acc-id">${esc(row.id)}</span>` : "")
-      + severityBadge(row.severity)
+      + (recordedOnly(row)
+        ? '<span class="badge tone-amber">候选分歧</span>'
+        : severityBadge(row.severity))
       + (row.reviewer ? `<span class="acc-meta">${esc(row.reviewer)}</span>` : "")
       + `<span class="acc-preview">${esc(panClip(row.issue || row.message || "", 58))}</span>`,
-    disagreementBody,
+    (row) => disagreementBody(row, eligible),
     "无分歧",
     { embedded: true }
   );
@@ -4924,13 +5038,71 @@ const DISC_LEGACY_STAGES = ["synthesize", "sign", "guard"];
 const DISC_KIND_LABEL = {
   claim: "主张", objection: "异议", response: "回应", option: "候选方案",
   decision: "综合决策", assumption: "关键假设", question: "未决问题", event: "讨论动态",
-  review: "角色审查", issue: "审查问题", revision: "修订记录",
+  review: "角色审查", issue: "审查问题", revision: "修订记录", human: "人工介入",
 };
 const DISC_KIND_ICON = {
   claim: "message-circle", objection: "alert", response: "check-circle", option: "layers",
   decision: "sparkles", assumption: "circle", question: "target", event: "activity",
-  review: "search", issue: "alert", revision: "edit",
+  review: "search", issue: "alert", revision: "edit", human: "user",
 };
+
+const HUMAN_INPUT_CATEGORY_LABEL = {
+  change: "明确要求 / 变更", issue: "指出错误或遗漏", suggestion: "普通建议", event: "人工介入",
+};
+const HUMAN_INPUT_STATUS_LABEL = {
+  received: "已收到", generating_preview: "生成预览中", pending_confirmation: "待确认",
+  candidate_pending_review: "候选待复核", applied: "已落实", needs_supplement: "需补充",
+  blocked: "处理受阻", withdrawn: "已撤回", not_adopted: "不采纳", superseded: "已替代",
+  pending: "待处理", processing: "生成预览中", needs_clarification: "需补充",
+  rejected: "处理受阻", failed: "处理受阻",
+};
+const HUMAN_EVENT_ACTION_LABEL = {
+  questions_pending: "等待人工答复", answers_submitted: "人工答复已提交",
+  discussion_answers_applied: "应用人工答复", objection_resolved: "人工裁决异议",
+};
+
+function humanInputCategoryLabel(category) {
+  return HUMAN_INPUT_CATEGORY_LABEL[category || "change"] || category || "人工介入";
+}
+function humanInputStatusLabel(status) {
+  return HUMAN_INPUT_STATUS_LABEL[status || "received"] || status || "已收到";
+}
+function humanInputStatusBadge(status) {
+  if (status === "applied") return "passed";
+  if (["blocked", "rejected", "failed", "needs_supplement"].includes(status)) return "blocked";
+  if (status === "withdrawn" || status === "not_adopted") return "kind";
+  return "kind";
+}
+function humanInputStatusAction(status, category = "change") {
+  const kind = category === "issue" ? "人工问题" : (category === "suggestion" ? "人工建议" : "人工变更");
+  if (status === "applied") return `${kind}已落实`;
+  if (status === "blocked" || status === "rejected" || status === "failed") return "人工输入处理受阻";
+  if (status === "generating_preview" || status === "processing") return "正在生成修改预览";
+  if (status === "pending_confirmation") return "修改预览待确认";
+  if (status === "candidate_pending_review") return "候选基线待独立复核";
+  if (status === "needs_supplement" || status === "needs_clarification") return "人工输入需补充";
+  if (status === "not_adopted") return "普通建议未采纳";
+  if (status === "superseded") return "人工输入已替代";
+  if (status === "withdrawn") return "人工输入已撤回";
+  return "人工输入已收到";
+}
+function discussionHumanInputs(data = {}, disc = null, res = null) {
+  const candidates = [
+    disc && disc.human_inputs, data && data.human_inputs,
+    res && res.discussion && res.discussion.human_inputs, res && res.human_inputs,
+  ];
+  const rows = candidates.find((value) => Array.isArray(value) && value.length)
+    || candidates.find((value) => Array.isArray(value)) || [];
+  return rows.filter((row) => row && typeof row === "object");
+}
+function discussionEventTs(events, stage, actions = []) {
+  const list = Array.isArray(events) ? events : [];
+  const byAction = list.find((row) => row && actions.includes(String(row.action || ""))
+    && (row.ts || row.at));
+  if (byAction) return byAction.ts || byAction.at || "";
+  const byStage = list.find((row) => row && String(row.stage || "") === stage && (row.ts || row.at));
+  return byStage ? (byStage.ts || byStage.at || "") : "";
+}
 
 function liveProgressOf() {
   const job = viewJob();
@@ -4951,7 +5123,8 @@ function discussionStagesFor(disc, lp) {
     const index = DISC_STAGE_ORDER.indexOf(key);
     return index >= 0 ? index : (DISC_LEGACY_STAGES.includes(key) ? 20 : 10);
   };
-  const explicit = Array.isArray(disc && disc.stages) ? disc.stages : [];
+  const explicit = (Array.isArray(disc && disc.stages) ? disc.stages : [])
+    .filter((row) => row && DISC_STAGE_LABELS[row.key]);
   if (explicit.length) {
     return [...explicit].sort((a, b) => rank(a.key) - rank(b.key)).map((row) => {
       const key = row.key === "review" ? "guard" : row.key;
@@ -4959,7 +5132,7 @@ function discussionStagesFor(disc, lp) {
       const passed = current && rank(key) < rank(current);
       const afterActive = Boolean(current) && rank(key) > rank(current);
       const done = finished || ((Boolean(row.done) || doneSubs.has(key) || passed) && !active && !afterActive);
-      return { key, label: row.label || DISC_STAGE_LABELS[key] || key, done, active };
+      return { key, label: row.label && DISC_STAGE_LABELS[row.key] ? row.label : (DISC_STAGE_LABELS[key] || key), done, active };
     });
   }
   const dynamic = [...doneSubs].filter((key) => !DISC_DEFAULT_STAGES.includes(key));
@@ -5032,23 +5205,46 @@ function discussionLivePanel(disc, data, res, { lp = liveProgressOf(), running =
 function discussionTranscript(data, disc, res) {
   const msgs = [];
   const discObj = disc || {};
+  let order = 0;
+  const defaultStage = {
+    claim: "diverge", objection: "diverge", response: "diverge", assumption: "diverge",
+    question: "clarify", option: "baseline", decision: "baseline",
+    review: "critique", issue: "critique", revision: "respond",
+  };
   const add = (kind, role, row, opts = {}) => {
     if (!row) return;
     const id = row.id || row.claim || row.objection || opts.id || "";
-    const text = opts.text != null ? opts.text : (row.text || row.claim || row.name || row.question || row.choice || row.scope || "");
+    const text = opts.text != null ? opts.text
+      : (row.text || row.claim || row.name || row.argument || row.consequence
+        || row.question || row.choice || row.scope || "");
     if (!text && !opts.allowEmpty) return;
     msgs.push({
       kind, role, id, text: String(text || ""),
       reason: row.reason || row.basis || opts.reason || "",
       round: row.round != null ? row.round : opts.round,
-      time: row.ts || row.at || opts.time || "",
-      row, opts,
+      stage: opts.stage || row.stage || defaultStage[kind] || "",
+      time: opts.time !== undefined ? opts.time : (row.ts || row.at || ""),
+      row, opts, order: order++,
     });
   };
   const pickList = (...values) => values.find((value) => Array.isArray(value) && value.length) || [];
   const baseline = (discObj.baseline && typeof discObj.baseline === "object") ? discObj.baseline
     : ((res && res.baseline && typeof res.baseline === "object") ? res.baseline
       : ((data.baseline && typeof data.baseline === "object") ? data.baseline : {}));
+  const feedEvents = data.events || (res && res.events) || discObj.events || [];
+  const eventTs = (stage, actions = []) => {
+    const byAction = feedEvents.find((row) => row && actions.includes(String(row.action || ""))
+      && (row.ts || row.at));
+    if (byAction) return byAction.ts || byAction.at || "";
+    const byStage = feedEvents.find((row) => row && String(row.stage || "") === stage && (row.ts || row.at));
+    return byStage ? (byStage.ts || byStage.at || "") : "";
+  };
+  const runTs = eventTs("", ["run_created"]);
+  const clarifyTs = eventTs("clarify", ["clarify_questions"]) || runTs;
+  const divergeTs = eventTs("diverge", ["claims_written"]) || eventTs("diverge") || clarifyTs;
+  const baselineTs = eventTs("baseline", ["baseline_drafted"])
+    || eventTs("critique", ["baseline_drafted"]) || divergeTs;
+  const respondTs = eventTs("respond", ["baseline_revision_round"]) || baselineTs;
   const claims = data.claims ?? discObj.claims ?? [];
   const objections = data.objections ?? discObj.objections ?? [];
   const responses = data.responses ?? discObj.responses ?? [];
@@ -5059,25 +5255,86 @@ function discussionTranscript(data, disc, res) {
   const reviews = pickList(discObj.reviews, data.reviews, data.board?.reviews, baseline.reviews);
   const issues = pickList(discObj.issues, data.issues, baseline.issues);
   const revisions = pickList(discObj.revisions, data.revisions, baseline.revisions);
+  const humanInputs = pickList(
+    discObj.human_inputs, data.human_inputs,
+    res && res.discussion && res.discussion.human_inputs, res && res.human_inputs) || [];
+  const issueById = new Map(issues.filter((row) => row && row.id).map((row) => [row.id, row]));
+  const revisionById = new Map(revisions.filter((row) => row && row.id).map((row) => [row.id, row]));
+  const reviewTimeForIssue = (issue) => {
+    if (!issue) return "";
+    const own = issue.opened_at || issue.created_at || issue.ts;
+    if (own) return own;
+    const viaReview = reviews.find((row) => row && Array.isArray(row.issue_ids)
+      && row.issue_ids.includes(issue.id));
+    if (viaReview) return viaReview.reviewed_at || viaReview.ts || viaReview.created_at || "";
+    const sameRound = reviews.find((row) => row
+      && String(row.role || "") === String(issue.role || "")
+      && Number(row.round || 0) === Number(issue.round || 0));
+    return sameRound ? (sameRound.reviewed_at || sameRound.ts || sameRound.created_at || "") : "";
+  };
+  const issueTime = (issue) => (issue
+    ? (issue.opened_at || issue.created_at || issue.ts || reviewTimeForIssue(issue)) : "");
 
-  claims.forEach((row) => add("claim", row.role, row));
+  humanInputs.forEach((row) => {
+    add("human", "human", {
+      ...row, text: row.text || row.conclusion_reason || row.error || "人工输入",
+    }, {
+      id: row.id || `human-${row.sequence || order + 1}`,
+      time: row.created_at || row.ts || "", round: row.sequence,
+      human: row,
+    });
+  });
+  feedEvents.forEach((row, index) => {
+    if (!row || typeof row !== "object") return;
+    const actorRaw = String(row.actor || "");
+    const action = String(row.action || "");
+    if (/^(?:change_request_|human_input_)/.test(action)) return;
+    if (actorRaw !== "human" && !actorRaw.startsWith("human:")) return;
+    const who = actorRaw.includes(":") ? actorRaw.split(":").slice(1).join(":") : "";
+    const labels = {
+      questions_pending: "等待人工答复", answers_submitted: "人工答复已提交",
+      discussion_answers_applied: "应用人工答复", objection_resolved: "人工裁决异议",
+    };
+    const actionLabel = labels[action] || action || "人工介入";
+    add("human", "human", {
+      id: action || `human-event-${index + 1}`, text: row.detail || row.summary || actionLabel,
+      reason: "", actor: who || "人工", category: "event", status: "",
+    }, {
+      id: action || `human-event-${index + 1}`, time: row.ts || row.at || "",
+      humanEvent: true, eventActionLabel: actionLabel, allowEmpty: true,
+    });
+  });
+
+  claims.forEach((row) => add("claim", row.role, row, {
+    time: row.ts || row.created_at || divergeTs,
+  }));
   objections.forEach((row) => {
     const response = row.response || responses.find((item) => (item.objection || item.target) === row.id);
-    add("objection", row.role, row, { response });
+    const linkedIssue = row.issue_id ? issueById.get(row.issue_id) : null;
+    add("objection", row.role, row, {
+      response, time: row.created_at || row.ts || issueTime(linkedIssue) || divergeTs,
+    });
   });
   const matchedResponses = new Set(objections.map((row) => row.id).filter((id) => id && responses.some((r) => (r.objection || r.target) === id)));
   responses.forEach((row) => {
     const target = row.objection || row.target;
     if (target && matchedResponses.has(target)) return;
-    add("response", row.role || row.responder, row, { target });
+    add("response", row.role || row.responder, row, { target, time: row.ts || row.created_at || respondTs });
   });
   options.forEach((row) => {
     const text = [row.name, row.scope ? `范围：${Array.isArray(row.scope) ? row.scope.join("；") : row.scope}` : ""].filter(Boolean).join(" · ");
-    add("option", row.role || "synthesizer", row, { text, id: row.id });
+    add("option", row.role || "synthesizer", row, { text, id: row.id, time: row.ts || row.created_at || baselineTs });
   });
-  decisions.forEach((row) => add("decision", row.role || "synthesizer", row));
-  assumptions.forEach((row) => add("assumption", row.role || "system", row));
-  openQuestions.forEach((row) => add("question", row.role || "system", row));
+  decisions.forEach((row) => add("decision", row.role || "synthesizer", row, {
+    time: row.ts || row.created_at || baselineTs,
+  }));
+  assumptions.forEach((row) => add("assumption", row.role || "system", row, {
+    time: row.ts || row.created_at || (row.round === 0 ? clarifyTs : divergeTs),
+  }));
+  openQuestions.forEach((row) => add("question", row.role || "system", row, {
+    time: row.ts || row.created_at || clarifyTs,
+  }));
+  const firstReviewTs = reviews.map((row) => row && (row.reviewed_at || row.ts)).filter(Boolean).sort()[0] || baselineTs;
   reviews.forEach((row) => {
     const ids = Array.isArray(row.issue_ids) ? row.issue_ids : [];
     add("review", row.role || "system", {
@@ -5087,44 +5344,263 @@ function discussionTranscript(data, disc, res) {
         : `审查需求稿 v${row.baseline_version ?? "?"}：未提出新问题`,
     }, {
       id: row.task_id || `${row.role || "role"}-${row.round || ""}`,
-      time: row.reviewed_at || row.ts || "", round: row.round,
+      time: row.reviewed_at || row.ts || row.created_at || "", round: row.round,
+      linkedIssues: ids.map((id) => issueById.get(id)).filter(Boolean),
     });
   });
   issues.forEach((row) => add("issue", row.role || "system", row, {
-    id: row.id, time: (row.resolution && row.resolution.at) || row.ts || "", round: row.round,
+    id: row.id, time: issueTime(row) || firstReviewTs, round: row.round,
+    linkedRevision: revisionById.get(row.revision_id) || null,
   }));
   revisions.forEach((row) => add("revision", "synthesizer", {
     ...row,
     text: `${row.id || "修订"} · ${row.issue_id || "—"} → ${row.requirement_id || "—"}：`
       + `${(Array.isArray(row.changed_fields) ? row.changed_fields : []).join("、") || row.action || "更新"}`,
   }, {
-    id: row.id, time: (row.verified && row.verified.at) || row.created_at || row.ts || "",
+    id: row.id, time: row.created_at || row.ts || (row.verified && row.verified.at) || respondTs,
     round: row.round,
   }));
 
   if (!msgs.length) {
-    const events = data.events || (res && res.events) || [];
-    events.forEach((row, index) => {
+    feedEvents.forEach((row, index) => {
       const actorRaw = String(row.actor || row.role || "system");
       const role = actorRaw.includes(":") ? actorRaw.split(":").slice(1).join(":") : actorRaw;
       const eventRole = /^ai:|^role/.test(actorRaw) ? role : (actorRaw === "system" ? "system" : actorRaw);
       msgs.push({
         kind: "event", role: eventRole, id: row.action || `#${row.seq || index + 1}`,
         text: row.detail || row.summary || "", reason: "", round: row.round,
+        stage: row.stage || "",
         time: row.ts || "", row, opts: { stage: row.stage, actorRaw, seq: row.seq },
+        order: order++,
       });
     });
   }
+  const timeValue = (msg) => {
+    if (!msg.time) return Number.POSITIVE_INFINITY;
+    const value = Date.parse(msg.time);
+    return Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
+  };
+  msgs.sort((a, b) => {
+    const at = timeValue(a);
+    const bt = timeValue(b);
+    if (at !== bt) return at - bt;
+    return a.order - b.order;
+  });
   return msgs;
 }
 
-function discussionMessageHtml(msg, data) {
+function discussionValueText(value) {
+  if (value == null || value === "") return "";
+  if (Array.isArray(value)) {
+    return value.map((item) => discussionValueText(item)).filter(Boolean).join("；");
+  }
+  if (typeof value === "object") {
+    return Object.entries(value)
+      .filter(([, item]) => !(item == null || item === "" || (Array.isArray(item) && !item.length)))
+      .map(([key, item]) => `${key}：${discussionValueText(item)}`).join("；");
+  }
+  return String(value);
+}
+
+function discussionSubHtml(label, value, { block = false } = {}) {
+  const text = discussionValueText(value);
+  if (!text) return "";
+  return `<div class="disc-sub"><b>${esc(label)}</b>${block
+    ? `<div style="margin-top:3px;white-space:pre-wrap">${esc(text)}</div>`
+    : ` · ${esc(text)}`}</div>`;
+}
+
+function discussionMoreHtml(summary, html) {
+  if (!html) return "";
+  return `<details class="disc-more"><summary>${esc(summary)}</summary>${html}</details>`;
+}
+
+function discussionRevisionSubs(row, { compact = false } = {}) {
+  const core = [];
+  const extra = [];
+  if (row.verified && typeof row.verified === "object") {
+    core.push(discussionSubHtml("独立复核",
+      `${row.verified.role || row.verified.verified_by || "复核"}${row.verified.note ? "：" + row.verified.note : ""}`, { block: true }));
+  }
+  const before = row.before && typeof row.before === "object" ? row.before : null;
+  const after = row.after && typeof row.after === "object" ? row.after : null;
+  const changed = Array.isArray(row.changed_fields) ? row.changed_fields : [];
+  const plainFields = [...new Set(changed.filter((name) =>
+    typeof name === "string" && before && after && (name in before || name in after)))];
+  plainFields.forEach((field) => {
+    const oldValue = before[field];
+    const newValue = after[field];
+    if (JSON.stringify(oldValue) === JSON.stringify(newValue)) return;
+    extra.push(`<div class="disc-sub"><b>${esc(field)} · 修改前</b><div style="margin-top:3px;white-space:pre-wrap">${esc(discussionValueText(oldValue) || "（空）")}</div></div>`);
+    extra.push(`<div class="disc-sub"><b>${esc(field)} · 修改后</b><div style="margin-top:3px;white-space:pre-wrap">${esc(discussionValueText(newValue) || "（空）")}</div></div>`);
+  });
+  const productBefore = row.product_before && typeof row.product_before === "object" ? row.product_before : null;
+  const productAfter = row.product_after && typeof row.product_after === "object" ? row.product_after : null;
+  if (productBefore && productAfter) {
+    Object.keys({ ...productBefore, ...productAfter }).forEach((key) => {
+      if (JSON.stringify(productBefore[key]) === JSON.stringify(productAfter[key])) return;
+      extra.push(`<div class="disc-sub"><b>product.${esc(key)} · 修改前</b><div style="margin-top:3px;white-space:pre-wrap">${esc(discussionValueText(productBefore[key]) || "（空）")}</div></div>`);
+      extra.push(`<div class="disc-sub"><b>product.${esc(key)} · 修改后</b><div style="margin-top:3px;white-space:pre-wrap">${esc(discussionValueText(productAfter[key]) || "（空）")}</div></div>`);
+    });
+  }
+  (row.decision_updates || []).forEach((update) => {
+    if (!update || typeof update !== "object") return;
+    const target = update.id || update.decision_id || "";
+    const details = [
+      update.action ? `动作 ${update.action}` : "",
+      update.scope ? `范围 ${update.scope}` : "",
+      update.choice ? `选择 ${update.choice}` : "",
+      update.reason ? `理由 ${update.reason}` : "",
+      update.policy ? `策略 ${update.policy}` : "",
+    ].filter(Boolean).join("；");
+    if (target || details) extra.push(discussionSubHtml(`决定更新${target ? " " + target : ""}`, details, { block: true }));
+  });
+  (row.assumption_updates || []).forEach((update) => {
+    if (!update || typeof update !== "object") return;
+    const target = update.id || "";
+    const details = [
+      update.action ? `动作 ${update.action}` : "",
+      update.text ? `内容 ${update.text}` : "",
+      update.verify_by ? `验证 ${update.verify_by}` : "",
+      update.reason ? `理由 ${update.reason}` : "",
+      update.replaced_by ? `替代 ${update.replaced_by}` : "",
+    ].filter(Boolean).join("；");
+    if (target || details) extra.push(discussionSubHtml(`假设更新${target ? " " + target : ""}`, details, { block: true }));
+  });
+  if (row.decision_table && typeof row.decision_table === "object" && Object.keys(row.decision_table).length) {
+    extra.push(discussionSubHtml("决策表更新", row.decision_table, { block: true }));
+  }
+  if (Array.isArray(row.acceptance_changes) && row.acceptance_changes.length) {
+    extra.push(discussionSubHtml("验收变更", row.acceptance_changes.map((op) => ({
+      action: op.action || "update", id: op.id || "", text: op.text || op.new_text || "",
+      reason: op.reason || "",
+    })), { block: true }));
+  }
+  if (Array.isArray(row.acceptance_mapping) && row.acceptance_mapping.length) {
+    extra.push(discussionSubHtml("验收映射", row.acceptance_mapping.map((item) => ({
+      from: item.from || item.old || "", to: item.to || item.new || "", reason: item.reason || "",
+    })), { block: true }));
+  }
+  if (row.impact_analysis && typeof row.impact_analysis === "object") {
+    const analysis = row.impact_analysis;
+    if (analysis.scope?.length) extra.push(discussionSubHtml("影响范围", analysis.scope.join("、")));
+    if (analysis.superseded_decisions?.length) {
+      extra.push(discussionSubHtml("被替代的旧决定", analysis.superseded_decisions.map((item) =>
+        `${item.id}：${item.old_choice || ""} → ${item.new_choice || ""}`), { block: true }));
+    }
+    if (analysis.superseded_assumptions?.length) {
+      extra.push(discussionSubHtml("被替代的旧假设", analysis.superseded_assumptions.map((item) =>
+        `${item.id}：${item.old_text || ""} → ${item.new_text || ""}`), { block: true }));
+    }
+    if (analysis.preserved_rules?.length) {
+      extra.push(discussionSubHtml("保留的既有规则", analysis.preserved_rules.map((item) =>
+        `${item.requirement_id}：${item.rule}`), { block: true }));
+    }
+    if (analysis.acceptance_impact?.length) {
+      const changedImpact = analysis.acceptance_impact.filter((item) => item.changed);
+      extra.push(discussionSubHtml("验收影响", changedImpact.length ? changedImpact : "未改变验收条目", { block: true }));
+    }
+  }
+  const extraHtml = extra.filter(Boolean).join("");
+  if (compact) {
+    return core.join("") + (extraHtml ? discussionMoreHtml("查看修改前后与影响明细", extraHtml) : "");
+  }
+  return [...core, ...extra].filter(Boolean).join("");
+}
+
+function discussionIssueSubs(row, linkedRevision = null, { compact = false } = {}) {
+  const counterexample = row.counterexample && !String(row.counterexample).includes(String(row.text || ""))
+    ? row.counterexample : "";
+  const core = [
+    discussionSubHtml("后果", row.consequence, { block: true }),
+    discussionSubHtml("建议", row.suggestion, { block: true }),
+    discussionSubHtml("复核", row.resolution ? {
+      verified_by: row.resolution.verified_by || row.resolution.role || "",
+      note: row.resolution.note || row.resolution.detail || "",
+      baseline_version: row.resolution.baseline_version,
+    } : "", { block: true }),
+    discussionSubHtml("上次复核", row.status === "open" && row.last_verification ? {
+      role: row.last_verification.role, note: row.last_verification.note,
+      attempt: row.last_verification.attempt,
+    } : "", { block: true }),
+  ];
+  const extra = [
+    discussionSubHtml("反例", counterexample, { block: true }),
+    discussionSubHtml("目标", [
+      row.target_path, ...(row.target_refs || []), ...(row.requirement_refs || []),
+    ].filter(Boolean).join("、")),
+    discussionSubHtml("证据", row.evidence_refs?.length ? row.evidence_refs : row.evidence),
+    discussionSubHtml("验证要求", row.verification, { block: true }),
+    discussionSubHtml("关联修订", row.revision_id, {}),
+  ];
+  if (linkedRevision && linkedRevision.reason) {
+    extra.push(discussionSubHtml("修订依据", linkedRevision.reason, { block: true }));
+  }
+  if (Array.isArray(row.failed_fixes) && row.failed_fixes.length) {
+    extra.push(discussionSubHtml("失败修复记录", row.failed_fixes.slice(-3).map((item) => ({
+      role: item.role, note: item.note, attempt: item.attempt, changed_fields: item.changed_fields,
+    })), { block: true }));
+  }
+  const extraHtml = extra.filter(Boolean).join("");
+  if (compact) {
+    return core.filter(Boolean).join("") + (extraHtml ? discussionMoreHtml("查看目标、证据与失败记录", extraHtml) : "");
+  }
+  return [...core, ...extra].filter(Boolean).join("");
+}
+
+function discussionMessageStage(msg) {
+  const raw = String(msg?.stage || msg?.opts?.stage || msg?.row?.stage || "").trim();
+  if (raw && DISC_STAGE_LABELS[raw]) return DISC_STAGE_LABELS[raw];
+  if (raw) return raw;
+  if (msg?.kind === "human") return msg?.opts?.humanEvent ? "人工介入" : "人工输入";
+  const byKind = {
+    claim: "独立发散", objection: "独立发散", response: "独立发散", assumption: "独立发散",
+    question: "需求澄清", option: "需求初稿", decision: "需求初稿",
+    review: "审查需求稿", issue: "审查需求稿", revision: "修订与复核",
+    event: "讨论过程",
+  };
+  return byKind[msg?.kind] || "";
+}
+
+function discussionMessageHtml(msg, data, { concise = false } = {}) {
   const roleId = String(msg.role || "system");
+  const stageText = discussionMessageStage(msg);
+  if (concise) {
+    const isSystemRole = roleId === "system" || (["synthesizer", "host"].includes(roleId) && msg.kind === "event");
+    const displayRole = isSystemRole
+      ? (roleId === "synthesizer" ? "综合者" : "系统")
+      : roleDisplayName(roleId, data);
+    const avatar = isSystemRole
+      ? `<span class="disc-avatar" style="background:#F1F5F9;color:#475569">${icon(roleId === "synthesizer" ? "sparkles" : "activity")}</span>`
+      : roleAvatar(roleId, displayRole, "disc-avatar");
+    const timeText = msg.time ? (String(msg.time).length > 12 ? fmtClock(msg.time) : String(msg.time))
+      : (msg.round != null ? `第 ${msg.round} 轮` : "");
+    const row = msg.row || {};
+    const response = msg.kind === "objection" && msg.opts && msg.opts.response
+      ? String(msg.opts.response.argument || msg.opts.response.reason || msg.opts.response.text || "").trim()
+      : "";
+    return `<div class="disc-msg disc-msg--${esc(msg.kind)}">
+      ${avatar}
+      <div class="disc-bubble">
+        <div class="disc-head"><span class="disc-role-name">${esc(displayRole)}</span>${stageText ? `<span class="disc-stage">${esc(stageText)}</span>` : ""}${timeText ? `<span class="disc-time">${esc(timeText)}</span>` : ""}</div>
+        <div class="disc-text">${esc(msg.text)}</div>
+        ${response ? `<div class="disc-text muted" style="margin-top:4px">回应：${esc(panClip(response, 120))}</div>` : ""}
+        ${msg.kind === "objection" && row.severity === "blocking" ? `<div class="disc-tags">${severityBadge(row.severity)}</div>` : ""}
+      </div>
+    </div>`;
+  }
+  const humanRow = msg.kind === "human" ? (msg.opts.human || msg.row || {}) : null;
+  const humanEvent = Boolean(msg.kind === "human" && msg.opts.humanEvent);
+  const humanActor = humanRow ? String(humanRow.actor || "人工") : "";
   const isSystem = roleId === "system" || (["synthesizer", "host"].includes(roleId) && msg.kind === "event");
-  const displayRole = isSystem ? (roleId === "synthesizer" ? "综合者" : "系统") : roleDisplayName(roleId, data);
-  const avatar = isSystem
-    ? `<span class="disc-avatar" style="background:#F1F5F9;color:#475569">${icon(roleId === "synthesizer" ? "sparkles" : "activity")}</span>`
-    : roleAvatar(roleId, displayRole, "disc-avatar");
+  const displayRole = humanRow
+    ? (humanActor === "人工" || !humanActor ? "人工介入" : `人工 · ${humanActor}`)
+    : (isSystem ? (roleId === "synthesizer" ? "综合者" : "系统") : roleDisplayName(roleId, data));
+  const avatar = humanRow
+    ? `<span class="disc-avatar disc-avatar--human">${icon("user")}</span>`
+    : (isSystem
+      ? `<span class="disc-avatar" style="background:#F1F5F9;color:#475569">${icon(roleId === "synthesizer" ? "sparkles" : "activity")}</span>`
+      : roleAvatar(roleId, displayRole, "disc-avatar"));
   const row = msg.row || {};
   const kindLabel = DISC_KIND_LABEL[msg.kind] || msg.kind;
   const kindIcon = DISC_KIND_ICON[msg.kind] || "message";
@@ -5132,63 +5608,135 @@ function discussionMessageHtml(msg, data) {
     : (msg.round != null ? `第 ${msg.round} 轮` : "");
   const tags = [];
   tags.push(`<span class="badge kind">${icon(kindIcon)}${esc(kindLabel)}</span>`);
-  if (msg.id) tags.push(`<span class="disc-id">${esc(msg.id)}</span>`);
+  if (msg.id && msg.kind !== "review" && !humanEvent) tags.push(`<span class="disc-id">${esc(msg.id)}</span>`);
   const subs = [];
   if (msg.kind === "claim") {
-    if (msg.reason) subs.push(`<div class="disc-sub"><b>理由</b> · ${esc(msg.reason)}</div>`);
+    if (msg.reason) subs.push(discussionSubHtml("理由", msg.reason, { block: true }));
+    if (Array.isArray(row.assumes) && row.assumes.length) {
+      subs.push(discussionSubHtml("依赖假设", row.assumes.join("、"), { block: true }));
+    }
+    if (row.stage) tags.push(`<span class="badge kind">${esc(DISC_STAGE_LABELS[row.stage] || row.stage)}</span>`);
     const refs = [...(row.requirement_ids || []), ...(row.design_refs || [])];
     if (refs.length) tags.push(`<span class="badge kind">关联 ${esc(refs.join(" / "))}</span>`);
     if (row.evidence) tags.push(evidenceTypeBadge(row.evidence));
   } else if (msg.kind === "objection") {
     if (row.severity) tags.push(severityBadge(row.severity));
     if (row.status) tags.push(enumBadge(row.status));
+    if (row.outcome) tags.push(enumBadge(row.outcome));
     if (row.target) tags.push(`<span class="badge kind">指向 ${esc(row.target)}</span>`);
+    if (row.requirement_id) tags.push(`<span class="badge kind">${esc(row.requirement_id)}</span>`);
+    subs.push(discussionSubHtml("后果", row.consequence, { block: true }));
+    subs.push(discussionSubHtml("建议", row.suggestion, { block: true }));
+    subs.push(discussionSubHtml("关联问题", row.issue_id));
     const resp = msg.opts.response;
     if (resp) {
       const outcome = resp.position || resp.outcome || resp.verdict || "";
       const arg = resp.argument || resp.reason || resp.text || "";
-      subs.push(`<div class="disc-sub"><b>${esc(roleDisplayName(resp.role, data))} 回应</b>${outcome ? " · " + enumBadge(outcome) : ""}${arg ? `<div style="margin-top:3px">${esc(arg)}</div>` : ""}</div>`);
+      subs.push(`<div class="disc-sub"><b>${esc(roleDisplayName(resp.role, data))} 回应</b>${outcome ? " · " + enumBadge(outcome) : ""}${arg ? `<div style="margin-top:3px;white-space:pre-wrap">${esc(arg)}</div>` : ""}${resp.evidence ? `<div style="margin-top:3px">依据：${esc(resp.evidence)}</div>` : ""}</div>`);
     }
+    if (row.resolution) subs.push(discussionSubHtml("处理结果", row.resolution, { block: true }));
   } else if (msg.kind === "response") {
     if (row.outcome || row.position) tags.push(enumBadge(row.outcome || row.position));
     if (msg.opts.target) tags.push(`<span class="badge kind">回应 ${esc(msg.opts.target)}</span>`);
-    if (msg.reason) subs.push(`<div class="disc-sub"><b>依据</b> · ${esc(msg.reason)}</div>`);
+    if (row.evidence) tags.push(`<span class="badge kind">依据类型 ${esc(row.evidence)}</span>`);
+    if (msg.reason) subs.push(discussionSubHtml("理由", msg.reason, { block: true }));
   } else if (msg.kind === "option") {
     if (row.cost_days != null) tags.push(`<span class="badge kind">${esc(row.cost_days)} 天</span>`);
+    if (row.satisfies) tags.push(enumBadge(row.satisfies));
+    subs.push(discussionSubHtml("风险", row.risk, { block: true }));
+    subs.push(discussionSubHtml("取舍", row.tradeoffs, { block: true }));
+    if (Array.isArray(row.based_on) && row.based_on.length) {
+      subs.push(discussionSubHtml("依据主张", row.based_on.join("、")));
+    }
   } else if (msg.kind === "decision") {
     if (row.scope) tags.push(`<span class="badge kind">范围 ${esc(row.scope)}</span>`);
+    if (row.policy) tags.push(`<span class="badge kind">策略 ${esc(row.policy)}</span>`);
     if (row.satisfies) tags.push(enumBadge(row.satisfies));
-    if (row.risk) subs.push(`<div class="disc-sub"><b>风险</b> · ${esc(row.risk)}</div>`);
-    if (row.tradeoffs) subs.push(`<div class="disc-sub"><b>取舍</b> · ${esc(row.tradeoffs)}</div>`);
+    if (row.choice && msg.text !== row.choice) subs.push(discussionSubHtml("选择", row.choice, { block: true }));
+    if (row.risk) subs.push(discussionSubHtml("风险", row.risk, { block: true }));
+    if (row.tradeoffs) subs.push(discussionSubHtml("取舍", row.tradeoffs, { block: true }));
   } else if (msg.kind === "assumption") {
     if (row.status) tags.push(enumBadge(row.status));
-    if (row.verify_by || row.verification) subs.push(`<div class="disc-sub"><b>验证方式</b> · ${esc(row.verify_by || row.verification)}</div>`);
+    if (row.role) tags.push(`<span class="badge kind">${esc(roleDisplayName(row.role, data))}</span>`);
+    subs.push(discussionSubHtml("验证方式", row.verify_by || row.verification, { block: true }));
+    subs.push(discussionSubHtml("来源", row.source));
+    if (row.superseded_by) subs.push(discussionSubHtml("已被替代", `${row.superseded_by}${row.superseded_reason ? "：" + row.superseded_reason : ""}`, { block: true }));
   } else if (msg.kind === "question") {
     tags.push(row.blocking ? '<span class="badge sev-blocking">阻断</span>' : '<span class="badge kind">可延后</span>');
     if (row.status) tags.push(enumBadge(row.status));
-    if (row.resolution) subs.push(`<div class="disc-sub"><b>处理结果</b> · ${esc(row.resolution)}</div>`);
+    if (row.owner) tags.push(`<span class="badge kind">责任 ${esc(row.owner)}</span>`);
+    if (row.source) tags.push(`<span class="badge kind">来源 ${esc(row.source)}</span>`);
+    if (row.resolution) subs.push(discussionSubHtml("处理结果", row.resolution, { block: true }));
   } else if (msg.kind === "review") {
-    tags.push(`<span class="badge kind">${esc(detailText(row.verdict || "已审查"))}</span>`);
-    if (row.issue_ids?.length) tags.push(`<span class="badge kind">问题 ${esc(row.issue_ids.join(" / "))}</span>`);
+    tags.push(`<span class="badge kind">${esc(detailText(row.verdict === "clean" ? "未提出问题" : (row.verdict || "已审查")))}</span>`);
+    const linked = msg.opts.linkedIssues || [];
+    if (linked.length) {
+      linked.forEach((issue) => {
+        const meta = [
+          issue.requirement_id ? `${issue.requirement_id}${issue.field ? "." + issue.field : ""}` : "",
+          issue.severity ? `严重级 ${issue.severity}` : "",
+          issue.status ? `状态 ${issue.status}` : "",
+        ].filter(Boolean).join(" · ");
+        const impact = issue.consequence ? `<div style="margin-top:3px;white-space:pre-wrap">影响：${esc(issue.consequence)}</div>` : "";
+        subs.push(`<div class="disc-sub"><b>${esc(issue.id)} · ${esc(issue.text || "")}</b>${meta ? `<div style="margin-top:2px">${esc(meta)}</div>` : ""}${impact}</div>`);
+      });
+    } else if (row.issue_ids?.length) {
+      subs.push(discussionSubHtml("关联问题", row.issue_ids.join("、")));
+    }
   } else if (msg.kind === "issue") {
     if (row.severity) tags.push(severityBadge(row.severity));
     if (row.status) tags.push(enumBadge(row.status));
-    if (row.requirement_id) tags.push(`<span class="badge kind">${esc(row.requirement_id)}</span>`);
-    if (row.resolution?.note) {
-      subs.push(`<div class="disc-sub"><b>${esc(row.resolution.verified_by || "复核")} 复核</b> · ${esc(row.resolution.note)}</div>`);
-    } else if (row.verification_note) {
-      subs.push(`<div class="disc-sub"><b>${esc(roleDisplayName(row.verification_role || "system", data))} 复核</b> · ${esc(row.verification_note)}</div>`);
-    }
+    if (row.requirement_id) tags.push(`<span class="badge kind">${esc(row.requirement_id)}${row.field ? "." + esc(row.field) : ""}</span>`);
+    subs.push(discussionIssueSubs(row, msg.opts.linkedRevision, { compact: true }));
   } else if (msg.kind === "revision") {
     if (row.issue_id) tags.push(`<span class="badge kind">${esc(row.issue_id)}</span>`);
     if (row.requirement_id) tags.push(`<span class="badge kind">${esc(row.requirement_id)}</span>`);
     tags.push(row.verified ? '<span class="badge passed">已复核</span>' : '<span class="badge blocked">待复核</span>');
+    subs.push(discussionRevisionSubs(row, { compact: true }));
+  } else if (msg.kind === "human") {
+    const human = msg.opts.human || msg.row || {};
+    if (humanEvent) {
+      tags.push(`<span class="badge kind">${esc(msg.opts.eventActionLabel || "人工介入")}</span>`);
+    } else {
+      tags.push(`<span class="badge kind">${esc(humanInputCategoryLabel(human.category))}</span>`);
+      if (human.status) {
+        tags.push(`<span class="badge ${humanInputStatusBadge(human.status)}">${esc(humanInputStatusLabel(human.status))}</span>`);
+      }
+      if (human.sequence != null) tags.push(`<span class="badge kind">序号 #${esc(human.sequence)}</span>`);
+      if (human.submitted_version != null) tags.push(`<span class="badge kind">提交时 v${esc(human.submitted_version)}</span>`);
+      subs.push(discussionSubHtml("提交原因", human.reason, { block: true }));
+      if (human.clarification_question) {
+        subs.push(discussionSubHtml("待澄清", panClip(String(human.clarification_question), 240), { block: true }));
+      }
+      if (human.status === "applied") {
+        const bits = [];
+        if (human.applied_version != null) bits.push(`基线 v${human.applied_version}`);
+        const resolution = human.resolution && typeof human.resolution === "object" ? human.resolution : {};
+        if (resolution.via === "initial_draft") bits.push("通过初稿纳入");
+        else if (resolution.via === "issue_flow") bits.push("通过问题流程复核");
+        if (resolution.issue_id || human.candidate_issue_id) {
+          bits.push(`复核 ${resolution.issue_id || human.candidate_issue_id}`);
+        }
+        if (resolution.verified_by) bits.push(`复核方 ${resolution.verified_by}`);
+        if (resolution.note) bits.push(panClip(String(resolution.note), 160));
+        if (bits.length) subs.push(discussionSubHtml("落实位置", bits.join("；"), { block: true }));
+      }
+      if (human.conclusion_reason) {
+        subs.push(discussionSubHtml(human.status === "not_adopted" ? "不采纳理由" : "说明",
+          panClip(String(human.conclusion_reason), 240), { block: true }));
+      }
+      if (human.error) subs.push(discussionSubHtml("处理失败", panClip(String(human.error), 240), { block: true }));
+      if (Array.isArray(human.supersedes) && human.supersedes.length) {
+        subs.push(discussionSubHtml("替代输入", human.supersedes.join("、")));
+      }
+      if (human.superseded_by) subs.push(discussionSubHtml("已被替代", human.superseded_by));
+    }
   } else if (msg.kind === "event") {
     const stageLabel = DISC_STAGE_LABELS[msg.opts.stage] || msg.opts.stage;
     if (stageLabel) tags.push(`<span class="badge kind">${esc(stageLabel)}</span>`);
   }
-  if (msg.reason && msg.kind !== "claim" && msg.kind !== "response") {
-    subs.push(`<div class="disc-sub"><b>依据</b> · ${esc(msg.reason)}</div>`);
+  if (msg.reason && msg.kind !== "claim" && msg.kind !== "response" && msg.kind !== "human") {
+    subs.push(discussionSubHtml("依据", msg.reason, { block: true }));
   }
   return `<div class="disc-msg disc-msg--${esc(msg.kind)}">
     ${avatar}
@@ -5196,6 +5744,7 @@ function discussionMessageHtml(msg, data) {
       <div class="disc-head">
         <span class="disc-role-name">${esc(displayRole)}</span>
         ${isSystem ? "" : `<span class="disc-role-id">${esc(roleId)}</span>`}
+        ${stageText ? `<span class="disc-stage">${esc(stageText)}</span>` : ""}
         ${timeText ? `<span class="disc-time">${esc(timeText)}</span>` : ""}
       </div>
       <div class="disc-text">${esc(msg.text)}</div>
@@ -5205,23 +5754,22 @@ function discussionMessageHtml(msg, data) {
   </div>`;
 }
 
-function discussionFeedCard(data, disc, res, { lp = liveProgressOf(), running = jobRunning() } = {}) {
+function discussionFeedCard(data, disc, res, { lp = liveProgressOf(), running = jobRunning(), concise = false } = {}) {
   const msgs = discussionTranscript(data, disc, res);
   const activeIds = (lp && lp.active_roles) || [];
   const typing = running && activeIds.length
     ? activeIds.map((id) => `<div class="disc-msg">
         ${roleAvatar(id, roleDisplayName(id, data), "disc-avatar")}
-        <div class="disc-bubble"><div class="disc-head"><span class="disc-role-name">${esc(roleDisplayName(id, data))}</span><span class="disc-role-id">${esc(id)}</span></div>
+        <div class="disc-bubble"><div class="disc-head"><span class="disc-role-name">${esc(roleDisplayName(id, data))}</span></div>
           <div class="disc-typing"><span class="typing-dots"><i></i><i></i><i></i></span>正在思考并组织观点…</div>
         </div></div>`).join("") : "";
-  const live = Boolean(disc?.feed_seq);
-  const shown = msgs.slice(0, 300);
+  const conciseKinds = new Set(["claim", "objection", "response", "decision", "option", "assumption", "question"]);
+  const shown = concise ? msgs.filter((msg) => conciseKinds.has(msg.kind)) : msgs;
   return `<section class="card disc-room-card">
-    <h4>${icon("message-circle")}讨论现场<span class="count">${msgs.length} 条发言 / 记录</span></h4>
+    <h4>${icon("message-circle")}讨论现场<span class="count">${shown.length} 条发言</span></h4>
     ${shown.length || typing
-      ? `<div class="disc-feed">${shown.map((msg) => discussionMessageHtml(msg, data)).join("")}${typing}</div>`
+      ? `<div class="disc-feed">${shown.map((msg) => discussionMessageHtml(msg, data, { concise })).join("")}${typing}</div>`
       : `<p class="muted">还没有可展示的发言记录；讨论开始后会在这里按角色实时出现。</p>`}
-    ${msgs.length > shown.length ? `<p class="muted" style="margin:12px 0 0">展示前 ${shown.length} 条，完整记录见下方结构化明细与事件时间线。</p>` : ""}
   </section>`;
 }
 
@@ -5235,49 +5783,129 @@ function discussionTimelineEntries(data = {}, disc = null, res = null) {
   const reviews = pickList(safeDisc.reviews, safeData.reviews, safeData.board && safeData.board.reviews, baseline.reviews);
   const claims = pickList(safeData.claims, safeDisc.claims);
   const assumptions = pickList(safeData.board && safeData.board.assumptions, safeDisc.assumptions);
+  const humanInputs = pickList(
+    safeDisc.human_inputs, safeData.human_inputs,
+    res && res.discussion && res.discussion.human_inputs, res && res.human_inputs) || [];
   const clean = (value, limit = 110) => panClip(String(value || "").replace(/\s+/g, " ").trim(), limit);
   const entries = [];
+  let sequence = 0;
+  const push = (entry) => {
+    entries.push({ index: sequence++, ...entry });
+  };
+  const humanStatusAction = (status, category = "change") => {
+    const kind = category === "issue" ? "人工问题"
+      : (category === "suggestion" ? "人工建议" : "人工变更");
+    if (status === "applied") return `${kind}已落实`;
+    if (status === "blocked" || status === "rejected" || status === "failed") return "人工输入处理受阻";
+    if (status === "generating_preview" || status === "processing") return "正在生成修改预览";
+    if (status === "pending_confirmation") return "修改预览待确认";
+    if (status === "candidate_pending_review") return "候选基线待独立复核";
+    if (status === "needs_supplement" || status === "needs_clarification") return "人工输入需补充";
+    if (status === "not_adopted") return "普通建议未采纳";
+    if (status === "superseded") return "人工输入已替代";
+    if (status === "withdrawn") return "人工输入已撤回";
+    return "人工输入已收到";
+  };
+  const humanEventsCovered = humanInputs.length > 0;
   const claimEvents = [];
-  events.forEach((row, index) => {
+  events.forEach((row) => {
     const action = String(row?.action || row?.type || "");
     if (action === "claims_written") { claimEvents.push(row); return; }
+    if (humanEventsCovered && /^(?:change_request_|human_input_)/.test(action)) return;
     const stage = String(row?.stage || "");
     const titles = {
       run_created: "创建运行", clarify_questions: "需求澄清", baseline_drafted: "需求初稿",
       baseline_revision_round: "自动修订", baseline_published: "发布门禁",
       consensus_decided: "达成共识", substage_skipped: "跳过阶段",
+      discussion_completed: "讨论完成", requirement_gate_stopped: "门禁未通过",
+      questions_pending: "等待人工答复", answers_submitted: "人工答复已提交",
+      discussion_answers_applied: "应用人工答复", objection_resolved: "人工裁决异议",
+      diverge_skipped: "跳过独立发散",
     };
-    entries.push({
-      index, ts: row?.ts || "", round: row?.round,
+    push({
+      ts: row?.ts || "", round: row?.round,
       actorRaw: String(row?.actor || "system"), stage,
-      action: titles[action] || DISC_STAGE_LABELS[stage] || action || "动态",
+      action: titles[action] || action || DISC_STAGE_LABELS[stage] || "动态",
       detail: clean(row?.detail || row?.summary || textOf(row), 110),
     });
   });
   if (claimEvents.length) {
     const ts = claimEvents.map((row) => row?.ts).filter(Boolean).sort().pop() || "";
     const last = claimEvents[claimEvents.length - 1] || {};
-    entries.push({
-      index: events.length + 1, ts, round: last.round ?? 1,
+    push({
+      ts, round: last.round ?? 1,
       actorRaw: "system", stage: "diverge", action: "独立发散",
-      detail: `${claimEvents.length} 个角色完成发散，共 ${claims.length} 条主张、${assumptions.length} 条假设`,
+      detail: clean(`${claimEvents.length} 个角色完成发散，共 ${claims.length} 条主张、${assumptions.length} 条假设`, 110),
     });
   }
+  humanInputs.forEach((row) => {
+    const category = String(row?.category || "change");
+    const actor = String(row?.actor || "人工");
+    const created = row?.created_at || row?.ts || "";
+    const submittedLabel = category === "issue" ? "提交人工问题"
+      : (category === "suggestion" ? "提交人工建议" : "提交人工变更");
+    push({
+      ts: created, round: null, actorRaw: `human:${actor}`, stage: "",
+      action: submittedLabel,
+      detail: clean([row?.text || "", row?.reason ? `原因：${row.reason}` : ""].filter(Boolean).join("；"), 110),
+    });
+    const history = Array.isArray(row?.status_history) ? row.status_history : [];
+    let lastStatus = "received";
+    if (history.length) {
+      history.forEach((step) => {
+        const status = String(step?.status || "");
+        if (!status || status === "received" || status === lastStatus) return;
+        lastStatus = status;
+        push({
+          ts: step?.at || row?.updated_at || created, round: null,
+          actorRaw: `human:${actor}`, stage: "", action: humanStatusAction(status, category),
+          detail: clean(step?.detail || row?.error || row?.conclusion_reason
+            || (row?.resolution && row.resolution.note) || row?.text || "", 110),
+        });
+      });
+      if (lastStatus === "received" && row?.status && !["received", "pending", "processing"].includes(row.status)) {
+        push({
+          ts: row?.updated_at || created, round: null, actorRaw: `human:${actor}`, stage: "",
+          action: humanStatusAction(row.status, category),
+          detail: clean(row?.error || row?.conclusion_reason
+            || (row?.resolution && row.resolution.note) || row?.text || "", 110),
+        });
+      }
+    } else if (row?.status && !["received", "pending", "processing"].includes(row.status)) {
+      push({
+        ts: row?.updated_at || row?.resolved_at || created, round: null,
+        actorRaw: `human:${actor}`, stage: "", action: humanStatusAction(row.status, category),
+        detail: clean(row?.error || row?.conclusion_reason
+          || (row?.resolution && row.resolution.note) || row?.text || "", 110),
+      });
+    }
+  });
+  const timelineIssues = pickList(safeDisc.issues, safeData.issues);
+  const timelineIssueById = new Map(timelineIssues.filter((row) => row && row.id).map((row) => [row.id, row]));
   const reviewRounds = new Map();
   reviews.forEach((row) => {
     const round = row?.round ?? "";
-    if (!reviewRounds.has(round)) reviewRounds.set(round, { roles: new Set(), issues: new Set(), ts: "" });
-    const bucket = reviewRounds.get(round);
+    const version = row?.baseline_version ?? "";
+    const key = `${round}|${version}`;
+    if (!reviewRounds.has(key)) {
+      reviewRounds.set(key, { round, version, roles: new Set(), issues: new Set(), ts: "" });
+    }
+    const bucket = reviewRounds.get(key);
     if (row?.role) bucket.roles.add(row.role);
     (Array.isArray(row?.issue_ids) ? row.issue_ids : []).forEach((id) => bucket.issues.add(id));
     if (row?.reviewed_at && (!bucket.ts || row.reviewed_at > bucket.ts)) bucket.ts = row.reviewed_at;
   });
-  reviewRounds.forEach((bucket, round) => {
-    entries.push({
-      index: events.length + reviewRounds.size + entries.length, ts: bucket.ts, round,
+  reviewRounds.forEach((bucket) => {
+    const issueText = [...bucket.issues].map((id) => {
+      const issue = timelineIssueById.get(id);
+      return issue && issue.text ? `${id} ${issue.text}` : id;
+    }).join("；");
+    const versionText = bucket.version !== "" ? ` · 基线 v${bucket.version}` : "";
+    push({
+      ts: bucket.ts, round: bucket.round,
       actorRaw: "system", stage: "critique", action: "角色审查",
-      detail: `第 ${round} 轮审查：${bucket.roles.size} 个角色完成`
-        + (bucket.issues.size ? `，提出 ${bucket.issues.size} 个问题` : "，未提出问题"),
+      detail: clean(`第 ${bucket.round} 轮${versionText}审查：${bucket.roles.size} 个角色完成`
+        + (bucket.issues.size ? `，提出 ${bucket.issues.size} 个问题` + (issueText ? `：${issueText}` : "") : "，未提出新问题"), 110),
     });
   });
   entries.sort((a, b) => {
@@ -5296,11 +5924,13 @@ function discussionTimelineEntries(data = {}, disc = null, res = null) {
 function discussionTimelineActor(entry, data) {
   const actorRaw = String(entry?.actorRaw || "system");
   const role = actorRaw.includes(":") ? actorRaw.split(":").slice(1).join(":") : actorRaw;
-  const isHuman = actorRaw.startsWith("human:");
+  const isHuman = actorRaw === "human" || actorRaw.startsWith("human:");
   const isSystem = !actorRaw || actorRaw === "system" || actorRaw === "host";
-  const label = isHuman ? `人工 · ${role}` : (isSystem ? "系统" : roleDisplayName(role, data || {}));
+  const humanName = actorRaw === "human" ? "" : role;
+  const label = isHuman ? (humanName ? `人工 · ${humanName}` : "人工介入")
+    : (isSystem ? "系统" : roleDisplayName(role, data || {}));
   const roleId = isHuman ? "human" : (isSystem ? "host" : role);
-  return { actorRaw, roleId, label, isSystem };
+  return { actorRaw, roleId, label, isHuman, isSystem };
 }
 
 function discussionTimelineButton(data = {}, disc = null, res = null) {
@@ -5314,12 +5944,14 @@ function discussionTimelineModalHtml(data = {}, disc = null, res = null) {
   if (!entries.length) return '<p class="muted">暂无讨论时间线记录。</p>';
   const rows = entries.map((entry) => {
     const actor = discussionTimelineActor(entry, data);
-    const avatar = actor.isSystem
-      ? `<span class="disc-avatar" style="background:#F1F5F9;color:#475569;width:30px;height:30px;border-radius:9px">${icon("activity")}</span>`
-      : roleAvatar(actor.roleId, actor.label, "disc-avatar");
+    const avatar = actor.isHuman
+      ? `<span class="disc-avatar disc-avatar--human" style="width:30px;height:30px;border-radius:9px">${icon("user")}</span>`
+      : (actor.isSystem
+        ? `<span class="disc-avatar" style="background:#F1F5F9;color:#475569;width:30px;height:30px;border-radius:9px">${icon("activity")}</span>`
+        : roleAvatar(actor.roleId, actor.label, "disc-avatar"));
     const time = entry.ts ? fmtClock(entry.ts) : (entry.round != null ? `第 ${entry.round} 轮` : "");
     const stage = DISC_STAGE_LABELS[entry.stage] || entry.stage || "";
-    return `<div class="disc-msg" style="grid-template-columns:30px minmax(0,1fr);gap:9px">
+    return `<div class="disc-msg${actor.isHuman ? " disc-msg--human" : ""}" style="grid-template-columns:30px minmax(0,1fr);gap:9px">
       ${avatar}
       <div class="disc-bubble" style="border-radius:4px 11px 11px 11px;padding:9px 11px">
         <div class="disc-head" style="margin-bottom:3px">
@@ -5394,13 +6026,13 @@ function stageLivePostDiscussion(lp, logs, extraHtml, transcript, data = null, d
   </div>`;
 }
 
-function stageLiveDiscussion(extraHtml = "", result = null) {
+function stageLiveDiscussion(extraHtml = "", result = null, afterPanelHtml = "") {
   const lp = liveProgressOf();
   const logs = jobLogs();
   const disc = result?.discussion;
   const data = disc ? discussionData() : null;
   const transcript = disc ? discussionFeedCard(data, disc, result) : "";
-  if (discussionLiveFinished(lp)) return stageLivePostDiscussion(lp, logs, extraHtml, transcript, data, disc, result);
+  if (discussionLiveFinished(lp)) return stageLivePostDiscussion(lp, logs, extraHtml + afterPanelHtml, transcript, data, disc, result);
   const running = jobRunning();
   const stages = discussionStagesFor(disc, lp);
   const activeIds = (lp && lp.active_roles) || [];
@@ -5466,6 +6098,7 @@ function stageLiveDiscussion(extraHtml = "", result = null) {
       <div class="stage-track">${stages.map((row) => `<span class="stage-pill ${row.done ? "done" : row.active ? "active" : ""}">${row.done ? icon("check") : row.active ? '<span class="dot-mini"></span>' : icon("circle")}${esc(row.label)}</span>`).join("")}</div>
       ${activeIds.length ? `<div class="live-roles">${activeIds.map((id) => `<span class="live-role-chip is-active">${roleAvatar(id, roleDisplayName(id, {}))}${esc(roleDisplayName(id, {}))}</span>`).join("")}${doneIds.filter((id) => !activeIds.includes(id)).map((id) => `<span class="live-role-chip is-done">${roleAvatar(id, roleDisplayName(id, {}))}${esc(roleDisplayName(id, {}))}</span>`).join("")}</div>` : ""}
     </section>
+    ${afterPanelHtml || ""}
     ${rolesHtml ? `<div class="role-grid">${rolesHtml}</div>` : ""}
     ${transcript}
     <section class="card">
@@ -5546,6 +6179,7 @@ function pageDiscussion() {
     return `<div class="page" data-feedback-discussion>${feedbackDiscussionHtml(S.feedbackDiscussion)}</div>`;
   }
   const resumeBanner = reqResumeBanner();
+  const previewWaitingBanner = changePreviewWaitingBanner();
   const pendingCard = pendingHumanCard();
   const answeredCard = answeredHumanCard();
   if (reqMissing()) {
@@ -5572,7 +6206,7 @@ function pageDiscussion() {
     return stageJobError("六角色讨论", jobNow, answeredCard);
   }
   if (!fullReplay() && jobRunning() && disc?.feed_seq) {
-    return stageLiveDiscussion(resumeBanner + pendingCard + answeredCard, res);
+    return stageLiveDiscussion(previewWaitingBanner + resumeBanner + pendingCard + answeredCard, res, changeRequestCard(runIdOf()));
   }
   if (!disc) {
     if (pendingCard) {
@@ -5583,7 +6217,7 @@ function pageDiscussion() {
         ${answeredCard}
       </div>`;
     }
-    if (jobRunning()) return stageLiveDiscussion(answeredCard);
+    if (jobRunning()) return stageLiveDiscussion(answeredCard, null, changeRequestCard(runIdOf()));
     if (resumeBanner) {
       return `<div class="page">
         ${pageHero("六角色讨论", "当前停留在需求阶段断点，等待恢复继续执行", "")}
@@ -5671,34 +6305,64 @@ function pageDiscussion() {
       ["验证方式", row.verify_by || row.verification || row.validation],
     ])
   ) : "";
+  const issues = data.board?.issues ?? disc.issues;
+  const revisions = data.board?.revisions ?? disc.revisions;
+  const issueMap = new Map((issues || []).filter((row) => row && row.id).map((row) => [row.id, row]));
   const reviews = data.board?.reviews ?? disc.reviews;
   const reviewsCard = reviews?.length ? collapsibleCard(
     "discussion-reviews",
-    "整合复核（结构化明细）",
+    "角色审查（结构化明细）",
     reviews,
     row => `<span class="acc-meta">${esc(discussionRoleName(row.role, data))}</span>`
-      + `<span class="mono acc-id">${esc(detailText(row.claim))}</span>`
+      + `<span class="mono acc-id">${esc(detailText(row.baseline_version != null ? `v${row.baseline_version}` : row.task_id))}</span>`
       + enumBadge(row.verdict)
-      + `<span class="acc-preview">${esc(panClip(row.note || "", 56))}</span>`,
+      + `<span class="acc-preview">${esc(panClip((row.issue_ids || []).length ? (row.issue_ids || []).join("、") : "未提出问题", 56))}</span>`,
     row => detailFields([
-      ["复核角色", discussionRoleName(row.role, data)],
-      ["关联主张", row.claim],
-      ["复核结论", htmlVal(enumBadge(row.verdict))],
-      ["说明", quoteVal(row.note)],
-    ])
+      ["审查角色", discussionRoleName(row.role, data)],
+      ["需求版本", row.baseline_version != null ? `v${row.baseline_version}` : ""],
+      ["审查结论", htmlVal(enumBadge(row.verdict))],
+      ["审查时间", row.reviewed_at],
+      ["关联问题", (row.issue_ids || []).join("、")],
+    ]) + (row.issue_ids || []).map((id) => {
+      const issue = issueMap.get(id);
+      return issue ? `<div class="disc-sub"><b>${esc(issue.id)} · ${esc(issue.text || "")}</b>${issue.consequence ? `<div style="margin-top:3px;white-space:pre-wrap">后果：${esc(issue.consequence)}${issue.suggestion ? `；建议：${esc(issue.suggestion)}` : ""}</div>` : ""}</div>` : "";
+    }).join("")
   ) : "";
+  const issuesCard = collapsibleCard(
+    "discussion-issues",
+    "审查问题（结构化明细）",
+    issues,
+    row => `<span class="mono acc-id">${esc(detailText(row.id))}</span>`
+      + severityBadge(row.severity)
+      + `<span class="acc-meta">${esc(discussionRoleName(row.role, data))}${row.requirement_id ? ` · ${esc(row.requirement_id)}${row.field ? "." + esc(row.field) : ""}` : ""}</span>`
+      + `<span class="acc-preview">${esc(panClip(row.text || "", 54))}</span>`
+      + (row.status ? `<span class="acc-tail">${enumBadge(row.status)}</span>` : ""),
+    row => `<div class="disc-sub"><b>问题</b> · ${esc(row.text || "")}</div>`
+      + discussionIssueSubs(row, revisions?.find?.((item) => item.id === row.revision_id))
+  );
+  const revisionsCard = collapsibleCard(
+    "discussion-revisions",
+    "修订记录（结构化明细）",
+    revisions,
+    row => `<span class="mono acc-id">${esc(detailText(row.id))}</span>`
+      + `<span class="acc-meta">${esc(detailText(row.issue_id))} → ${esc(detailText(row.requirement_id))}</span>`
+      + `<span class="acc-preview">${esc(panClip((row.changed_fields || []).join("、") || row.action || "更新", 54))}</span>`,
+    row => discussionRevisionSubs(row)
+  );
   return `<div class="page">
     ${pageHero("六角色讨论", `第 ${detailText(disc.round)} 轮 · ${disc.stage ? (DISC_STAGE_LABELS[disc.stage] || disc.stage) : "讨论记录"}`, `<div class="steps">${steps}</div>${discussionTimelineButton(data, disc, res)}`)}
+    ${previewWaitingBanner}
     ${resumeBanner}
     ${baselineCard}
     ${pendingCard}
     ${answeredCard}
+    ${changeRequestCard(runIdOf())}
     ${discussionLivePanel(disc, data, res)}
     <div class="stage-layout">
       <div class="stage-main">
         ${discussionFeedCard(data, disc, res)}
         <details class="card" style="padding:0">
-          <summary style="cursor:pointer;padding:16px 20px;font-weight:650;font-size:14px;display:flex;align-items:center;gap:8px">${icon("list")}结构化明细（主张 / 异议 / 方案 / 立场矩阵 / 假设 / 复核）</summary>
+          <summary style="cursor:pointer;padding:16px 20px;font-weight:650;font-size:14px;display:flex;align-items:center;gap:8px">${icon("list")}结构化明细（主张 / 异议 / 方案 / 立场矩阵 / 假设 / 审查 / 问题 / 修订）</summary>
           <div style="padding:0 20px 20px;display:grid;gap:16px">
             ${claims}
             ${objections}
@@ -5706,6 +6370,8 @@ function pageDiscussion() {
             ${stanceMatrixBlock()}
             ${assumptionsCard}
             ${reviewsCard}
+            ${issuesCard}
+            ${revisionsCard}
           </div>
         </details>
       </div>
@@ -6272,9 +6938,12 @@ function renderMarkdownLite(markdown) {
 }
 
 function snapshotDocReader(runId, res, files) {
-  const hasPrd = Boolean(files.prd) || Boolean(res.prd_markdown || res.prd);
+  const previewMarkdown = String(res.prd_preview_markdown || res.prd_preview?.markdown || "");
+  const hasOfficialPrd = Boolean(files.prd) || Boolean(res.prd_markdown || res.prd);
+  const hasPrd = hasOfficialPrd || Boolean(previewMarkdown);
   const hasProposal = Boolean(files.proposal) || Boolean(res.proposal_markdown || res.proposal);
-  const prdState = hasPrd ? artifactDocState("prd", runId) : null;
+  const prdState = hasOfficialPrd ? artifactDocState("prd", runId)
+    : (previewMarkdown ? { state: "ready", text: previewMarkdown } : null);
   const proposalState = hasProposal ? artifactDocState("proposal", runId) : null;
   const pane = (state, emptyTitle, emptyText, downloadUrl) => {
     if (!state) return `<div class="doc-empty">${icon("prd")}<b>${esc(emptyTitle)}</b><p>${esc(emptyText)}</p></div>`;
@@ -6286,27 +6955,27 @@ function snapshotDocReader(runId, res, files) {
   const proposalUrl = `/api/download?run_id=${encodeURIComponent(runId)}&artifact=proposal`;
   return `<section class="card doc-reader-card" data-doc-reader>
     <header class="doc-reader-head">
-      <div><h4>${icon("prd")}需求文档<span class="count">PRD 是需求快照页的核心产物</span></h4>
-        <p class="muted">与需求快照同源生成，签核前请直接核对正文；切换页签查看讨论纪要。</p></div>
+      <div><h4>${icon("prd")}需求文档<span class="count">${hasOfficialPrd ? "PRD 是需求快照页的核心产物" : (previewMarkdown ? "PRD 草案 · 待确认" : "PRD 是需求快照页的核心产物")}</span></h4>
+        <p class="muted">${hasOfficialPrd ? "与需求快照同源生成，签核前请直接核对正文；切换页签查看讨论纪要。" : (previewMarkdown ? "确认前可先核对 PRD 草案正文；确认快照后生成正式 PRD 并继续方案与规格。" : "与需求快照同源生成，签核前请直接核对正文；切换页签查看讨论纪要。")}</p></div>
       <div class="doc-reader-tools">
         <div class="doc-tabs" role="tablist" aria-label="需求文档">
-          <button type="button" class="doc-tab on" role="tab" data-doc-tab="prd" aria-selected="true">正式需求 PRD</button>
+          <button type="button" class="doc-tab on" role="tab" data-doc-tab="prd" aria-selected="true">${hasOfficialPrd ? "正式需求 PRD" : "需求 PRD 草案"}</button>
           <button type="button" class="doc-tab" role="tab" data-doc-tab="proposal" aria-selected="false">讨论纪要</button>
         </div>
-        ${hasPrd ? `<a class="btn ghost small" href="${prdUrl}" download>${icon("download")}下载 PRD</a>` : ""}
+        ${hasOfficialPrd ? `<a class="btn ghost small" href="${prdUrl}" download>${icon("download")}下载 PRD</a>` : ""}
         ${hasProposal ? `<a class="btn ghost small" href="${proposalUrl}" download>${icon("download")}下载纪要</a>` : ""}
       </div>
     </header>
     <div class="doc-panes">
-      <div class="doc-pane" data-doc-pane="prd">${pane(prdState, "PRD 尚未生成", "规格确认前先查看快照条目；确认并生成规格后，PRD 会自动显示在这里。", prdUrl)}</div>
+      <div class="doc-pane" data-doc-pane="prd">${pane(prdState, "PRD 尚未生成", "确认并生成规格后，PRD 会自动显示在这里。", prdUrl)}</div>
       <div class="doc-pane" data-doc-pane="proposal" hidden>${pane(proposalState, "讨论纪要尚未生成", "完成六角色讨论后会自动生成 proposal.md。", proposalUrl)}</div>
     </div>
   </section>`;
 }
 
 function demandPackItems(runId) {
-  const files = (viewRunDetail() || {}).files || (viewJobResult() || {}).files || {};
-  const snapshot = (viewRunDetail() || {}).snapshot || (viewJobResult() || {}).snapshot;
+  const files = mergedRunFiles();
+  const snapshot = (viewJobResult() || {}).snapshot || (viewRunDetail() || {}).snapshot;
   if (!runId || fullReplay()) return [];
   return [
     { key: "proposal", available: Boolean(files.proposal), label: "讨论纪要 proposal.md", hint: "记录讨论结论和分歧",
@@ -6327,6 +6996,282 @@ const FEEDBACK_STAGES = {
 };
 const FEEDBACK_STATUS = { analyzed: "等待确认", running: "修复中", passed: "门禁通过",
   blocked: "门禁未通过", failed: "修复失败", interrupted: "修复中断" };
+const CHANGE_REQUEST_STATUS = {
+  received: "已收到", generating_preview: "生成预览中", pending_confirmation: "待确认",
+  candidate_pending_review: "候选待复核", applied: "已落实", needs_supplement: "需补充",
+  blocked: "处理受阻", withdrawn: "已撤回", not_adopted: "不采纳", superseded: "已替代",
+  pending: "待处理", processing: "生成预览中", needs_clarification: "需补充",
+  rejected: "处理受阻", failed: "处理受阻",
+};
+const CHANGE_REQUEST_CATEGORIES = {
+  change: "明确要求 / 变更", issue: "指出错误或遗漏", suggestion: "普通建议",
+};
+const CHANGE_CANDIDATE_STATUS = {
+  generating: "生成预览中", preview_ready: "预览待确认", format_invalid: "格式无效",
+  validation_failed: "校验失败", pending_verification: "候选待复核", passed: "通过",
+  not_adopted: "不采纳", coordinator_refused: "协调者未采纳", conflict_review: "冲突复核",
+};
+const CHANGE_FAILURE_STAGE = {
+  preview_generation: "生成预览", preview_confirmation: "确认预览",
+  preview_stale: "预览过期", candidate_generation: "候选生成",
+  candidate_format: "格式检查", candidate_validation: "候选校验",
+  conflict_review: "冲突复核", model_call: "模型调用",
+  budget_exhausted: "预算耗尽", verification: "独立复核",
+};
+const ACTIVE_HUMAN_STATUS = new Set([
+  "received", "generating_preview", "pending_confirmation", "candidate_pending_review",
+  "needs_supplement", "blocked", "pending", "processing", "needs_clarification",
+]);
+
+function changePreviewValue(value) {
+  if (value == null || value === "") return "（空）";
+  if (Array.isArray(value)) return value.map(changePreviewValue).join("；");
+  if (typeof value === "object") return discussionValueText(value);
+  return String(value);
+}
+
+function changePreviewHtml(row, runId) {
+  const preview = row.preview && typeof row.preview === "object" ? row.preview : null;
+  if (!preview) return "";
+  const confirmation = row.confirmation && typeof row.confirmation === "object"
+    ? row.confirmation : {};
+  const replaced = (preview.replaced || []).slice(0, 8);
+  const related = preview.related_changes && typeof preview.related_changes === "object"
+    ? preview.related_changes : {};
+  const defaults = Array.isArray(preview.ai_defaults) ? preview.ai_defaults : [];
+  const questions = Array.isArray(preview.user_questions) ? preview.user_questions : [];
+  const acceptance = Array.isArray(related.acceptance) ? related.acceptance : [];
+  const replacedHtml = replaced.map((item) =>
+    `<li><b>${esc(item.ref || "")}</b>：${esc(panClip(changePreviewValue(item.before), 70))} → ${esc(panClip(changePreviewValue(item.after), 70))}</li>`).join("");
+  const relatedHtml = [
+    (related.requirements || []).length ? `<p>需求 · ${esc(related.requirements.join("、"))}</p>` : "",
+    (related.decisions || []).length ? `<p>决定 · ${esc(related.decisions.join("、"))}</p>` : "",
+    (related.assumptions || []).length ? `<p>假设 · ${esc(related.assumptions.join("、"))}</p>` : "",
+    (related.decision_table || []).length ? `<p>决策表 · ${esc(related.decision_table.join("、"))}</p>` : "",
+    acceptance.length ? `<p>验收影响 · ${esc(acceptance.map((item) =>
+      `${item.requirement_id}（修改 ${item.updated?.length || 0}、新增 ${item.added?.length || 0}、删除 ${item.removed?.length || 0}）`).join("；"))}</p>` : "",
+  ].filter(Boolean).join("");
+  const defaultsHtml = defaults.length
+    ? `<ul>${defaults.map((item) => `<li>${esc(panClip(item.detail || item.choice || item.reason || changePreviewValue(item), 140))}</li>`).join("")}</ul>`
+    : '<p class="muted">没有额外AI默认方案。</p>';
+  const questionsHtml = questions.length
+    ? `<ul>${questions.map((item) => `<li>${esc(panClip(String(item), 140))}</li>`).join("")}</ul>`
+    : '<p class="muted">没有需要用户补充的信息。</p>';
+  const actions = row.status === "pending_confirmation"
+    ? (confirmation.status === "confirmed"
+      ? '<p class="change-status-note">已确认，恢复任务已排队，正在应用候选基线并进入独立复核。</p>'
+      : `<div class="row-actions">
+          <button class="btn primary small" data-change-confirm="${esc(row.id)}"
+            data-change-run="${esc(runId || "")}"
+            data-preview-id="${esc(preview.preview_id || "")}"
+            data-source-version="${esc(preview.source_version ?? "")}"
+            data-source-hash="${esc(preview.source_hash || "")}">确认修改</button>
+          <button class="btn ghost small" data-change-supplement="${esc(row.id)}" data-change-run="${esc(runId || "")}">补充说明</button>
+          <button class="btn ghost small" data-change-withdraw="${esc(row.id)}" data-change-run="${esc(runId || "")}">撤回</button>
+        </div>`)
+    : "";
+  return `<div class="change-preview" data-preview-id="${esc(preview.preview_id || "")}">
+    <p><b>修改预览</b>
+      <span class="muted">基于基线 v${esc(preview.source_version ?? "?")}</span></p>
+    <p><b>系统理解</b> · ${esc(preview.understanding || "—")}</p>
+    ${replaced.length ? `<details open><summary>被替代的旧要求/决定（${replaced.length}）</summary><ul>${replacedHtml}</ul></details>` : ""}
+    ${relatedHtml ? `<details><summary>关联修改</summary>${relatedHtml}</details>` : ""}
+    <details><summary>AI默认方案（${defaults.length}）与需补充信息（${questions.length}）</summary>
+      <p><b>AI默认方案</b></p>${defaultsHtml}<p><b>需要用户补充</b></p>${questionsHtml}</details>
+    ${actions}
+  </div>`;
+}
+
+function humanAlignmentHtml(alignment) {
+  if (!alignment || !alignment.max_sequence) return "";
+  const inputs = alignment.inputs || [];
+  const unfinished = inputs.filter((row) => ACTIVE_HUMAN_STATUS.has(row.status)).length;
+  const blocked = inputs.filter((row) => row.status === "blocked").length;
+  if (!unfinished && !blocked) return "";
+  const tone = blocked ? " is-blocked" : " is-pending";
+  return `<p class="change-alignment${tone}">
+    人工输入处理中：未完成 ${esc(unfinished)} 条${blocked ? ` · 受阻 ${esc(blocked)} 条` : ""}
+  </p>`;
+}
+
+function changePreviewWaitingBanner() {
+  const job = viewJob();
+  if (!job || job.state !== "awaiting_human" || job.waiting_type !== "change_preview") return "";
+  return `<div class="gate-banner change-waiting-banner" role="status">${icon("clock")}
+    <span>${esc(job.waiting_message || "修改预览已生成，请确认、补充或撤回。")}</span></div>`;
+}
+
+function changeRequestListHtml(changes, runId, alignment = null) {
+  const head = humanAlignmentHtml(alignment);
+  if (!changes) return `${head}<p class="muted">正在读取人工输入…</p>`;
+  if (!changes.length) return `${head}<p class="muted">还没有人工输入。</p>`;
+  const html = changes.map((row) => {
+    const category = row.category || "change";
+    const categoryLabel = CHANGE_REQUEST_CATEGORIES[category] || category;
+    const humanStatus = CHANGE_REQUEST_STATUS[row.status] || row.status;
+    const candidate = row.candidate && typeof row.candidate === "object" ? row.candidate : {};
+    const candidateStatus = candidate.status
+      ? (CHANGE_CANDIDATE_STATUS[candidate.status] || candidate.status) : "";
+    const failureStage = row.failure_stage
+      ? (CHANGE_FAILURE_STAGE[row.failure_stage] || row.failure_stage) : "";
+    const resolution = row.resolution && typeof row.resolution === "object" ? row.resolution : {};
+    const version = row.applied_version
+      ? `已应用至基线 v${esc(row.applied_version)}`
+      : `提交时基线 v${esc(row.submitted_version ?? 0)}`;
+    const ids = (row.affected_requirements || []).join("、");
+    const changed = (row.changed_fields || []).join("、");
+    const terminal = ["applied", "superseded", "withdrawn", "not_adopted"].includes(row.status);
+    const resolutionBits = [];
+    if (row.status === "applied") {
+      if (resolution.via === "initial_draft") resolutionBits.push("通过初稿纳入");
+      else if (resolution.via === "issue_flow") resolutionBits.push("通过问题流程复核");
+      if (resolution.verified_by) resolutionBits.push(`独立复核 ${resolution.verified_by}`);
+      if (resolution.note) resolutionBits.push(resolution.note);
+    }
+    const failedCandidate = ["blocked", "needs_supplement", "received", "generating_preview", "pending", "processing", "needs_clarification"].includes(row.status)
+      && ["format_invalid", "validation_failed", "generating", "coordinator_refused"].includes(candidate.status);
+    let statusNote = "";
+    if (row.status === "blocked") {
+      statusNote = `人工要求受阻${failureStage ? `（${failureStage}）` : ""}`;
+    } else if (row.status === "pending_confirmation") {
+      statusNote = row.confirmation?.status === "confirmed"
+        ? "已确认，正在应用修改并复核"
+        : "请确认修改预览";
+    } else if (row.status === "candidate_pending_review") {
+      statusNote = "候选修改等待独立复核";
+    } else if (row.status === "needs_supplement") {
+      statusNote = "需要补充信息后重新生成预览";
+    } else if (row.status === "withdrawn") {
+      statusNote = "已撤回，不改变当前基线";
+    } else if (failedCandidate && candidate.status !== "generating") {
+      statusNote = "候选生成失败，人工要求尚未落实";
+    } else if (row.status === "not_adopted") {
+      statusNote = "建议未采纳";
+    } else if (row.status === "needs_clarification") {
+      statusNote = "需要补充澄清后继续处理";
+    }
+    const reason = row.conclusion_reason || resolution.reason || resolution.resolution_reason || "";
+    const trace = [];
+    if ((row.supersedes || []).length) trace.push(`替代 ${row.supersedes.join("、")}`);
+    if (row.superseded_by) trace.push(`被 ${row.superseded_by} 替代`);
+    const showPreview = ["pending_confirmation", "needs_supplement", "blocked"].includes(row.status);
+    const previewHtml = showPreview ? changePreviewHtml(row, runId) : "";
+    const showCandidateTag = !terminal && candidateStatus && !["pending_confirmation"].includes(row.status);
+    const showFailure = Boolean(failureStage || (candidateStatus && failedCandidate));
+    return `<article class="feedback-record" data-change-status="${esc(row.status || "")}">
+      <p><b>${esc(humanStatus)}</b>
+        <span class="change-tag">${esc(categoryLabel)}</span>
+        ${showCandidateTag ? `<span class="change-tag">候选：${esc(candidateStatus)}</span>` : ""}<br>
+        ${esc(panClip(row.text, 120))}</p>
+      <p class="muted">${row.applied_version ? version : `提交人 ${esc(row.actor || "—")} · ${version}`}</p>
+      ${statusNote ? `<p class="change-status-note${["blocked", "needs_supplement"].includes(row.status) ? " is-blocked" : ""}">${esc(statusNote)}</p>` : ""}
+      ${previewHtml}
+      ${resolutionBits.length ? `<p class="muted">${esc(resolutionBits.join(" · "))}</p>` : ""}
+      ${reason && ["not_adopted", "blocked", "needs_supplement", "needs_clarification", "superseded"].includes(row.status)
+          ? `<p class="muted">${row.status === "not_adopted" ? "不采纳理由" : "说明"} · ${esc(panClip(reason, 160))}</p>` : ""}
+      ${row.error && !terminal ? `<p class="muted" role="status">${esc(panClip(row.error, 160))}</p>` : ""}
+      ${showFailure ? `<p class="muted">失败环节 · ${esc(failureStage || "—")}${candidateStatus ? ` · 候选状态 ${esc(candidateStatus)}` : ""}</p>` : ""}
+      ${(row.supplements || []).length ? `<p class="muted">人工补充 · ${esc((row.supplements || []).map((item) => item.text).join("；"))}</p>` : ""}
+      ${trace.length ? `<p class="muted">${esc(trace.join(" · "))}</p>` : ""}
+      <details>
+        <summary>变更明细</summary>
+        ${row.id ? `<p>请求编号 · ${esc(row.id)}</p>` : ""}
+        <p>提交人 · ${esc(row.actor || "—")}${row.sequence ? ` · 序号 #${esc(row.sequence)}` : ""}</p>
+        <p>类别 · ${esc(categoryLabel)}${row.category_source === "system_default" ? "（系统默认）" : ""}</p>
+        <p>原因 · ${esc(row.reason || "—")}</p>
+        ${row.clarification_question ? `<p>待澄清 · ${esc(row.clarification_question)}</p>` : ""}
+        ${(row.requirement_ids || []).length ? `<p>关联需求 · ${esc(row.requirement_ids.join("、"))}</p>` : ""}
+        ${ids ? `<p>受影响需求 · ${esc(ids)}</p>` : ""}
+        ${changed ? `<p>变更字段 · ${esc(changed)}</p>` : ""}
+        ${row.rule_text ? `<p>规则口径 · ${esc(row.rule_text)}</p>` : ""}
+        ${(row.supersedes || []).length ? `<p>替代请求 · ${esc(row.supersedes.join("、"))}</p>` : ""}
+        ${row.superseded_by ? `<p>被替代方 · ${esc(row.superseded_by)}</p>` : ""}
+        ${candidateStatus ? `<p>候选补丁 · ${esc(candidateStatus)}${candidate.failure_stage ? ` · ${esc(CHANGE_FAILURE_STAGE[candidate.failure_stage] || candidate.failure_stage)}` : ""}</p>` : ""}
+        ${resolutionBits.length ? `<p>落实位置 · ${esc(resolutionBits.join(" · "))}</p>` : ""}
+      </details>
+    </article>`;
+  }).join("");
+  return head + html;
+}
+
+function changeRequestCard(runId) {
+  if (!runId || fullReplay()) return "";
+  const state = feedbackLists.get(runId) || {};
+  return `<section class="card" data-change-requests-card="${esc(runId)}">
+    <div class="row-actions"><h4>人工输入与业务变更</h4>
+      <button class="btn ghost small" data-change-compose="${esc(runId)}">提交人工输入</button>
+      <button class="btn ghost small" data-change-refresh="${esc(runId)}">刷新</button>
+    </div>
+    <div data-change-requests>${changeRequestListHtml(state.changes, runId, state.alignment)}</div>
+  </section>`;
+}
+
+function composeChangeRequest(runId) {
+  const content = `<label class="field"><span>输入类别</span><select id="changeCategory">
+      <option value="change">明确要求 / 变更（必须落实）</option>
+      <option value="issue">指出错误或遗漏（进入问题流程）</option>
+      <option value="suggestion">普通建议（可不采纳并说明理由）</option>
+    </select></label>
+    <label class="field"><span>提交人</span><input id="changeActor" maxlength="80" required></label>
+    <label class="field"><span>关联需求（可选，逗号分隔）</span><input id="changeRequirements" placeholder="例如 R-07,R-09"></label>`;
+  openModal({
+    title: "提交人工输入", hint: "保存原文后立即显示已收到；当前调用结束会在阶段边界生成修改预览，确认前不会改基线。",
+    content, textLabel: "输入内容", textValue: "", reasonLabel: "提交原因", requireText: true,
+    confirmLabel: "提交人工输入",
+    onOk: async (reason, text) => {
+      const actor = $("#changeActor").value.trim();
+      if (!actor) throw new Error("请填写提交人");
+      const category = $("#changeCategory").value;
+      const requirementIds = $("#changeRequirements").value.split(/[,，\s]+/).map((id) => id.trim()).filter(Boolean);
+      await postJson(FEEDBACK_ENDPOINT, {run_id: runId, action: "change_request", actor, text,
+        reason, category, requirement_ids: requirementIds});
+      await loadFeedback(runId, true);
+      toast("人工输入已加入队列", "ok");
+    },
+  });
+}
+
+async function activateChangeResume(payload, runId) {
+  const jobId = payload && payload.job_id;
+  if (jobId) {
+    S.jobId = jobId;
+    S.job = {
+      ...(S.job && S.job.id === jobId ? S.job : {}),
+      id: jobId, state: (payload && payload.state) || "queued",
+      waiting_type: (payload && payload.waiting_type) || "",
+      waiting_message: (payload && payload.waiting_message) || "",
+      logs: (S.job && S.job.logs) || [],
+    };
+    if (["queued", "running"].includes(S.job.state)) S.jobResult = null;
+    const url = new URL(location.href);
+    url.searchParams.set("job", jobId);
+    url.searchParams.delete("run");
+    history.replaceState(null, "", url);
+    await loadJob(true);
+    return true;
+  }
+  await pollProgress();
+  return false;
+}
+
+function composeChangeSupplement(runId, changeId) {
+  const content = `<label class="field"><span>提交人</span><input id="changeSupplementActor" maxlength="80" required></label>`;
+  openModal({
+    title: "补充说明",
+    hint: "补充后会基于当前基线重新生成修改预览，不会直接修改有效基线。",
+    content, textLabel: "补充内容", textValue: "", reasonLabel: "补充原因",
+    requireText: true, confirmLabel: "提交补充",
+    onOk: async (reason, text) => {
+      const actor = $("#changeSupplementActor").value.trim();
+      if (!actor) throw new Error("请填写提交人");
+      const response = await postJson(FEEDBACK_ENDPOINT, {run_id: runId, action: "supplement_change",
+        change_request_id: changeId, actor, text, reason});
+      await loadFeedback(runId, true);
+      const dispatched = await activateChangeResume(response, runId);
+      toast(dispatched ? "补充说明已提交，恢复任务正在重新生成修改预览" : "补充说明已提交，等待恢复任务", "ok");
+    },
+  });
+}
 
 function feedbackRunLink(runId) {
   return `?run=${encodeURIComponent(runId)}#stage=spec&view=process`;
@@ -6424,13 +7369,19 @@ async function loadFeedback(runId, force = false) {
   state.loading = true;
   try {
     const payload = await getJson(`${FEEDBACK_ENDPOINT}?run_id=${encodeURIComponent(runId)}`);
-    state.rows = payload.suggestions || [];
+    state.rows = (payload.suggestions || []).filter((row) => row.type !== "change_request");
+    state.changes = payload.change_requests || [];
+    state.alignment = payload.human_inputs_alignment || null;
     state.error = "";
   } catch (error) {
     state.error = errorMessage(error);
   } finally {
     state.loading = false;
-    if (state.rows?.some((row) => row.status === "running")) {
+    const pendingChanges = (state.changes || []).some(
+      (row) => ["received", "generating_preview", "pending_confirmation",
+        "candidate_pending_review", "needs_supplement", "pending", "processing",
+        "needs_clarification"].includes(row.status));
+    if (state.rows?.some((row) => row.status === "running") || (pendingChanges && jobRunning())) {
       state.timer = setTimeout(() => { void loadFeedback(runId, true); }, 2000);
     }
     document.querySelectorAll("[data-feedback-list]").forEach((list) => {
@@ -6442,6 +7393,16 @@ async function loadFeedback(runId, force = false) {
           if (expanded.has(item.dataset.feedbackId)) item.open = expanded.get(item.dataset.feedbackId);
         });
       }
+    });
+    document.querySelectorAll("[data-change-requests-card]").forEach((card) => {
+      if (card.dataset.changeRequestsCard !== runId) return;
+      const host = card.querySelector("[data-change-requests]");
+      if (!host) return;
+      const expanded = new Map(Array.from(host.querySelectorAll("details")).map((item, index) => [index, item.open]));
+      host.innerHTML = changeRequestListHtml(state.changes, runId, state.alignment);
+      host.querySelectorAll("details").forEach((item, index) => {
+        if (expanded.get(index)) item.open = true;
+      });
     });
     const selection = S.feedbackDiscussion;
     if (selection?.runId === runId && S.stage === "discussion" && S.view === "process"
@@ -6532,14 +7493,91 @@ function composeFeedback(runId, page) {
   });
 }
 
+function snapshotConfirmWaiting() {
+  const job = viewJob();
+  if (job && job.state === "awaiting_human"
+      && job.waiting_type === "snapshot_confirmation") return true;
+  const res = viewJobResult();
+  return Boolean(res && res.status === "awaiting_human"
+    && res.waiting_type === "snapshot_confirmation" && !jobRunning());
+}
+
+function snapshotConfirmBanner(snap, runId) {
+  if (snapshotConfirmWaiting()) {
+    return `<div class="gate-banner waiting" role="status" data-snapshot-confirm-banner>
+      ${icon("clock")}
+      <span><b>需求快照待确认</b> · 确认后才会继续生成方案草案、评审整合和设计规格。</span>
+      <button class="btn primary small" type="button"
+        data-confirm-snapshot="${esc(runId || runIdOf() || "")}"
+        data-snapshot-version="${esc(snap?.version ?? "")}"
+        data-snapshot-hash="${esc(snap?.hash || "")}">确认需求快照</button>
+    </div>`;
+  }
+  const source = String(snap?.publication?.source || "");
+  const confirmedBy = String(snap?.confirmed_by || "").replace(/^human:/, "");
+  if (snap && snap.status === "confirmed" && source === "human_confirmation") {
+    const when = snap.confirmed_at ? ` · ${esc(fmtClock(snap.confirmed_at))}` : "";
+    return `<div class="gate-banner confirmed" role="status" data-snapshot-confirmed="1">
+      ${icon("check")}
+      <span><b>✓ 需求快照人工核对确认 · 已确认</b> · v${esc(snap.version ?? "—")}${confirmedBy ? ` · 确认人 ${esc(confirmedBy)}` : ""}${when}</span>
+    </div>`;
+  }
+  return "";
+}
+
+function confirmSnapshot(runId, version, hash) {
+  if (S.mode !== "live" || !runId) return;
+  const currentJob = viewJob();
+  openModal({
+    title: "确认需求快照",
+    hint: "确认后系统才会继续生成方案草案、评审整合和设计规格；确认人会记录在运行历史中。",
+    requireText: true,
+    textLabel: "确认人姓名（必填）",
+    textValue: (currentJob && currentJob.confirmed_by) || "",
+    reasonLabel: "备注（可选）",
+    confirmLabel: "确认并继续",
+    onOk: async (reason, actorRaw) => {
+      const actor = String(actorRaw || "").trim();
+      if (!actor) throw new Error("请填写确认人姓名");
+      const response = await postJson("/api/req/confirm_snapshot", {
+        run_id: runId, actor: `human:${actor}`, reason: reason || "",
+        version: Number(version), hash: String(hash || ""),
+      });
+      if (S.docs) {
+        delete S.docs[`prd:${runId}`];
+        delete S.docs[`proposal:${runId}`];
+      }
+      if (response && response.job_id) {
+        S.jobId = response.job_id;
+        S.job = {
+          ...(S.job && S.job.id === response.job_id ? S.job : {}),
+          id: response.job_id, state: response.state || "queued",
+          waiting_type: "", waiting_message: "", logs: (S.job && S.job.logs) || [],
+        };
+        S.jobResult = null;
+        const url = new URL(location.href);
+        url.searchParams.set("job", response.job_id);
+        url.searchParams.delete("run");
+        history.replaceState(null, "", url);
+        await loadJob(true);
+      } else {
+        await pollProgress();
+        await loadJob(true);
+      }
+      render(true);
+      toast("需求快照已确认，正在继续生成方案与规格", "ok");
+    },
+  });
+}
+
 function pageSnapshot() {
   if (reqMissing()) return stageEmpty("本次没有需求快照", "规格入口直接带着已审定的规格进入，跳过了快照确认。", runNewIdeaBtn());
-  const snap = viewRunDetail()?.snapshot ?? viewJobResult()?.snapshot;
-  const features = viewRunDetail()?.features ?? viewJobResult()?.features;
-  if (!snap) return jobRunning() ? stageRunning("需求快照") : stageEmpty("快照没有被保存", "重新跑一次入口 1，快照会写入运行目录。", runNewIdeaBtn());
+  const snap = viewJobResult()?.snapshot ?? viewRunDetail()?.snapshot;
+  const features = viewJobResult()?.features ?? viewRunDetail()?.features;
+  if (!snap) return stageEmpty("需求快照尚未生成", "需求讨论完成后，会在这里生成快照条目、PRD 草案并等待确认。");
   const res = getResult() || {};
   const runId = (viewJobResult() && viewJobResult().run_id) || (viewRunDetail() && viewRunDetail().id) || "";
-  const files = (viewRunDetail() || {}).files || (viewJobResult() || {}).files || {};
+  const files = mergedRunFiles();
   const items = snap.items || [];
   const groups = [["requirement", "明确要求", "target"], ["constraint", "约束", "shield"], ["open", "待澄清", "alert"]];
   const counts = Object.fromEntries(groups.map(([type]) => [type, items.filter((item) => item.type === type).length]));
@@ -6607,6 +7645,7 @@ function pageSnapshot() {
   ) : "";
   return `<div class="page">
     ${pageHero("需求快照", `${snap.snapshot_id || snap.id || ""} v${snap.version}${chip ? " · " + chip : ""}`)}
+    ${snapshotConfirmBanner(snap, runId)}
     <div class="stat-strip">
       <span class="stat-chip">${icon("list")}快照版本 <b>v${esc(snap.version ?? "—")}</b></span>
       <span class="stat-chip">${icon("target")}明确要求 <b>${counts.requirement}</b></span>
@@ -6629,6 +7668,7 @@ function pageSnapshot() {
 }
 
 function pageDraft() {
+  if (snapshotConfirmWaiting()) return stageEmpty("方案草案尚未生成", "需求快照确认后，会先生成 A/B 两份方案草案并显示在这里。", '<button class="btn primary small" type="button" data-stage="snapshot">去确认需求快照</button>');
   if (reqMissing()) return stageEmpty("本次没有方案草案", "规格入口直接导入成品规格，A/B 出案没有参与。", runNewIdeaBtn());
   const res = getResult() || {};
   const drafts = res.drafts || [];
@@ -6676,6 +7716,7 @@ function pageDraft() {
 }
 
 function pageReview() {
+  if (snapshotConfirmWaiting()) return stageEmpty("评审整合尚未生成", "需求快照确认并生成方案草案后，评审整合页会按进度显示评分与分歧摘要。", '<button class="btn primary small" type="button" data-stage="snapshot">去确认需求快照</button>');
   if (reqMissing()) return stageEmpty("本次没有评审记录", "规格入口不经过方案评审；用需求文本运行才能看到评审整合。", runNewIdeaBtn());
   const res = getResult() || {};
   const reviews = res.reviews || {};
@@ -6693,7 +7734,7 @@ function pageReview() {
       <div class="stage-table-scroll"><table class="grid"><thead><tr><th>维度</th><th>评审人</th><th>权重</th><th>得分</th><th>理由</th></tr></thead><tbody>
       ${(row.criteria || []).map((c) => `<tr><td>${esc(c.label || c.key)}</td><td>${esc(c.reviewer || "")}</td>
         <td class="mono">${c.weight != null ? c.weight : "—"}</td><td class="mono">${c.score != null ? c.score : "—"}</td><td>${esc(c.reason || "")}</td></tr>`).join("")}
-      </tbody></table></div>${collapsibleDisagreements(group, row.disagreements)}</div>`).join("");
+      </tbody></table></div>${collapsibleDisagreements(group, row.disagreements, row.eligible !== false)}</div>`).join("");
   return `<div class="page">${pageHero("评审整合", verdictText)}
     <div class="card"><div class="stage-table-scroll"><table class="grid"><thead><tr><th>组</th><th>加权分</th><th>分歧</th><th>结论</th></tr></thead><tbody>${rows}</tbody></table></div></div>
     <div class="review-grid">${detail}</div>
@@ -6701,6 +7742,7 @@ function pageReview() {
 }
 
 function pageSpec() {
+  if (snapshotConfirmWaiting()) return stageEmpty("设计规格尚未生成", "需求快照确认后，会依次完成方案草案、评审整合和设计规格，规格生成后显示在这里。", '<button class="btn primary small" type="button" data-stage="snapshot">去确认需求快照</button>');
   const resumeBanner = reqResumeBanner();
   const spec = currentSpecOf();
   if (!spec) {
@@ -6724,8 +7766,38 @@ function pageSpec() {
     <tr class="clickable" ${inspectItem("module", m.id)}><td class="mono">${esc(m.id)}</td><td><b>${esc(m.name)}</b></td>
       <td class="mono">${(m.interfaces || []).length}</td><td class="mono">${esc(m.estimate_days)} 天</td>
       <td class="mono">${esc((m.write_paths || []).join(" ")) || "—"}</td>
-      <td>${esc((m.acceptance_items || [])[0] || "")}</td></tr>`).join("");
+      <td class="mono">${(m.acceptance_items || []).length} 项</td></tr>`).join("");
+  const specAcceptance = Array.isArray(spec.acceptance) ? spec.acceptance : [];
+  const acceptanceCard = specAcceptance.length ? `<div class="card spec-acceptance-card">
+    <h4>${icon("check")}验收标准<span class="count">${specAcceptance.length} 项</span></h4>
+    <div class="spec-acceptance-list">${specAcceptance.map((a) => `
+      <div class="spec-acceptance-item">
+        <div class="spec-acc-head"><span class="mono acc-id">${esc(a.id || "")}</span>
+          ${a.requirement_id ? `<span class="badge kind">${esc(a.requirement_id)}</span>` : ""}
+          ${a.parse_status ? `<span class="badge tone-slate">${esc(a.parse_status)}</span>` : ""}</div>
+        <div class="spec-acc-body">${esc(detailText(a.criterion || a.raw || ""))}</div>
+        ${a.expected ? `<div class="spec-acc-expected"><b>预期：</b>${esc(detailText(a.expected))}</div>` : ""}
+      </div>`).join("")}</div>
+  </div>` : "";
   const runId = (viewJobResult() && viewJobResult().run_id) || (viewRunDetail() && viewRunDetail().id);
+  const specDocUrl = runId ? `/api/download?run_id=${encodeURIComponent(runId)}&artifact=spec-md` : "";
+  const specJsonUrl = runId ? `/api/download?run_id=${encodeURIComponent(runId)}&artifact=spec-json` : "";
+  const specMarkdown = typeof viewJobResult()?.markdown === "string" ? viewJobResult().markdown : "";
+  const specDocBody = specMarkdown
+    ? `<article class="md-doc">${renderMarkdownLite(specMarkdown)}</article>`
+    : `<div class="doc-empty">${icon("file")}<b>设计规格文档</b><p>点击预览查看本次生成的设计规格 Markdown 正文，或直接下载。</p>${runId ? `<button class="btn ghost small" data-file-url="${specDocUrl}">预览 spec.md</button>` : ""}</div>`;
+  const specPreview = runId ? `<section class="card doc-reader-card spec-preview-card" data-spec-preview>
+    <header class="doc-reader-head">
+      <div><h4>${icon("file")}设计规格预览<span class="count">${esc(spec.spec_id || spec.id || "")} v${esc(spec.version || "")} · spec.md</span></h4>
+        <p class="muted">直接预览本次生成的设计规格正文，核对架构、模块、接口、共享资源与验收绑定。</p></div>
+      <div class="doc-reader-tools">
+        <button class="btn ghost small" data-file-url="${specDocUrl}">预览 spec.md</button>
+        <a class="btn ghost small" href="${specDocUrl}" download>${icon("download")}下载 Markdown</a>
+        <a class="btn ghost small" href="${specJsonUrl}" download>${icon("download")}下载 JSON</a>
+      </div>
+    </header>
+    <div class="doc-panes"><div class="doc-pane" data-doc-pane="spec">${specDocBody}</div></div>
+  </section>` : "";
   const signature = signatureOf(runId);
   const signatureLine = signature
     ? `<p class="sign-line">已签核：<b>${esc(signature.signer || "")}</b> · v${esc(signature.version ?? "—")} · ${esc(signature.at || "")}</p>`
@@ -6831,9 +7903,11 @@ function pageSpec() {
     <div class="stage-layout">
       <div class="stage-main">
         ${escalationCard}
+        ${specPreview}
         ${stageDataCard("整体架构", `<p class="stage-prose">${esc(detailText(spec.architecture))}</p>`)}
         ${stageDataCard("自审查明细", auditDetails({ collapsible: true, hasEscalation: Boolean(escalation) }))}
         <div class="card"><h4>${icon("box")}模块清单<span class="count">${modules.length} 个</span></h4><div class="stage-table-scroll"><table class="grid"><thead><tr><th>模块</th><th>名称</th><th>接口</th><th>估时</th><th>写路径</th><th>验收</th></tr></thead><tbody>${rows}</tbody></table></div></div>
+        ${acceptanceCard}
         ${decisionsCard}
         ${notAdoptedCard}
         ${stageDataCard("明确非目标", detailList("范围边界", spec.non_goals, row =>
@@ -7351,7 +8425,7 @@ function deliveryFilesCard(files, rootDir) {
   return `<section class="card delivery-center-card" data-delivery-files>
     <h4>${icon("package")}成品文件预览与下载<span class="count">${(files || []).length} 个文件</span>
       ${wsRun ? `<span class="badge kind" title="工作区产物所属运行">本次运行 ${esc(wsRun)}</span>` : ""}
-      ${!replay && files && files.length ? `<span style="margin-left:auto"><a class="btn primary small" href="/api/workspace/download" download>${icon("download")}下载全部 (.zip)</a></span>` : ""}</h4>
+      ${!replay && files && files.length ? `<span style="margin-left:auto"><a class="btn primary small" href="/api/workspace/download" download data-download-zip="1">${icon("download")}下载全部 (.zip)</a></span>` : ""}</h4>
     ${runMismatch ? `<div class="gate-banner risk-banner">${icon("alert")}<span>工作区产物属于运行 ${esc(wsRun)}，与当前运行 ${esc(currentRun)} 不一致，请先回到对应运行再下载或运行。</span></div>` : ""}
     ${files && files.length
       ? `<div class="stage-table-scroll"><table class="grid delivery-file-table"><thead><tr><th>文件</th><th>大小</th><th style="text-align:right">预览 / 下载</th></tr></thead><tbody>${rows}</tbody></table></div>
@@ -7440,7 +8514,7 @@ function deliveryGuideCard() {
     ? "回放模式下只读，无法下载当前成品压缩包"
     : "当前工作区暂无可下载的成品文件";
   const downloadAction = canDownload
-    ? `<a class="btn primary delivery-download-btn" href="/api/workspace/download" download>${icon("download")}下载成品压缩包 (.zip)</a>`
+    ? `<a class="btn primary delivery-download-btn" href="/api/workspace/download" download data-download-zip="1">${icon("download")}下载成品压缩包 (.zip)</a>`
     : `<button type="button" class="btn primary delivery-download-btn" disabled title="${esc(disabledReason)}">${icon("download")}下载成品压缩包 (.zip)</button>`;
   const previewButtons = [
     readmePath ? `<button type="button" class="btn subtle" data-file="${esc(readmePath)}">${icon("file")}查看 README.md</button>` : "",
@@ -7465,6 +8539,7 @@ function deliveryGuideCard() {
       ${downloadAction}
       ${previewButtons}
     </div>
+    <p class="delivery-guide-hint muted" data-download-hint>整包与单文件下载会先在页面内完整接收再保存；若 Edge/Chrome 在 100% 后仍显示 .crdownload 或提示「保留」，请在下载栏点「保留」等待系统安全扫描完成，这属于浏览器侧收尾而不是下载内容未完成。</p>
     ${!canDownload ? `<p class="delivery-guide-hint muted">${esc(disabledReason)}。${replay ? "" : "请先完成执行阶段任务并生成产物；当前交付页会持续读取工作区文件。"}</p>` : ""}
     ${(rootDir || quickRunCmd || checkCmd) ? `<div class="delivery-guide-details">
       ${rootDir ? `<div class="delivery-guide-block">
@@ -7599,6 +8674,124 @@ function verificationLogsCard() {
   </section>`;
 }
 
+function deliveryNextAction(p) {
+  const gate = p && p.delivery_gate;
+  if (gate && gate.can_confirm === true) {
+    return { label: "确认交付", hint: "交付清单等待人工确认", run: () => confirmDelivery(true) };
+  }
+  const reasons = gate && Array.isArray(gate.reasons) ? gate.reasons.filter(Boolean) : [];
+  return {
+    label: reasons.length ? `交付被阻断（${reasons.length} 项）` : "交付被阻断",
+    hint: reasons.length ? reasons.slice(0, 2).join("；") : "尚未取得当前版本的有效 T-ACC 与最终语义评审结果",
+    run: () => { S.deliveryTab = "result"; S.view = "process"; selectStage("delivery"); },
+  };
+}
+
+function acceptanceLayersCard() {
+  if (!fullReplay() && !S.betaLoaded && !S.betaLoading) loadBetaArtifacts();
+  const p = viewState() || {};
+  const all = tasks();
+  const layerOf = (kind) => {
+    const rows = all.filter((t) => (t.kind || "code") === kind);
+    const done = rows.filter((t) => t.status === "done").length;
+    const failed = rows.filter((t) => t.status === "failed").length;
+    const blocked = rows.filter((t) => t.status === "blocked").length;
+    const running = rows.filter((t) => t.status === "running").length;
+    const skipped = rows.filter((t) => t.status === "skipped").length;
+    const state = !rows.length ? "none"
+      : (failed || blocked) ? "failed"
+        : ((done + skipped) === rows.length ? "passed" : (running ? "running" : "waiting"));
+    return { rows, done, failed, blocked, running, skipped, state };
+  };
+  const badge = (state, text) => {
+    const cls = { passed: "passed", failed: "failed", running: "running", waiting: "waiting", none: "unverified" }[state] || "unverified";
+    return `<span class="badge ${cls}">${esc(text)}</span>`;
+  };
+  const ids = (rows, states) => rows.filter((t) => states.includes(t.status)).map((t) => t.task_id).slice(0, 8).join("、");
+  const code = layerOf("code");
+  const tests = layerOf("test");
+  const report = S.beta?.report || null;
+  const webEvidence = S.beta?.webEvidence || null;
+  const evidenceRows = Array.isArray(report?.evidence) ? report.evidence : [];
+  const shots = [];
+  const seenShots = new Set();
+  const addShot = (value) => {
+    const path = String(value || "").trim();
+    if (!path || !/\.(png|jpe?g|webp|gif|svg)$/i.test(path) || seenShots.has(path)) return;
+    seenShots.add(path);
+    shots.push(path);
+  };
+  (Array.isArray(webEvidence?.screenshots) ? webEvidence.screenshots : []).forEach(addShot);
+  evidenceRows.filter((row) => row && /\.(png|jpe?g|webp|gif|svg)$/i.test(String(row.path || "")))
+    .forEach((row) => addShot(row.path));
+  const checks = Array.isArray(report?.checks) ? report.checks : [];
+  const passChecks = checks.filter((row) => row && row.status === "passed").length;
+  const reportState = !report ? "none"
+    : (report.status === "passed" ? "passed" : (["failed", "error"].includes(report.status) ? "failed" : "waiting"));
+  const review = finalReviewOf();
+  const reviewVerdict = String((review && (review.verdict || review.status)) || "");
+  const reviewState = !review ? "none"
+    : (reviewVerdict === "passed" ? "passed" : (reviewVerdict === "manual_required" ? "waiting" : "failed"));
+  const reviewLabels = { passed: "通过", issues_found: "发现问题", manual_required: "需人工评审" };
+  const reviewFindings = Array.isArray(review?.findings) ? review.findings.length : 0;
+  const gate = p.delivery_gate || null;
+  const canConfirm = gate?.can_confirm === true;
+  const technicalVerified = gate?.technical_verified === true;
+  const reasons = Array.isArray(gate?.reasons) ? gate.reasons.filter(Boolean) : [];
+  const waiting = p.waiting_on || null;
+  const allTasksDone = all.length > 0 && all.every((t) => ["done", "skipped"].includes(t.status));
+  const anyTaskFailed = all.some((t) => ["failed", "blocked"].includes(t.status));
+  const reportFailed = Boolean(report && ["failed", "error"].includes(report.status));
+  const reviewFailed = Boolean(review && reviewVerdict && reviewVerdict !== "passed");
+  const gateLayerState = (canConfirm || technicalVerified) ? (technicalVerified ? "passed" : "waiting")
+    : ((anyTaskFailed || reportFailed || reviewFailed) ? "failed"
+      : ((waiting || !allTasksDone) ? "waiting" : "failed"));
+  const gateLayerLabel = canConfirm ? (technicalVerified ? "允许确认" : "可确认（未技术验收）")
+    : (gateLayerState === "waiting" ? "暂不可确认" : "禁止确认");
+  const showGateReasons = (!canConfirm || !technicalVerified) && reasons.length > 0;
+  const row = (key, no, title, state, stateText, detailBody) => `<div class="acceptance-layer" data-acceptance-layer="${key}">
+      <div class="acceptance-layer-head"><span class="step-no">${no}</span><b>${esc(title)}</b>${badge(state, stateText)}
+        <span class="grow"></span></div>
+      <div class="acceptance-layer-body">${detailBody}</div>
+    </div>`;
+  const codeBody = `<span class="muted">${code.rows.length ? `${code.done}/${code.rows.length} 个代码任务完成${code.failed ? `，失败：${esc(ids(code.rows, ["failed", "blocked"]))}` : ""}` : "还未生成代码任务"}</span>`;
+  const testBody = `<span class="muted">${tests.rows.length ? `${tests.done}/${tests.rows.length} 个测试任务完成${tests.failed ? `，失败：${esc(ids(tests.rows, ["failed", "blocked"]))}` : ""}` : "还未生成模块测试任务"}</span>`;
+  const shotsHtml = shots.length
+    ? `<div class="tacc-shot-grid">${shots.slice(0, 12).map((path) => {
+      const src = `/api/tacc/evidence?path=${encodeURIComponent(path)}`;
+      return `<a class="tacc-shot" href="${esc(src)}" target="_blank" rel="noopener" title="${esc(path)}"><img src="${esc(src)}" alt="T-ACC 浏览器验收截图" loading="lazy" /></a>`;
+    }).join("")}</div>`
+    : `<span class="muted">暂无浏览器截图证据（CLI/尚未运行浏览器验收）</span>`;
+  const taccBody = `<div class="tacc-layer-detail">
+      <div><b>检查项：</b>${report ? `${passChecks}/${checks.length} 通过` : "尚未生成验收报告"}${report?.exit_code != null ? ` · exit ${esc(report.exit_code)}` : ""}</div>
+      <div><b>HTTP 服务：</b>${webEvidence?.runtime?.url ? `<span class="mono">${esc(webEvidence.runtime.url)}</span>` : `<span class="muted">${webEvidence ? "未记录地址" : "未提供 Web 运行证据"}</span>`}${webEvidence ? ` · 控制台错误 ${Number((webEvidence.console_errors || []).length)} 条` : ""}</div>
+      <div><b>浏览器截图：</b>${shots.length ? `${shots.length} 张` : "0 张"}</div>
+      <div class="tacc-shots">${shotsHtml}</div>
+    </div>`;
+  const reviewBody = `<span class="muted">${review ? `${esc(reviewLabels[reviewVerdict] || reviewVerdict || "已生成")}${reviewFindings ? ` · 发现 ${reviewFindings} 项` : ""}${review.summary ? `：${esc(String(review.summary).slice(0, 120))}` : ""}` : "尚未生成最终语义评审结果"}</span>`;
+  const gateBody = `<div class="acceptance-gate-body">
+      <p>${canConfirm
+        ? (technicalVerified ? "当前版本的 T-ACC、最终语义评审与产物一致性检查均已通过，可以确认交付。"
+          : "后端允许确认交付，但当前没有「技术验收通过」记录。请核对下列说明后再决定是否确认：")
+        : (gateLayerState === "waiting" ? "当前版本暂不可确认交付：尚未完成前置阶段并取得当前版本的验收结果。确认按钮会被禁用，剩余阻断如下："
+          : "当前版本不允许确认交付。确认按钮已禁用，请先消除以下阻断：")}</p>
+      ${showGateReasons ? `<ul class="acceptance-gate-reasons">${reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul>` : ""}
+      ${(!canConfirm && !reasons.length) ? `<p class="muted">尚未取得当前版本的有效验收结果。</p>` : ""}
+      ${waiting ? `<p class="muted">当前等待人工门：${esc(waiting.gate_type || "")} · ${esc(waiting.object_id || "")}（正常等待，不是卡死）。</p>` : ""}
+    </div>`;
+  return `<section class="card acceptance-layers-card" data-acceptance-layers>
+    <header><h4>${icon("layers")}验收状态分层</h4>
+      <span class="muted">代码生成 → 模块测试 → T-ACC 独立验收 → 最终语义评审 → 交付确认</span></header>
+    <div class="acceptance-layer-list">
+      ${row("code", 1, "代码生成", code.state, `${code.done}/${code.rows.length || 0} 完成`, codeBody)}
+      ${row("test", 2, "模块测试", tests.state, `${tests.done}/${tests.rows.length || 0} 完成`, testBody)}
+      ${row("tacc", 3, "T-ACC 独立验收（HTTP + 浏览器）", reportState, report ? String(report.status || "已生成") : "未生成", taccBody)}
+      ${row("review", 4, "最终语义评审", reviewState, review ? (reviewLabels[reviewVerdict] || reviewVerdict || "已生成") : "未生成", reviewBody)}
+      ${row("delivery", 5, "是否允许确认交付", gateLayerState, gateLayerLabel, gateBody)}
+    </div>
+  </section>`;
+}
+
 function deliveryStatStrip(dlv, files, beta) {
   const report = beta?.report || null;
   const status = dlv?.status || "";
@@ -7656,6 +8849,7 @@ function pageDelivery() {
     return `<div class="page delivery-page">
       ${pageHero("成品交付与验收", replay ? "回放模式下只读查看交付状态" : "验收结果、交付产物与验收证据")}
       ${deliveryStatStrip(null, files, S.beta)}
+      ${acceptanceLayersCard()}
       ${tabs}
       ${pane("files", filesPane)}${pane("result", resultPane)}${pane("evidence", evidencePane)}
     </div>`;
@@ -7715,6 +8909,7 @@ function pageDelivery() {
         {passed: "通过", unverified: "未验证", failed: "失败"}[value])).join(""))}
     ${deliveryStatStrip(dlv, files, S.beta)}
     ${feedbackBanner}
+    ${acceptanceLayersCard()}
     ${rejectedBanner}
     ${tabs}
     ${pane("files", filesPane)}${pane("result", resultPane)}${pane("evidence", evidencePane)}
@@ -7819,17 +9014,101 @@ async function loadWorkspace() {
   }
   render();
 }
+/* U01：下载请求绑定当前工程 / 运行 / 修订（代次），过期时提示刷新并同步上下文。 */
+function downloadBinding() {
+  const p = viewState() || {};
+  const runId = String(p.run_id || p.instance_id || S.progressRun || "").trim();
+  const rawRevision = p.revision != null ? p.revision
+    : (p.active_epoch != null ? p.active_epoch : (S.activeEpoch != null ? S.activeEpoch : ""));
+  return {
+    project_id: String(p.project_id || S.activeProjectId || "").trim(),
+    run_id: runId,
+    revision: rawRevision === "" || rawRevision == null ? "" : String(rawRevision),
+  };
+}
+function downloadUrl(base, extra = {}) {
+  const params = new URLSearchParams();
+  const binding = downloadBinding();
+  if (binding.project_id) params.set("project_id", binding.project_id);
+  if (binding.run_id) params.set("run_id", binding.run_id);
+  if (binding.revision) params.set("revision", binding.revision);
+  Object.keys(extra || {}).forEach((key) => {
+    const value = extra[key];
+    if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+  });
+  const query = params.toString();
+  if (!query) return base;
+  return base + (base.includes("?") ? "&" : "?") + query;
+}
+function downloadErrorInfo(status, body) {
+  const rawErr = body && body.error;
+  const errObj = rawErr && typeof rawErr === "object" ? rawErr : null;
+  const code = errObj ? String(errObj.code || "") : (typeof rawErr === "string" ? rawErr : "");
+  const message = (body && typeof body.message === "string" && body.message)
+    || (errObj && typeof errObj.message === "string" && errObj.message)
+    || (typeof rawErr === "string" ? rawErr : "")
+    || code || `HTTP ${status}`;
+  return { code, message };
+}
+function handleDownloadFailure(status, body) {
+  const info = downloadErrorInfo(status, body);
+  const stale = status === 409 || status === 412
+    || /STALE|CONTEXT_CHANGED|VERSION|EXPIRED|RUN_MISMATCH|REVISION/i.test(info.code);
+  if (stale) {
+    toast(`页面已过期：${info.message}。已同步最新工程/运行信息，请核对后重试下载。`, "warn");
+    void syncProjectContext({ forceReload: true, silent: true });
+    return;
+  }
+  toast(`下载失败：${info.message}`, "error");
+}
+function saveBlob(blob, filename) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = filename || "download.bin";
+  document.body.appendChild(link);
+  link.click();
+  setTimeout(() => { URL.revokeObjectURL(link.href); link.remove(); }, 0);
+}
+async function fetchDownloadUrl(url, fallbackName) {
+  try {
+    const response = await fetch(url, { headers: { Accept: "*/*" } });
+    if (!response.ok) {
+      let body = null;
+      try { body = await response.json(); } catch { body = null; }
+      handleDownloadFailure(response.status, body);
+      return false;
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get("Content-Disposition") || "";
+    let name = "";
+    const utf8 = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    if (utf8) { try { name = decodeURIComponent(utf8[1]); } catch { name = ""; } }
+    if (!name) {
+      const plain = disposition.match(/filename="?([^";]+)"?/i);
+      name = plain ? plain[1] : "";
+    }
+    saveBlob(blob, name || fallbackName || "download.bin");
+    return true;
+  } catch (error) {
+    toast(`下载失败：${errorMessage(error)}`, "error");
+    return false;
+  }
+}
+function downloadWorkspaceZip() {
+  return fetchDownloadUrl(downloadUrl("/api/workspace/download"), "ideaflow-delivery.zip");
+}
 async function downloadWorkspaceFile(path) {
   if (!path) return;
   try {
-    const data = await getJson(`/api/file?path=${encodeURIComponent(path)}`);
-    const blob = new Blob([data.content || ""], { type: "text/plain;charset=utf-8" });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = String(path).split("/").pop() || "file.txt";
-    document.body.appendChild(link);
-    link.click();
-    setTimeout(() => { URL.revokeObjectURL(link.href); link.remove(); }, 0);
+    const response = await fetch(downloadUrl("/api/file", { path }), { headers: { Accept: "application/json" } });
+    if (!response.ok) {
+      let body = null;
+      try { body = await response.json(); } catch { body = null; }
+      handleDownloadFailure(response.status, body);
+      return;
+    }
+    const data = await response.json();
+    saveBlob(new Blob([data.content || ""], { type: "text/plain;charset=utf-8" }), String(path).split("/").pop() || "file.txt");
     toast(`已下载 ${path}`, "ok");
   } catch (error) {
     toast(`下载失败：${errorMessage(error)}`, "error");
@@ -9261,29 +10540,55 @@ function renderStatusbar() {
   const p = viewState() || {};
   const req = (S.health && S.health.requirements) || null;
   const orch = (S.health && S.health.orchestrator) || null;
-  const backend = orch && orch.ok
-    ? `<span class="ok">●</span> 编排器 ${esc(orch.upstream)}`
-    : `<span class="bad">●</span> 编排器不可用`;
-  setHTMLIfChanged($("#sbBackend"), `后端 ${backend} · 需求模块 ${req && req.ok ? '<span class="ok">●</span> 在线' : '<span class="bad">●</span> 不可用'}`);
+  const backendOk = Boolean(orch && orch.ok && (!req || req.ok));
+  const backendText = backendOk
+    ? '<span class="ok">●</span> 后端在线'
+    : (orch && orch.ok
+      ? '<span class="warn">●</span> 后端部分不可用'
+      : '<span class="bad">●</span> 后端不可用');
+  const backendEl = $("#sbBackend");
+  setHTMLIfChanged(backendEl, backendText);
+  if (backendEl) {
+    backendEl.title = `编排器 ${orch && orch.ok ? (orch.upstream || "在线") : "不可用"} · 需求模块 ${req && req.ok ? "在线" : "不可用"}`;
+  }
 
   const storage = p.storage || (!fullReplay() && S.summary?.storage);
-  $("#sbStorage").textContent = `存储 ${storage || "未启用"}`;
-  const phaseLabel = p.phase ? ` · 阶段 ${p.phase}` : "";
-  $("#sbPlan").textContent = `计划 ${p.plan_id || "未提供"}${p.plan_version != null ? " v" + p.plan_version : ""}${phaseLabel}`;
+  const storageEl = $("#sbStorage");
+  if (storageEl) {
+    storageEl.hidden = !storage || storage === "未启用";
+    storageEl.textContent = storage ? `存储 ${storage}` : "";
+  }
+  const planEl = $("#sbPlan");
+  if (planEl) {
+    const hasPlan = Boolean(p.plan_id);
+    planEl.hidden = !hasPlan;
+    const phaseLabel = p.phase ? ` · 阶段 ${p.phase}` : "";
+    planEl.textContent = hasPlan
+      ? `计划 ${p.plan_id}${p.plan_version != null ? " v" + p.plan_version : ""}${phaseLabel}` : "";
+  }
   /* 规格用 Progress.spec（编排器当前装配），缺失时才用需求模块的结果 */
   const liveSpec = p.spec || null;
   const specResult = (getResult() || {}).spec || null;
   const specId = (liveSpec && liveSpec.spec_id)
-    || (specResult && (specResult.id || specResult.spec_id)) || p.spec_version;
+    || (specResult && (specResult.id || specResult.spec_id)) || "";
   const specStatus = (liveSpec && liveSpec.status) || (specResult && specResult.status);
-  $("#sbSpec").textContent = `规格 ${specId || "未提供"}`
-    + `${liveSpec && liveSpec.version != null ? " v" + liveSpec.version : ""}`
-    + `${specStatus ? " · " + specStatus : ""}`;
+  const specEl = $("#sbSpec");
+  if (specEl) {
+    specEl.hidden = !specId;
+    specEl.textContent = specId
+      ? `规格 ${specId}`
+        + `${liveSpec && liveSpec.version != null ? " v" + liveSpec.version : ""}`
+        + `${specStatus ? " · " + specStatus : ""}` : "";
+  }
 
   const gates = gateSummary();
   const ok = gates.filter((g) => g.state === "ok").length;
   const warn = gates.filter((g) => g.state === "warn").length;
   const unknown = gates.filter((g) => g.state === "unknown").length;
+  const gatesEl = $("#sbGates");
+  if (gatesEl) {
+    gatesEl.hidden = ["discussion", "snapshot", "draft", "review"].includes(S.stage);
+  }
   setHTMLIfChanged($("#sbGates"), `质量门禁：<span class="${warn ? "warn" : "ok"}">${ok} 通过</span>`
     + (warn ? ` · <span class="warn">${warn} 待处理</span>` : "")
     + (unknown ? ` · <span class="muted">${unknown} 未提供</span>` : ""));
@@ -10164,7 +11469,8 @@ async function startNewRun() {
       await resetPreviousRun(status);
     }
     status.textContent = "需求基线闭环中：审查 → 修订 → 复核 → 门禁 → 快照/PRD/规格…";
-    const payload = { idea, flow: "spec", live, await_answers: false };
+    const payload = { idea, flow: "spec", live, await_answers: false,
+      require_snapshot_confirmation: true };
     if (confirmedBy) payload.confirmed_by = confirmedBy;
     if (allocatedRunId) payload.run_id = allocatedRunId;
     if (useReqCliBackend(live)) payload.backend = "cli";
@@ -10412,6 +11718,62 @@ function bindStaticEvents() {
       selectStage(S.feedbackDiscussion?.returnStage || "spec");
       return;
     }
+    const snapshotConfirmBtn = event.target.closest("[data-confirm-snapshot]");
+    if (snapshotConfirmBtn) {
+      confirmSnapshot(snapshotConfirmBtn.dataset.confirmSnapshot || runIdOf(),
+        snapshotConfirmBtn.dataset.snapshotVersion,
+        snapshotConfirmBtn.dataset.snapshotHash);
+      return;
+    }
+    const changeAction = event.target.closest("[data-change-compose],[data-change-refresh]");
+    if (changeAction) {
+      const runId = changeAction.dataset.changeCompose || changeAction.dataset.changeRefresh;
+      if (changeAction.dataset.changeCompose) composeChangeRequest(runId);
+      else void loadFeedback(runId, true);
+      return;
+    }
+    const previewAction = event.target.closest(
+      "[data-change-confirm],[data-change-supplement],[data-change-withdraw]");
+    if (previewAction) {
+      const changeId = previewAction.dataset.changeConfirm
+        || previewAction.dataset.changeSupplement || previewAction.dataset.changeWithdraw;
+      const runId = previewAction.dataset.changeRun
+        || previewAction.closest("[data-change-requests-card]")?.dataset.changeRequestsCard
+        || runIdOf();
+      const actionName = previewAction.dataset.changeConfirm ? "confirm_change"
+        : (previewAction.dataset.changeSupplement ? "supplement_change" : "withdraw_change");
+      if (actionName === "supplement_change") {
+        composeChangeSupplement(runId, changeId);
+        return;
+      }
+      const requestPayload = {run_id: runId, action: actionName,
+        change_request_id: changeId, actor: "界面用户"};
+      if (actionName === "confirm_change") {
+        requestPayload.preview_id = previewAction.dataset.previewId || "";
+        requestPayload.source_version = Number(previewAction.dataset.sourceVersion);
+        requestPayload.source_hash = previewAction.dataset.sourceHash || "";
+      }
+      previewAction.disabled = true;
+      postJson(FEEDBACK_ENDPOINT, requestPayload)
+        .then(async (response) => {
+          await loadFeedback(runId, true);
+          const dispatched = await activateChangeResume(response, runId);
+          const message = actionName === "confirm_change"
+            ? (dispatched ? (response?.existing ? "恢复任务已在执行" : "已确认修改预览，恢复任务已启动")
+              : "已确认修改预览")
+            : (actionName === "supplement_change" ? "已提交补充说明" : "已撤回人工输入");
+          toast(message, "ok");
+        })
+        .catch(async (error) => {
+          await loadFeedback(runId, true);
+          const detail = error?.body?.error || {};
+          if (detail.job_id) await activateChangeResume(detail, runId);
+          else await pollProgress();
+          toast(errorMessage(error), "error");
+        })
+        .finally(() => { previewAction.disabled = false; });
+      return;
+    }
     const feedbackAction = event.target.closest("[data-feedback-compose],[data-feedback-refresh],[data-feedback-apply],[data-feedback-view]");
     if (feedbackAction) {
       const runId = feedbackAction.closest("[data-feedback-run]").dataset.feedbackRun;
@@ -10506,6 +11868,8 @@ function bindStaticEvents() {
       if (task) onTaskOp(taskBtn.dataset.taskOp, task);
       return;
     }
+    const downloadZipBtn = ev.target.closest("[data-download-zip]");
+    if (downloadZipBtn) { ev.preventDefault(); downloadWorkspaceZip(); return; }
     const downloadFileBtn = ev.target.closest("[data-download-file]");
     if (downloadFileBtn) { downloadWorkspaceFile(downloadFileBtn.dataset.downloadFile); return; }
     const fileBtn = ev.target.closest("[data-file]");
@@ -10679,6 +12043,15 @@ function bindStaticEvents() {
   $("#view-graph").addEventListener("click", (ev) => {
     const row = ev.target.closest("[data-stage]");
     if (row) selectStage(row.dataset.stage);
+  });
+  $("#view-process").addEventListener("input", (ev) => {
+    const target = ev.target;
+    if (!target || !target.dataset) return;
+    if (target.dataset.baselineApprovedBy !== undefined) {
+      S.baselineApprovalForm.approvedBy = target.value;
+    } else if (target.dataset.baselineReason !== undefined) {
+      S.baselineApprovalForm.reason = target.value;
+    }
   });
   document.querySelector(".rail").addEventListener("click", (ev) => {
     const entry = ev.target.closest("[data-obs]");
@@ -11106,10 +12479,15 @@ function renderModelPanel() {
         <option value="api">API</option><option value="cli">CLI Bot</option>
         ${orchBackend === "mock" ? '<option value="mock">Mock</option>' : ""}
       </select></label><span class="muted">支持在下方为每个需求/编排角色自由绑定任意 API 模型或本地 CLI Bot；编排后端选 CLI Bot 时保存会自动同步本机 CLI 配置并热生效。</span></div>
+      <div class="model-bulk"><label>Agentic 执行模型（Route B）
+        <select id="agenticProfile"><option value="">跟随默认 CLI Bot</option>${draftModels.profiles.filter(p => isCliProfile(p)).map(p => `<option value="${esc(p.id)}" ${p.id === (draftModels.agentic_profile || "") ? "selected" : ""}>${esc(profileDisplayName(p))}</option>`).join("")}</select></label>
+        <span class="muted">仅列出本机 CLI Bot；默认使用你选的配置（当前为 WorkBuddy/codebuddy）。</span></div>
       <div class="model-bulk"><label>一键全部设为 <select id="bulkProfile">${profileOptions("", "选择配置")}</select></label> <button id="applyBulk" class="btn">应用</button></div><div class="binding-grid">` +
       Object.entries(modelRoles).map(([m, roles])=>`<section><h3>${m==="requirements"?"需求模块（产品与架构部）":"编排器（研发与测试部）"}</h3>`+
       Object.entries(roles).map(([r,label])=>`<label>${label}<select data-module="${m}" data-role="${r}">${profileOptions(draftModels.bindings[m]?.[r],r==="default"?"未分配":"跟随模块默认")}</select></label>`).join("")+"</section>").join("")+"</div>";
     const backend = $("#orchBackend");
+    const agenticSel = $("#agenticProfile");
+    if (agenticSel) agenticSel.onchange = () => { draftModels.agentic_profile = agenticSel.value; };
     backend.value = orchBackend;
     backend.onchange = async () => {
       backend.disabled = true;
@@ -11254,6 +12632,7 @@ function renderModelPanel() {
         probeResults.delete(p.id);
         discoveredModels.delete(p.id);
         for(const group of Object.values(draftModels.bindings)) for(const r in group) if(group[r]===p.id)group[r]="";
+        if (draftModels.agentic_profile === p.id) draftModels.agentic_profile = "";
         renderModelPanel();
       };
       row.querySelector(".probe").onclick=async()=>{
@@ -11326,6 +12705,7 @@ function renderModelPanel() {
       probeResults.delete(p.id);
       discoveredModels.delete(p.id);
       for(const group of Object.values(draftModels.bindings)) for(const r in group) if(group[r]===p.id)group[r]="";
+      if (draftModels.agentic_profile === p.id) draftModels.agentic_profile = "";
       renderModelPanel();
     };
     row.querySelector(".probe").onclick=async()=>{

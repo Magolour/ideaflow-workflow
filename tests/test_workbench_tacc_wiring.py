@@ -1,5 +1,6 @@
 """Workbench approval, scaffolded execution, independent gate attempts and read-only reports."""
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -26,6 +27,9 @@ class WiringTest(unittest.TestCase):
         self.a.auto_deps = False
         self.a.provider = TranscriptProvider(SPECS / "wordcount.transcript.json")
         self.raw = (SPECS / "wordcount.spec.json").read_bytes()
+        env = patch.dict(os.environ, IDEAFLOW_EXECUTION_MODE="legacy")
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_invalid_categories_stop_before_profile(self):
         import testgen

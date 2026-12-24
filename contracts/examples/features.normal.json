@@ -8,41 +8,80 @@
       "id": "F-01",
       "name": "聊天会话",
       "description": "一对一与群聊的消息收发、未读与撤回",
-      "source_refs": ["CLM-001", "OPT-A"],
+      "source_refs": [
+        "R-01"
+      ],
       "inferred": true,
-      "priority": "high"
+      "priority": "high",
+      "requirement_refs": [
+        "R-01"
+      ],
+      "evidence_refs": [
+        "CLM-001",
+        "OPT-A"
+      ]
     },
     {
       "id": "F-02",
       "name": "好友通讯录",
       "description": "添加好友、备注、分组与黑名单",
-      "source_refs": ["CLM-004"],
+      "source_refs": [
+        "R-01"
+      ],
       "inferred": true,
-      "priority": "high"
+      "priority": "high",
+      "requirement_refs": [
+        "R-01"
+      ],
+      "evidence_refs": [
+        "CLM-004"
+      ]
     },
     {
       "id": "F-03",
       "name": "朋友圈",
       "description": "图文发布、可见范围与点赞评论",
-      "source_refs": ["CLM-007", "OPT-B"],
+      "source_refs": [
+        "R-01"
+      ],
       "inferred": true,
-      "priority": "medium"
+      "priority": "medium",
+      "requirement_refs": [
+        "R-01"
+      ],
+      "evidence_refs": [
+        "CLM-007",
+        "OPT-B"
+      ]
     },
     {
       "id": "F-04",
       "name": "账号与登录",
       "description": "注册、登录、设备管理与安全设置",
-      "source_refs": ["R-01"],
+      "source_refs": [
+        "R-01"
+      ],
       "inferred": false,
-      "priority": "high"
+      "priority": "high",
+      "requirement_refs": [
+        "R-01"
+      ]
     },
     {
       "id": "F-05",
       "name": "消息通知",
       "description": "新消息提醒、免打扰与通知设置",
-      "source_refs": ["CLM-009"],
+      "source_refs": [
+        "R-01"
+      ],
       "inferred": true,
-      "priority": "medium"
+      "priority": "medium",
+      "requirement_refs": [
+        "R-01"
+      ],
+      "evidence_refs": [
+        "CLM-009"
+      ]
     }
   ],
   "created_at": "2026-11-25T10:00:00+08:00"

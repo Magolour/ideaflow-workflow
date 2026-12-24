@@ -1,6 +1,7 @@
 """Opt-in, workspace-based execution of frozen IdeaFlow tasks."""
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 import ast
 import hashlib
@@ -19,7 +20,7 @@ import time
 import threading
 from weakref import WeakValueDictionary
 
-from codegen import match_module
+from codegen import match_module as _match_module
 import assembly
 import scaffold_check
 import testgen
@@ -37,6 +38,70 @@ class AgenticExecutionError(RuntimeError):
         super().__init__(f"{code}: {detail}")
 
 
+class _FairRLock:
+    """FIFO 公平可重入锁：按到达顺序授予工作区访问权，避免并发任务被后继任务插队饥饿。"""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._owner: int | None = None
+        self._depth = 0
+        self._waiters: deque[object] = deque()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        me = threading.get_ident()
+        with self._cond:
+            if self._owner == me:
+                self._depth += 1
+                return True
+            if self._owner is None and not self._waiters:
+                self._owner = me
+                self._depth = 1
+                return True
+            if not blocking:
+                return False
+            token = object()
+            self._waiters.append(token)
+            deadline = None if timeout is None or timeout < 0 else (time.monotonic() + timeout)
+            try:
+                while not (self._owner is None and self._waiters and self._waiters[0] is token):
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            self._waiters.remove(token)
+                            if self._owner is None and self._waiters:
+                                self._cond.notify_all()
+                            return False
+                        self._cond.wait(remaining)
+                    else:
+                        self._cond.wait()
+                self._waiters.popleft()
+                self._owner = me
+                self._depth = 1
+                return True
+            except BaseException:
+                if token in self._waiters:
+                    self._waiters.remove(token)
+                    if self._owner is None and self._waiters:
+                        self._cond.notify_all()
+                raise
+
+    def release(self) -> None:
+        me = threading.get_ident()
+        with self._cond:
+            if self._owner != me:
+                raise RuntimeError("cannot release un-acquired lock")
+            self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+                self._cond.notify_all()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
 _LOCKS = WeakValueDictionary()
 _LOCK_GUARD = threading.Lock()
 
@@ -44,52 +109,118 @@ _LOCK_GUARD = threading.Lock()
 def _workspace_lock(out_dir):
     key = Path(out_dir).resolve()
     with _LOCK_GUARD:
-        return _LOCKS.setdefault(key, threading.RLock())
+        return _LOCKS.setdefault(key, _FairRLock())
 
 
 def is_agentic_mode() -> bool:
-    return os.getenv("IDEAFLOW_EXECUTION_MODE", "").strip().lower() == "agentic"
+    """Route B 是默认执行模式；仅在显式关闭时才回退 Legacy。"""
+    value = os.getenv("IDEAFLOW_EXECUTION_MODE", "").strip().lower()
+    return value not in {"legacy", "off", "0", "false", "no"}
+
+
+def _resolve_executable(name: str) -> str:
+    """把 Windows 的 .cmd/.bat 启动器解析为可安全 spawn 的命令前缀。"""
+    exe = shutil.which(name)
+    if exe:
+        suffix = Path(exe).suffix.lower()
+        if suffix in {".cmd", ".bat"}:
+            shell = shutil.which("cmd") or shutil.which("cmd.exe")
+            if not shell:
+                raise AgenticExecutionError("CLI_START_FAILED", "Windows 上找不到 cmd.exe")
+            return [shell, "/d", "/s", "/c", exe]
+        if suffix == ".ps1":
+            shell = shutil.which("powershell") or shutil.which("pwsh")
+            if not shell:
+                raise AgenticExecutionError("CLI_START_FAILED", "Windows 上找不到 PowerShell")
+            return [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", exe]
+    return [exe] if exe else []
+
+
+def _profile_map(data: dict) -> dict:
+    raw = data.get("profiles", data) if isinstance(data, dict) else {}
+    if isinstance(raw, list):
+        return {str(item.get("id")): item for item in raw if isinstance(item, dict) and item.get("id")}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _workbuddy_agentic_command(command: list[str], model: str) -> list[str]:
+    """从 WorkBuddy 文本配置推导可编辑工作区的 agentic 调用参数。"""
+    if any(arg in {"--permission-mode", "--dangerously-skip-permissions", "-y"} for arg in command):
+        return list(command)
+    argv = list(command)
+    if "-p" not in argv and "--print" not in argv:
+        argv.append("-p")
+    argv += ["--permission-mode", "acceptEdits", "--tools", "default",
+             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+    if model:
+        argv += ["--model", model]
+    return argv
 
 
 def resolve_agentic_cli(repo_root: Path | None = None) -> dict:
     root = repo_root or Path(__file__).resolve().parents[3]
     override = os.getenv("IDEAFLOW_AGENTIC_CLI_CMD", "").strip()
     profile = {}
+    agentic_kind = ""
     try:
         if override:
             command = json.loads(override) if override.startswith("[") else [override]
         else:
-            config = root / "cli-config.local.json"
+            configured = os.getenv("IDEAFLOW_CLI_CONFIG", "").strip()
+            candidates = ([Path(configured)] if configured else
+                          [root / "cli-config.local.json",
+                           root / "output" / "cli-config.local.json"])
+            config = next((path for path in candidates if path.is_file()), candidates[-1])
             data = json.loads(config.read_text(encoding="utf-8-sig")) if config.is_file() else {}
-            profiles = data.get("profiles", data)
-            profile_id = os.getenv("IDEAFLOW_AGENTIC_PROFILE", "").strip() or "cli-codex-astra"
-            if isinstance(profiles, list):
-                profile = next((p for p in profiles if p.get("id") == profile_id), {})
+            agentic = data.get("agentic_cli") if isinstance(data, dict) else None
+            profiles = _profile_map(data)
+            selected = (os.getenv("IDEAFLOW_AGENTIC_PROFILE", "").strip()
+                        or (data.get("agentic_profile") if isinstance(data, dict) else "") or "")
+            if isinstance(agentic, dict) and agentic.get("command"):
+                profile = {**agentic, **agentic.get("cli_config", {})}
+                command = profile.get("command")
+            elif selected and selected in profiles:
+                profile = profiles[selected]
+                profile = {**profile, **profile.get("cli_config", {})}
+                command = profile.get("agentic_command") or profile.get("command")
             else:
-                profile = profiles.get(profile_id, {})
-            profile = {**profile, **profile.get("cli_config", {})}
-            command = profile.get("command") or ["codex"]
+                profile = profiles.get("cli-codex-astra", {})
+                profile = {**profile, **profile.get("cli_config", {})}
+                command = profile.get("command") or ["codex"]
             if isinstance(command, str):
                 command = [command]
+            if not profile.get("agentic_command") and command:
+                first = Path(str(command[0])).stem.lower()
+                protocol = str(profile.get("protocol") or "").lower()
+                if first in {"codebuddy", "codebuddy-code"} or protocol == "workbuddy-jsonl":
+                    agentic_kind = "workbuddy"
+                elif first == "codex":
+                    agentic_kind = "codex"
         if not isinstance(command, list) or not command or not all(
                 isinstance(s, str) and s.strip() for s in command):
             raise ValueError("command 必须为非空参数数组")
+        if agentic_kind == "workbuddy":
+            command = _workbuddy_agentic_command(command, str(profile.get("model") or ""))
     except (ValueError, OSError, AttributeError, TypeError) as exc:
         raise AgenticExecutionError("CLI_CONFIG_INVALID", str(exc)) from exc
-    exe = shutil.which(command[0])
+    prefix = _resolve_executable(command[0])
+    exe = prefix[0] if prefix else ""
     if not exe and not override:
         exe = shutil.which("codex") or shutil.which("agy")
-        command = [exe]
+        prefix = [exe] if exe else []
+        command = [exe] if exe else command
     if not exe:
         raise AgenticExecutionError("CLI_START_FAILED", "未找到 Agentic CLI，请配置 IDEAFLOW_AGENTIC_CLI_CMD")
-    model = os.getenv("IDEAFLOW_AGENTIC_MODEL", "").strip() or profile.get("model") or "gpt-6.3-astra"
+    fallback_model = "codebuddy" if agentic_kind == "workbuddy" else "gpt-6.3-astra"
+    model = os.getenv("IDEAFLOW_AGENTIC_MODEL", "").strip() or profile.get("model") or fallback_model
     if not isinstance(model, str):
         raise AgenticExecutionError("CLI_CONFIG_INVALID", "model 必须为字符串")
-    return {"command": [exe, *command[1:]], "model": model}
+    return {"command": [*prefix, *command[1:]], "model": model}
 
 
 def prepare_agentic(out_dir: Path, spec: dict) -> dict:
-    scaffold = scaffold_contract.build_scaffold_contract(spec, created_at=spec.get("created_at"))
+    scaffold = scaffold_contract.build_scaffold_contract(
+        spec, created_at=spec.get("created_at"), physical_assets=True)
     previous = file_scope.resolve_inside(out_dir, "scaffold_contract.json")
     if previous.is_file():
         stored = json.loads(previous.read_bytes())
@@ -258,6 +389,25 @@ def _default_timeout(default: int = 480) -> int:
     return default
 
 
+def logical_modules(scaffold):
+    return [row for m in (scaffold or {}).get("modules", []) for row in m.get("shared_tasks") or [m]]
+
+
+def match_module(scaffold, task):
+    if not scaffold:
+        return None
+    rows = logical_modules(scaffold)
+    return _match_module(dict(scaffold, modules=rows), task)
+
+
+def _asset_paths(module):
+    if module.get("shared_tasks"):
+        return list(dict.fromkeys(p for row in module["shared_tasks"] for p in _asset_paths(row)))
+    if module.get("scope_kind") == "asset_bundle":
+        return list(module["owned_paths"])
+    return [module["file_path"], *module.get("additional_files", [])]
+
+
 def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
              feedback_repair: bool = False, target_module: dict | None = None):
     root = out_dir.resolve()
@@ -265,9 +415,15 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
     if feedback_repair and task.get("write_paths"):
         paths = list(task.get("write_paths") or [])
     elif module.get("file_path"):
-        paths = [module["file_path"]]
+        paths = _asset_paths(module)
     else:
         paths = list(task.get("write_paths") or [])
+    if (module and (build.get("profile") or {}).get("capability") == "static_web"
+            and task.get("write_paths") and task.get("task_id") != "ASSEMBLE"):
+        declared = set(_asset_paths(module))
+        paths = [file_scope.normalize(p) for p in task["write_paths"]]
+        if not set(paths) <= declared:
+            raise AgenticExecutionError("PATH_VIOLATION", str(sorted(set(paths) - declared)))
     if not paths:
         raise AgenticExecutionError("MISSING_TARGET", "未指定目标文件")
     allowed = list(paths)
@@ -277,21 +433,28 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
     before = {p: p.read_bytes() for p in targets if p.is_file()}
     acc = [a for a in spec.get("acceptance", []) if isinstance(a, dict)
            and a.get("id") in module.get("acceptance_ids", [])]
+    schema_owner = scaffold_contract.identify_shared_schema_owner(spec, build.get("scaffold"))
+    schema_rule = scaffold_contract.shared_schema_prompt_rule(spec, build.get("scaffold"), module)
     context = {k: task.get(k) for k in ("task_id", "name", "requirement_refs", "acceptance_items")}
     context.update(module=module, acceptance=acc, write_paths=paths)
     change_ctx = task.get("change_context")
     if isinstance(change_ctx, dict) and change_ctx:
         context["confirmed_change"] = change_ctx
+    if schema_owner:
+        context["shared_schema_owner"] = schema_owner
     has_py = any(str(p).endswith(".py") for p in allowed)
     prompt = (f"仅允许写入 write_paths={json.dumps(allowed, ensure_ascii=False)}\n"
               f"依据下方 context、scaffold_contract.json 及已有依赖模块实现本任务冻结接口与验收"
               f"（仅在需求细节不明确时按需查阅 {root / 'spec.json'}，勿通读整份大文件；聚焦本模块职责）。\n"
               + json.dumps(context, ensure_ascii=False) +
+              (f"\n{schema_rule}" if schema_rule else "") +
               "\n禁止更改冻结编排文件：" + "、".join(_FROZEN) +
               "。不得伪造证据。"
               + ("Python 文件必须自行执行 python -m py_compile 和 python -B -m unittest，清理本次产生的字节码，"
                  "失败则修复并复测，全绿后简报命令与结果。Python 行宽不超过 100 字符。" if has_py else
                  "当前目标为非 Python 前端/静态资源文件，聚焦修改目标文件本身，无需运行 Python 单测。"))
+    if not has_py:
+        prompt += "\n先阅读已有文件，增量实现当前模块，保留其他模块已实现的行为与 DOM。"
     if isinstance(change_ctx, dict) and change_ctx:
         prompt += ("\n【用户交付后变更/返修指令】本工程已有可运行代码，请先阅读目标文件现状再做最小化增量修改，"
                    "严禁破坏未提及的既有功能与接口，严禁删除或弱化冻结测试。变更上下文："
@@ -379,6 +542,25 @@ def repair_task(out_dir: Path, spec: dict, build: dict, task: dict, failure_evid
                 runner=None, timeout: int | None = None) -> dict:
     effective_timeout = _default_timeout() if timeout is None else timeout
     module = match_module(build["scaffold"], task)
+    if (module and not module.get("test_file")
+            and (build.get("profile") or {}).get("capability") == "static_web"):
+        paths = list(task.get("write_paths") or _asset_paths(module))
+        if not set(paths) <= set(_asset_paths(module)):
+            raise AgenticExecutionError("PATH_VIOLATION", str(paths))
+        fixed = dict(task, write_paths=paths, design_refs=[module["module_id"]])
+        with _workspace_lock(out_dir):
+            result = execute_feedback_repair_batch(
+                out_dir, spec, build, [fixed], paths, runner=runner,
+                timeout=effective_timeout, failure=failure_evidence)
+            if build.get("assembled") or (out_dir / "manifest.json").is_file():
+                refresh_agentic_g1(out_dir)
+            first = result["changed_files"][0]
+            data = file_scope.resolve_inside(out_dir, first).read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            return dict(result, path=first, changed=True, committed=True, candidate_hash=digest,
+                        content_hash=digest, lines=len(data.splitlines()), tests_unchanged=True,
+                        round=task.get("repair_round") or 1, notes="Static browser checks passed",
+                        detail="Static browser checks passed")
     if not module or not module.get("test_file"):
         module = _resolve_repair_module_from_evidence(build["scaffold"], failure_evidence)
     if not module or not module.get("test_file"):
@@ -513,6 +695,12 @@ def _entry_ok(root, entry):
     path = file_scope.resolve_inside(root, entry)
     if not path.is_file() or not path.read_bytes().strip():
         return False
+    if path.suffix.lower() == ".html":
+        try:
+            source = path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            return False
+        return bool(re.search(r"<(?:!doctype\s+html|html|body)\b", source, re.I))
     if path.suffix == ".py":
         try:
             compile(path.read_bytes(), entry, "exec")
@@ -562,12 +750,97 @@ def _module_acceptance(module, rows):
             yield row["id"]
 
 
+def _static_steps(row):
+    """Compile observable instructions from the frozen ACC, never from generated HTML."""
+    steps = []
+    action = str(row.get("action") or row.get("input") or "")
+    selector = r"#[a-zA-Z_][\w-]*"
+    for op, value in re.findall(rf"(click|点击|press|按下)\s*({selector}|[A-Za-z0-9]+)", action, re.I):
+        if op.lower() in {"press", "按下"}:
+            steps.append({"action": "press", "key": value})
+        elif value.startswith("#"):
+            steps.append({"action": "click", "selector": value})
+    expected = str(row.get("expected") or row.get("criterion") or "").strip()
+    match = re.fullmatch(rf"({selector})\s*(?:=|显示|为)\s*(.+)", expected)
+    if match:
+        steps.append({"action": "expect_text", "selector": match[1], "text": match[2]})
+    elif re.fullmatch(selector, expected):
+        steps.append({"action": "expect_selector", "selector": expected})
+    elif expected:
+        text = re.sub(r"^(?:页面)?(?:文本)?(?:出现|显示|包含)\s*", "", expected)
+        if text.strip():
+            steps.append({"action": "expect_text", "text": text.strip()})
+    return steps
+
+
+def _static_cases(spec, entry, cases):
+    if any(c["executor"] not in {"page", "browser"} for c in cases):
+        raise AgenticExecutionError("INVALID_CASE_MAPPING", "Static checks must use page or browser")
+    covered = {(acc, c["category"]) for c in cases for acc in c["acceptance_ids"]}
+    only_pages = bool(cases) and all(c["executor"] == "page" for c in cases)
+    force_browser = only_pages and all(any(acc == row["id"] for acc, _ in covered)
+                                       for row in spec["acceptance"])
+    for row in spec["acceptance"]:
+        acc = row["id"]
+        categories = testgen.acceptance_categories(row)
+        category = "normal" if "normal" in categories else categories[0]
+        if (acc, category) in covered and not force_browser:
+            continue
+        steps = _static_steps(row)
+        if not any(s["action"].startswith("expect_") for s in steps):
+            raise AgenticExecutionError("INVALID_CASE_MAPPING", f"{acc}: missing observable expectation")
+        if not any(c["executor"] == "page" for c in cases):
+            cases.append(dict(acc=acc, category=category, executor="page", test_ref=f"web:entry:{entry}",
+                              execution={"path": "/" + entry, "method": "GET"},
+                              expected={"status": 200, "contains": ["<title", "<script"]}))
+        cases.append(dict(acc=acc, category=category, executor="browser", test_ref=f"web:browser:{acc}",
+                          execution={"steps": [{"action": "goto", "path": "/" + entry},
+                              {"action": "expect_selector", "selector": "head title:not(:empty)", "state": "attached"},
+                              {"action": "expect_selector", "selector": "script[src],script:not(:empty)", "state": "attached"},
+                              *steps], "timeout_ms": 3000, "fail_on_console_error": True},
+                          expected={"status": "passed"}))
+    return cases
+
+
+def _probe_static(root, spec, build, timeout):
+    import web_project
+    from t_acc_pipeline import static_http_tools
+    StaticHTTPAdapter, run_cases = static_http_tools()
+    profile = build["profile"]
+    modules = build["scaffold"]["modules"]
+    assets = {name: dict(file_path=name, language=scaffold_contract.ASSET_SUFFIXES[Path(name).suffix.lower()])
+              for module in modules for name in _asset_paths(module)}
+    web_project._assemble_static_assets(root, profile, {"modules": list(assets.values())},
+                                        contract=profile["delivery_contract"])
+    cases = build_agentic_case_mapping(root, spec, build["scaffold"], profile, write=False)["cases"]
+    checks = [c for c in cases if c["executor"] in {"page", "browser"}]
+    if not checks:
+        raise AgenticExecutionError("INVALID_CASE_MAPPING", "missing static checks")
+    adapter = StaticHTTPAdapter()
+    session = adapter.start(root, contract={"entry": profile["entry_file"]})
+    try:
+        health = adapter.health_check(session)
+        if health["status"] != "passed":
+            raise AgenticExecutionError("INVALID_ENTRY", str(health))
+        results = run_cases(checks, root, deadline=time.monotonic() + timeout,
+                            web={"adapter": adapter, "session": session})
+        failed = [r for r in results if r["status"] != "passed"]
+        if failed:
+            raise AgenticExecutionError("STATIC_CHECK_FAILED", str(failed[0])[:2000])
+        return dict(kind="static_web", status="passed", url=session.url, http_status=health["status_code"],
+                    cases=[r["case_id"] for r in results])
+    finally:
+        adapter.stop(session)
+
+
 def _external_cases(spec, profile):
     if profile["capability"] == "cli":
         from workbench_tacc import canonical_cli_external_cases
         return profile.get("external_cases") or canonical_cli_external_cases(spec, profile["entry_file"])
     web = profile.get("web") or {}
     cases = testgen.web_check_external_cases(spec, profile)
+    if profile["capability"] == "static_web" and profile["entry_file"].lower().endswith(".html"):
+        return _static_cases(spec, profile["entry_file"], cases)
     if profile["capability"] == "web_service":
         health = web["health_path"]
         rows = [r for r in spec["acceptance"] if "normal" in testgen.acceptance_categories(r)]
@@ -751,7 +1024,12 @@ def build_agentic_case_mapping(out_dir: Path, spec: dict, scaffold: dict, profil
         add([acc], kind, ref, "unit", module_ids=[mid],
             executor="cli", execution={}, expected={"exit_code": 0})
     for raw in _external_cases(spec, profile):
-        add(raw.get("acceptance_ids") or [raw["acc"]], raw["category"], raw["test_ref"], "external",
+        ids = raw.get("acceptance_ids") or [raw["acc"]]
+        links = {}
+        if profile["capability"] == "static_web":
+            links["module_ids"] = [m["module_id"] for m in logical_modules(scaffold)
+                                   if set(ids).intersection(m.get("acceptance_ids", []))]
+        add(ids, raw["category"], raw["test_ref"], "external", **links,
             executor=raw.get("executor", "cli"), execution=raw["execution"], expected=raw["expected"],
             **{k: raw[k] for k in ("source_ref", "oracle_ref", "timeout_seconds") if k in raw})
     doc = testgen.build_case_mapping_document(entries)
@@ -793,8 +1071,10 @@ def _assemble(out_dir, spec, build, runner, timeout):
         for name in (build["profile"].get("delivery_contract", {}).get("required_artifacts") or [])
         if _is_concrete_artifact_path(name)
     ]
+    module_files = {path for m in build["scaffold"]["modules"]
+                    for path in _asset_paths(m)}
     missing = [name for name in required if name != entry and not file_scope.resolve_inside(root, name).is_file()
-               and name not in {m["file_path"] for m in build["scaffold"]["modules"]}]
+               and name not in module_files]
     valid = _entry_ok(root, entry)
     probed = False
     if valid and web:
@@ -839,6 +1119,8 @@ def _assemble(out_dir, spec, build, runner, timeout):
         files = list(execution_contract.workspace_files(root))
         readme.write_text(assembly.generate_readme(manifest, scaffold, files, profile),
                           encoding="utf8", newline="\n")
+    if profile["capability"] == "static_web":
+        _probe_static(root, spec, build, timeout)
     refresh_agentic_g1(root)
     build["scaffold_check"] = scaffold_check.check_scaffold(root)
     return manifest
@@ -846,6 +1128,15 @@ def _assemble(out_dir, spec, build, runner, timeout):
 
 def refresh_agentic_g1(root: Path):
     manifest = json.loads(file_scope.resolve_inside(root, "app_manifest.json").read_bytes())
+    pf_path = file_scope.resolve_inside(root, "project_files.json")
+    if pf_path.is_file() or (manifest.get("delivery_contract") or {}).get("capability") == "static_web":
+        current_files = sorted(
+            p.relative_to(root).as_posix()
+            for p in root.rglob("*")
+            if p.is_file() and p.relative_to(root).as_posix() != "manifest.json"
+            and not assembly.excluded(p.relative_to(root))
+        )
+        assembly.write_json(pf_path, {"files": sorted(set(current_files) | {"project_files.json"})})
     assembly.write_g1_manifest(root, manifest)
     problems = assembly.verify_g1_manifest(root)
     if problems:
@@ -979,7 +1270,7 @@ def commit_candidate_files(out_dir: Path, candidate_root: Path, allowed_write_pa
 def execute_feedback_repair_batch(out_dir: Path, spec: dict, build: dict, tasks: list[dict],
                                   allowed_write_paths: list[str], *, runner=None,
                                   timeout: int | None = None, journal_dir: Path | None = None,
-                                  fault_after_index: int | None = None) -> dict:
+                                  fault_after_index: int | None = None, failure=None) -> dict:
     """迭代级候选副本返修：所有任务在隔离副本完成并自检通过后一次性原子提交。"""
     root = out_dir.resolve()
     effective_timeout = _default_timeout() if timeout is None else timeout
@@ -1013,13 +1304,17 @@ def execute_feedback_repair_batch(out_dir: Path, spec: dict, build: dict, tasks:
                     )
                 scoped_task = dict(task, write_paths=task_paths)
                 res = _execute(cand, spec, build, scoped_task, runner, effective_timeout,
-                               feedback_repair=True)
+                               feedback_repair=True, failure=failure)
                 task_results.append({"task_id": task.get("task_id"), **res})
             changed = _validate_candidate_paths(baseline, execution_contract.workspace_files(cand),
                                                 allowed_set)
             if not changed:
                 raise AgenticExecutionError("NO_EFFECTIVE_CHANGE", "用户意见未产生有效代码改动")
             _self_check_candidate_files(cand, changed, build, timeout=effective_timeout)
+            if (build.get("profile") or {}).get("capability") == "static_web":
+                _probe_static(cand, spec, build, effective_timeout)
+                if execution_contract.workspace_files(root) != baseline:
+                    raise AgenticExecutionError("CONFLICT", "Workspace changed during static verification")
             committed = commit_candidate_files(
                 root, cand, list(allowed_set), baseline_files=baseline,
                 journal_dir=journal_dir, fault_after_index=fault_after_index,
@@ -1070,6 +1365,8 @@ def verify_agentic_delivery(out_dir: Path, spec: dict, build: dict, *, timeout: 
                 raise AgenticExecutionError("NO_TESTS", "缺少 CLI 单元测试")
             if build["profile"]["capability"] == "web_service":
                 checks.append(probe_upgrade(root, spec, build, deadline - time.monotonic()))
+            elif build["profile"]["capability"] == "static_web":
+                checks.append(_probe_static(root, spec, build, deadline - time.monotonic()))
     except (OSError, ValueError, RuntimeError, SyntaxError, subprocess.SubprocessError) as exc:
         checks.append({"kind": "error", "status": "failed", "detail": str(exc)})
     passed = all(row["status"] == "passed" for row in checks)

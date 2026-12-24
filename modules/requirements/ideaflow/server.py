@@ -35,6 +35,7 @@ from .cli_process import CliControl
 from .confirm import confirm_spec
 from .contracts import (CONSENSUS_LABEL, DIVERGENCE_LABEL, SEVERITY_LABEL,
                         STANCE_LABEL, ContractError)
+from .change_requests import ChangeRequestStore, human_inputs_alignment
 from .feedback import FeedbackStore
 from .pipeline import clarify_questions, run
 from .render_html import PAPER_CSS, document_html, render_markdown
@@ -49,8 +50,8 @@ from .resume import resume_final_gate
 from .drafts import Draft
 from .snapshot import Snapshot, load as load_snapshot
 from .tradeoffs import build_tradeoffs
-from .specflow import CASE_NAMES, load_case, run as run_spec
-from .storage import content_hash, read_json, write_json
+from .specflow import CASE_NAMES, classify_stop, load_case, run as run_spec
+from .storage import content_hash, now_iso, read_json, write_json
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 STATIC_TYPES = {
@@ -75,11 +76,13 @@ from . import replay as requirement_replay
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, message: str) -> None:
+    def __init__(self, status: int, code: str, message: str,
+                 detail: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.detail = dict(detail or {})
 
 
 # ---------------------------------------------------------------- 任务模型
@@ -99,6 +102,7 @@ def _default_live_progress() -> dict[str, Any]:
         "completed_spec_steps": [],
         "current_action": "",
         "output_repair": "",
+        "stage_steps": [],
         "batches": {"total": 0, "done": [], "current": "", "failed": ""},
     }
 
@@ -117,6 +121,7 @@ def _copy_live_progress(lp: dict[str, Any]) -> dict[str, Any]:
         "completed_spec_steps": list(lp.get("completed_spec_steps") or []),
         "current_action": lp.get("current_action", ""),
         "output_repair": lp.get("output_repair", ""),
+        "stage_steps": [dict(row) for row in (lp.get("stage_steps") or []) if isinstance(row, dict)],
         "batches": {
             "total": int((lp.get("batches") or {}).get("total") or 0),
             "done": list((lp.get("batches") or {}).get("done") or []),
@@ -146,9 +151,12 @@ class Job:
     cli_profiles: dict | None = None
     await_answers: bool = False
     confirm_inputs: bool = False
+    require_snapshot_confirmation: bool = False
     answer_timeout: float = 0.0
     llm: dict[str, str] | None = None
     state: str = "queued"
+    waiting_type: str = ""
+    waiting_message: str = ""
     paused: bool = False
     _parked: bool = False
     _paused_at: float = 0.0
@@ -254,6 +262,8 @@ class Job:
         with self._answer_lock:
             self.pending_questions = items
             self.state = "awaiting_human"
+            self.waiting_type = "clarification"
+            self.waiting_message = f"等待人工答复：{len(items)} 项"
             self.state_version += 1
             self._continue_requested = False
             self._answer_event.clear()
@@ -276,6 +286,8 @@ class Job:
                     self.pending_questions = []
                     self._continue_requested = False
                     self.state = "running"
+                    self.waiting_type = ""
+                    self.waiting_message = ""
                     self.state_version += 1
                     return answers
                 if wait == 0:
@@ -286,6 +298,8 @@ class Job:
                     self.pending_questions = []
                     self._continue_requested = False
                     self.state = "running"
+                    self.waiting_type = ""
+                    self.waiting_message = ""
                     self.state_version += 1
                     self.log("等待人工答复超时")
                     return answers
@@ -306,6 +320,8 @@ class Job:
                 raise ContractError("BLOCKING_UNANSWERED",
                                     f"仍有 {len(waiting)} 个阻断项未答复", "question_id")
             self._continue_requested = True
+            self.waiting_type = ""
+            self.waiting_message = ""
             self.state_version += 1
             self._answer_event.set()
             return {"state": "running", "state_version": self.state_version}
@@ -439,14 +455,51 @@ class Job:
                         lp["done_roles"].remove(role)
                     if role not in lp["failed_roles"]:
                         lp["failed_roles"].append(role)
-            elif etype == "spec_step_start":
-                lp["spec_step"] = event.get("spec_step", "")
+            elif etype in {"spec_step_start", "stage_progress"}:
+                phase = str(event.get("phase") or lp.get("phase") or "")
+                spec_step = str(event.get("spec_step") or lp.get("spec_step") or "")
+                if phase:
+                    lp["phase"] = phase
+                if spec_step:
+                    lp["spec_step"] = spec_step
+                message = str(event.get("message") or "")
+                if message:
+                    lp["current_action"] = message
+                if etype == "spec_step_start" or message:
+                    steps = lp.setdefault("stage_steps", [])
+                    for row in steps:
+                        if (row.get("phase") == phase and row.get("spec_step") == spec_step
+                                and row.get("status") == "running"
+                                and row.get("label") != message):
+                            row["status"] = "done"
+                    if message:
+                        steps.append({
+                            "phase": phase, "spec_step": spec_step,
+                            "label": message, "status": "running",
+                            "at": event.get("at") or time.time(),
+                        })
+                        if len(steps) > 200:
+                            del steps[:-200]
             elif etype == "spec_step_end":
                 step = event.get("spec_step", "")
+                phase = str(event.get("phase") or lp.get("phase") or "")
                 if step and step not in lp["completed_spec_steps"]:
                     lp["completed_spec_steps"].append(step)
+                for row in lp.get("stage_steps") or []:
+                    if row.get("phase") == phase and row.get("spec_step") == step:
+                        row["status"] = "done"
                 if step == "done":
                     lp["spec_step"] = "done"
+            elif etype == "spec_waiting":
+                message = str(event.get("message") or "等待人工确认")
+                lp["current_action"] = message
+                lp["waiting_type"] = str(event.get("reason") or "change_preview")
+                lp["waiting_message"] = message
+                lp["active_roles"] = []
+            elif etype == "spec_resumed":
+                lp.pop("waiting_type", None)
+                lp.pop("waiting_message", None)
+                lp["current_action"] = str(event.get("message") or "正在恢复执行")
             elif etype == "batch_start":
                 batches = lp.setdefault("batches", {"total": 0, "done": [], "current": "", "failed": ""})
                 batches["total"] = int(event.get("batch_total") or batches.get("total") or 0)
@@ -518,7 +571,15 @@ class Job:
             "state": self.state,
             **self.pause_status(),
             "run_id": self.run_dir.name if self.run_dir else None,
-            "waiting_state": "awaiting_approval" if self.state == "awaiting_human" else "",
+            "waiting_state": (
+                "awaiting_change_preview"
+                if self.state == "awaiting_human" and self.waiting_type == "change_preview"
+                else ("awaiting_snapshot_confirmation"
+                      if self.state == "awaiting_human"
+                      and self.waiting_type == "snapshot_confirmation"
+                      else ("awaiting_approval" if self.state == "awaiting_human" else ""))),
+            "waiting_type": self.waiting_type,
+            "waiting_message": self.waiting_message,
             "flow": self.flow,
             "case": self.case,
             "live": self.live,
@@ -544,8 +605,11 @@ class Job:
             live = (_live_run_payload(self.run_dir)
                     if self.flow == "spec" and self.run_dir is not None else None)
             if discussion is not None:
+                live_discussion = deepcopy(discussion)
+                if self.run_dir is not None:
+                    live_discussion["human_inputs"] = _human_inputs_for_run(self.run_dir)
                 live = {**(live or {"run_id": payload["run_id"], "live": True}),
-                        "discussion": deepcopy(discussion)}
+                        "discussion": live_discussion}
             if live:
                 payload["live_result"] = live
         return payload
@@ -576,7 +640,97 @@ class JobStore:
 
     def get(self, job_id: str) -> Job | None:
         with self.lock:
-            return self._jobs.get(job_id)
+            job = self._jobs.get(job_id)
+        if job is not None:
+            return job
+        return self._restore_job(job_id)
+
+    def _restore_job(self, job_id: str) -> Job | None:
+        """服务重启后按 job_meta 恢复最近失败/等待的任务，供恢复按钮继续使用。"""
+        if not isinstance(job_id, str) or not job_id:
+            return None
+        root = self.checkpoints.root
+        if not root.is_dir():
+            return None
+        for meta_path in root.glob("*/job_meta.json"):
+            try:
+                data = read_json(meta_path)
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(data, dict) or str(data.get("job_id") or "") != job_id:
+                continue
+            run_id = str(data.get("run_id") or meta_path.parent.name)
+            try:
+                target = self.checkpoints.target(run_id)
+            except ValueError:
+                continue
+            if not target.is_dir():
+                continue
+            state = str(data.get("state") or "error")
+            if state not in {"error", "awaiting_human", "done", "cancelled"}:
+                continue
+            checkpoint = max(
+                (target / "discussion").glob("*/checkpoint.json"),
+                key=lambda path: path.stat().st_mtime_ns, default=None)
+            if checkpoint is None and (target / "checkpoint.json").is_file():
+                checkpoint = target / "checkpoint.json"
+            cli_profiles = None
+            if str(data.get("backend") or "api") == "cli":
+                try:
+                    cli_profiles = cli_settings({}, probe=False)[0]
+                except ContractError:
+                    cli_profiles = None
+            job = Job(
+                id=job_id,
+                idea=str(data.get("idea") or ""),
+                constraints=list(data.get("constraints") or []),
+                answers=dict(data.get("answers") or {}),
+                max_rounds=int(data.get("max_rounds") or 6),
+                threshold=float(data.get("threshold") or 0.7),
+                flow=str(data.get("flow") or "proposal"),
+                case=data.get("case"),
+                confirmed_by=data.get("confirmed_by"),
+                live=bool(data.get("live")),
+                backend=str(data.get("backend") or "api"),
+                cli_profiles=cli_profiles,
+                await_answers=bool(data.get("await_answers")),
+                confirm_inputs=bool(data.get("confirm_inputs")),
+                require_snapshot_confirmation=bool(data.get("require_snapshot_confirmation")),
+                answer_timeout=float(data.get("answer_timeout") or 0.0),
+                state=state,
+                waiting_type=str(data.get("waiting_type") or ""),
+                waiting_message=str(data.get("waiting_message") or ""),
+                answered_questions=list(data.get("answered_questions") or []),
+                live_progress=dict(data.get("live_progress") or _default_live_progress()),
+                run_dir=target,
+                checkpoint=checkpoint if checkpoint and checkpoint.is_file() else None,
+                finished_at=time.time() if state in {"error", "done", "cancelled"} else None,
+                _lock=self.lock,
+                _store=self.checkpoints,
+                resume_artifacts=True,
+            )
+            if state == "error":
+                flow = read_json(target / "flow.json") if (target / "flow.json").is_file() else {}
+                flow = flow if isinstance(flow, dict) else {}
+                flow_error = flow.get("error") if isinstance(flow.get("error"), dict) else {}
+                code = str(flow_error.get("code") or "GROUP_FAILED")
+                message = str(flow_error.get("message") or "任务失败")
+                detail = flow.get("details") if isinstance(flow.get("details"), dict) else {}
+                if not detail:
+                    detail = {
+                        "stage": flow.get("failed_stage") or "",
+                        "design_repair_tasks": flow.get("design_repair_tasks") or [],
+                        "failed_groups": flow.get("failed_groups") or [],
+                    }
+                job.error = {
+                    "code": code, "message": message, "path": "",
+                    **self._failure_details(job, code, message, detail),
+                }
+            with self.lock:
+                self._jobs[job_id] = job
+                self._runs[run_id] = target
+            return job
+        return None
 
     def record_answers(self, job: Job) -> None:
         """把人工答复落到运行目录，并让清单与目录保持一致。"""
@@ -683,7 +837,20 @@ class JobStore:
 
     def jobs_for(self, target):
         with self.lock:
-            return [job for job in self._jobs.values() if job.run_dir == target]
+            return [job for job in self._jobs.values()
+                    if job.run_dir is not None and _same_path(job.run_dir, target)]
+
+    def shutdown_workers(self, timeout: float = 5.0) -> None:
+        jobs = list(self._jobs.values())
+        for job in jobs:
+            worker = job._worker
+            if worker is not None and worker.is_alive():
+                job.cancel()
+        deadline = time.monotonic() + timeout
+        for job in jobs:
+            worker = job._worker
+            if worker is not None and worker.is_alive():
+                worker.join(max(0.05, deadline - time.monotonic()))
 
     def rollback(self, target, cid):
         self.checkpoints.find(target.name, cid)
@@ -702,6 +869,13 @@ class JobStore:
 
     def _execute(self, job: Job) -> None:
         job.state = "running"
+        job.waiting_type = ""
+        job.waiting_message = ""
+        job.error = None
+        job.finished_at = None
+        job.result = None
+        job.live_progress.pop("waiting_type", None)
+        job.live_progress.pop("waiting_message", None)
         job.wait_if_paused()
 
         def progress(message: str) -> None:
@@ -719,7 +893,7 @@ class JobStore:
             try:
                 agent = self._agent(job)
             except ContractError as error:
-                self._fail(job, error.code, error.message, error.path)
+                self._fail(job, error.code, error.message, error.path, error.detail)
                 return
         try:
             result = run(job.idea, constraints=job.constraints, out_dir=self.runs_dir,
@@ -731,7 +905,7 @@ class JobStore:
                          answer_gate=job.wait_for_answers,
                          on_run_dir=lambda path: self.attach_run(job, path.name, path))
         except ContractError as error:
-            self._fail(job, error.code, error.message, error.path)
+            self._fail(job, error.code, error.message, error.path, error.detail)
             return
         except Exception as error:  # noqa: BLE001 - 任何异常都要变成可读的失败信息
             self._fail(job, "INTERNAL_ERROR", f"{type(error).__name__}: {error}", "")
@@ -758,7 +932,7 @@ class JobStore:
             try:
                 agent = self._agent(job)
             except ContractError as error:
-                self._fail(job, error.code, error.message, error.path)
+                self._fail(job, error.code, error.message, error.path, error.detail)
                 return
         try:
             raw = load_case(job.case) if job.case else job.idea
@@ -772,14 +946,17 @@ class JobStore:
                               await_answers=job.await_answers, confirm_inputs=job.confirm_inputs,
                               on_checkpoint=job.milestone,
                               answer_gate=job.wait_for_answers,
-                              on_run_dir=lambda path: self.attach_run(job, path.name, path))
+                              on_run_dir=lambda path: self.attach_run(job, path.name, path),
+                              require_snapshot_confirmation=job.require_snapshot_confirmation)
         except ContractError as error:
-            self._fail(job, error.code, error.message, error.path)
+            self._fail(job, error.code, error.message, error.path, error.detail)
             return
         except Exception as error:  # noqa: BLE001
             self._fail(job, "INTERNAL_ERROR", f"{type(error).__name__}: {error}", "")
             return
 
+        if self._settle_spec_waiting(job, result):
+            return
         self.attach_run(job, result.run_id, result.out_dir)
         self.record_answers(job)
         job.log("完成：规格与审查记录已写入运行目录", self)
@@ -787,6 +964,45 @@ class JobStore:
         job.result = result.payload
         job.state = "done"
         job.persist()
+
+    def _settle_spec_waiting(self, job: Job, result: Any) -> bool:
+        payload = getattr(result, "payload", None) or {}
+        waiting_type = str(payload.get("waiting_type") or "").strip()
+        if not waiting_type and payload.get("awaiting_human_input"):
+            waiting_type = "change_preview"
+        waiting = bool(
+            (payload.get("awaiting_human_input") or payload.get("status") == "awaiting_human")
+            and waiting_type in {"change_preview", "snapshot_confirmation"})
+        if not waiting:
+            return False
+        self.attach_run(job, result.run_id, result.out_dir)
+        job.run_dir = result.out_dir
+        checkpoints = sorted(
+            (result.out_dir / "discussion").glob("*/checkpoint.json"),
+            key=lambda entry: entry.stat().st_mtime_ns, reverse=True)
+        if checkpoints:
+            job.checkpoint = checkpoints[0]
+        elif (result.out_dir / "checkpoint.json").is_file():
+            job.checkpoint = result.out_dir / "checkpoint.json"
+        job.result = payload
+        job.error = None
+        job.waiting_type = waiting_type
+        default_message = ("需求快照已生成，请确认后继续生成方案与规格。"
+                           if waiting_type == "snapshot_confirmation"
+                           else "修改预览已生成，请确认、补充或撤回。")
+        job.waiting_message = str(payload.get("waiting_message") or default_message)
+        job.pending_questions = []
+        job.finished_at = None
+        with self.lock:
+            job.state = "awaiting_human"
+            job.state_version += 1
+            job.live_progress["active_roles"] = []
+            job.live_progress["current_action"] = job.waiting_message
+            job.live_progress["waiting_type"] = waiting_type
+            job.live_progress["waiting_message"] = job.waiting_message
+        job.persist()
+        job.log(f"等待人工确认：{job.waiting_message}", self)
+        return True
 
     @staticmethod
     def _agent(job: Job):
@@ -801,7 +1017,8 @@ class JobStore:
         config = job.llm or {}
         return LLMAgent(**config)
 
-    def _fail(self, job: Job, code: str, message: str, path: str) -> None:
+    def _fail(self, job: Job, code: str, message: str, path: str,
+              detail: Any = None) -> None:
         if job._cancelled:
             raise _JobCancelled
         job.log(f"失败：{code} {message}", self)
@@ -809,22 +1026,44 @@ class JobStore:
         if job.flow == "spec" and job.run_dir:
             latest = max((job.run_dir / "discussion").glob("*/checkpoint.json"),
                          key=lambda entry: entry.stat().st_mtime_ns, default=None)
-            if latest and (path == "discussion" or not latest.with_name("run.json").exists()):
+            if latest and (path == "discussion" or not latest.with_name("run.json").exists()
+                           or (job.run_dir / "snapshot.json").is_file()):
                 checkpoint = latest
         job.checkpoint = checkpoint if checkpoint and checkpoint.is_file() else None
-        details = self._failure_details(job, code, message)
+        details = self._failure_details(job, code, message, detail)
         job.error = {"code": code, "message": message, "path": path, **details}
         job.finished_at = time.time()
         job.state = "error"
         job.persist()
 
     @staticmethod
-    def _failure_details(job: Job, code: str, message: str) -> dict[str, Any]:
+    def _failure_details(job: Job, code: str, message: str,
+                         detail: Any = None) -> dict[str, Any]:
         """给前端展示真实失败诊断：剩余问题、修复次数、停止原因与可恢复位置。"""
+        error_detail = detail if isinstance(detail, dict) else {}
+        classified = classify_stop(code, error_detail)
+        flow_data: dict[str, Any] = {}
+        if job.flow == "spec" and job.run_dir:
+            try:
+                candidate = read_json(job.run_dir / "flow.json")
+                if isinstance(candidate, dict):
+                    flow_data = candidate
+            except (OSError, ValueError, TypeError):
+                flow_data = {}
+        recoverable_hint = bool(
+            error_detail.get("recoverable")
+            or (job.run_dir and any((job.run_dir / name).is_file() for name in (
+                "race.json", "features_state.json", "features.json", "model_cache.json"))))
         details: dict[str, Any] = {
-            "recoverable": bool(job.checkpoint is not None),
+            "recoverable": bool(job.checkpoint is not None) or recoverable_hint,
             "failure_class": "",
             "stop_reason": "",
+            "stop_status": "",
+            "next_action": "",
+            "failed_stage": "",
+            "valid_upstream": [],
+            "design_repair_tasks": [],
+            "failed_groups": [],
             "current_action": "",
             "remaining_issues": [],
             "repair_count": 0,
@@ -839,13 +1078,40 @@ class JobStore:
             "budget_exhausted": False,
             "retry_allowed": False,
         }
-        if code in {"INTERNAL_ERROR", "RESULT_ERROR"}:
-            details["failure_class"] = "internal_error"
-        elif code in {"REQUIREMENT_GATE_FAILED", "TECHNICAL_ERROR"}:
-            details["failure_class"] = "verification_failed"
-        elif code in {"CLI_AUTH_REQUIRED", "CLI_NOT_CONFIGURED", "MODEL_AUTH_FAILED",
-                      "MODEL_QUOTA", "LLM_NOT_CONFIGURED"}:
-            details["failure_class"] = "provider_error"
+        details["failure_class"] = classified["failure_class"]
+        details["stop_reason"] = classified["stop_reason"]
+        details["stop_status"] = classified["stop_status"]
+        details["next_action"] = classified["next_action"]
+        details["failed_stage"] = str(error_detail.get("stage") or "")
+        details["design_repair_tasks"] = [
+            row for row in (error_detail.get("design_repair_tasks") or []) if isinstance(row, dict)
+        ]
+        details["failed_groups"] = [
+            row for row in (error_detail.get("failed_groups") or []) if isinstance(row, dict)
+        ]
+        if flow_data:
+            flow_error = flow_data.get("error") if isinstance(flow_data.get("error"), dict) else {}
+            previous = {
+                "stop_status": str(flow_data.get("stop_status") or flow_data.get("stop_reason") or ""),
+                "stop_reason": str(flow_data.get("stop_reason") or ""),
+                "failure_class": str(flow_data.get("failure_class") or ""),
+                "failed_stage": str(flow_data.get("failed_stage") or ""),
+                "code": str(flow_error.get("code") or ""),
+                "message": str(flow_error.get("message") or ""),
+                "next_action": str(flow_data.get("next_action") or ""),
+                "design_repair_tasks": deepcopy(flow_data.get("design_repair_tasks") or []),
+                "failed_groups": deepcopy(flow_data.get("failed_groups") or []),
+                "valid_upstream": deepcopy(flow_data.get("valid_upstream") or []),
+            }
+            same_as_current = (
+                previous["code"] == code
+                and previous["stop_status"] == classified["stop_status"])
+            if any(previous.values()) and not same_as_current:
+                details["previous_failure"] = previous
+            elif previous.get("valid_upstream"):
+                details["valid_upstream"] = previous["valid_upstream"]
+        if code in {"REQUIREMENT_GATE_FAILED", "TECHNICAL_ERROR"}:
+            details["failure_class"] = classified["failure_class"]
         if job.checkpoint is not None:
             try:
                 data = read_json(job.checkpoint)
@@ -864,8 +1130,13 @@ class JobStore:
                     } for row in open_issues[:8]]
                     details["repair_count"] = sum(
                         int(row.get("fix_attempts") or 0) for row in issues)
-                    details["stop_reason"] = str(baseline.get("stop_reason") or "")
-                    details["current_action"] = details["stop_reason"] or code
+                    baseline_stop = str(baseline.get("stop_reason") or "")
+                    if baseline_stop and classified["failure_class"] in {
+                            "verification_failed", "internal_error"}:
+                        details["stop_reason"] = baseline_stop
+                        details["current_action"] = baseline_stop
+                    elif not details["stop_reason"]:
+                        details["stop_reason"] = baseline_stop or details["stop_reason"]
                     details["baseline_version"] = baseline.get("version")
                     budget = baseline.get("budget") or {}
                     details["budget_exhausted"] = bool(
@@ -893,7 +1164,8 @@ class JobStore:
                            if details.get("attempt_started_at") else 0.0))
                     gate = baseline.get("gate") or {}
                     classes = list((gate.get("failure_classes") or {}).values())
-                    if classes:
+                    if classes and classified["failure_class"] in {
+                            "verification_failed", "internal_error"}:
                         details["failure_class"] = classes[0]
                     conflicts = []
                     for row in open_issues:
@@ -942,13 +1214,18 @@ class JobStore:
                 pass
         if not details["stop_reason"]:
             details["stop_reason"] = details["failure_class"] or code
+        if not details["stop_status"]:
+            details["stop_status"] = details["failure_class"] or classified["stop_status"]
+        if (classified["failure_class"] not in {"verification_failed", "internal_error"}
+                and details["failure_class"] == classified["failure_class"]):
+            details["current_action"] = classified.get("next_action") or message[:160]
         if not details["current_action"]:
-            details["current_action"] = message[:160]
+            details["current_action"] = details.get("next_action") or message[:160]
         if job.backend == "mock":
             details["offline_template"] = True
         details["retry_allowed"] = bool(
             details.get("recoverable") and not details.get("budget_exhausted")
-            and details.get("failure_class") != "provider_error")
+            and details.get("failure_class") not in {"provider_error", "export_corrupt"})
         return details
 
     def retry(self, job: Job, *, expected_state_version: int | None = None,
@@ -999,6 +1276,13 @@ class JobStore:
             job.state = "running"
             job.error = None
             job.finished_at = None
+            job.waiting_type = ""
+            job.waiting_message = ""
+            job.result = None
+            if job.flow == "spec":
+                job.resume_artifacts = True
+            job.live_progress.pop("waiting_type", None)
+            job.live_progress.pop("waiting_message", None)
             job.state_version += 1
         self._start(job, self._retry_execute)
 
@@ -1030,7 +1314,7 @@ class JobStore:
             try:
                 agent = self._agent(job)
             except ContractError as error:
-                self._fail(job, error.code, error.message, error.path)
+                self._fail(job, error.code, error.message, error.path, error.detail)
                 return
         if job.flow == "spec":
             self._retry_spec(job, agent)
@@ -1044,7 +1328,7 @@ class JobStore:
                                        on_progress_event=lambda event: job.apply_progress_event(event, self))
             payload = _result_payload(result)
         except ContractError as error:
-            self._fail(job, error.code, error.message, error.path)
+            self._fail(job, error.code, error.message, error.path, error.detail)
             return
         except Exception as error:  # noqa: BLE001
             self._fail(job, "INTERNAL_ERROR", f"{type(error).__name__}: {error}", "")
@@ -1066,6 +1350,8 @@ class JobStore:
                               case_name=job.case, progress=lambda message: job.log(message, self),
                               agent=agent, confirm=job.confirmed_by, discuss=True, answers=job.answers,
                               await_answers=job.await_answers, confirm_inputs=job.confirm_inputs,
+                              require_snapshot_confirmation=job.require_snapshot_confirmation,
+                              resume_artifacts=True,
                               on_checkpoint=job.milestone,
                               answer_gate=job.wait_for_answers,
                               on_run_dir=lambda path: self.attach_run(job, path.name, path),
@@ -1074,10 +1360,12 @@ class JobStore:
                               target_dir=job.run_dir, cache_path=cache, checkpoint=job.checkpoint)
             payload = result.payload
         except ContractError as error:
-            self._fail(job, error.code, error.message, error.path)
+            self._fail(job, error.code, error.message, error.path, error.detail)
             return
         except Exception as error:  # noqa: BLE001
             self._fail(job, "INTERNAL_ERROR", f"{type(error).__name__}: {error}", "")
+            return
+        if self._settle_spec_waiting(job, result):
             return
         self.attach_run(job, result.run_id, result.out_dir)
         self.record_answers(job)
@@ -1314,11 +1602,11 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
         raise ApiError(400, "TOO_MANY_ANSWERS", "答复最多 20 条")
 
     try:
-        max_rounds = int(payload.get("max_rounds", 2))
+        max_rounds = int(payload.get("max_rounds", 6))
     except (TypeError, ValueError):
         raise ApiError(400, "INVALID_FIELD", "讨论轮次必须是整数") from None
-    if not 1 <= max_rounds <= 4:
-        raise ApiError(400, "INVALID_FIELD", "讨论轮次应在 1—4 之间")
+    if not 1 <= max_rounds <= 8:
+        raise ApiError(400, "INVALID_FIELD", "讨论轮次应在 1—8 之间")
 
     try:
         threshold = float(payload.get("threshold", 0.7))
@@ -1327,6 +1615,10 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
     if not 0.3 <= threshold <= 1.0:
         raise ApiError(400, "INVALID_FIELD", "共识阈值应在 0.3—1.0 之间")
 
+    require_snapshot_confirmation = bool(
+        payload.get("require_snapshot_confirmation")
+        if payload.get("require_snapshot_confirmation") is not None
+        else payload.get("pause_after_snapshot"))
     raw_confirmer = payload.get("confirmed_by")
     confirmed_by = (_clean_text(raw_confirmer, field="确认人", limit=80) or None
                     if raw_confirmer is not None else None)
@@ -1338,6 +1630,7 @@ def _parse_generate(payload: Any, runtime=None) -> dict[str, Any]:
             "cli_profiles": cli_profiles,
             "await_answers": await_answers, "answer_timeout": answer_timeout,
             "confirm_inputs": await_answers and payload.get("confirm_inputs", "run_id" in payload) is True,
+            "require_snapshot_confirmation": require_snapshot_confirmation,
             "llm": llm_config}
 
 
@@ -1518,7 +1811,25 @@ def resolve_history_run(base: Path, run_id: str, *,
     return None
 
 
-def _discussion_view(board: dict[str, Any] | None, events: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _human_inputs_for_run(folder: Path) -> list[dict[str, Any]]:
+    path = Path(folder) / "change_requests.json"
+    if not path.is_file():
+        return []
+    try:
+        data = _read_json(path)
+    except (OSError, ValueError, TypeError):
+        return []
+    rows = data.get("requests") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return []
+    clean = [row for row in rows if isinstance(row, dict)]
+    return sorted(clean, key=lambda row: (int(row.get("sequence") or 0),
+                                          str(row.get("created_at") or "")))
+
+
+def _discussion_view(board: dict[str, Any] | None, events: list[dict[str, Any]],
+                     human_inputs: list[dict[str, Any]] | None = None
+                     ) -> dict[str, Any] | None:
     """把黑板与讨论事件折成前端要的 discussion 结构（历史运行也能回看讨论）。"""
     if not board:
         return None
@@ -1572,6 +1883,7 @@ def _discussion_view(board: dict[str, Any] | None, events: list[dict[str, Any]])
         "issues": list(baseline_obj.get("issues") or []),
         "revisions": list(baseline_obj.get("revisions") or []),
         "events": list(events or []),
+        "human_inputs": list(human_inputs or []),
         "divergence": board.get("divergence") or {},
         "termination": board.get("termination"),
         "consensus": board.get("consensus") or {},
@@ -1675,7 +1987,7 @@ def load_run(base: Path, run_id: str) -> dict[str, Any] | None:
             if isinstance(row, dict):
                 drafts.append(row)
     reviews = _read_json(folder / "review.json") or {}
-    discussion = _discussion_view(board, events or []) or {}
+    discussion = _discussion_view(board, events or [], _human_inputs_for_run(folder)) or {}
     history = {"snapshot": [], "spec": []}
     for name, key, pattern in (("snapshot", "snapshot", "snapshot.v*.json"),
                                ("spec", "spec", "spec.v*.json")):
@@ -1732,23 +2044,158 @@ def _legacy_options(target, checkpoint):
     return data
 
 
+def _is_active_execution_job(job: Job) -> bool:
+    if job._cancelled:
+        return False
+    if job.state in {"queued", "running"}:
+        return True
+    if job.state == "awaiting_human" and job.waiting_type not in {
+            "change_preview", "snapshot_confirmation"}:
+        return job._worker is None or job._worker.is_alive()
+    return False
+
+
+def _waiting_change_preview_job(store: JobStore, target: Path) -> Job | None:
+    jobs = [job for job in store.jobs_for(target)
+            if not job._cancelled and job.state == "awaiting_human"
+            and job.waiting_type == "change_preview"]
+    return max(jobs, key=lambda job: job.started_at, default=None)
+
+
+def _controlled_repair_request(body):
+    if not isinstance(body, dict):
+        return None
+    for key in ("repair", "controlled_repair", "targeted_repair"):
+        if key in body and body[key]:
+            value = body[key]
+            return value if isinstance(value, dict) else {"requested": value}
+    mode = str(body.get("mode") or "").strip()
+    if mode in {"repair", "targeted_repair", "controlled_repair"}:
+        return {"mode": mode, "requested": body.get("tasks") or body.get("targets") or []}
+    return None
+
+
+def _repair_attempt_dirs(target: Path) -> list[Path]:
+    return sorted(path for path in target.parent.glob(f"{target.name}-repair-*")
+                  if path.is_dir())
+
+
+def _existing_repair_attempt(target: Path, fingerprint: str) -> Path | None:
+    for path in reversed(_repair_attempt_dirs(target)):
+        try:
+            meta = read_json(path / "attempt.json") or {}
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(meta, dict) or meta.get("request_fingerprint") != fingerprint:
+            continue
+        try:
+            flow = read_json(path / "flow.json") or {}
+        except (OSError, ValueError, TypeError):
+            flow = {}
+        if _finished(path) and str(flow.get("status") or "") in {"confirmed", "done"}:
+            return path
+    return None
+
+
+def _create_repair_attempt(target: Path, repair: dict[str, Any], fingerprint: str) -> Path:
+    suffix = 2
+    while True:
+        candidate = target.parent / f"{target.name}-repair-{suffix}"
+        if not candidate.exists():
+            break
+        suffix += 1
+    shutil.copytree(target, candidate)
+    snapshot = _read_json(candidate / "snapshot.json") or {}
+    spec = _read_json(candidate / "spec.json") or {}
+    meta = {
+        "attempt_id": candidate.name,
+        "kind": "controlled_repair",
+        "parent_run_id": target.name,
+        "parent_dir": str(target),
+        "request": repair,
+        "request_fingerprint": fingerprint,
+        "source_snapshot_ref": {"snapshot_id": snapshot.get("snapshot_id"),
+                                "version": snapshot.get("version"),
+                                "hash": snapshot.get("hash")},
+        "source_spec_ref": {"spec_id": spec.get("spec_id"),
+                            "version": spec.get("version"), "hash": spec.get("hash")},
+        "created_at": now_iso(),
+    }
+    write_json(candidate / "attempt.json", meta)
+    return candidate
+
+
+def _same_path(left: Any, right: Any) -> bool:
+    """Windows 短名/长名与不同写法指向同一目录时必须视为同一运行。"""
+    if left is None or right is None:
+        return False
+    try:
+        return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(
+            str(Path(right).resolve()))
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(
+            os.path.abspath(str(right)))
+
+
+def _latest_finished_job(store, target):
+    jobs = [job for job in store.jobs_for(target)
+            if job.state in {"done", "error", "cancelled"}]
+    return max(jobs, key=lambda job: (job.finished_at or 0.0, job.started_at), default=None)
+
+
 def _resume_run(store, target, body, runtime):
-    rid = target.name
+    source = target
+    rid = source.name
     for job in store.jobs_for(target):
-        if job.state in {"queued", "running", "awaiting_human"}:
+        if _is_active_execution_job(job):
             if job._cancelled:
                 raise ApiError(409, "JOB_BUSY", "任务正在停止")
             job.set_paused(False)
             return 200, dict(job_id=job.id, state=job.state, resumed=True, existing=True, run_id=rid)
+    repair = _controlled_repair_request(body)
+    attempt_meta = None
     if _finished(target):
-        return 200, dict(already_done=True, run_id=rid, run=load_run(store.runs_dir, rid))
+        if repair is None:
+            return 200, dict(already_done=True, run_id=rid,
+                             run=load_run(store.runs_dir, rid))
+        fingerprint = content_hash({"parent": target.name, "repair": repair})
+        existing = _existing_repair_attempt(target, fingerprint)
+        if existing is not None:
+            return 200, dict(already_done=True, run_id=existing.name,
+                             parent_run_id=target.name, repair=True,
+                             run=load_run(store.runs_dir, existing.name))
+        target = _create_repair_attempt(target, repair, fingerprint)
+        attempt_meta = read_json(target / "attempt.json")
+        rid = target.name
     checkpoint = max(target.glob("discussion/*/checkpoint.json"),
                      key=lambda path: path.stat().st_mtime_ns, default=None)
-    data = store.checkpoints.read_job_meta(rid) or _legacy_options(target, checkpoint)
+    if checkpoint is None and (target / "checkpoint.json").is_file():
+        checkpoint = target / "checkpoint.json"
+    data = (store.checkpoints.read_job_meta(source.name)
+            or _legacy_options(target, checkpoint))
+    if not data.get("idea"):
+        idea = ""
+        if checkpoint is not None and Path(checkpoint).is_file():
+            try:
+                checkpoint_data = read_json(Path(checkpoint))
+                board = (checkpoint_data.get("board") or {}) if isinstance(checkpoint_data, dict) else {}
+                idea = (checkpoint_data.get("idea") or board.get("idea")
+                        or ((board.get("baseline") or {}).get("idea")) or "")
+            except (OSError, ValueError, TypeError):
+                idea = ""
+        if not idea:
+            idea = (_read_json(target / "baseline.json") or {}).get("idea") or ""
+        if idea:
+            data["idea"] = idea
     options = {key: data[key] for key in ("idea", "case", "constraints", "max_rounds", "threshold", "flow",
-                                         "live", "backend", "confirmed_by", "await_answers", "confirm_inputs", "answer_timeout")
+                                         "live", "backend", "confirmed_by", "await_answers", "confirm_inputs",
+                                         "require_snapshot_confirmation", "answer_timeout")
                if key in data}
-    options.update({key: body[key] for key in ("live", "backend", "confirmed_by") if key in body})
+    options.update({key: body[key] for key in ("live", "backend", "confirmed_by",
+                                               "require_snapshot_confirmation",
+                                               "llm", "cli_roles", "case",
+                                               "max_rounds", "threshold")
+                    if key in body})
     options.setdefault("confirm_inputs", data.get("state") == "awaiting_human")
     options = _parse_generate(options, runtime)
     records = {row["question_id"]: row for row in data.get("answered_questions", [])}
@@ -1769,7 +2216,24 @@ def _resume_run(store, target, body, runtime):
     job = store.create(**options)
     store.attach_run(job, rid, target)
     store.submit(job)
-    return 202, dict(job_id=job.id, state=job.state, run_id=rid, resumed=True)
+    response = dict(job_id=job.id, state=job.state, run_id=rid, resumed=True)
+    if attempt_meta is not None:
+        response.update(parent_run_id=source.name, new_attempt=True,
+                        attempt=attempt_meta)
+    return 202, response
+
+
+class _JobHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_close(self) -> None:
+        store = getattr(self, "job_store", None)
+        if store is not None:
+            try:
+                store.shutdown_workers()
+            except Exception:
+                pass
+        super().server_close()
 
 
 def make_server(host: str, port: int, runs_dir: str | Path, *,
@@ -1875,33 +2339,267 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                 raise ApiError(500, "CHECKPOINT_IO", "检查点读写失败") from exc
             self._send_json(status, result)
 
+        def _dispatch_change_resume(self, target: Path, payload: dict[str, Any]) -> dict[str, Any]:
+            jobs = store.jobs_for(target)
+            active = next((job for job in sorted(jobs, key=lambda item: item.started_at, reverse=True)
+                           if _is_active_execution_job(job)), None)
+            if active is not None:
+                return {
+                    "resumed": True, "existing": True, "job_id": active.id,
+                    "state": active.state, "waiting_type": active.waiting_type,
+                    "waiting_message": active.waiting_message,
+                }
+            checkpoints = sorted(
+                (target / "discussion").glob("*/checkpoint.json"),
+                key=lambda entry: entry.stat().st_mtime_ns, reverse=True)
+            checkpoint = (checkpoints[0] if checkpoints
+                          else (target / "checkpoint.json" if (target / "checkpoint.json").is_file()
+                                else None))
+            waiting_job = _waiting_change_preview_job(store, target)
+            if waiting_job is not None:
+                with store.lock:
+                    waiting_job.resume_artifacts = True
+                    if checkpoint is not None:
+                        waiting_job.checkpoint = checkpoint
+                    waiting_job.state = "queued"
+                    waiting_job.waiting_type = ""
+                    waiting_job.waiting_message = ""
+                    waiting_job.error = None
+                    waiting_job.finished_at = None
+                    waiting_job.result = None
+                    waiting_job.state_version += 1
+                    waiting_job.live_progress["active_roles"] = []
+                    waiting_job.live_progress["current_action"] = "已确认人工输入，正在恢复执行"
+                    waiting_job.live_progress.pop("waiting_type", None)
+                    waiting_job.live_progress.pop("waiting_message", None)
+                waiting_job.persist()
+                waiting_job.log("人工输入状态已更新，恢复执行", store)
+                store.submit(waiting_job)
+                return {
+                    "resumed": True, "existing": False, "job_id": waiting_job.id,
+                    "state": waiting_job.state, "waiting_type": "",
+                    "waiting_message": "",
+                }
+            if checkpoint is None or not checkpoint.is_file():
+                return {"resumed": False, "existing": False, "job_id": None,
+                        "state": "idle", "waiting_type": "", "waiting_message": ""}
+            status, result = _resume_run(store, target, dict(payload or {}), runtime)
+            if isinstance(result, dict):
+                already = bool(result.get("already_done"))
+                dispatch = {
+                    "resumed": not already,
+                    "existing": bool(result.get("existing")) or already,
+                    "job_id": result.get("job_id"),
+                    "state": result.get("state") or ("done" if already else "queued"),
+                    "waiting_type": "",
+                    "waiting_message": "",
+                }
+                if already and not dispatch["job_id"]:
+                    finished = _latest_finished_job(store, target)
+                    if finished is not None:
+                        dispatch.update(job_id=finished.id, state=finished.state,
+                                        existing=True)
+                return dispatch
+            return {"resumed": False, "existing": False, "job_id": None,
+                    "state": "idle", "waiting_type": "", "waiting_message": ""}
+
+        def _dispatch_snapshot_resume(self, target: Path,
+                                      payload: dict[str, Any]) -> dict[str, Any]:
+            jobs = store.jobs_for(target)
+            active = next((job for job in sorted(jobs, key=lambda item: item.started_at, reverse=True)
+                           if _is_active_execution_job(job)), None)
+            if active is not None:
+                return {"resumed": True, "existing": True, "job_id": active.id,
+                        "state": active.state}
+            waiting_job = next((
+                job for job in sorted(jobs, key=lambda item: item.started_at, reverse=True)
+                if not job._cancelled and job.state == "awaiting_human"
+                and job.waiting_type == "snapshot_confirmation"), None)
+            if waiting_job is not None:
+                with store.lock:
+                    waiting_job.resume_artifacts = True
+                    waiting_job.state = "queued"
+                    waiting_job.waiting_type = ""
+                    waiting_job.waiting_message = ""
+                    waiting_job.error = None
+                    waiting_job.finished_at = None
+                    waiting_job.result = None
+                    waiting_job.state_version += 1
+                    waiting_job.live_progress["active_roles"] = []
+                    waiting_job.live_progress["current_action"] = "已确认需求快照，正在继续生成方案与规格"
+                    waiting_job.live_progress.pop("waiting_type", None)
+                    waiting_job.live_progress.pop("waiting_message", None)
+                waiting_job.persist()
+                waiting_job.log("需求快照已确认，继续生成方案与规格", store)
+                store.submit(waiting_job)
+                return {"resumed": True, "existing": False, "job_id": waiting_job.id,
+                        "state": waiting_job.state}
+            checkpoint = max(target.glob("discussion/*/checkpoint.json"),
+                             key=lambda path: path.stat().st_mtime_ns, default=None)
+            if checkpoint is None and (target / "checkpoint.json").is_file():
+                checkpoint = target / "checkpoint.json"
+            if checkpoint is None or not checkpoint.is_file():
+                return {"resumed": False, "existing": False, "job_id": None, "state": "idle"}
+            status, result = _resume_run(store, target, dict(payload or {}), runtime)
+            if isinstance(result, dict):
+                already = bool(result.get("already_done"))
+                return {
+                    "resumed": not already,
+                    "existing": bool(result.get("existing")) or already,
+                    "job_id": result.get("job_id"),
+                    "state": result.get("state") or ("done" if already else "queued"),
+                }
+            return {"resumed": False, "existing": False, "job_id": None, "state": "idle"}
+
+        def _confirm_snapshot(self, payload: Any) -> None:
+            if not isinstance(payload, dict):
+                raise ApiError(400, "INVALID_BODY", "请求体必须是对象")
+            run_id = str(payload.get("run_id") or "").strip()
+            if not run_id:
+                raise ApiError(400, "INVALID_FIELD", "缺少 run_id")
+            actor = str(payload.get("actor") or "").strip()
+            if not actor:
+                raise ApiError(400, "INVALID_FIELD", "请填写确认人")
+            from .specflow import confirm_snapshot
+            with store.operations:
+                try:
+                    target = store.checkpoints.target(run_id)
+                except ValueError as error:
+                    raise ApiError(400, "INVALID_RUN_ID", str(error)) from error
+                if not target.is_dir():
+                    raise ApiError(404, "UNKNOWN_RUN", "找不到该次运行")
+                try:
+                    record = confirm_snapshot(
+                        target, actor=actor, reason=str(payload.get("reason") or ""),
+                        version=payload.get("version"),
+                        hash_value=payload.get("hash") or payload.get("source_hash"))
+                except ContractError as error:
+                    status = {"NO_SNAPSHOT": 404, "STALE_SNAPSHOT": 409}.get(error.code, 422)
+                    raise ApiError(status, error.code, error.message) from error
+                dispatch = self._dispatch_snapshot_resume(target, payload)
+            self._send_json(202 if dispatch.get("resumed") else 200, {**record, **dispatch})
+
         def _suggestions(self, payload):
             if not isinstance(payload, dict):
                 raise ApiError(400, "INVALID_BODY", "请求体必须是对象")
             try:
                 with store.operations:
-                    target = store.checkpoints.target(payload.get("run_id"))
-                    if not target.is_dir():
+                    target = None
+                    if payload.get("run_id"):
+                        target = store.checkpoints.target(payload.get("run_id"))
+                    elif payload.get("job_id"):
+                        job = store.get(payload.get("job_id"))
+                        target = job.run_dir if job is not None else None
+                    if target is None or not target.is_dir():
                         raise ApiError(404, "UNKNOWN_RUN", "找不到可修订的本地运行")
                     if self.command == "GET":
-                        status, data = 200, {"suggestions": feedback.list(target.name)}
+                        changes = ChangeRequestStore(target).list()
+                        alignment = human_inputs_alignment(target)
+                        status, data = 200, {
+                            "suggestions": [*feedback.list(target.name), *changes],
+                            "change_requests": changes,
+                            "human_inputs_alignment": alignment,
+                            "pending_change_requests": sum(
+                                1 for row in changes
+                                if row.get("status") in {"received", "pending", "processing"}),
+                            "blocked_change_requests": sum(
+                                1 for row in changes if row.get("status") == "blocked"),
+                        }
                     else:
-                        if any(job.state in {"queued", "running", "awaiting_human"}
-                               for job in store.jobs_for(target)):
-                            raise ApiError(409, "JOB_BUSY", "请在当前运行结束后提交修订建议")
                         action = payload.get("action")
-                        if action == "analyze":
-                            status, data = 201, feedback.analyze(target, payload)
-                        elif action == "apply":
-                            status, data = 202, feedback.start(
-                                target, payload.get("feedback_id"),
-                                lambda: self._feedback_agent(target))
+                        kind = payload.get("type") or payload.get("change_type")
+                        change_id = (payload.get("change_request_id") or payload.get("request_id")
+                                     or payload.get("record_id") or payload.get("id"))
+                        actor = (payload.get("actor") or payload.get("submitted_by")
+                                 or payload.get("submitter") or payload.get("user"))
+                        if action in {"confirm_change", "confirm", "confirm_change_request"}:
+                            source_version = payload.get("source_version")
+                            if source_version is None:
+                                source_version = payload.get("expected_version")
+                            if source_version is None:
+                                source_version = payload.get("baseline_version")
+                            source_hash = (payload.get("source_hash")
+                                           or payload.get("expected_hash")
+                                           or payload.get("baseline_hash"))
+                            try:
+                                record, changed = ChangeRequestStore(target).confirm(
+                                    change_id, actor=actor or "人工",
+                                    preview_id=payload.get("preview_id") or payload.get("preview"),
+                                    source_version=source_version,
+                                    source_hash=source_hash)
+                            except ContractError as error:
+                                if error.code == "STALE_PREVIEW":
+                                    try:
+                                        ChangeRequestStore(target).invalidate_preview(
+                                            change_id, error.message)
+                                    except ContractError:
+                                        pass
+                                    dispatch = self._dispatch_change_resume(target, payload)
+                                    raise ApiError(409, error.code, error.message,
+                                                   detail={**dispatch, "refreshing": True}) from error
+                                raise
+                            dispatch = self._dispatch_change_resume(target, payload)
+                            status = 202
+                            data = {**record, "changed": changed,
+                                    "queued": bool(dispatch.get("job_id")),
+                                    **dispatch}
+                        elif action in {"supplement_change", "supplement", "supplement_change_request"}:
+                            record, changed = ChangeRequestStore(target).supplement(
+                                change_id,
+                                text=(payload.get("text") or payload.get("supplement")
+                                      or payload.get("content") or payload.get("description")),
+                                actor=actor or "人工", reason=payload.get("reason", ""))
+                            dispatch = self._dispatch_change_resume(target, payload)
+                            status = 202
+                            data = {**record, "changed": changed,
+                                    "queued": bool(dispatch.get("job_id")),
+                                    **dispatch}
+                        elif action in {"withdraw_change", "withdraw", "withdraw_change_request"}:
+                            record, changed = ChangeRequestStore(target).withdraw(
+                                change_id, actor=actor or "人工",
+                                reason=payload.get("reason", ""))
+                            dispatch = self._dispatch_change_resume(target, payload)
+                            status = 202
+                            data = {**record, "changed": changed,
+                                    "queued": bool(dispatch.get("job_id")),
+                                    **dispatch}
+                        elif (kind in {"change_request", "business_change"}
+                                or action in {"change_request", "business_change", "submit_change"}):
+                            record, created = ChangeRequestStore(target).submit(
+                                text=(payload.get("text") or payload.get("content")
+                                      or payload.get("change") or payload.get("description")),
+                                actor=(payload.get("actor") or payload.get("submitted_by")
+                                       or payload.get("submitter") or payload.get("user")),
+                                requirement_ids=payload.get("requirement_ids", payload.get("requirement_id")),
+                                reason=payload.get("reason", ""),
+                                rule_text=(payload.get("rule_text")
+                                           if payload.get("rule_text") is not None
+                                           else payload.get("conversion_table")),
+                                source=payload.get("source") or "discussion",
+                                category=(payload.get("category") or payload.get("input_type")
+                                          or payload.get("human_category")))
+                            status = 202
+                            data = {**record, "duplicate": not created,
+                                    "queued": record.get("status") in {"received", "pending"}}
                         else:
-                            raise ApiError(400, "INVALID_FIELD", "请选择分析或执行建议")
+                            if any(job.state in {"queued", "running", "awaiting_human"}
+                                   for job in store.jobs_for(target)):
+                                raise ApiError(409, "JOB_BUSY", "请在当前运行结束后提交修订建议")
+                            if action == "analyze":
+                                status, data = 201, feedback.analyze(target, payload)
+                            elif action == "apply":
+                                status, data = 202, feedback.start(
+                                    target, payload.get("feedback_id"),
+                                    lambda: self._feedback_agent(target))
+                            else:
+                                raise ApiError(400, "INVALID_FIELD", "请选择分析或执行建议")
             except FileNotFoundError as error:
                 raise ApiError(404, "FEEDBACK_SOURCE_NOT_FOUND", "找不到建议或对应的运行产物") from error
             except ContractError as error:
-                status = 409 if error.code in {"STALE_VERSION", "ANSWER_IN_PROGRESS", "BASELINE_BUSY"} else 422
+                status = 409 if error.code in {
+                    "STALE_VERSION", "ANSWER_IN_PROGRESS", "BASELINE_BUSY",
+                    "CHANGE_REQUEST_BUSY", "STALE_PREVIEW", "INVALID_STATE"} else (
+                    404 if error.code == "UNKNOWN_CHANGE_REQUEST" else 422)
                 raise ApiError(status, error.code, error.message) from error
             except ValueError as error:
                 raise ApiError(400, "INVALID_FIELD", str(error)) from error
@@ -1947,9 +2645,13 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                                       "/api/spec/confirm", "/api/llm/config", "/api/llm/test",
                                       "/api/job/pause", "/api/job/resume", "/api/job/answer",
                                       "/api/job/retry", "/api/job/resume_run",
-                                      "/api/req/checkpoints", "/api/req/rollback", "/api/req/suggestions"):
+                                      "/api/req/checkpoints", "/api/req/rollback",
+                                      "/api/req/suggestions", "/api/req/confirm_snapshot"):
                     raise ApiError(404, "NOT_FOUND", f"找不到 {route.path}")
                 payload = self._read_json()
+                if route.path == "/api/req/confirm_snapshot":
+                    self._confirm_snapshot(payload)
+                    return
                 if route.path == "/api/req/suggestions":
                     self._suggestions(payload)
                     return
@@ -2029,7 +2731,7 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
                             raise ApiError(404, "UNKNOWN_RUN", "找不到要恢复的运行目录")
                         with store.lock:
                             active = next((row for row in store._jobs.values()
-                                           if row.run_dir == run_dir
+                                           if _same_path(row.run_dir, run_dir)
                                            and row.state in {"queued", "running", "awaiting_human"}),
                                           None)
                         if active is not None:
@@ -2507,16 +3209,17 @@ def make_server(host: str, port: int, runs_dir: str | Path, *,
             self.wfile.write(body)
 
         def _send_error(self, error: ApiError) -> None:
-            self._send_json(error.status,
-                            {"error": {"code": error.code, "message": error.message}})
+            body = {"code": error.code, "message": error.message}
+            if getattr(error, "detail", None):
+                body.update(error.detail)
+            self._send_json(error.status, {"error": body})
 
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
             if not quiet:
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] {fmt % args}", flush=True)
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = _JobHTTPServer((host, port), Handler)
     server.job_store = store
-    server.daemon_threads = True
     return server
 
 

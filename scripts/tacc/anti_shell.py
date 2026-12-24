@@ -8,6 +8,30 @@ from pathlib import Path
 from typing import Any
 
 
+def check_static(scaffold, cases, results):
+    """A file on disk is insufficient. Require a completed browser assertion."""
+    by_id = {r["case_id"]: r for r in results}
+    verified = []
+    for case in cases:
+        result = by_id.get(case["case_id"], {})
+        if (case.get("executor") != "browser" or result.get("status") != "passed"
+                or not result.get("exec_complete")):
+            continue
+        evidence = (result.get("web_evidence") or {}).get("web") or {}
+        actions = {s.get("action", "") for s in evidence.get("steps", []) if s.get("status") == "passed"}
+        if ("goto" in actions and any(a.startswith("expect_") for a in actions)
+                and not evidence.get("console_errors")):
+            verified.append(case["case_id"])
+    issues = [] if verified else [{"code": "STATIC_BROWSER_REQUIRED",
+                                  "detail": "缺少无加载或脚本错误的浏览器断言证据"}]
+    return {"status": "passed" if verified else "failed",
+            "code": "OK" if verified else issues[0]["code"],
+            "message": "静态入口浏览器验证通过" if verified else issues[0]["detail"],
+            "issues": issues, "browser_cases": verified,
+            "modules": [row["module_id"] for m in scaffold["modules"]
+                        for row in m.get("shared_tasks") or [m]]}
+
+
 def _module_paths(scaffold: dict[str, Any]) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for module in scaffold.get("modules") or []:

@@ -1,0 +1,1538 @@
+{
+  "snapshot_id": "REQSET-001",
+  "version": 5,
+  "status": "confirmed",
+  "hash": "0ad40a1039cc4aac5afcd4c740492f6fabee89fdceab77d40f36fb2984ab42ad",
+  "hash_version": 3,
+  "acceptance_protocol_version": 3,
+  "created_at": "2026-12-24T09:48:30+08:00",
+  "parent_version": null,
+  "confirmed_by": "演示",
+  "confirmed_at": "2026-12-24T09:48:30+08:00",
+  "retired_ids": [],
+  "counts": {
+    "requirement": 5,
+    "constraint": 3,
+    "open": 0
+  },
+  "source": {
+    "raw_text": "做一个简单的贪吃蛇小游戏：网页单页运行，方向键或 WASD 控制蛇移动；吃到食物后蛇身变长并加分，撞墙或撞到自己游戏结束并显示本局得分；支持暂停和重新开始；不需要登录、后端或数据库。",
+    "char_count": 91
+  },
+  "items": [
+    {
+      "id": "R-01",
+      "type": "requirement",
+      "text": "交付单个 index.html 文件，内联 CSS 与 JS，双击以 file:// 直接打开即可运行，不依赖构建工具、联网资源、后端或第三方库。首屏呈现 12×12 棋盘、初始长度 3 格的蛇、单份食物、分数与操作提示；页面加载后蛇静止待机，窗口获焦即可接收键盘输入，方向键与空格不触发页面滚动，无需额外点击聚焦。",
+      "priority": "must",
+      "acceptance": [
+        "前提：离线环境，浏览器已打开本地 index.html；操作：观察首屏；预期：可见棋盘、初始蛇、食物、分数 0 与操作提示，无加载报错与外部请求",
+        "前提：页面加载完成且未按键；操作：静置数秒；预期：蛇保持静止待机，游戏未结束",
+        "前提：页面打开且窗口获焦；操作：直接按方向键或 WASD；预期：蛇按该方向启动移动且页面不滚动，无需先点击页面"
+      ],
+      "acceptance_ids": [
+        "ACC-R-01-01",
+        "ACC-R-01-02",
+        "ACC-R-01-03"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "交付单个 index.html 文件，内联 CSS 与 JS，双击以 file:// 直接打开即可运行，不依赖构建工具、联网资源、后端或第三方库。首屏呈现 12×12 棋盘、初始长度 3 格的蛇、单份食物、分数与操作提示；页面加载后蛇静止待",
+        "baseline_id": "BL-001",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      },
+      "name": "单页离线交付与首屏可玩",
+      "user_goal": "用户双击本地文件后无需安装或联网，立即看到棋盘与提示并开始试玩",
+      "actors": [
+        "本地桌面试玩用户"
+      ],
+      "preconditions": [
+        "桌面浏览器可直接打开本地 HTML 文件",
+        "浏览器窗口已获焦"
+      ],
+      "trigger": "双击打开本地 index.html",
+      "normal_flow": [
+        "页面加载并渲染棋盘、蛇、食物、分数 0 与操作提示",
+        "蛇保持静止待机，等待首次有效方向键或 WASD 输入"
+      ],
+      "exceptions": [
+        "无网络环境下仍完整可玩，不发起外部请求",
+        "按下方向键或空格时不滚动页面",
+        "未按键期间蛇不自行移动、不判定结束"
+      ],
+      "rules": [
+        "棋盘、分数与状态提示同步反映当前状态",
+        "交付形态与离线约束遵循已确定的交付约定"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "acceptance_semantics": [
+        {
+          "source_id": "",
+          "body": "前提：离线环境，浏览器已打开本地 index.html；操作：观察首屏；预期：可见棋盘、初始蛇、食物、分数 0 与操作提示，无加载报错与外部请求",
+          "raw": "前提：离线环境，浏览器已打开本地 index.html；操作：观察首屏；预期：可见棋盘、初始蛇、食物、分数 0 与操作提示，无加载报错与外部请求",
+          "input": "观察首屏",
+          "expected": "可见棋盘、初始蛇、食物、分数 0 与操作提示，无加载报错与外部请求",
+          "action": "观察首屏",
+          "preconditions": "离线环境，浏览器已打开本地 index.html",
+          "steps": [
+            "离线环境，浏览器已打开本地 index.html",
+            "观察首屏",
+            "可见棋盘、初始蛇、食物、分数 0 与操作提示，无加载报错与外部请求"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：页面加载完成且未按键；操作：静置数秒；预期：蛇保持静止待机，游戏未结束",
+          "raw": "前提：页面加载完成且未按键；操作：静置数秒；预期：蛇保持静止待机，游戏未结束",
+          "input": "静置数秒",
+          "expected": "蛇保持静止待机，游戏未结束",
+          "action": "静置数秒",
+          "preconditions": "页面加载完成且未按键",
+          "steps": [
+            "页面加载完成且未按键",
+            "静置数秒",
+            "蛇保持静止待机，游戏未结束"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：页面打开且窗口获焦；操作：直接按方向键或 WASD；预期：蛇按该方向启动移动且页面不滚动，无需先点击页面",
+          "raw": "前提：页面打开且窗口获焦；操作：直接按方向键或 WASD；预期：蛇按该方向启动移动且页面不滚动，无需先点击页面",
+          "input": "直接按方向键或 WASD",
+          "expected": "蛇按该方向启动移动且页面不滚动，无需先点击页面",
+          "action": "直接按方向键或 WASD",
+          "preconditions": "页面打开且窗口获焦",
+          "steps": [
+            "页面打开且窗口获焦",
+            "直接按方向键或 WASD",
+            "蛇按该方向启动移动且页面不滚动，无需先点击页面"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        }
+      ],
+      "acceptance_protocol_version": 3,
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-02",
+      "type": "requirement",
+      "text": "棋盘为 12×12 离散网格，蛇初始长度 3 格，每步移动 1 格、恒定步长不随得分变化。用户通过方向键或 WASD 控制转向；转向相对上一次已生效方向校验，反向键忽略，同一步长内连续输入仅缓冲最后一次有效转向。暂停与重开的操作方式见 R-05。",
+      "priority": "must",
+      "acceptance": [
+        "前提：页面加载后静止待机，蛇长 3 格且未确定初始方向；操作：按左方向键或 A 键 → 可观察预期：以该方向作为初始方向，蛇身重排为蛇头在前、身体沿反方向延伸，蛇向左移动一格且首步不判自撞，不由页面自行指定初始方向",
+        "前提：蛇正向右行进；操作：按左方向键或 A 键；预期：方向不变、不掉头致死，蛇继续向右移动",
+        "前提：蛇正向右行进，窗口获焦；操作：在一个步长内连续按上、下方向键；预期：仅最后按下的下方向生效，蛇向下移动一格且不反向自撞，速度与其他步一致"
+      ],
+      "acceptance_ids": [
+        "ACC-R-02-01",
+        "ACC-R-02-02",
+        "ACC-R-02-03"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "棋盘为 12×12 离散网格，蛇初始长度 3 格，每步移动 1 格、恒定步长不随得分变化。用户通过方向键或 WASD 控制转向；转向相对上一次已生效方向校验，反向键忽略，同一步长内连续输入仅缓冲最后一次有效转向。暂停与重开的操作方式见 R-",
+        "baseline_id": "BL-001",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      },
+      "name": "网格棋盘与方向控制",
+      "user_goal": "用户能稳定控制蛇在网格中转向，不因反向按键或单步内连按而误撞",
+      "actors": [
+        "本地桌面试玩用户"
+      ],
+      "preconditions": [
+        "R-01 首屏已就绪且窗口获焦",
+        "蛇处于待机或行进状态"
+      ],
+      "trigger": "方向键或 WASD 按键输入",
+      "normal_flow": [
+        "以当前已生效方向为基准校验本次按键是否为反向",
+        "缓冲本步最后一次有效转向，并在下一 tick 按该方向移动一格",
+        "按已确定的单 tick 顺序推进移动、碰撞判定与渲染"
+      ],
+      "exceptions": [
+        "按当前方向的反向键不生效，蛇维持原方向",
+        "同一步长内连按两个方向键时，仅最后一次有效转向生效",
+        "未输入新方向时维持上次方向匀速移动"
+      ],
+      "rules": [
+        "转向校验与单 tick 推进顺序遵循已确定的全局决定",
+        "步长与移动速度恒定，不随得分变化",
+        "待机态首次有效方向键确定初始方向后按该方向重排蛇身（头在前、身体沿反方向延伸），首步按重排后身体校验自撞，不触发自撞结束（BDEC-001）"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "acceptance_semantics": [
+        {
+          "source_id": "",
+          "body": "前提：页面加载后静止待机，蛇长 3 格且未确定初始方向；操作：按左方向键或 A 键 → 可观察预期：以该方向作为初始方向，蛇身重排为蛇头在前、身体沿反方向延伸，蛇向左移动一格且首步不判自撞，不由页面自行指定初始方向",
+          "raw": "前提：页面加载后静止待机，蛇长 3 格且未确定初始方向；操作：按左方向键或 A 键 → 可观察预期：以该方向作为初始方向，蛇身重排为蛇头在前、身体沿反方向延伸，蛇向左移动一格且首步不判自撞，不由页面自行指定初始方向",
+          "input": "按左方向键或 A 键",
+          "expected": "可观察预期：以该方向作为初始方向，蛇身重排为蛇头在前、身体沿反方向延伸，蛇向左移动一格且首步不判自撞，不由页面自行指定初始方向",
+          "action": "按左方向键或 A 键",
+          "preconditions": "页面加载后静止待机，蛇长 3 格且未确定初始方向",
+          "steps": [
+            "页面加载后静止待机，蛇长 3 格且未确定初始方向",
+            "按左方向键或 A 键",
+            "可观察预期：以该方向作为初始方向，蛇身重排为蛇头在前、身体沿反方向延伸，蛇向左移动一格且首步不判自撞，不由页面自行指定初始方向"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：蛇正向右行进；操作：按左方向键或 A 键；预期：方向不变、不掉头致死，蛇继续向右移动",
+          "raw": "前提：蛇正向右行进；操作：按左方向键或 A 键；预期：方向不变、不掉头致死，蛇继续向右移动",
+          "input": "按左方向键或 A 键",
+          "expected": "方向不变、不掉头致死，蛇继续向右移动",
+          "action": "按左方向键或 A 键",
+          "preconditions": "蛇正向右行进",
+          "steps": [
+            "蛇正向右行进",
+            "按左方向键或 A 键",
+            "方向不变、不掉头致死，蛇继续向右移动"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：蛇正向右行进，窗口获焦；操作：在一个步长内连续按上、下方向键；预期：仅最后按下的下方向生效，蛇向下移动一格且不反向自撞，速度与其他步一致",
+          "raw": "前提：蛇正向右行进，窗口获焦；操作：在一个步长内连续按上、下方向键；预期：仅最后按下的下方向生效，蛇向下移动一格且不反向自撞，速度与其他步一致",
+          "input": "在一个步长内连续按上、下方向键",
+          "expected": "仅最后按下的下方向生效，蛇向下移动一格且不反向自撞，速度与其他步一致",
+          "action": "在一个步长内连续按上、下方向键",
+          "preconditions": "蛇正向右行进，窗口获焦",
+          "steps": [
+            "蛇正向右行进，窗口获焦",
+            "在一个步长内连续按上、下方向键",
+            "仅最后按下的下方向生效，蛇向下移动一格且不反向自撞，速度与其他步一致"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        }
+      ],
+      "acceptance_protocol_version": 3,
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-03",
+      "type": "requirement",
+      "text": "蛇头进入食物所在格时吃掉该食物，本局得分加 10 分、蛇身增加 1 格，并在空格生成下一份食物；得分与蛇长仅在本局累计，重新开始后归零（重开规则见 R-05）。",
+      "priority": "must",
+      "acceptance": [
+        "前提：游戏行进中且棋盘有一份食物；操作：用方向键或 WASD 使蛇头进入食物格 → 可观察预期：分数增加 10、蛇身增加 1 格，原食物消失且新食物出现在空格，分数与蛇身显示同步更新",
+        "前提：本局已进食并累计得分；操作：按回车重新开始 → 可观察预期：分数归零、蛇身恢复初始长度 3 格",
+        "前提：蛇头本次移动未进入食物格；操作：让蛇继续移动一步 → 可观察预期：分数与蛇长保持不变"
+      ],
+      "acceptance_ids": [
+        "ACC-R-03-01",
+        "ACC-R-03-02",
+        "ACC-R-03-03"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "蛇头进入食物所在格时吃掉该食物，本局得分加 10 分、蛇身增加 1 格，并在空格生成下一份食物；得分与蛇长仅在本局累计，重新开始后归零（重开规则见 R-05）。",
+        "baseline_id": "BL-001",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      },
+      "name": "进食、计分与生长",
+      "user_goal": "通过进食获得加分与蛇身增长反馈，明确本局进展。",
+      "actors": [
+        "玩家",
+        "游戏页面"
+      ],
+      "preconditions": [
+        "游戏已按 R-01、R-02 启动并处于行进状态",
+        "棋盘上存在唯一一份位于空格的食物"
+      ],
+      "trigger": "蛇头按 R-02 步进移动到食物格",
+      "normal_flow": [
+        "蛇头进入食物格，当前食物被消耗",
+        "按既定单步顺序结算进食与尾格释放，蛇身增 1 格、得分加 10",
+        "在剩余空格生成一份新食物，渲染更新后的蛇身与分数"
+      ],
+      "exceptions": [
+        "蛇头未进入食物格时得分与蛇长不变，尾部按步进释放",
+        "无可放空格时不再生成新食物，已得分与蛇长保留",
+        "暂停或结束状态下不发生进食与计分"
+      ],
+      "rules": [
+        "每份食物固定加 10 分且蛇身增 1 格",
+        "食物只生成在空格，不与蛇身重叠",
+        "本局得分与蛇长独立累计，重新开始清零（R-05）",
+        "单步推进顺序为输入→新头→吃食→尾格释放→碰撞→渲染，相对上次生效方向校验反向并缓冲一次有效转向（BDEC-002）；蛇头进入本步释放的尾格不判撞自身"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "acceptance_semantics": [
+        {
+          "source_id": "",
+          "body": "前提：游戏行进中且棋盘有一份食物；操作：用方向键或 WASD 使蛇头进入食物格 → 可观察预期：分数增加 10、蛇身增加 1 格，原食物消失且新食物出现在空格，分数与蛇身显示同步更新",
+          "raw": "前提：游戏行进中且棋盘有一份食物；操作：用方向键或 WASD 使蛇头进入食物格 → 可观察预期：分数增加 10、蛇身增加 1 格，原食物消失且新食物出现在空格，分数与蛇身显示同步更新",
+          "input": "用方向键或 WASD 使蛇头进入食物格",
+          "expected": "可观察预期：分数增加 10、蛇身增加 1 格，原食物消失且新食物出现在空格，分数与蛇身显示同步更新",
+          "action": "用方向键或 WASD 使蛇头进入食物格",
+          "preconditions": "游戏行进中且棋盘有一份食物",
+          "steps": [
+            "游戏行进中且棋盘有一份食物",
+            "用方向键或 WASD 使蛇头进入食物格",
+            "可观察预期：分数增加 10、蛇身增加 1 格，原食物消失且新食物出现在空格，分数与蛇身显示同步更新"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：本局已进食并累计得分；操作：按回车重新开始 → 可观察预期：分数归零、蛇身恢复初始长度 3 格",
+          "raw": "前提：本局已进食并累计得分；操作：按回车重新开始 → 可观察预期：分数归零、蛇身恢复初始长度 3 格",
+          "input": "按回车重新开始",
+          "expected": "可观察预期：分数归零、蛇身恢复初始长度 3 格",
+          "action": "按回车重新开始",
+          "preconditions": "本局已进食并累计得分",
+          "steps": [
+            "本局已进食并累计得分",
+            "按回车重新开始",
+            "可观察预期：分数归零、蛇身恢复初始长度 3 格"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：蛇头本次移动未进入食物格；操作：让蛇继续移动一步 → 可观察预期：分数与蛇长保持不变",
+          "raw": "前提：蛇头本次移动未进入食物格；操作：让蛇继续移动一步 → 可观察预期：分数与蛇长保持不变",
+          "input": "让蛇继续移动一步",
+          "expected": "可观察预期：分数与蛇长保持不变",
+          "action": "让蛇继续移动一步",
+          "preconditions": "蛇头本次移动未进入食物格",
+          "steps": [
+            "蛇头本次移动未进入食物格",
+            "让蛇继续移动一步",
+            "可观察预期：分数与蛇长保持不变"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        }
+      ],
+      "acceptance_protocol_version": 3,
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-04",
+      "type": "requirement",
+      "text": "蛇头撞到棋盘边界或自身身体时本局立即结束，蛇停止移动并显示本局最终得分与结束提示；结束后仅可通过重新开始（R-05）进入新一局。",
+      "priority": "must",
+      "acceptance": [
+        "前提：游戏行进中，蛇头下一步将越过棋盘边界；操作：按方向键使蛇朝边界移动到越界一步 → 可观察预期：蛇停止移动，页面显示结束提示与本局最终得分，该得分等于结束前显示的分数",
+        "前提：游戏行进中且蛇身已足够长；操作：转向使蛇头进入自身占据的身体格（非本步释放的尾格） → 可观察预期：蛇立即停止并显示结束提示与本局最终得分",
+        "前提：本局已因碰撞结束；操作：继续按方向键或空格 → 可观察预期：棋盘、蛇身与得分保持不变，不恢复移动；按回车重新开始后按 R-05 恢复初始状态"
+      ],
+      "acceptance_ids": [
+        "ACC-R-04-01",
+        "ACC-R-04-02",
+        "ACC-R-04-03"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "蛇头撞到棋盘边界或自身身体时本局立即结束，蛇停止移动并显示本局最终得分与结束提示；结束后仅可通过重新开始（R-05）进入新一局。",
+        "baseline_id": "BL-001",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      },
+      "name": "碰撞结束与得分展示",
+      "user_goal": "在失败时明确得知本局结束及最终得分，并知道如何开始新一局。",
+      "actors": [
+        "玩家",
+        "游戏页面"
+      ],
+      "preconditions": [
+        "游戏已按 R-01、R-02 启动并处于行进状态",
+        "本局得分与蛇长按 R-03 累计"
+      ],
+      "trigger": "蛇头按 R-02 步进到达棋盘边界外或蛇身占据格",
+      "normal_flow": [
+        "单步内按既定顺序判定碰撞，命中瞬间冻结移动与计时",
+        "页面显示结束提示与本局最终得分，保留当前棋盘与蛇身供查看",
+        "玩家通过 R-05 的重新开始进入新一局"
+      ],
+      "exceptions": [
+        "蛇头移动到本步将释放的尾格时不判定为撞自身，按 R-02 单步顺序结算",
+        "结束后方向键与暂停键不改变棋盘或得分",
+        "蛇头同一步进入食物格且命中碰撞时，按 R-02 单步顺序结算，结束展示的得分与结算结果一致"
+      ],
+      "rules": [
+        "撞墙与撞自身均立即结束本局",
+        "结束展示的得分等于本局按 R-03 累计的最终得分，不重置",
+        "结束后禁止继续移动或暂停恢复，仅重新开始可重置状态（R-05）"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "acceptance_semantics": [
+        {
+          "source_id": "",
+          "body": "前提：游戏行进中，蛇头下一步将越过棋盘边界；操作：按方向键使蛇朝边界移动到越界一步 → 可观察预期：蛇停止移动，页面显示结束提示与本局最终得分，该得分等于结束前显示的分数",
+          "raw": "前提：游戏行进中，蛇头下一步将越过棋盘边界；操作：按方向键使蛇朝边界移动到越界一步 → 可观察预期：蛇停止移动，页面显示结束提示与本局最终得分，该得分等于结束前显示的分数",
+          "input": "按方向键使蛇朝边界移动到越界一步",
+          "expected": "可观察预期：蛇停止移动，页面显示结束提示与本局最终得分，该得分等于结束前显示的分数",
+          "action": "按方向键使蛇朝边界移动到越界一步",
+          "preconditions": "游戏行进中，蛇头下一步将越过棋盘边界",
+          "steps": [
+            "游戏行进中，蛇头下一步将越过棋盘边界",
+            "按方向键使蛇朝边界移动到越界一步",
+            "可观察预期：蛇停止移动，页面显示结束提示与本局最终得分，该得分等于结束前显示的分数"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：游戏行进中且蛇身已足够长；操作：转向使蛇头进入自身占据的身体格（非本步释放的尾格） → 可观察预期：蛇立即停止并显示结束提示与本局最终得分",
+          "raw": "前提：游戏行进中且蛇身已足够长；操作：转向使蛇头进入自身占据的身体格（非本步释放的尾格） → 可观察预期：蛇立即停止并显示结束提示与本局最终得分",
+          "input": "转向使蛇头进入自身占据的身体格（非本步释放的尾格）",
+          "expected": "可观察预期：蛇立即停止并显示结束提示与本局最终得分",
+          "action": "转向使蛇头进入自身占据的身体格（非本步释放的尾格）",
+          "preconditions": "游戏行进中且蛇身已足够长",
+          "steps": [
+            "游戏行进中且蛇身已足够长",
+            "转向使蛇头进入自身占据的身体格（非本步释放的尾格）",
+            "可观察预期：蛇立即停止并显示结束提示与本局最终得分"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：本局已因碰撞结束；操作：继续按方向键或空格 → 可观察预期：棋盘、蛇身与得分保持不变，不恢复移动；按回车重新开始后按 R-05 恢复初始状态",
+          "raw": "前提：本局已因碰撞结束；操作：继续按方向键或空格 → 可观察预期：棋盘、蛇身与得分保持不变，不恢复移动；按回车重新开始后按 R-05 恢复初始状态",
+          "input": "继续按方向键或空格",
+          "expected": "可观察预期：棋盘、蛇身与得分保持不变，不恢复移动；按回车重新开始后按 R-05 恢复初始状态",
+          "action": "继续按方向键或空格",
+          "preconditions": "本局已因碰撞结束",
+          "steps": [
+            "本局已因碰撞结束",
+            "继续按方向键或空格",
+            "可观察预期：棋盘、蛇身与得分保持不变，不恢复移动；按回车重新开始后按 R-05 恢复初始状态"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        }
+      ],
+      "acceptance_protocol_version": 3,
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "R-05",
+      "type": "requirement",
+      "text": "玩家可在对局进行中通过空格键或页面暂停按钮暂停与继续，通过回车键或页面重开按钮重新开始；暂停时棋盘冻结、输入与计时冻结并显示暂停提示，恢复后从冻结位置继续；重开原子重置蛇、食物、分数、移动循环与暂停标志，回到待机初始状态，分数归零。",
+      "priority": "must",
+      "acceptance": [
+        "前提：蛇正在移动且分数大于0 → 用户按空格键 → 蛇的位置停止变化、棋盘冻结并显示暂停提示，等待多个刷新周期分数与蛇身均不变",
+        "前提：处于暂停态且蛇位于某格 → 用户按空格键或点击继续按钮 → 蛇从冻结位置按原方向继续移动，暂停提示消失，移动速率与暂停前一致且不加速",
+        "前提：处于暂停态 → 用户连续按方向键或 WASD 后等待再恢复 → 恢复后蛇的方向与位置不受暂停期输入影响，无方向突变或反向自撞",
+        "前提：已吃食物且分数为本局得分 → 用户按回车键或点击重开按钮 → 分数归零、蛇回到初始长度3格与初始位置、食物重新生成在空格、提示更新为待机，按方向键后从新局正常开始",
+        "前提：连续执行暂停后重开多次 → 用户逐次观察移动与计分 → 同一时刻只存在一个移动循环，无加速、无恢复后仍冻结，分数与蛇长不残留上一局",
+        "前提：游戏已因撞墙或撞自身结束 → 用户按空格键 → 对局保持结束状态不再移动；随后按回车键 → 状态重置为新局待机，分数归零"
+      ],
+      "acceptance_ids": [
+        "ACC-R-05-01",
+        "ACC-R-05-02",
+        "ACC-R-05-03",
+        "ACC-R-05-04",
+        "ACC-R-05-05",
+        "ACC-R-05-06"
+      ],
+      "source": {
+        "section": "需求基线",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "玩家可在对局进行中通过空格键或页面暂停按钮暂停与继续，通过回车键或页面重开按钮重新开始；暂停时棋盘冻结、输入与计时冻结并显示暂停提示，恢复后从冻结位置继续；重开原子重置蛇、食物、分数、移动循环与暂停标志，回到待机初始状态，分数归零。",
+        "baseline_id": "BL-001",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      },
+      "name": "暂停与重新开始",
+      "user_goal": "随时中断并恢复对局，或在任意时刻干净地开始新一局，不被上一局状态干扰",
+      "actors": [
+        "本地桌面试玩用户"
+      ],
+      "preconditions": [
+        "页面已加载并处于待机、进行中或结束状态",
+        "单一状态机与单一计时器已建立，蛇初始长度3格、分数仅统计本局"
+      ],
+      "trigger": "空格键或暂停按钮切换暂停/继续；回车键或重开按钮触发重新开始",
+      "normal_flow": [
+        "对局进行中按空格或点击暂停按钮，进入暂停态并冻结移动计时与转向输入，界面显示暂停提示，蛇与食物位置不再变化",
+        "暂停态按空格或点击继续按钮，清除暂停标志并恢复单一计时器，蛇从冻结位置按原方向继续移动，提示同步切换为进行中",
+        "按回车或点击重开按钮，原子重置蛇为初始长度与位置、重新在空格生成食物、分数归零、清理旧循环与暂停标志，界面回到待机并提示按方向键开始"
+      ],
+      "exceptions": [
+        "暂停期间方向键、WASD 等转向输入不入队、不改变蛇的方向，恢复后不补发冻结期输入",
+        "重复触发暂停仅在暂停与继续间切换，不叠加计时循环或导致恢复后仍冻结",
+        "游戏结束后仅重开键或重开按钮可重置状态，暂停键不恢复已结束对局",
+        "待机态按暂停不启动游戏；连续重开不产生多个移动循环，分数与蛇长不残留上一局"
+      ],
+      "rules": [
+        "暂停与继续共用单一状态机与单一计时器，暂停冻结输入与计时，仅空格/暂停键或继续按钮可恢复",
+        "暂停、恢复与重开时棋盘、分数与状态提示同步反映当前状态，用户可据此判断生效",
+        "重开为原子操作，同时重置蛇、食物、分数、计时循环与暂停标志；无登录、后端或数据库，本局得分不持久化",
+        "移动速度恒定，不随得分变化，重开后仍保持恒定步长"
+      ],
+      "sources": [
+        "idea"
+      ],
+      "decisions": [],
+      "assumptions": [],
+      "acceptance_semantics": [
+        {
+          "source_id": "",
+          "body": "前提：蛇正在移动且分数大于0 → 用户按空格键 → 蛇的位置停止变化、棋盘冻结并显示暂停提示，等待多个刷新周期分数与蛇身均不变",
+          "raw": "前提：蛇正在移动且分数大于0 → 用户按空格键 → 蛇的位置停止变化、棋盘冻结并显示暂停提示，等待多个刷新周期分数与蛇身均不变",
+          "input": "用户按空格键",
+          "expected": "蛇的位置停止变化、棋盘冻结并显示暂停提示，等待多个刷新周期分数与蛇身均不变",
+          "action": "用户按空格键",
+          "preconditions": "蛇正在移动且分数大于0",
+          "steps": [
+            "蛇正在移动且分数大于0",
+            "用户按空格键",
+            "蛇的位置停止变化、棋盘冻结并显示暂停提示，等待多个刷新周期分数与蛇身均不变"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：处于暂停态且蛇位于某格 → 用户按空格键或点击继续按钮 → 蛇从冻结位置按原方向继续移动，暂停提示消失，移动速率与暂停前一致且不加速",
+          "raw": "前提：处于暂停态且蛇位于某格 → 用户按空格键或点击继续按钮 → 蛇从冻结位置按原方向继续移动，暂停提示消失，移动速率与暂停前一致且不加速",
+          "input": "用户按空格键或点击继续按钮",
+          "expected": "蛇从冻结位置按原方向继续移动，暂停提示消失，移动速率与暂停前一致且不加速",
+          "action": "用户按空格键或点击继续按钮",
+          "preconditions": "处于暂停态且蛇位于某格",
+          "steps": [
+            "处于暂停态且蛇位于某格",
+            "用户按空格键或点击继续按钮",
+            "蛇从冻结位置按原方向继续移动，暂停提示消失，移动速率与暂停前一致且不加速"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：处于暂停态 → 用户连续按方向键或 WASD 后等待再恢复 → 恢复后蛇的方向与位置不受暂停期输入影响，无方向突变或反向自撞",
+          "raw": "前提：处于暂停态 → 用户连续按方向键或 WASD 后等待再恢复 → 恢复后蛇的方向与位置不受暂停期输入影响，无方向突变或反向自撞",
+          "input": "用户连续按方向键或 WASD 后等待再恢复",
+          "expected": "恢复后蛇的方向与位置不受暂停期输入影响，无方向突变或反向自撞",
+          "action": "用户连续按方向键或 WASD 后等待再恢复",
+          "preconditions": "处于暂停态",
+          "steps": [
+            "处于暂停态",
+            "用户连续按方向键或 WASD 后等待再恢复",
+            "恢复后蛇的方向与位置不受暂停期输入影响，无方向突变或反向自撞"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：已吃食物且分数为本局得分 → 用户按回车键或点击重开按钮 → 分数归零、蛇回到初始长度3格与初始位置、食物重新生成在空格、提示更新为待机，按方向键后从新局正常开始",
+          "raw": "前提：已吃食物且分数为本局得分 → 用户按回车键或点击重开按钮 → 分数归零、蛇回到初始长度3格与初始位置、食物重新生成在空格、提示更新为待机，按方向键后从新局正常开始",
+          "input": "用户按回车键或点击重开按钮",
+          "expected": "分数归零、蛇回到初始长度3格与初始位置、食物重新生成在空格、提示更新为待机，按方向键后从新局正常开始",
+          "action": "用户按回车键或点击重开按钮",
+          "preconditions": "已吃食物且分数为本局得分",
+          "steps": [
+            "已吃食物且分数为本局得分",
+            "用户按回车键或点击重开按钮",
+            "分数归零、蛇回到初始长度3格与初始位置、食物重新生成在空格、提示更新为待机，按方向键后从新局正常开始"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：连续执行暂停后重开多次 → 用户逐次观察移动与计分 → 同一时刻只存在一个移动循环，无加速、无恢复后仍冻结，分数与蛇长不残留上一局",
+          "raw": "前提：连续执行暂停后重开多次 → 用户逐次观察移动与计分 → 同一时刻只存在一个移动循环，无加速、无恢复后仍冻结，分数与蛇长不残留上一局",
+          "input": "用户逐次观察移动与计分",
+          "expected": "同一时刻只存在一个移动循环，无加速、无恢复后仍冻结，分数与蛇长不残留上一局",
+          "action": "用户逐次观察移动与计分",
+          "preconditions": "连续执行暂停后重开多次",
+          "steps": [
+            "连续执行暂停后重开多次",
+            "用户逐次观察移动与计分",
+            "同一时刻只存在一个移动循环，无加速、无恢复后仍冻结，分数与蛇长不残留上一局"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        },
+        {
+          "source_id": "",
+          "body": "前提：游戏已因撞墙或撞自身结束 → 用户按空格键 → 对局保持结束状态不再移动；随后按回车键 → 状态重置为新局待机，分数归零",
+          "raw": "前提：游戏已因撞墙或撞自身结束 → 用户按空格键 → 对局保持结束状态不再移动；随后按回车键 → 状态重置为新局待机，分数归零",
+          "input": "用户按空格键 → 对局保持结束状态不再移动；随后按回车键",
+          "expected": "状态重置为新局待机，分数归零",
+          "action": "用户按空格键 → 对局保持结束状态不再移动；随后按回车键",
+          "preconditions": "游戏已因撞墙或撞自身结束",
+          "steps": [
+            "游戏已因撞墙或撞自身结束",
+            "用户按空格键",
+            "对局保持结束状态不再移动；随后按回车键",
+            "状态重置为新局待机，分数归零"
+          ],
+          "parse_status": "structured",
+          "ambiguity_reason": "",
+          "protocol_version": 3
+        }
+      ],
+      "acceptance_protocol_version": 3,
+      "label": "明确要求",
+      "priority_label": "必须"
+    },
+    {
+      "id": "C-01",
+      "type": "constraint",
+      "text": "本版不包含：登录、后端、数据库",
+      "priority": "must",
+      "acceptance": [
+        "确认首版不实现 登录、后端、数据库"
+      ],
+      "source": {
+        "section": "非目标",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "明确移出本版范围"
+      },
+      "acceptance_semantics": [
+        {
+          "source_id": "",
+          "body": "确认首版不实现 登录、后端、数据库",
+          "raw": "确认首版不实现 登录、后端、数据库",
+          "input": "确认首版不实现 登录、后端、数据库",
+          "expected": "",
+          "action": "",
+          "preconditions": "",
+          "steps": [
+            "确认首版不实现 登录、后端、数据库"
+          ],
+          "parse_status": "ambiguous",
+          "ambiguity_reason": "验收文本未给出可分离的动作与预期",
+          "protocol_version": 3
+        }
+      ],
+      "acceptance_protocol_version": 3,
+      "acceptance_ids": [
+        "ACC-C-01-01"
+      ],
+      "label": "约束",
+      "priority_label": "必须"
+    },
+    {
+      "id": "C-02",
+      "type": "constraint",
+      "text": "本版不包含：联网与第三方依赖",
+      "priority": "must",
+      "acceptance": [
+        "确认首版不实现 联网与第三方依赖"
+      ],
+      "source": {
+        "section": "非目标",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "明确移出本版范围"
+      },
+      "acceptance_semantics": [
+        {
+          "source_id": "",
+          "body": "确认首版不实现 联网与第三方依赖",
+          "raw": "确认首版不实现 联网与第三方依赖",
+          "input": "确认首版不实现 联网与第三方依赖",
+          "expected": "",
+          "action": "",
+          "preconditions": "",
+          "steps": [
+            "确认首版不实现 联网与第三方依赖"
+          ],
+          "parse_status": "ambiguous",
+          "ambiguity_reason": "验收文本未给出可分离的动作与预期",
+          "protocol_version": 3
+        }
+      ],
+      "acceptance_protocol_version": 3,
+      "acceptance_ids": [
+        "ACC-C-02-01"
+      ],
+      "label": "约束",
+      "priority_label": "必须"
+    },
+    {
+      "id": "C-03",
+      "type": "constraint",
+      "text": "本版不包含：随分提速与触屏",
+      "priority": "must",
+      "acceptance": [
+        "确认首版不实现 随分提速与触屏"
+      ],
+      "source": {
+        "section": "非目标",
+        "start_line": 0,
+        "end_line": 0,
+        "excerpt": "明确移出本版范围"
+      },
+      "acceptance_semantics": [
+        {
+          "source_id": "",
+          "body": "确认首版不实现 随分提速与触屏",
+          "raw": "确认首版不实现 随分提速与触屏",
+          "input": "确认首版不实现 随分提速与触屏",
+          "expected": "",
+          "action": "",
+          "preconditions": "",
+          "steps": [
+            "确认首版不实现 随分提速与触屏"
+          ],
+          "parse_status": "ambiguous",
+          "ambiguity_reason": "验收文本未给出可分离的动作与预期",
+          "protocol_version": 3
+        }
+      ],
+      "acceptance_protocol_version": 3,
+      "acceptance_ids": [
+        "ACC-C-03-01"
+      ],
+      "label": "约束",
+      "priority_label": "必须"
+    }
+  ],
+  "history": [
+    {
+      "version": 5,
+      "hash": "0ad40a1039cc4aac5afcd4c740492f6fabee89fdceab77d40f36fb2984ab42ad",
+      "reason": "由需求基线 BL-001 v5 生成",
+      "actor": "agent_consensus",
+      "at": "2026-12-24T09:48:30+08:00"
+    },
+    {
+      "version": 5,
+      "hash": "0ad40a1039cc4aac5afcd4c740492f6fabee89fdceab77d40f36fb2984ab42ad",
+      "reason": "由 演示 确认",
+      "actor": "演示",
+      "at": "2026-12-24T09:48:30+08:00"
+    }
+  ],
+  "publication": {
+    "source": "agent_plus_human",
+    "baseline_id": "BL-001",
+    "baseline_version": 5,
+    "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db",
+    "gate": {
+      "passed": true,
+      "stop": false,
+      "baseline_id": "BL-001",
+      "baseline_version": 5,
+      "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db",
+      "checks": [
+        {
+          "key": "baseline_present",
+          "label": "存在选定的需求基线",
+          "passed": true,
+          "detail": "5 条需求"
+        },
+        {
+          "key": "unique_scope",
+          "label": "已选定唯一本版产品范围",
+          "passed": true,
+          "detail": "基线需求即唯一正式范围"
+        },
+        {
+          "key": "explicit_coverage",
+          "label": "用户明确要求全部有对应落实",
+          "passed": true,
+          "detail": "全部明确要求已按覆盖待办核对"
+        },
+        {
+          "key": "flows_complete",
+          "label": "必要用户流程完整",
+          "passed": true,
+          "detail": "参与者、触发方式、正常流程与异常规则齐全"
+        },
+        {
+          "key": "acceptance_decidable",
+          "label": "各需求具备可判定的验收条件",
+          "passed": true,
+          "detail": "验收条件均含可观察结果"
+        },
+        {
+          "key": "hard_constraints",
+          "label": "每条硬约束候选都有对应的有效复核结论",
+          "passed": true,
+          "detail": "硬约束保持不变且无候选冲突"
+        },
+        {
+          "key": "unique_decisions",
+          "label": "每项有效决定只有一个生效值",
+          "passed": true,
+          "detail": "decision_key 均只有一个生效值"
+        },
+        {
+          "key": "contradictory_behaviors",
+          "label": "同一前提与动作没有互斥结论",
+          "passed": true,
+          "detail": "未发现冲突候选或互斥行为约定"
+        },
+        {
+          "key": "issues_closed",
+          "label": "没有未解决的核心/阻断问题",
+          "passed": true,
+          "detail": "阻断及核心行为问题均已修订并复核"
+        },
+        {
+          "key": "no_blocked",
+          "label": "没有无法满足的必要条件",
+          "passed": true,
+          "detail": "没有阻塞项"
+        },
+        {
+          "key": "handoff_ready",
+          "label": "转交工程任务的产品行为已唯一且可追溯",
+          "passed": true,
+          "detail": "转交项均有来源、关闭要求且不涉及未解决产品口径冲突"
+        },
+        {
+          "key": "facts_verified",
+          "label": "技术事实争议已有可核对证据",
+          "passed": true,
+          "detail": "事实争议均已核验或无事实待验证项"
+        },
+        {
+          "key": "no_human_pending_decisions",
+          "label": "没有留给人工裁决的待办取舍",
+          "passed": true,
+          "detail": "全部普通取舍已由协调者自动裁决"
+        },
+        {
+          "key": "references_valid",
+          "label": "需求引用编号均存在",
+          "passed": true,
+          "detail": "未发现悬空需求引用"
+        },
+        {
+          "key": "delivery_contract_valid",
+          "label": "交付契约类型与约束合法",
+          "passed": true,
+          "detail": "交付契约字段与类型合法"
+        },
+        {
+          "key": "delivery_contract_reviewed",
+          "label": "默认交付决定有当前版本审查依据",
+          "passed": true,
+          "detail": "交付契约来源清晰且有当前版本审查依据"
+        },
+        {
+          "key": "conditions_resolved",
+          "label": "开发所需外部依赖均已落实",
+          "passed": true,
+          "detail": "外部依赖均已落实或无需额外依赖"
+        },
+        {
+          "key": "human_inputs_aligned",
+          "label": "人工输入已对齐",
+          "passed": true,
+          "detail": "已对齐至输入 #0/0"
+        },
+        {
+          "key": "role_reviews",
+          "label": "必需角色完成当前版本审查",
+          "passed": true,
+          "detail": "全部必需角色已审查"
+        },
+        {
+          "key": "required_role_outputs",
+          "label": "必需角色输出完整且已恢复",
+          "passed": true,
+          "detail": "必需角色输出完整"
+        },
+        {
+          "key": "review_version_bound",
+          "label": "审查绑定的内容哈希匹配",
+          "passed": true,
+          "detail": "基线 v5 · 1a6fee7e7f6e"
+        },
+        {
+          "key": "stale_reviews_ignored",
+          "label": "旧版本评审不计入当前版本",
+          "passed": true,
+          "detail": "已忽略 18 条旧版本记录"
+        },
+        {
+          "key": "budget",
+          "label": "预算未耗尽或无需继续修订",
+          "passed": true,
+          "detail": "预算充足"
+        }
+      ],
+      "failures": [],
+      "failure_classes": {},
+      "next_action": "",
+      "reasons": [],
+      "checked_at": "2026-12-24T09:48:29+08:00"
+    },
+    "reviews": [
+      {
+        "role": "ba",
+        "baseline_version": 1,
+        "baseline_hash": "7b998f0f4625cc1fb4b7abbc9b65e1e247cbaa9b8acb116ffc32cd34c2cacac7"
+      },
+      {
+        "role": "user",
+        "baseline_version": 1,
+        "baseline_hash": "7b998f0f4625cc1fb4b7abbc9b65e1e247cbaa9b8acb116ffc32cd34c2cacac7"
+      },
+      {
+        "role": "tech",
+        "baseline_version": 1,
+        "baseline_hash": "7b998f0f4625cc1fb4b7abbc9b65e1e247cbaa9b8acb116ffc32cd34c2cacac7"
+      },
+      {
+        "role": "innovation",
+        "baseline_version": 1,
+        "baseline_hash": "7b998f0f4625cc1fb4b7abbc9b65e1e247cbaa9b8acb116ffc32cd34c2cacac7"
+      },
+      {
+        "role": "risk",
+        "baseline_version": 1,
+        "baseline_hash": "7b998f0f4625cc1fb4b7abbc9b65e1e247cbaa9b8acb116ffc32cd34c2cacac7"
+      },
+      {
+        "role": "skeptic",
+        "baseline_version": 1,
+        "baseline_hash": "7b998f0f4625cc1fb4b7abbc9b65e1e247cbaa9b8acb116ffc32cd34c2cacac7"
+      },
+      {
+        "role": "ba",
+        "baseline_version": 2,
+        "baseline_hash": "b9a7e72879844412b5c11cc1198843fd82c02879bf681f88a53338c1f0a3f86a"
+      },
+      {
+        "role": "user",
+        "baseline_version": 2,
+        "baseline_hash": "b9a7e72879844412b5c11cc1198843fd82c02879bf681f88a53338c1f0a3f86a"
+      },
+      {
+        "role": "tech",
+        "baseline_version": 2,
+        "baseline_hash": "b9a7e72879844412b5c11cc1198843fd82c02879bf681f88a53338c1f0a3f86a"
+      },
+      {
+        "role": "innovation",
+        "baseline_version": 2,
+        "baseline_hash": "b9a7e72879844412b5c11cc1198843fd82c02879bf681f88a53338c1f0a3f86a"
+      },
+      {
+        "role": "risk",
+        "baseline_version": 2,
+        "baseline_hash": "b9a7e72879844412b5c11cc1198843fd82c02879bf681f88a53338c1f0a3f86a"
+      },
+      {
+        "role": "skeptic",
+        "baseline_version": 2,
+        "baseline_hash": "b9a7e72879844412b5c11cc1198843fd82c02879bf681f88a53338c1f0a3f86a"
+      },
+      {
+        "role": "ba",
+        "baseline_version": 3,
+        "baseline_hash": "ed0e86e2753736df7e43973cd5786087a7b7f15d6a64948ce829ea8786ed3238"
+      },
+      {
+        "role": "user",
+        "baseline_version": 3,
+        "baseline_hash": "ed0e86e2753736df7e43973cd5786087a7b7f15d6a64948ce829ea8786ed3238"
+      },
+      {
+        "role": "tech",
+        "baseline_version": 3,
+        "baseline_hash": "ed0e86e2753736df7e43973cd5786087a7b7f15d6a64948ce829ea8786ed3238"
+      },
+      {
+        "role": "innovation",
+        "baseline_version": 3,
+        "baseline_hash": "ed0e86e2753736df7e43973cd5786087a7b7f15d6a64948ce829ea8786ed3238"
+      },
+      {
+        "role": "risk",
+        "baseline_version": 3,
+        "baseline_hash": "ed0e86e2753736df7e43973cd5786087a7b7f15d6a64948ce829ea8786ed3238"
+      },
+      {
+        "role": "skeptic",
+        "baseline_version": 3,
+        "baseline_hash": "ed0e86e2753736df7e43973cd5786087a7b7f15d6a64948ce829ea8786ed3238"
+      },
+      {
+        "role": "ba",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      },
+      {
+        "role": "user",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      },
+      {
+        "role": "tech",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      },
+      {
+        "role": "innovation",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      },
+      {
+        "role": "risk",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      },
+      {
+        "role": "skeptic",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db"
+      }
+    ]
+  },
+  "product": {
+    "goal": "离线单页贪吃蛇，完成移动、进食加分生长、碰撞结束、暂停与重开闭环",
+    "target_users": [
+      "本地桌面试玩用户"
+    ],
+    "scenarios": [
+      "打开页面静止待机，方向键或 WASD 开始",
+      "吃食物加分变长，撞墙或撞自身结束显示得分",
+      "空格暂停/继续，回车重新开始"
+    ],
+    "scenario_records": [
+      {
+        "id": "SCN-01",
+        "actor": "",
+        "trigger": "",
+        "action": "打开页面静止待机，方向键或 WASD 开始",
+        "outcome": "",
+        "qualifiers": [],
+        "source_refs": [
+          "legacy_text"
+        ],
+        "text": "打开页面静止待机，方向键或 WASD 开始",
+        "aliases": [],
+        "review_required": false,
+        "review_reasons": []
+      },
+      {
+        "id": "SCN-02",
+        "actor": "",
+        "trigger": "",
+        "action": "吃食物加分变长，撞墙或撞自身结束显示得分",
+        "outcome": "",
+        "qualifiers": [],
+        "source_refs": [
+          "legacy_text"
+        ],
+        "text": "吃食物加分变长，撞墙或撞自身结束显示得分",
+        "aliases": [],
+        "review_required": false,
+        "review_reasons": []
+      },
+      {
+        "id": "SCN-03",
+        "actor": "",
+        "trigger": "",
+        "action": "空格暂停/继续，回车重新开始",
+        "outcome": "",
+        "qualifiers": [],
+        "source_refs": [
+          "legacy_text"
+        ],
+        "text": "空格暂停/继续，回车重新开始",
+        "aliases": [],
+        "review_required": false,
+        "review_reasons": []
+      }
+    ],
+    "scenario_id_map": {},
+    "scenario_review_items": [],
+    "platform": [
+      "桌面浏览器（file:// 静态页）"
+    ],
+    "non_goals": [
+      {
+        "item": "登录、后端、数据库",
+        "reason": "明确移出本版范围"
+      },
+      {
+        "item": "联网与第三方依赖",
+        "reason": "明确移出本版范围"
+      },
+      {
+        "item": "随分提速与触屏",
+        "reason": "明确移出本版范围"
+      }
+    ],
+    "launch_conditions": [],
+    "delivery_contract": {
+      "app_type": "web",
+      "capability": "static_web",
+      "supported": true,
+      "interaction": "web",
+      "delivery": "single_file",
+      "entry": "index.html",
+      "start": "双击打开本地 HTML 后静止待机，首次有效方向键或 WASD 启动",
+      "launch": "file",
+      "offline": true,
+      "allows_backend": false,
+      "allows_network": false,
+      "allows_external_dependencies": false,
+      "required_artifacts": [
+        "index.html"
+      ],
+      "user_io": {},
+      "error_semantics": "",
+      "references": {},
+      "source": "reviewed_default",
+      "declared_source": "",
+      "decisions": [
+        {
+          "field": "app_type",
+          "value": "web",
+          "source": "user_requirement",
+          "reason": "网页单页"
+        },
+        {
+          "field": "interaction",
+          "value": "web",
+          "source": "reviewed_default",
+          "reason": "键盘与按钮；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+        },
+        {
+          "field": "delivery",
+          "value": "single_file",
+          "source": "reviewed_default",
+          "reason": "单文件免构建"
+        },
+        {
+          "field": "launch",
+          "value": "file",
+          "source": "reviewed_default",
+          "reason": "双击本地文件运行"
+        },
+        {
+          "field": "entry",
+          "value": "index.html",
+          "source": "reviewed_default",
+          "reason": "唯一入口文件"
+        },
+        {
+          "field": "allows_backend",
+          "value": false,
+          "source": "reviewed_default",
+          "reason": "不需要后端；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+        },
+        {
+          "field": "offline",
+          "value": true,
+          "source": "reviewed_default",
+          "reason": "离线可玩；模型声明该字段来自用户要求，但原始输入没有明确依据，降级为待审查默认决定"
+        },
+        {
+          "field": "allows_network",
+          "value": false,
+          "source": "reviewed_default",
+          "reason": "无网络请求"
+        },
+        {
+          "field": "allows_external_dependencies",
+          "value": false,
+          "source": "reviewed_default",
+          "reason": "无外部库"
+        },
+        {
+          "field": "required_artifacts",
+          "value": [
+            "index.html"
+          ],
+          "source": "reviewed_default",
+          "reason": "单 HTML 文件"
+        },
+        {
+          "field": "start",
+          "value": "双击打开本地 HTML 后静止待机，首次有效方向键或 WASD 启动",
+          "source": "reviewed_default",
+          "reason": "避免未操作即死亡"
+        }
+      ],
+      "reviewed": true,
+      "review_status": "reviewed",
+      "review": {
+        "baseline_id": "BL-001",
+        "baseline_version": 5,
+        "baseline_hash": "1a6fee7e7f6e840951108a5d54a3f6b9dc0f0556c241ddc4830d8940e1f880db",
+        "reviewed_by": [
+          "ba",
+          "innovation",
+          "risk",
+          "skeptic",
+          "tech",
+          "user"
+        ],
+        "reviewed_at": "2026-12-24T09:48:29+08:00"
+      }
+    },
+    "assumptions": [
+      {
+        "id": "ASM-001",
+        "text": "每份食物加 10 分、蛇身增 1 格，仅统计本局得分，重开清零",
+        "verify_by": "连续进食核对分数与身长，重开后归零",
+        "status": "unverified",
+        "source": "baseline"
+      },
+      {
+        "id": "ASM-002",
+        "text": "单步内连按两个方向键仅取最后一次有效转向，初版不需触屏",
+        "verify_by": "一 tick 内快速连按两键，核对不反向自撞",
+        "status": "unverified",
+        "source": "baseline"
+      },
+      {
+        "id": "ASM-003",
+        "text": "棋盘为固定方形区域，蛇初始长度3格、每步移动一格，食物只出现在空格。",
+        "verify_by": "开局观察蛇的初始形态与移动步长，核对食物不落在蛇身上。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-004",
+        "text": "每吃到一份食物加10分、蛇身增加1格，仅统计本局得分，重新开始后清零。",
+        "verify_by": "连续进食核对分数与身长增长，重开后确认分数归零。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-005",
+        "text": "空格键或页面按钮控制暂停与继续，回车键或页面按钮重新开始；暂停时蛇静止。",
+        "verify_by": "暂停后等待观察蛇是否静止，恢复与重开后核对状态。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-006",
+        "text": "按当前方向的反向键不生效，首次按方向键开始游戏，移动速度不随得分变化。",
+        "verify_by": "行进中按反向键观察是否掉头致死，得分后核对速度是否恒定。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-007",
+        "text": "单页网页指浏览器直接打开本地静态页面即可运行，不依赖构建工具、联网资源或第三方服务。",
+        "verify_by": "离线浏览器直接打开单页文件，完成吃食物、撞墙结束、暂停与重开全流程，确认无外部请求。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-008",
+        "text": "用户依靠可见的棋盘、分数与提示文案判断暂停和重开是否生效，而非凭按键记忆猜测。",
+        "verify_by": "分别触发暂停、恢复与重开，检查棋盘是否冻结、分数是否归零及提示是否同步更新。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-009",
+        "text": "单页以 file:// 直接打开，内联脚本且不依赖 CDN 或后端接口，窗口获焦即可接收键盘输入。",
+        "verify_by": "用浏览器直接打开本地 HTML 文件并按键，确认无加载报错且事件可触发。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-010",
+        "text": "采用离散网格与固定 tick 推进，暂停/重开共享单一状态机与计时器，重开原子重置蛇、食物、分数。",
+        "verify_by": "连续暂停、重开并观察移动速率与计分是否残留或叠加。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-011",
+        "text": "桌面试玩时用户会在一个步长内连续按两个方向键，且初版不需要触屏操作。",
+        "verify_by": "本地试玩记录单步内多次转向输入的频率与反向误撞次数，确认方向缓冲是否必要。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-012",
+        "text": "实现采用单一状态机与单一计时器，重开幂等清理旧循环与暂停标志并原子重置蛇、食物、分数，同一时刻仅一个移动循环（由 BDEC-003 取代）",
+        "verify_by": "连续暂停-重启，检查是否只存在一个移动循环且分数蛇长归零",
+        "status": "unverified",
+        "source": "coordinator"
+      },
+      {
+        "id": "ASM-013",
+        "text": "单 tick 顺序为输入→新头→吃食→尾格释放→碰撞→渲染（BDEC-002）；仅未进食时释放尾格，进食时蛇身增 1 格且不释放尾格，入本步释放尾格不判撞自身；食物只生成在空格（R-03）",
+        "verify_by": "构造未进食入释放尾格、进食入食物格两用例，核对前者不判自撞且蛇长不变、后者加 10 分增 1 格",
+        "status": "unverified",
+        "source": "coordinator"
+      },
+      {
+        "id": "ASM-014",
+        "text": "假定页面加载后蛇静止待机，首次有效方向键或 WASD 同时启动游戏并确定初始方向，避免未操作即死亡。",
+        "verify_by": "加载后静置数秒不按键，再分别按左键与上键，确认蛇不自行移动且方向正确。",
+        "status": "unverified",
+        "source": "discussion"
+      },
+      {
+        "id": "ASM-015",
+        "text": "假定暂停期间输入与计时全部冻结，暂停态下空格/暂停键或点击继续按钮均可恢复移动；游戏结束后仅回车重开键或点击重开按钮可重置为新局待机，空格/暂停键不恢复已结束对局；键盘与按钮为并行有效路径，与 BDEC-003.choice 及 decision_table.error_handling 一致，无「仅键」限制",
+        "verify_by": "暂停中连发方向键并等待多个刷新周期，分别以空格键与继续按钮恢复，核对位置与方向不受影响；结束后以回车键与重开按钮重置，核对归零",
+        "status": "unverified",
+        "source": "coordinator"
+      }
+    ],
+    "decisions": [
+      {
+        "id": "BDEC-001",
+        "scope": "启动与初始方向",
+        "choice": "加载静止待机，首次有效方向键或 WASD 启动并定初始方向，同时按该方向重排蛇身为头在前、身体沿反方向延伸，首步以重排后身体校验自撞、不判自撞结束",
+        "reason": "避免未操作即撞墙",
+        "policy": "default",
+        "decision_key": "",
+        "requirement_id": "",
+        "issue_id": "ISS-005",
+        "at": "2026-12-24T09:40:49+08:00"
+      },
+      {
+        "id": "BDEC-002",
+        "scope": "单 tick 顺序与转向",
+        "choice": "输入→新头→吃食→尾格释放→碰撞→渲染；相对上次生效方向校验反向，缓冲一次有效转向",
+        "reason": "避免反向自撞与计分蛇长不一致",
+        "policy": "default",
+        "decision_key": "",
+        "requirement_id": "",
+        "issue_id": ""
+      },
+      {
+        "id": "BDEC-003",
+        "scope": "暂停与重开状态机",
+        "choice": "单一状态机与计时器；暂停冻结输入与计时，空格/暂停键或继续按钮均可恢复；重开原子重置蛇、食物、分数、循环与暂停标志，回车重开键或重开按钮均可触发，结束后仅重开键或按钮重置",
+        "reason": "避免双循环与状态残留",
+        "policy": "default",
+        "decision_key": "",
+        "requirement_id": "",
+        "issue_id": "ISS-007",
+        "at": "2026-12-24T09:43:42+08:00"
+      },
+      {
+        "id": "BDEC-004",
+        "scope": "交付与反馈",
+        "choice": "单 HTML 内联 CSS/JS，file:// 打开；棋盘、分数与提示同步反映状态",
+        "reason": "满足离线与可观察状态",
+        "policy": "default",
+        "decision_key": "",
+        "requirement_id": "",
+        "issue_id": ""
+      },
+      {
+        "id": "BDEC-005",
+        "scope": "问题 ISS-001",
+        "choice": "接受并修订当前需求稿",
+        "reason": "消除旧假设与已生效决定及 R-03/R-05 验收的冲突，保留进食加分增格、食物只在空格、重开清零等硬约束",
+        "policy": "default",
+        "issue_id": "ISS-001",
+        "requirement_id": "R-03",
+        "at": "2026-12-24T09:40:49+08:00"
+      },
+      {
+        "id": "BDEC-006",
+        "scope": "问题 ISS-005",
+        "choice": "接受并修订当前需求稿",
+        "reason": "解决待机态缺头朝向与自撞豁免基准导致的验收冲突，保留首键定方向、反向忽略与行进中自撞结束要求",
+        "policy": "default",
+        "issue_id": "ISS-005",
+        "requirement_id": "R-02",
+        "at": "2026-12-24T09:40:49+08:00"
+      },
+      {
+        "id": "BDEC-007",
+        "scope": "问题 ISS-007",
+        "choice": "接受并修订当前需求稿",
+        "reason": "ISS-007 反例表明 decision_table.error_handling 与 BDEC-003 否定按钮路径，导致按实现 ACC-R-05-02 与 ACC-R-05-04 失败；按钮可恢复与重开属用户明确要求及验收硬约束，按统一政策选定键盘与按钮双路径唯一默认值。",
+        "policy": "default",
+        "issue_id": "ISS-007",
+        "requirement_id": "R-05",
+        "at": "2026-12-24T09:43:42+08:00"
+      },
+      {
+        "id": "BDEC-008",
+        "scope": "问题 ISS-008",
+        "choice": "接受并修订当前需求稿",
+        "reason": "R-05.rules 残留“暂停按钮”且 ASM-015 否定按钮，与 BDEC-003 及验收冲突",
+        "policy": "default",
+        "issue_id": "ISS-008",
+        "requirement_id": "R-05",
+        "at": "2026-12-24T09:46:29+08:00"
+      },
+      {
+        "id": "BDEC-009",
+        "scope": "问题 ISS-010",
+        "choice": "接受并修订当前需求稿",
+        "reason": "ASM-013 无条件释放尾格与 R-03 加分增格冲突，对应用例不可构造",
+        "policy": "default",
+        "issue_id": "ISS-010",
+        "requirement_id": "R-03",
+        "at": "2026-12-24T09:46:29+08:00"
+      },
+      {
+        "id": "BDEC-010",
+        "scope": "问题 ISS-009",
+        "choice": "接受并修订当前需求稿",
+        "reason": "ISS-009 反例显示同一按钮输入在 ASM-015 与 BDEC-003/decision_table 下判定相反；REV-003 与 BDEC-007 已确定双路径为验收硬约束，须清理冲突旧假设",
+        "policy": "default",
+        "issue_id": "ISS-009",
+        "requirement_id": "R-05",
+        "at": "2026-12-24T09:47:13+08:00"
+      }
+    ],
+    "decision_table": {
+      "input_form": "方向键或 WASD 转向，空格/按钮暂停继续，回车/按钮重开；窗口获焦即响应，方向键阻止滚动",
+      "scope": "12×12 网格、单食物、初始长度 3、恒定步长；无登录后端数据库",
+      "error_handling": "反向输入忽略；每 tick 缓冲一次有效转向；撞墙或撞自身结束并显示本局得分；暂停期输入与计时冻结，空格/暂停键或继续按钮均可恢复；游戏结束后仅回车重开键或重开按钮可重置状态，暂停键不恢复已结束对局",
+      "output_rules": "渲染棋盘、蛇、食物、分数与状态提示；吃食物加 10 分增 1 格；重开原子清零",
+      "pending_facts": "无阻塞待确认项；触屏与提速列非目标"
+    },
+    "history_suggestions": [
+      {
+        "kind": "assumption",
+        "id": "ASM-012",
+        "text": "实现用单一循环驱动移动与暂停，重启时未幂等清理旧循环和暂停标志",
+        "outcome": "superseded",
+        "reason": "原假设称未幂等清理旧循环与暂停标志，与 BDEC-003、R-05 及 ACC-R-05-05 冲突，按 BDEC-003 改写",
+        "replaced_by": "实现采用单一状态机与单一计时器，重开幂等清理旧循环与暂停标志并原子重置蛇、食物、分数，同一时刻仅一个移动循环（由 BDEC-003 取代）",
+        "issue_id": "ISS-001",
+        "superseded_in_version": 2
+      },
+      {
+        "kind": "assumption",
+        "id": "ASM-013",
+        "text": "单帧内移动、碰撞、进食与食物生成未固定顺序，且食物可能生成在蛇身格",
+        "outcome": "superseded",
+        "reason": "原假设称顺序未固定且食物可落蛇身，与 BDEC-002、R-03 及 ACC-R-03-01 冲突，按 BDEC-002 改写",
+        "replaced_by": "单 tick 顺序固定为输入→新头→吃食→尾格释放→碰撞→渲染（BDEC-002），先释放本步尾格再判自撞；食物只生成在空格，不与蛇身重叠（R-03）",
+        "issue_id": "ISS-001",
+        "superseded_in_version": 2
+      },
+      {
+        "kind": "decision",
+        "id": "BDEC-001",
+        "text": "启动与初始方向：加载静止待机，首次有效方向键或 WASD 启动并定初始方向",
+        "outcome": "superseded",
+        "reason": "原决定未定义待机蛇头朝向与身体排布，致首屏按左/A 在 ACC-R-02-01 与 ACC-R-04-02 间结果相反（ISS-005）",
+        "replaced_by": "加载静止待机，首次有效方向键或 WASD 启动并定初始方向，同时按该方向重排蛇身为头在前、身体沿反方向延伸，首步以重排后身体校验自撞、不判自撞结束",
+        "issue_id": "ISS-005",
+        "superseded_in_version": 2
+      },
+      {
+        "kind": "decision",
+        "id": "BDEC-003",
+        "text": "暂停与重开状态机：单一状态机与计时器；暂停冻结输入与计时，仅暂停键恢复；重开原子重置蛇、食物、分数、循环与暂停标志",
+        "outcome": "superseded",
+        "reason": "原决定限定仅暂停键恢复，与 R-05 规则及 ACC-R-05-02、ACC-R-05-04 的按钮路径冲突；同步 decision_table.error_handling 消除按钮失效",
+        "replaced_by": "单一状态机与计时器；暂停冻结输入与计时，空格/暂停键或继续按钮均可恢复；重开原子重置蛇、食物、分数、循环与暂停标志，回车重开键或重开按钮均可触发，结束后仅重开键或按钮重置",
+        "issue_id": "ISS-007",
+        "superseded_in_version": 3
+      },
+      {
+        "kind": "decision_table",
+        "key": "error_handling",
+        "text": "反向输入忽略；每 tick 缓冲一次有效转向；撞墙或撞自身结束并显示本局得分；暂停期输入与计时冻结，仅暂停键恢复",
+        "outcome": "superseded",
+        "reason": "ISS-007 反例表明 decision_table.error_handling 与 BDEC-003 否定按钮路径，导致按实现 ACC-R-05-02 与 ACC-R-05-04 失败；按钮可恢复与重开属用户明确要求及验收硬约束，按统一政策选定键盘与按钮双路径唯一默认值。",
+        "replaced_by": "反向输入忽略；每 tick 缓冲一次有效转向；撞墙或撞自身结束并显示本局得分；暂停期输入与计时冻结，空格/暂停键或继续按钮均可恢复；游戏结束后仅回车重开键或重开按钮可重置状态，暂停键不恢复已结束对局",
+        "issue_id": "ISS-007",
+        "superseded_in_version": 3
+      },
+      {
+        "kind": "assumption",
+        "id": "ASM-015",
+        "text": "假定暂停期间输入与计时全部冻结，仅暂停键可恢复；游戏结束后仅重开键可重置状态。",
+        "outcome": "superseded",
+        "reason": "BDEC-003 与 decision_table.error_handling 已定双路径，旧假设仅键表述与按钮验收冲突",
+        "replaced_by": "假定暂停期间输入与计时全部冻结，空格/暂停键或继续按钮均可恢复；游戏结束后仅回车重开键或重开按钮可重置状态，暂停键不恢复已结束对局（由 BDEC-003 取代）",
+        "issue_id": "ISS-008",
+        "superseded_in_version": 4
+      },
+      {
+        "kind": "assumption",
+        "id": "ASM-013",
+        "text": "单 tick 顺序固定为输入→新头→吃食→尾格释放→碰撞→渲染（BDEC-002），先释放本步尾格再判自撞；食物只生成在空格，不与蛇身重叠（R-03）",
+        "outcome": "superseded",
+        "reason": "R-03.exceptions 规定仅未进食时尾部释放，旧假设无条件释放尾格且用例不可构造",
+        "replaced_by": "单 tick 顺序为输入→新头→吃食→尾格释放→碰撞→渲染（BDEC-002）；仅未进食时释放尾格，进食时蛇身增 1 格且不释放尾格，入本步释放尾格不判撞自身；食物只生成在空格（R-03）",
+        "issue_id": "ISS-010",
+        "superseded_in_version": 4
+      },
+      {
+        "kind": "assumption",
+        "id": "ASM-015",
+        "text": "假定暂停期间输入与计时全部冻结，空格/暂停键或继续按钮均可恢复；游戏结束后仅回车重开键或重开按钮可重置状态，暂停键不恢复已结束对局（由 BDEC-003 取代）",
+        "outcome": "superseded",
+        "reason": "ISS-009/REV-003 已由 BDEC-003.choice 与 decision_table.error_handling 确立键盘与按钮双路径，原 ASM-015 保留「仅键」表述并标注被取代，属未清理旧假设，与 ACC-R-05-02、ACC-R-05-04 冲突，按统一政策替换正文消除判定分叉",
+        "replaced_by": "假定暂停期间输入与计时全部冻结，暂停态下空格/暂停键或点击继续按钮均可恢复移动；游戏结束后仅回车重开键或点击重开按钮可重置为新局待机，空格/暂停键不恢复已结束对局；键盘与按钮为并行有效路径，与 BDEC-003.choice 及 decision_table.error_handling 一致，无「仅键」限制",
+        "issue_id": "ISS-009",
+        "superseded_in_version": 5
+      }
+    ],
+    "fact_checks": [],
+    "engineering_tasks": []
+  }
+}

@@ -659,19 +659,53 @@ class Check(unittest.TestCase):
             self.assertFalse(app.delivery_gate()["can_confirm"])
             self.assertTrue(all(t["status"] == "done" for t in app.tasks.values()))
 
-    def test_default_legacy(self):
-        app = agent.RealtimeAgent(self.root / "legacy", auto_exec=True, upload_path=self.root / "input")
+    def test_default_agentic_and_explicit_legacy(self):
+        build = {"mode": "agentic", "scaffold": self.build["scaffold"],
+                 "profile": self.build["profile"], "plan": {}, "cases": {"cases": []},
+                 "done": []}
+        app = agent.RealtimeAgent(self.root / "agentic", auto_exec=True,
+                                  upload_path=self.root / "input")
+        self.addCleanup(app.close)
         app.auto_deps = False
         app.provider = object()
         with patch.dict(os.environ, IDEAFLOW_EXECUTION_MODE=""), \
+                patch("agent.workbench_tacc.prepare", side_effect=AssertionError) as legacy, \
+                patch.object(executor, "prepare_agentic", return_value=build) as agentic:
+            self.assertTrue(executor.is_agentic_mode())
+            app.start(self.spec, self.raw)
+            with patch.object(app, "_start_auto_executor"):
+                app.process({"type": "human_op", "action": "approve"})
+            agentic.assert_called_once()
+            legacy.assert_not_called()
+
+        legacy_app = agent.RealtimeAgent(self.root / "legacy", auto_exec=True,
+                                         upload_path=self.root / "input")
+        self.addCleanup(legacy_app.close)
+        legacy_app.auto_deps = False
+        legacy_app.provider = object()
+        with patch.dict(os.environ, IDEAFLOW_EXECUTION_MODE="legacy"), \
                 patch("agent.workbench_tacc.prepare", side_effect=ValueError("legacy")) as legacy, \
                 patch.object(executor, "prepare_agentic") as agentic:
             self.assertFalse(executor.is_agentic_mode())
-            app.start(self.spec, self.raw)
-            app.process({"type": "human_op", "action": "approve"})
+            legacy_app.start(self.spec, self.raw)
+            legacy_app.process({"type": "human_op", "action": "approve"})
             legacy.assert_called_once()
             agentic.assert_not_called()
-            self.assertEqual(app.pending_gates[0]["gate_type"], "scaffold_failed")
+            self.assertEqual(legacy_app.pending_gates[0]["gate_type"], "scaffold_failed")
+
+    def test_agentic_cli_uses_configured_workbuddy_profile(self):
+        config = {"agentic_cli": {
+            "command": ["codebuddy", "-p", "--permission-mode", "acceptEdits"],
+            "model": "codebuddy"}}
+        with patch.dict(os.environ, IDEAFLOW_AGENTIC_MODEL="", IDEAFLOW_AGENTIC_CLI_CMD="",
+                        IDEAFLOW_CLI_CONFIG=""), \
+                patch.object(Path, "is_file", return_value=True), \
+                patch.object(Path, "read_text", return_value=json.dumps(config)), \
+                patch("agentic_executor.shutil.which", return_value="codebuddy"):
+            resolved = executor.resolve_agentic_cli(self.root)
+            self.assertEqual(resolved["model"], "codebuddy")
+            self.assertEqual(resolved["command"],
+                             ["codebuddy", "-p", "--permission-mode", "acceptEdits"])
 
     def test_module_path_overrides_plan_placeholder_and_env_timeout(self):
         captured = {}
@@ -845,3 +879,222 @@ class Check(unittest.TestCase):
         self.assertEqual(pruned, 1)
         self.assertEqual([g["object_id"] for g in app.pending_gates], ["T19T"])
         self.assertEqual(app.waiting_on["object_id"], "T19T")
+
+    def test_refresh_agentic_g1_syncs_stale_project_files_on_upgrade(self):
+        app_manifest = {
+            "app_type": "web",
+            "entrypoint": {"path": "app.py", "start_command": ["python", "app.py"]},
+            "health_check": {"command": ["python", "app.py"]},
+        }
+        (self.root / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        (self.root / "app_manifest.json").write_text(json.dumps(app_manifest), encoding="utf-8")
+        # 模拟 v1 遗留的旧 project_files.json，缺少 v2 新增的 spec.v2.json 与新模块
+        (self.root / "project_files.json").write_text(
+            json.dumps({"files": ["app.py", "app_manifest.json"]}), encoding="utf-8"
+        )
+        (self.root / "spec.v2.json").write_text("{}", encoding="utf-8")
+        (self.root / "src/m_auth.py").parent.mkdir(parents=True, exist_ok=True)
+        (self.root / "src/m_auth.py").write_text("def login():\n    return True\n", encoding="utf-8")
+        executor.refresh_agentic_g1(self.root)
+        manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
+        listed = {row["path"] for row in manifest["files"]}
+        self.assertIn("spec.v2.json", listed)
+        self.assertIn("src/m_auth.py", listed)
+
+    def test_shared_sqlite_schema_owner_rule_in_scaffold_and_route_b_prompt(self):
+        import scaffold_contract
+
+        spec = {
+            "spec_id": "SPEC-SQLITE-001", "version": 1, "hash": "a" * 64, "status": "confirmed",
+            "app_type": "web",
+            "architecture": "Python Web 服务，统一使用 SQLite 持久化表结构",
+            "decisions": [{"id": "DEC-01", "scope": "数据库", "choice": "SQLite 单文件数据库"}],
+            "modules": [
+                {
+                    "id": "M-01", "name": "数据存储与建表层",
+                    "responsibility": "提供 SQLite 连接与统一 schema 建表初始化",
+                    "requirement_ids": ["R-01"], "decision_ids": ["DEC-01"],
+                    "interfaces": [
+                        {"name": "init_db", "signature": "init_db(db_path: str) -> None",
+                         "input_contract": "db_path: str 数据库路径", "output_contract": "None 完成统一建表",
+                         "errors": ["ValueError"]},
+                        {"name": "get_connection", "signature": "get_connection(db_path: str) -> object",
+                         "input_contract": "db_path: str 数据库路径", "output_contract": "sqlite3.Connection 连接对象",
+                         "errors": ["ValueError"]},
+                    ],
+                    "deliverable": "src/edu/db.py", "write_paths": ["src/edu/db.py"],
+                    "depends_on": [], "acceptance_items": ["ACC-01"],
+                },
+                {
+                    "id": "M-02", "name": "选课业务模块",
+                    "responsibility": "管理学生选课与退课",
+                    "requirement_ids": ["R-02"], "decision_ids": ["DEC-01"],
+                    "interfaces": [
+                        {"name": "enroll_student", "signature": "enroll_student(student_id: str, course_id: str) -> dict",
+                         "input_contract": "student_id: str, course_id: str", "output_contract": "dict 选课记录",
+                         "errors": ["ValueError"]},
+                    ],
+                    "deliverable": "src/edu/enroll.py", "write_paths": ["src/edu/enroll.py"],
+                    "depends_on": [], "acceptance_items": ["ACC-02"],
+                },
+            ],
+            "mapping": [
+                {"requirement_id": "R-01", "module_ids": ["M-01"]},
+                {"requirement_id": "R-02", "module_ids": ["M-02"]},
+            ],
+            "acceptance": [
+                {"id": "ACC-01", "requirement_id": "R-01", "criterion": "初始化数据库表"},
+                {"id": "ACC-02", "requirement_id": "R-02", "criterion": "学生选课写入数据库"},
+            ],
+            "delivery_contract": {
+                "app_type": "web", "capability": "web_service", "supported": True,
+                "interaction": "web", "delivery": "service", "entry": "app.py",
+                "launch": "http", "offline": False, "allows_backend": True,
+                "allows_network": True, "allows_external_dependencies": False,
+                "required_artifacts": [], "source": "user_requirement",
+            },
+        }
+        scaffold = scaffold_contract.build_scaffold_contract(spec)
+        owner = scaffold_contract.identify_shared_schema_owner(spec, scaffold)
+        self.assertIsNotNone(owner)
+        self.assertEqual(owner["module_id"], "MOD-M-01")
+        # 骨架契约自动授权下游业务模块导入数据层 M-01，防止越权拦截迫使重复建表
+        m2 = next(m for m in scaffold["modules"] if m["module_id"] == "MOD-M-02")
+        self.assertIn("MOD-M-01", m2["allowed_imports"])
+
+        prompts = {}
+
+        def fake_runner(out_dir, prompt, timeout):
+            idx = len(prompts)
+            prompts[idx] = prompt
+            rel = "src/edu/db.py" if idx == 0 else "src/edu/enroll.py"
+            p = Path(out_dir) / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("def stub():\n    return 1\n", encoding="utf-8")
+            return {"exit_code": 0, "stdout_tail": "ok", "stderr_tail": ""}
+
+        build = {"mode": "agentic", "scaffold": scaffold, "profile": {"capability": "web_service"}, "done": []}
+        (self.root / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+        (self.root / "scaffold_contract.json").write_text(json.dumps(scaffold), encoding="utf-8")
+        executor.execute_code_task(
+            self.root, spec, build,
+            {"task_id": "T1", "name": "数据层", "write_paths": ["src/edu/db.py"]},
+            runner=fake_runner, timeout=30)
+        executor.execute_code_task(
+            self.root, spec, build,
+            {"task_id": "T2", "name": "选课业务", "write_paths": ["src/edu/enroll.py"]},
+            runner=fake_runner, timeout=30)
+        self.assertIn("共享 Schema 唯一来源", prompts[0])
+        self.assertIn("禁止重复建表", prompts[1])
+        self.assertIn("edu.db", prompts[1])
+
+    def test_workspace_lock_is_fifo_fair_and_reentrant(self):
+        import threading
+        import time
+
+        lock = executor._workspace_lock(self.root / "fifo_ws")
+        # 可重入校验
+        with lock:
+            with lock:
+                pass
+
+        order = []
+        ready = [threading.Event() for _ in range(4)]
+
+        def worker(idx):
+            ready[idx].set()
+            with lock:
+                order.append(idx)
+                time.sleep(0.01)
+
+        with lock:
+            threads = []
+            for i in range(4):
+                t = threading.Thread(target=worker, args=(i,))
+                t.start()
+                ready[i].wait(timeout=2)
+                # 等待当前线程进入等待队列后再启动下一个，确保到达顺序严格为 0,1,2,3
+                deadline = time.monotonic() + 2
+                while len(lock._waiters) < i + 1 and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                threads.append(t)
+        for t in threads:
+            t.join(timeout=5)
+        self.assertEqual(order, [0, 1, 2, 3])
+
+    def test_assemble_agentic_and_run_t_acc_release_agent_lock_for_progress(self):
+        import threading
+        import time
+        from unittest.mock import patch
+
+        runtime = agent.RealtimeAgent(self.root, mock=False, auto_exec=True,
+                                      upload_path=self.root / "uploaded.json")
+        runtime.started = True
+        runtime.spec = self.spec
+        runtime.plan = {"plan_id": "PLAN-LOCK", "version": 1, "tasks": []}
+        runtime.tasks = {
+            "T1": {"task_id": "T1", "name": "mod", "kind": "code", "status": "done",
+                   "priority": 1, "suggested_role": "ai", "deliverable": "src/a.py",
+                   "acceptance_items": [], "attempts": 1, "last_error": "",
+                   "artifact_ids": [], "evidence": []},
+        }
+        build = {"mode": "agentic", "scaffold": {"modules": []}, "profile": {}, "done": [], "assembled": False}
+        runtime._build = build
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_assemble(*args, **kwargs):
+            entered.set()
+            release.wait(timeout=5)
+            return {}
+
+        with patch.object(agent.agentic_executor, "assemble_agentic", side_effect=slow_assemble):
+            def run_nested():
+                with runtime.lock:
+                    with runtime.lock:  # 故意嵌套持锁两层，验证 _without_lock 能完全释放
+                        runtime._assemble_if_ready(build)
+
+            worker = threading.Thread(target=run_nested)
+            worker.start()
+            self.assertTrue(entered.wait(timeout=2))
+            t0 = time.monotonic()
+            with runtime.lock:
+                snap = runtime.snapshot()
+            elapsed = time.monotonic() - t0
+            release.set()
+            worker.join(timeout=5)
+        self.assertLess(elapsed, 0.5)
+        self.assertIn("tasks", snap)
+        self.assertTrue(build["assembled"])
+
+        # 同样验证 _run_delivery_checks 执行 run_t_acc 期间不阻塞 /api/progress
+        tacc_entered = threading.Event()
+        tacc_release = threading.Event()
+
+        def slow_tacc(*args, **kwargs):
+            tacc_entered.set()
+            tacc_release.wait(timeout=5)
+            return {"status": "passed", "exit_code": 0}
+
+        runtime._build = None
+        with patch.object(agent, "check_scaffold", return_value={"status": "skipped", "issues": []}), \
+                patch.object(agent, "probe_manifest", return_value={"status": "skipped", "issues": []}), \
+                patch.object(runtime, "_ensure_tacc_baseline", return_value={"status": "missing", "detail": ""}), \
+                patch.object(runtime, "_final_review_required", return_value=False), \
+                patch.object(agent, "run_t_acc", side_effect=slow_tacc):
+            def run_checks():
+                with runtime.lock:
+                    runtime._run_delivery_checks()
+
+            worker2 = threading.Thread(target=run_checks)
+            worker2.start()
+            self.assertTrue(tacc_entered.wait(timeout=2))
+            t0 = time.monotonic()
+            with runtime.lock:
+                snap2 = runtime.snapshot()
+            elapsed2 = time.monotonic() - t0
+            tacc_release.set()
+            worker2.join(timeout=5)
+        self.assertLess(elapsed2, 0.5)
+        self.assertIn("tasks", snap2)

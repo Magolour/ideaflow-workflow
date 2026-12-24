@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import mimetypes
+from urllib.parse import unquote, urlsplit
 import json
 import os
 import signal
@@ -18,6 +21,85 @@ ORCHESTRATOR_PY = REPO_ROOT / "modules" / "orchestrator" / "python"
 if str(ORCHESTRATOR_PY) not in sys.path:
     sys.path.insert(0, str(ORCHESTRATOR_PY))
 from win_process import hidden_process_kwargs, run_managed_tree
+
+import file_scope
+import project_adapters
+
+
+class StaticHTTPAdapter(project_adapters.StaticWebAdapter):
+    """Serve only local frontend assets, never the workspace or test metadata."""
+
+    def start(self, workspace, *, contract, **kwargs):
+        session = super().start(workspace, contract=contract, **kwargs)
+        entry = file_scope.normalize(session.contract["entry"])
+
+        class Assets(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path = unquote(urlsplit(self.path).path)
+                if path == "/favicon.ico" and not (session.workspace / "favicon.ico").exists():
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                try:
+                    name = entry if path == "/" else path.removeprefix("/")
+                    target = file_scope.resolve_inside(session.workspace, name)
+                    if (Path(name).parts[0] == "tests" or target.suffix.lower() not in {
+                            ".html", ".css", ".js", ".mjs", ".svg", ".png", ".jpg", ".jpeg",
+                            ".gif", ".ico", ".webp", ".woff", ".woff2", ".ttf", ".avif"}):
+                        raise ValueError(name)
+                    data = target.read_bytes()
+                except (OSError, ValueError):
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", mimetypes.guess_type(name)[0] or "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Assets)
+        session.port = self.server.server_port
+        session.url = f"http://127.0.0.1:{session.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
+        self.thread.start()
+        return session
+
+    def health_check(self, session):
+        return self._run_page_check(session, {"path": "/" + session.contract["entry"],
+                                             "must_contain": ["<"]}, "entry", "web/frontend")
+
+    _run_page_check = project_adapters.WebAdapter._run_page_check
+
+    def _run_browser_check(self, session, check, check_id, target):
+        steps = project_adapters.normalize_browser_steps(check)
+        if not steps or steps[0].get("action") != "goto":
+            steps.insert(0, {"action": "goto"})
+        for step in steps:
+            if step.get("action") == "goto":
+                path = str(step.get("path") or "/")
+                if urlsplit(path).scheme or path.startswith(("//", "\\")):
+                    raise ValueError("Static browser navigation must be local")
+                if path == "/":
+                    step["path"] = "/" + session.contract["entry"]
+        row = project_adapters.WebAdapter._run_browser_check(
+            self, session, {"steps": steps, "timeout_ms": check.get("timeout_ms"),
+                            "fail_on_console_error": True}, check_id, target)
+        errors = (row.get("evidence") or {}).get("console_errors")
+        if errors:
+            row.update(status="failed", detail="; ".join(errors[:5]))
+        return row
+
+    def stop(self, session):
+        if session and not session.stopped:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join()
+            super().stop(session)
+
 
 UNIT_PROBE = REPO_ROOT / "scripts" / "tacc" / "unittest_probe.py"
 FRAMEWORK_EXPECTED = {"exit_code"}

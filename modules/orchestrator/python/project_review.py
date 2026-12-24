@@ -18,9 +18,12 @@ from pathlib import Path
 from delivery_files import excluded as delivery_excluded
 
 REVIEW_VERSION = "final-review-v1"
-MAX_FILE_CHARS = 20000
-MAX_TOTAL_FILE_CHARS = 140000
+MAX_FILE_CHARS = 4500
+MAX_TOTAL_FILE_CHARS = 85000
 MAX_FILES = 160
+SHARD_PROMPT_THRESHOLD = 60000
+SHARD_MULTI_MODULE_THRESHOLD = 36000
+SHARD_FILE_CHAR_BUDGET = 26000
 TEXT_SUFFIXES = {
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
     ".java", ".kt", ".kts", ".go", ".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
@@ -147,17 +150,32 @@ def _is_redundant_metadata_file(relative: Path) -> bool:
     return bool(re.fullmatch(r"spec\.v\d+\.json", posix))
 
 
+def _path_priority(relative: Path) -> tuple[int, str]:
+    """核心入口与业务源码优先于前端与测试，避免大工程测试代码挤占源码配额。"""
+    posix = relative.as_posix()
+    if posix in {"app.py", "main.py", "web_backend.py", "README.md"}:
+        return (0, posix)
+    if posix.startswith("src/"):
+        return (1, posix)
+    if posix.startswith("web/"):
+        return (2, posix)
+    if posix.startswith("tests/"):
+        return (4, posix)
+    return (3, posix)
+
+
 def project_files(root) -> tuple[list[dict], dict]:
     root = Path(root).resolve()
     entries: list[dict] = []
     languages: dict[str, int] = {}
     total_chars = 0
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
+    candidates = [
+        path for path in root.rglob("*")
+        if path.is_file() and _is_product_file(path.relative_to(root), path)
+    ]
+    candidates.sort(key=lambda p: _path_priority(p.relative_to(root)))
+    for path in candidates:
         relative = path.relative_to(root)
-        if not _is_product_file(relative, path):
-            continue
         suffix = path.suffix.lower()
         language = LANGUAGE_BY_SUFFIX.get(suffix)
         if language:
@@ -210,12 +228,67 @@ def _known_ids(spec: dict) -> tuple[set[str], set[str]]:
     return requirements, acceptance
 
 
+def _clip_str(value, limit: int) -> str:
+    text = str(value or "").strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def _spec_summary(spec: dict) -> dict:
-    keys = ("spec_id", "version", "hash", "status", "app_type", "architecture",
-            "delivery_contract", "requirements", "constraints", "decisions",
-            "modules", "mapping", "acceptance", "non_goals", "open_items", "not_adopted",
-            "product", "escalation")
-    return {key: spec.get(key) for key in keys if key in spec and spec.get(key) is not None}
+    """面向最终语义评审的紧凑规格摘要：保留全部 ID 与核心语义，防止超大 spec 挤爆上下文。"""
+    out: dict = {}
+    for key in ("spec_id", "version", "hash", "status", "app_type", "architecture",
+                "delivery_contract", "constraints", "non_goals", "open_items",
+                "product", "escalation"):
+        if key in spec and spec.get(key) is not None:
+            out[key] = spec.get(key)
+    reqs = spec.get("requirements")
+    if isinstance(reqs, list):
+        out["requirements"] = [
+            {k: _clip_str(r.get(k), 160) for k in ("id", "title", "name", "summary", "text", "priority")
+             if r.get(k)}
+            if isinstance(r, dict) else r
+            for r in reqs
+        ]
+    decs = spec.get("decisions")
+    if isinstance(decs, list):
+        out["decisions"] = [
+            {
+                **({k: d.get(k) for k in ("id", "requirement_ids", "scope") if d.get(k)}),
+                **({"choice": _clip_str(d.get("choice"), 160)} if d.get("choice") else {}),
+            }
+            if isinstance(d, dict) else d
+            for d in decs
+        ]
+    mods = spec.get("modules")
+    if isinstance(mods, list):
+        out["modules"] = [
+            {
+                **({k: m.get(k) for k in ("id", "name", "requirement_ids", "file_path") if m.get(k)}),
+                **({"responsibility": _clip_str(m.get("responsibility") or m.get("summary"), 160)}
+                   if (m.get("responsibility") or m.get("summary")) else {}),
+                **({"interfaces": [
+                    (i.get("name") or _clip_str(i, 80)) if isinstance(i, dict) else _clip_str(i, 80)
+                    for i in (m.get("interfaces") or [])[:12]
+                ]} if m.get("interfaces") else {}),
+            }
+            if isinstance(m, dict) else m
+            for m in mods
+        ]
+    if isinstance(spec.get("mapping"), list):
+        out["mapping"] = spec["mapping"]
+    acc = spec.get("acceptance")
+    if isinstance(acc, list):
+        out["acceptance"] = [
+            {
+                **({k: a.get(k) for k in ("id", "requirement_id", "module_ids") if a.get(k)}),
+                **({"criterion": _clip_str(a.get("criterion"), 160)} if a.get("criterion") else {}),
+                **({"input": _clip_str(a.get("input"), 100)} if a.get("input") else {}),
+                **({"expected": _clip_str(a.get("expected"), 120)} if a.get("expected") else {}),
+            }
+            if isinstance(a, dict) else a
+            for a in acc
+        ]
+    return out
 
 
 def _read_json(path: Path) -> dict | None:
@@ -308,26 +381,19 @@ def build_context(root, spec: dict, *, plan: dict | None = None,
     t_acc_summary = _tacc_report_summary(t_acc)
     manifest_scaffold = {key: scaffold.get(key) for key in
                          ("modules", "assembly", "testing", "shared_exceptions") if key in scaffold}
+    compact_modules = [
+        {k: m.get(k) for k in ("module_id", "file_path", "test_file", "language",
+                               "requirement_ids", "exports", "responsibility") if m.get(k)}
+        if isinstance(m, dict) else m
+        for m in (manifest_scaffold.get("modules") or [])
+    ]
+    compact_tasks = [
+        {k: row.get(k) for k in ("task_id", "name", "kind", "status") if row.get(k)}
+        for row in task_rows
+    ]
+    # 关键证据与精简规格置前，庞大源码置后，防止 CLI 尾部截断挤掉 T-ACC 证据与验收列表。
     return {
         "review_version": REVIEW_VERSION,
-        "project": {
-            "name": root.name,
-            "project_type": project_type,
-            "stack": stack,
-            "manifest": manifest,
-            "modules": manifest_scaffold.get("modules") or [],
-            "assembly": manifest_scaffold.get("assembly") or {},
-            "testing": manifest_scaffold.get("testing") or {},
-            "files": files,
-        },
-        "spec": _spec_summary(spec or {}),
-        "delivery_contract": ((spec or {}).get("delivery_contract")
-                              if isinstance((spec or {}).get("delivery_contract"), dict)
-                              else (manifest.get("delivery_contract")
-                                    if isinstance(manifest.get("delivery_contract"), dict) else {})),
-        "plan": {"plan_id": (plan or {}).get("plan_id"),
-                 "version": (plan or {}).get("version"),
-                 "tasks": task_rows},
         "deterministic_evidence": {
             "t_acc": t_acc_summary,
             "accepted_task_count": sum(1 for row in task_rows if row.get("status") == "done"),
@@ -335,6 +401,24 @@ def build_context(root, spec: dict, *, plan: dict | None = None,
             "checks": {key: {k: value.get(k) for k in ("status", "issues")}
                        for key, value in (delivery_checks or {}).items()
                        if isinstance(value, dict) and key != "final_review"},
+        },
+        "delivery_contract": ((spec or {}).get("delivery_contract")
+                              if isinstance((spec or {}).get("delivery_contract"), dict)
+                              else (manifest.get("delivery_contract")
+                                    if isinstance(manifest.get("delivery_contract"), dict) else {})),
+        "spec": _spec_summary(spec or {}),
+        "plan": {"plan_id": (plan or {}).get("plan_id"),
+                 "version": (plan or {}).get("version"),
+                 "tasks": compact_tasks},
+        "project": {
+            "name": root.name,
+            "project_type": project_type,
+            "stack": stack,
+            "manifest": manifest,
+            "modules": compact_modules,
+            "assembly": manifest_scaffold.get("assembly") or {},
+            "testing": manifest_scaffold.get("testing") or {},
+            "files": files,
         },
     }
 
@@ -360,7 +444,9 @@ def _check_file_line(root: Path, relative: str, line, line_cache: dict) -> str |
     return None
 
 
-def validate(raw, *, root, spec: dict) -> tuple[dict | None, list[str]]:
+def validate(raw, *, root, spec: dict,
+             allowed_requirements: set[str] | None = None,
+             allowed_acceptance: set[str] | None = None) -> tuple[dict | None, list[str]]:
     errors: list[str] = []
     if isinstance(raw, str):
         try:
@@ -373,6 +459,8 @@ def validate(raw, *, root, spec: dict) -> tuple[dict | None, list[str]]:
     if verdict not in {"passed", "issues_found", "manual_required"}:
         errors.append("verdict 必须是 passed / issues_found / manual_required")
     known_requirements, known_acceptance = _known_ids(spec or {})
+    valid_req_refs = known_requirements | (allowed_requirements or set())
+    valid_acc_refs = known_acceptance | (allowed_acceptance or set())
     checked = raw.get("checked_acceptance")
     checked_rows = []
     if not isinstance(checked, list):
@@ -434,8 +522,8 @@ def validate(raw, *, root, spec: dict) -> tuple[dict | None, list[str]]:
         if not isinstance(acc_refs, list) or not all(isinstance(x, str) for x in acc_refs):
             errors.append(f"findings[{index}] acceptance_refs 必须是字符串数组")
             acc_refs = []
-        unknown_req = sorted(set(req_refs) - known_requirements)
-        unknown_acc = sorted(set(acc_refs) - known_acceptance)
+        unknown_req = sorted(set(req_refs) - valid_req_refs)
+        unknown_acc = sorted(set(acc_refs) - valid_acc_refs)
         if unknown_req:
             errors.append(f"findings[{index}] 引用了规格外需求：{', '.join(unknown_req)}")
         if unknown_acc:
@@ -660,26 +748,376 @@ def _compact_context(context: dict, *, file_char_budget: int, per_file_cap: int)
     }
 
 
-def run_review(provider, root, spec: dict, *, context: dict | None = None,
-               request_id: str = "final_review", max_attempts: int = 2) -> tuple[dict, dict]:
-    """Call the reviewer model, validate citations/shape, return a report summary."""
-    root = Path(root).resolve()
-    context = context or build_context(root, spec)
+def _trim_text(value, limit: int = 400) -> str:
+    text = str(value or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "…"
+
+
+def _slim_spec_for_shard(spec: dict, *, acceptance_ids: set[str] | None = None,
+                         module_ids: set[str] | None = None) -> dict:
+    """面向大规格/分片评审的精简规格视图：绝不截断分片内任何 ACC 与核心契约字段。"""
+    acc_rows = [row for row in (spec.get("acceptance") or []) if isinstance(row, dict)]
+    if acceptance_ids is not None:
+        selected_acc = [row for row in acc_rows if str(row.get("id") or "") in acceptance_ids]
+    else:
+        selected_acc = acc_rows
+    slim_acc = []
+    req_ids_needed: set[str] = set()
+    for row in selected_acc:
+        entry = {
+            k: row.get(k)
+            for k in ("id", "requirement_id", "requirement_ids", "module_ids",
+                      "criterion", "input", "expected", "verify", "errors")
+            if k in row and row.get(k) not in (None, "", [])
+        }
+        if row.get("requirement_id"):
+            req_ids_needed.add(str(row["requirement_id"]))
+        for rid in row.get("requirement_ids") or []:
+            if rid:
+                req_ids_needed.add(str(rid))
+        slim_acc.append(entry)
+
+    mod_rows = [row for row in (spec.get("modules") or []) if isinstance(row, dict)]
+    if module_ids is not None:
+        selected_mods = [row for row in mod_rows if str(row.get("id") or "") in module_ids]
+    else:
+        selected_mods = mod_rows
+    slim_mods = []
+    for mod in selected_mods:
+        for rid in mod.get("requirement_ids") or []:
+            if rid:
+                req_ids_needed.add(str(rid))
+        slim_mods.append({
+            k: mod.get(k)
+            for k in ("id", "name", "responsibility", "deliverable", "write_paths",
+                      "interfaces", "requirement_ids", "acceptance_ids", "depends_on")
+            if k in mod and mod.get(k) not in (None, "", [])
+        })
+
+    req_rows = [row for row in (spec.get("requirements") or []) if isinstance(row, dict)]
+    slim_reqs = []
+    for req in req_rows:
+        rid = str(req.get("id") or "")
+        if req_ids_needed and rid and rid not in req_ids_needed:
+            continue
+        item = {"id": rid}
+        for key in ("title", "name", "summary", "text", "description"):
+            if req.get(key):
+                item[key] = _trim_text(req[key], 360)
+        slim_reqs.append(item)
+
+    dec_rows = [row for row in (spec.get("decisions") or []) if isinstance(row, dict)]
+    slim_decs = [
+        {k: _trim_text(row.get(k), 240) if k in ("choice", "reason") else row.get(k)
+         for k in ("id", "scope", "choice", "requirement_ids")
+         if k in row and row.get(k) not in (None, "", [])}
+        for row in dec_rows[:40]
+    ]
+
+    result = {
+        "spec_id": spec.get("spec_id"),
+        "version": spec.get("version"),
+        "app_type": spec.get("app_type"),
+        "architecture": _trim_text(spec.get("architecture"), 800),
+        "delivery_contract": spec.get("delivery_contract") if isinstance(spec.get("delivery_contract"), dict) else {},
+        "requirements": slim_reqs,
+        "decisions": slim_decs,
+        "modules": slim_mods,
+        "acceptance": slim_acc,
+        "non_goals": spec.get("non_goals") or [],
+        "constraints": spec.get("constraints") or [],
+    }
+    return {k: v for k, v in result.items() if v not in (None, "", [], {})}
+
+
+def _load_full_file_map(root: Path) -> dict[str, dict]:
+    """按文件独立读取全部工程文本文件（不受 140KB 总量截断），供分片评审按需加载。"""
+    file_map: dict[str, dict] = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if not _is_product_file(relative, path):
+            continue
+        posix = relative.as_posix()
+        suffix = path.suffix.lower()
+        language = LANGUAGE_BY_SUFFIX.get(suffix) or "other"
+        try:
+            raw_bytes = path.stat().st_size
+        except OSError:
+            continue
+        entry = {"path": posix, "bytes": raw_bytes, "language": language, "content": None, "truncated": False}
+        if not _is_redundant_metadata_file(relative) and (
+            suffix in TEXT_SUFFIXES or path.name in {"Dockerfile", "Makefile", "README"}
+        ):
+            text = _read_text(path)
+            if text is not None:
+                numbered, clipped = _numbered(text, MAX_FILE_CHARS)
+                entry["content"] = numbered
+                entry["truncated"] = clipped
+        file_map[posix] = entry
+    return file_map
+
+
+def _module_acceptance_map(spec: dict, scaffold_modules: list[dict]) -> tuple[dict[str, set[str]], set[str]]:
+    """建立 spec 模块 ID -> 关联 ACC 集合的映射，并返回未明确归属模块的全局 ACC 集合。"""
+    acc_rows = [row for row in (spec.get("acceptance") or []) if isinstance(row, dict) and row.get("id")]
+    spec_modules = [row for row in (spec.get("modules") or []) if isinstance(row, dict) and row.get("id")]
+    mod_ids = [str(m["id"]) for m in spec_modules]
+    req_to_mods: dict[str, list[str]] = {}
+    for row in spec.get("mapping") or []:
+        if isinstance(row, dict) and row.get("requirement_id"):
+            req_to_mods.setdefault(str(row["requirement_id"]), []).extend(
+                str(mid) for mid in (row.get("module_ids") or []) if mid
+            )
+    for mod in spec_modules:
+        mid = str(mod["id"])
+        for rid in mod.get("requirement_ids") or []:
+            if rid and mid not in req_to_mods.setdefault(str(rid), []):
+                req_to_mods[str(rid)].append(mid)
+
+    mod_to_accs: dict[str, set[str]] = {mid: set() for mid in mod_ids}
+    # 1. 模块显式声明的 acceptance_ids / acceptance_items
+    for mod in spec_modules:
+        mid = str(mod["id"])
+        for aid in mod.get("acceptance_ids") or []:
+            if aid:
+                mod_to_accs[mid].add(str(aid))
+        for item in mod.get("acceptance_items") or []:
+            for aid in re.findall(r"\bACC-[A-Za-z0-9_-]+", str(item)):
+                mod_to_accs[mid].add(aid)
+    for smod in scaffold_modules:
+        mid = str(smod.get("module_id") or "").removeprefix("MOD-")
+        if mid in mod_to_accs:
+            for aid in smod.get("acceptance_ids") or []:
+                if aid:
+                    mod_to_accs[mid].add(str(aid))
+
+    # 2. acceptance 行显式声明 module_ids 或按 requirement_id 映射
+    assigned: set[str] = set()
+    for mid, aids in mod_to_accs.items():
+        assigned.update(aids)
+    unassigned: set[str] = set()
+    for acc in acc_rows:
+        aid = str(acc["id"])
+        explicit_mods = [str(m).removeprefix("MOD-") for m in (acc.get("module_ids") or []) if m]
+        matched = [m for m in explicit_mods if m in mod_to_accs]
+        if matched:
+            for m in matched:
+                mod_to_accs[m].add(aid)
+            assigned.add(aid)
+            continue
+        if aid in assigned:
+            continue
+        rids = [str(r) for r in (acc.get("requirement_ids") or ([acc["requirement_id"]] if acc.get("requirement_id") else [])) if r]
+        req_mods = []
+        for rid in rids:
+            for m in req_to_mods.get(rid, []):
+                if m in mod_to_accs and m not in req_mods:
+                    req_mods.append(m)
+        if req_mods:
+            # 归属第一个主模块即可覆盖；多模块共享需求的 ACC 优先绑定主责模块，避免重复分片膨胀。
+            mod_to_accs[req_mods[0]].add(aid)
+            assigned.add(aid)
+        else:
+            unassigned.add(aid)
+    # 过滤掉 spec.acceptance 中不存在的 ACC ID
+    all_acc_ids = {str(acc["id"]) for acc in acc_rows}
+    for mid in list(mod_to_accs):
+        mod_to_accs[mid] &= all_acc_ids
+    # 保证所有 ACC 都被分配
+    still_missing = all_acc_ids - set().union(*mod_to_accs.values(), unassigned)
+    unassigned |= still_missing
+    return mod_to_accs, unassigned
+
+
+def _build_review_shards(root: Path, context: dict, spec: dict,
+                         *, char_budget: int = SHARD_FILE_CHAR_BUDGET) -> list[dict]:
+    """按模块与验收项把大工程切分为多个上下文均衡、无截断的评审分片。"""
+    project = context.get("project") if isinstance(context.get("project"), dict) else {}
+    scaffold_modules = [m for m in (project.get("modules") or []) if isinstance(m, dict)]
+    file_map = _load_full_file_map(root)
+    entry_file = str((project.get("assembly") or {}).get("entry_file") or "")
+    if not entry_file:
+        entry_file = str(((project.get("manifest") or {}).get("entrypoint") or {}).get("path") or "")
+    entry_file = entry_file.replace("\\", "/").lstrip("./")
+
+    # 识别基础共享模块（如 M-01 数据层），在依赖它的分片里一并提供参考，避免误判缺表结构
+    scaffold_by_spec_id = {
+        str(m.get("module_id") or "").removeprefix("MOD-"): m for m in scaffold_modules
+    }
+    mod_to_accs, unassigned_accs = _module_acceptance_map(spec, scaffold_modules)
+    spec_modules = [m for m in (spec.get("modules") or []) if isinstance(m, dict) and m.get("id")]
+
+    def _files_for_module(spec_mod: dict) -> list[str]:
+        mid = str(spec_mod["id"])
+        paths: list[str] = []
+        smod = scaffold_by_spec_id.get(mid) or {}
+        for p in (smod.get("file_path"), smod.get("test_file"), spec_mod.get("deliverable"),
+                  *(spec_mod.get("write_paths") or [])):
+            if isinstance(p, str) and p.strip():
+                norm = p.strip().replace("\\", "/").lstrip("./")
+                if norm in file_map and norm not in paths:
+                    paths.append(norm)
+        return paths
+
+    # 按顺序打包模块，控制每个分片的源码/测试字符量在 char_budget 内
+    shards: list[dict] = []
+    cur_mods: list[str] = []
+    cur_accs: set[str] = set()
+    cur_files: list[str] = []
+    cur_chars = 0
+    covered_accs: set[str] = set()
+
+    def _flush_shard(label: str, mods: list[str], accs: set[str], files: list[str]) -> None:
+        if not accs:
+            return
+        shards.append({
+            "label": label,
+            "module_ids": list(mods),
+            "acceptance_ids": sorted(accs),
+            "file_paths": list(dict.fromkeys(files)),
+        })
+
+    for spec_mod in spec_modules:
+        mid = str(spec_mod["id"])
+        m_accs = mod_to_accs.get(mid, set()) - covered_accs
+        m_files = _files_for_module(spec_mod)
+        m_chars = sum(len((file_map[p].get("content") or "")) for p in m_files if p in file_map)
+        if cur_mods and cur_accs and (cur_chars + m_chars > char_budget or len(cur_accs | m_accs) > 10):
+            _flush_shard(f"modules:{cur_mods[0]}..{cur_mods[-1]}", cur_mods, cur_accs, cur_files)
+            cur_mods, cur_accs, cur_files, cur_chars = [], set(), [], 0
+        cur_mods.append(mid)
+        cur_accs |= m_accs
+        covered_accs |= m_accs
+        for p in m_files:
+            if p not in cur_files:
+                cur_files.append(p)
+                cur_chars += len((file_map[p].get("content") or ""))
+    if cur_mods and cur_accs:
+        _flush_shard(f"modules:{cur_mods[0]}..{cur_mods[-1]}", cur_mods, cur_accs, cur_files)
+    elif cur_files and shards:
+        for p in cur_files:
+            if p not in shards[-1]["file_paths"]:
+                shards[-1]["file_paths"].append(p)
+        for m in cur_mods:
+            if m not in shards[-1]["module_ids"]:
+                shards[-1]["module_ids"].append(m)
+
+    # 未映射模块的全局/集成/前端 ACC 归入入口与前端集成片
+    if unassigned_accs:
+        extra_files: list[str] = []
+        if entry_file and entry_file in file_map:
+            extra_files.append(entry_file)
+        for p in sorted(file_map):
+            low = p.lower()
+            if low.startswith(("web/", "static/", "templates/")) or low in {"index.html", "tests/test_integration.py"}:
+                if p not in extra_files:
+                    extra_files.append(p)
+        _flush_shard("integration-and-entry", [], unassigned_accs, extra_files)
+
+    # 若入口文件未出现在任何分片中，将其附到最后一个分片（或仅在有预算时附带）供接口装配核对
+    if shards and entry_file and entry_file in file_map:
+        if not any(entry_file in sh["file_paths"] for sh in shards):
+            shards[-1]["file_paths"].append(entry_file)
+
+    # 为每个分片附带所依赖的共享模块源码（若体积较小）与全局其他文件清单
+    spec_mod_by_id = {str(m["id"]): m for m in spec_modules}
+    all_paths = sorted(file_map.keys())
+    built: list[dict] = []
+    evidence = context.get("deterministic_evidence") if isinstance(context.get("deterministic_evidence"), dict) else {}
+    manifest = project.get("manifest") if isinstance(project.get("manifest"), dict) else {}
+    for idx, sh in enumerate(shards, 1):
+        shard_paths = list(sh["file_paths"])
+        # 补充本分片模块直接依赖的上游共享模块源码（如 M-01 数据库 schema）
+        for mid in sh["module_ids"]:
+            deps = [str(d).removeprefix("MOD-") for d in (spec_mod_by_id.get(mid, {}).get("depends_on") or [])]
+            for dep in deps:
+                dep_smod = scaffold_by_spec_id.get(dep)
+                dep_path = str((dep_smod or {}).get("file_path") or "").replace("\\", "/").lstrip("./")
+                if dep_path and dep_path in file_map and dep_path not in shard_paths:
+                    shard_paths.append(dep_path)
+        included_files = [file_map[p] for p in shard_paths if p in file_map]
+        included_set = set(shard_paths)
+        other_paths = [p for p in all_paths if p not in included_set]
+        shard_spec = _slim_spec_for_shard(
+            spec,
+            acceptance_ids=set(sh["acceptance_ids"]),
+            module_ids=set(sh["module_ids"]) if sh["module_ids"] else None,
+        )
+        shard_ctx = {
+            "review_version": context.get("review_version", REVIEW_VERSION),
+            "shard": {
+                "index": idx,
+                "total": len(shards),
+                "label": sh["label"],
+                "assigned_acceptance_ids": sh["acceptance_ids"],
+                "note": (
+                    "当前为大工程分片语义评审：请仅针对本分片 spec.acceptance 中列出的验收项输出 checked_acceptance，"
+                    "并结合本分片完整源码、测试与 deterministic_evidence 给出真实 findings（勿将其他分片负责的 ACC 列入 checked_acceptance）。"
+                ),
+            },
+            "project": {
+                "name": project.get("name"),
+                "project_type": project.get("project_type"),
+                "stack": project.get("stack"),
+                "manifest": {k: manifest.get(k) for k in ("app_name", "app_type", "entrypoint", "health_check") if k in manifest},
+                "files": included_files,
+                "other_files": other_paths,
+            },
+            "spec": shard_spec,
+            "deterministic_evidence": evidence,
+        }
+        built.append({
+            "index": idx,
+            "total": len(shards),
+            "label": sh["label"],
+            "acceptance_ids": sh["acceptance_ids"],
+            "shard_spec": shard_spec,
+            "context": shard_ctx,
+        })
+    return built
+
+
+def _should_shard_review(context: dict, spec: dict, user_prompt_len: int) -> bool:
+    acc_rows = [row for row in (spec.get("acceptance") or []) if isinstance(row, dict) and row.get("id")]
+    mod_rows = [row for row in (spec.get("modules") or []) if isinstance(row, dict) and row.get("id")]
+    if len(acc_rows) < 4 or len(mod_rows) < 2:
+        return False
+    stack = ((context.get("project") or {}).get("stack") or {})
+    if stack.get("truncated"):
+        return True
+    if user_prompt_len > SHARD_PROMPT_THRESHOLD:
+        return True
+    if len(mod_rows) >= 6 and user_prompt_len > SHARD_MULTI_MODULE_THRESHOLD:
+        return True
+    return False
+
+
+def _run_single_review_pass(provider, root: Path, target_spec: dict, context: dict, *,
+                            request_id: str, max_attempts: int,
+                            allowed_requirements: set[str] | None = None,
+                            allowed_acceptance: set[str] | None = None) -> tuple[dict | None, list[str], int, bool]:
+    """执行单次（整体或分片）评审：含上下文自适应压缩与 schema 校验重试。"""
     system, user = build_prompt(context)
-    known_req, known_acc = _known_ids(spec or {})
+    known_req, known_acc = _known_ids(target_spec or {})
+    hint_reqs = sorted(known_req | (allowed_requirements or set()))
+    hint_accs = sorted(known_acc)
     compact_budgets = [(16000, 3200), (6500, 1800), (3400, 1400), (2200, 800)]
     compact_index = 0
     errors: list[str] = []
-    raw = None
     attempt = 0
     total_attempts = 0
+    hit_context_error = False
     max_validation_attempts = max(1, max_attempts)
     while attempt < max_validation_attempts:
         total_attempts += 1
         if errors:
             hints = [
-                f"允许的 requirement_refs: {sorted(known_req)}",
-                f"允许的 acceptance_refs / checked_acceptance: {sorted(known_acc)}",
+                f"允许的 requirement_refs: {hint_reqs}",
+                f"本轮 checked_acceptance 必须且仅需覆盖: {hint_accs}",
                 "每条 finding 的 line 必须是 >= 1 的整数（不能为 null），file 必须存在于项目中。",
             ]
             call_user = (
@@ -695,22 +1133,161 @@ def run_review(provider, root, spec: dict, *, context: dict | None = None,
         try:
             raw = provider(system, call_user, request_id=call_req_id)
         except (Exception, SystemExit) as exc:
-            if _is_context_length_error(exc) and compact_index < len(compact_budgets):
-                file_budget, per_file_cap = compact_budgets[compact_index]
-                compact_index += 1
-                compact_ctx = _compact_context(
-                    context, file_char_budget=file_budget, per_file_cap=per_file_cap)
-                system = SYSTEM_PROMPT
-                user = json.dumps(compact_ctx, ensure_ascii=False, separators=(",", ":"))
-                continue
+            if _is_context_length_error(exc):
+                hit_context_error = True
+                if compact_index < len(compact_budgets):
+                    file_budget, per_file_cap = compact_budgets[compact_index]
+                    compact_index += 1
+                    compact_ctx = _compact_context(
+                        context, file_char_budget=file_budget, per_file_cap=per_file_cap)
+                    system = SYSTEM_PROMPT
+                    user = json.dumps(compact_ctx, ensure_ascii=False, separators=(",", ":"))
+                    continue
             errors = [f"评审模型调用失败：{type(exc).__name__}: {exc}"]
             break
         attempt += 1
-        report, errors = validate(raw, root=root, spec=spec)
+        report, errors = validate(
+            raw, root=root, spec=target_spec,
+            allowed_requirements=allowed_requirements,
+            allowed_acceptance=allowed_acceptance,
+        )
         if report is not None:
-            report["reviewer"] = {**(report.get("reviewer") or {}),
-                                  "provider": getattr(provider, "name", "model"),
-                                  "role": "final_review"}
+            return report, [], total_attempts, hit_context_error
+    return None, errors, total_attempts, hit_context_error
+
+
+def _merge_shard_reports(shard_results: list[dict], spec: dict, *, provider_name: str) -> dict:
+    """确定性汇总多分片评审结果：保留全部 ACC 覆盖与去重 findings，绝不掩盖任何失败分片。"""
+    _, known_acc = _known_ids(spec or {})
+    status_rank = {"covered": 0, "missing": 1, "mismatch": 2}
+    checked_by_id: dict[str, dict] = {}
+    findings: list[dict] = []
+    seen_findings: set[tuple] = set()
+    summaries: list[str] = []
+    shard_meta: list[dict] = []
+    errors: list[str] = []
+    any_failed = False
+    any_manual = False
+    merged_stack: dict = {}
+
+    for item in shard_results:
+        rep = item.get("report")
+        shard_entry = {
+            "index": item["index"],
+            "label": item["label"],
+            "acceptance_ids": item["acceptance_ids"],
+            "attempts": item["attempts"],
+        }
+        if rep is None:
+            any_failed = True
+            shard_entry["status"] = "failed"
+            shard_entry["errors"] = item.get("errors") or []
+            errors.extend(f"[分片 {item['index']}/{item['total']}] {e}" for e in (item.get("errors") or []))
+            shard_meta.append(shard_entry)
+            continue
+        shard_entry["status"] = rep["status"]
+        shard_entry["counts"] = rep["counts"]
+        shard_meta.append(shard_entry)
+        if rep["status"] == "manual_required":
+            any_manual = True
+        if rep.get("summary"):
+            summaries.append(f"[分片 {item['index']}] {rep['summary']}")
+        if not merged_stack and isinstance(rep.get("stack"), dict):
+            merged_stack = rep["stack"]
+        for row in rep.get("checked_acceptance") or []:
+            aid = str(row.get("acceptance_id") or "")
+            if not aid:
+                continue
+            prev = checked_by_id.get(aid)
+            if prev is None or status_rank.get(row.get("status"), 1) > status_rank.get(prev.get("status"), 1):
+                checked_by_id[aid] = dict(row)
+        for finding in rep.get("findings") or []:
+            sig = (
+                finding.get("severity"),
+                finding.get("rule"),
+                finding.get("file"),
+                finding.get("line"),
+                str(finding.get("evidence") or "")[:80],
+            )
+            if sig not in seen_findings:
+                seen_findings.add(sig)
+                findings.append(finding)
+
+    ordered_acc_ids = [
+        str(row["id"]) for row in (spec.get("acceptance") or [])
+        if isinstance(row, dict) and row.get("id")
+    ]
+    for aid in sorted(known_acc):
+        if aid not in ordered_acc_ids:
+            ordered_acc_ids.append(aid)
+    checked_rows = [checked_by_id[aid] for aid in ordered_acc_ids if aid in checked_by_id]
+    missing_from_merge = sorted(known_acc - set(checked_by_id))
+    if missing_from_merge:
+        any_failed = True
+        errors.append("分片评审未能覆盖验收项：" + "、".join(missing_from_merge))
+
+    blocking = [row for row in findings if row.get("severity") == "blocking"]
+    uncovered = [row["acceptance_id"] for row in checked_rows if row.get("status") != "covered"]
+    if any_failed:
+        verdict = "manual_required"
+        status = "manual_required"
+    elif blocking or uncovered:
+        verdict = "issues_found"
+        status = "issues_found"
+    elif any_manual:
+        verdict = "manual_required"
+        status = "manual_required"
+    else:
+        verdict = "passed"
+        status = "passed"
+
+    return {
+        "schema_version": "1.0",
+        "review_version": REVIEW_VERSION,
+        "reviewer": {"provider": provider_name, "role": "final_review", "sharded": True},
+        "verdict": verdict,
+        "status": status,
+        "summary": "；".join(summaries) if summaries else ("分片最终语义评审未完成" if any_failed else "分片最终语义评审通过"),
+        "stack": merged_stack,
+        "checked_acceptance": checked_rows,
+        "findings": findings,
+        "counts": {"blocking": len(blocking), "advisory": len(findings) - len(blocking),
+                   "total": len(findings)},
+        "sharded": {"enabled": True, "shard_count": len(shard_results), "shards": shard_meta},
+        "errors": errors,
+        "created_at": _now(),
+    }
+
+
+def run_review(provider, root, spec: dict, *, context: dict | None = None,
+               request_id: str = "final_review", max_attempts: int = 2) -> tuple[dict, dict]:
+    """Call the reviewer model, validate citations/shape, return a report summary."""
+    root = Path(root).resolve()
+    context = context or build_context(root, spec)
+    known_req, known_acc = _known_ids(spec or {})
+    provider_name = getattr(provider, "name", "model")
+    _, full_user = build_prompt(context)
+
+    if _should_shard_review(context, spec or {}, len(full_user)):
+        shards = _build_review_shards(root, context, spec or {})
+        if len(shards) > 1:
+            shard_results: list[dict] = []
+            total_attempts = 0
+            for sh in shards:
+                rep, errs, attempts, _ = _run_single_review_pass(
+                    provider, root, sh["shard_spec"], sh["context"],
+                    request_id=f"{request_id}:shard-{sh['index']}",
+                    max_attempts=max_attempts,
+                    allowed_requirements=known_req,
+                    allowed_acceptance=known_acc,
+                )
+                total_attempts += attempts
+                shard_results.append({
+                    "index": sh["index"], "total": sh["total"], "label": sh["label"],
+                    "acceptance_ids": sh["acceptance_ids"], "report": rep,
+                    "errors": errs, "attempts": attempts,
+                })
+            report = _merge_shard_reports(shard_results, spec or {}, provider_name=provider_name)
             json_rel, md_rel, report_hash = write_report(root, report)
             summary = {
                 "status": report["status"], "verdict": report["verdict"],
@@ -719,13 +1296,35 @@ def run_review(provider, root, spec: dict, *, context: dict | None = None,
                 "counts": report["counts"], "summary": report["summary"],
                 "reviewer": report["reviewer"], "attempts": total_attempts,
                 "checked_acceptance": report["checked_acceptance"],
-                "findings": report["findings"][:20], "errors": [],
+                "findings": report["findings"][:20], "errors": report.get("errors") or [],
+                "sharded": report["sharded"],
             }
             return summary, report
+
+    report, errors, total_attempts, _ = _run_single_review_pass(
+        provider, root, spec or {}, context,
+        request_id=request_id, max_attempts=max_attempts,
+    )
+    if report is not None:
+        report["reviewer"] = {**(report.get("reviewer") or {}),
+                              "provider": provider_name,
+                              "role": "final_review"}
+        json_rel, md_rel, report_hash = write_report(root, report)
+        summary = {
+            "status": report["status"], "verdict": report["verdict"],
+            "report_path": str(root / json_rel), "report_json": json_rel,
+            "report_md": md_rel, "report_hash": report_hash,
+            "counts": report["counts"], "summary": report["summary"],
+            "reviewer": report["reviewer"], "attempts": total_attempts,
+            "checked_acceptance": report["checked_acceptance"],
+            "findings": report["findings"][:20], "errors": [],
+        }
+        return summary, report
+
     # Reviewer failed or output could not be validated: never mark passed.
     report = {
         "schema_version": "1.0", "review_version": REVIEW_VERSION,
-        "reviewer": {"provider": getattr(provider, "name", "model"), "role": "final_review"},
+        "reviewer": {"provider": provider_name, "role": "final_review"},
         "verdict": "manual_required", "status": "manual_required",
         "summary": "最终语义评审未完成", "stack": {}, "checked_acceptance": [],
         "findings": [], "counts": {"blocking": 0, "advisory": 0, "total": 0},

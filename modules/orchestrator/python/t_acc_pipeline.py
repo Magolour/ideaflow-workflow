@@ -133,6 +133,14 @@ def _baseline_meta(path: Path) -> dict:
             "baseline_id": data.get("baseline_id")}
 
 
+def static_http_tools():
+    scripts = str(_repo_root() / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from tacc.runner import StaticHTTPAdapter, run_cases
+    return StaticHTTPAdapter, run_cases
+
+
 def _baseline_tools():
     scripts = str(_repo_root() / 'scripts')
     if scripts not in sys.path:

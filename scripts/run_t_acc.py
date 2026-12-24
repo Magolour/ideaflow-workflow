@@ -30,7 +30,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from tacc import (CaseError, anti_shell, compare as compare_baseline,
                   evaluate as evaluate_coverage, is_complete, load_baseline,
                   load_cases, run_cases)
-from tacc.runner import allowed_expected, execution_mode
+from tacc.runner import StaticHTTPAdapter, allowed_expected, execution_mode
 from tacc.g1_adapter import adapt
 from tacc.runtime import RuntimeFailure, cleanup, prepare, run_command
 from delivery_files import excluded as excluded_from_snapshot
@@ -579,7 +579,7 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                 or (not runtime.get("start_command") and not runtime.get("health_path")
                     and str(runtime.get("entry") or manifest.get("entrypoint", {}).get("path") or "")
                     .lower().endswith(".html")))
-            web_adapter = (project_adapters.StaticWebAdapter() if static_mode
+            web_adapter = (StaticHTTPAdapter() if static_mode
                            else project_adapters.WebAdapter())
             try:
                 start_contract = dict(runtime)
@@ -592,6 +592,7 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                                      or "index.html"))
                     web_session = web_adapter.start(context.project_root,
                                                     contract=start_contract)
+                    web_info.update(adapter=web_adapter, session=web_session)
                     health = web_adapter.health_check(web_session)
                     if health.get("status") != "passed":
                         raise RuntimeError(health.get("detail") or "静态 Web 入口检查未通过")
@@ -606,6 +607,8 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                             "runtime": runtime, "static": static_mode,
                             "delivery_contract": delivery_contract}
             except Exception as error:  # noqa: BLE001 - 启动失败必须留证据
+                if web_info.get("session") is not None:
+                    web_adapter.stop(web_info["session"])
                 web_info = {"adapter": web_adapter, "session": None,
                             "runtime": runtime, "static": static_mode,
                             "delivery_contract": delivery_contract,
@@ -653,7 +656,7 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                     web_row["screenshots"] = saved
                     evidence_row["web"] = web_row
                     row["web_evidence"] = evidence_row
-                for message in web_row.get("console_fatal_errors") or []:
+                for message in web_row.get("console_errors" if static_mode else "console_fatal_errors") or []:
                     if str(message) not in web_evidence["console_errors"]:
                         web_evidence["console_errors"].append(str(message))
             if web_info.get("session") is not None:
@@ -818,9 +821,7 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
             and (str(contract_for_mode.get("capability") or "") == "static_web"
                  or contract_for_mode.get("allows_backend") is False))
         if static_web_manifest:
-            anti = {"status": "passed", "code": "OK",
-                    "message": "静态 Web 无 Python 入口，不适用入口导入套壳检查",
-                    "issues": [], "modules": []}
+            anti = anti_shell.check_static(scaffold, cases, results)
         else:
             anti = anti_shell.check(context.project_root, scaffold,
                                     str(scaffold["assembly"]["entry_file"]))
@@ -842,7 +843,7 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                     "code": str(issue.get("code") or "ANTI_SHELL_FAILED"),
                     "category": "integration",
                     "target": str(issue.get("module_id") or issue.get("module") or "entry"),
-                    "expected": "入口导入并调用上游模块",
+                    "expected": "静态入口浏览器断言通过" if static_web_manifest else "入口导入并调用上游模块",
                     "actual": str(issue.get("detail") or issue.get("module") or ""),
                     "retryable": False,
                 })

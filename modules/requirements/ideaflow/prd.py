@@ -195,7 +195,18 @@ def scope_text(snapshot: Any) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def render_prd(snapshot: Any) -> str:
+def render_prd(snapshot: Any, *, draft: bool = False) -> str:
+    if draft:
+        publication = getattr(snapshot, "publication", None) or {}
+        baseline_line = ""
+        if publication.get("baseline_version"):
+            baseline_line = (f"需求基线：{publication.get('baseline_id', 'BL-001')} "
+                             f"v{publication.get('baseline_version')} ｜ "
+                             f"基线哈希：`{publication.get('baseline_hash', '')[:16]}`\n\n")
+        return (f"# 产品需求文档（PRD 草案）\n\n快照 {snapshot.snapshot_id} v{snapshot.version} "
+                f"｜ 状态：待人工确认\n\n"
+                f"{baseline_line}发布来源：待人工确认（确认后签核）\n\n"
+                f"快照哈希：`{snapshot.hash}`\n\n" + scope_text(snapshot))
     if snapshot.status != "confirmed" or not snapshot.confirmed_by or not snapshot.confirmed_at:
         raise ContractError("UNSIGNED_PRD", "请先发布需求基线并确认快照", "confirmed_by")
     publication = getattr(snapshot, "publication", None) or {}

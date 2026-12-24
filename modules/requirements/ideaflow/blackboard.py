@@ -122,6 +122,7 @@ class Blackboard:
                 "status": "unverified",
                 "role": role_id,
                 "round": self.round,
+                "created_at": now_iso(),
             }
             self.assumptions.append(assumption)
             assumption_ids.append(assumption["id"])
@@ -145,6 +146,7 @@ class Blackboard:
                 "reason": row["reason"],
                 "evidence": row["evidence"],
                 "assumes": assumed,
+                "created_at": now_iso(),
             }
             if row.get("requirement_ids"):
                 claim["requirement_ids"] = list(row["requirement_ids"])
@@ -161,6 +163,7 @@ class Blackboard:
                 "consequence": row["consequence"],
                 "severity": row["severity"],
                 "status": "open",
+                "created_at": now_iso(),
             })
 
         question_ids = []
@@ -196,6 +199,7 @@ class Blackboard:
             "blocking": blocking,
             "owner": owner,
             "resolution": None,
+            "created_at": now_iso(),
         }
         self.open_questions.append(row)
         return row
@@ -247,6 +251,7 @@ class Blackboard:
                 "argument": row["argument"],
                 "evidence": row["evidence"],
                 "round": self.round,
+                "created_at": now_iso(),
             })
 
     def apply_reviews(self, role_id: str, reviews: list[dict[str, str]]) -> None:
@@ -256,7 +261,8 @@ class Blackboard:
             if row["claim"] not in own:
                 raise ContractError("NOT_OWN_CLAIM",
                                     f"角色只能复核自己的论点：{row['claim']}", "claim")
-            self.reviews.append({"role": role_id, **row, "round": self.round})
+            self.reviews.append({"role": role_id, **row, "round": self.round,
+                                 "created_at": now_iso()})
 
     def objection_by_id(self, objection_id: str) -> dict[str, Any]:
         for row in self.objections:
@@ -284,6 +290,7 @@ class Blackboard:
             "risk": risk,
             "tradeoffs": tradeoffs,
             "based_on": list(based_on),
+            "created_at": now_iso(),
         }
         self.options.append(option)
         return option
@@ -317,6 +324,7 @@ class Blackboard:
             "reason": reason,
             "based_on": list(based_on or []),
             "decider": decider,
+            "created_at": now_iso(),
         }
         self.decisions.append(decision)
         return decision

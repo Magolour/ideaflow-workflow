@@ -1,0 +1,2232 @@
+{
+  "draft_id": "DRAFT-A",
+  "group": "A",
+  "group_name": "交付优先",
+  "objective": "用最短路径跑通核心流程，先验证需求是否真实存在",
+  "snapshot_ref": {
+    "snapshot_id": "REQSET-001",
+    "version": 5,
+    "hash": "4ba8f3543ca9c9f37ee93ec9b0378176d64d65dd68124be51f9cfd4eac2bf674"
+  },
+  "summary": "交付优先：10 条需求决策，承诺 14.5 天",
+  "hash": "fef8f226ffffb6e3240ed62fecc11a05e38d659eb247f694ee34e116d23f978e",
+  "created_at": "2026-12-23T22:43:12+08:00",
+  "attempt": 2,
+  "decisions": [
+    {
+      "id": "A-DEC-01",
+      "requirement_ids": [
+        "R-01"
+      ],
+      "scope": "系统包含教务管理员、授课教师、学生三种角色，提供登录、退出与会话保持。用户在登录页输入账号密码，后端校验账号密码与角色权限后进入对应角色页面；预置三类示例账号与初始密码并保存在数据库中。未登录、会话失效或越权访问业务页面与接口时由后端拒绝并引导回登录页。",
+      "choice": "auth 模块维护 users(id,username,password_hash,role) 与 sessions(token,user_id,expires_at)；httpapi 导出 handle_request(method,path,payload)->(int,dict) 并在分发前做会话鉴权。POST /api/login {username,password}->200 {user_id,username,role}+HttpOnly session cookie，失败 401 INVALID_CREDENTIALS；POST /api/logout 删 session；GET /api/session 返回当前身份。登录页展示三类示例账号与初始密码（与 backend/seed.py 同源），按角色跳转 /admin/schedule、/teacher/grades、/student/enroll。",
+      "reason": "用单库服务端会话覆盖登录、保持、退出与后端拦截，避免前端可控状态；示例账号由种子统一提供，满足恢复后仍可登录。",
+      "cost_days": 1.5,
+      "satisfies": "full",
+      "risk": "会话表与业务库同库但清理遗漏时，恢复或退出后可能出现残留会话"
+    },
+    {
+      "id": "A-DEC-02",
+      "requirement_ids": [
+        "R-02"
+      ],
+      "scope": "使用本地SQLite数据库保存用户、学期、课程、教学班、选课记录、成绩与选课开关等数据，后端统一读写，前端通过后端接口操作，不以浏览器本地存储代替数据库。预置多个连续学期示例数据，数据库文件位于本地并在一键启动后可供后端访问；刷新页面或重启系统后业务数据仍保留。",
+      "choice": "data 模块独占 data/campus.db 的 schema 初始化、种子写入与 with db.transaction() 事务上下文；users/sessions/terms/courses/teaching_classes/enrollments/grades/enrollment_switch 全由后端读写。启动脚本首次运行时建库并导入 4 个连续学期种子，仅最新学期 is_current=1。前端仅用 cookie 传会话令牌，不用 localStorage 存业务数据；写入失败返回 500 并回滚。",
+      "reason": "单文件 SQLite 与后端统一事务是本地持久化与重启保留的最短路径，且天然满足无外部数据库约束。",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "本地多连接并发写入需靠单进程或连接锁串行化，演示单用户场景可控"
+    },
+    {
+      "id": "A-DEC-03",
+      "requirement_ids": [
+        "R-03"
+      ],
+      "scope": "管理员维护课程及当前学期教学班，设置授课教师、上课时间、教室与容量；后端在同一SQLite事务内写入前复检并拦截教师或教室时间冲突，仅当前学期可写，历史学期只读。",
+      "choice": "enroll 模块提供 GET/POST /api/admin/courses {code,name,credit}、GET/POST /api/admin/classes 与 PUT /api/admin/classes/{id} {teacher_id,day_of_week,start_period,end_period,classroom,capacity}；仅当前学期可写，历史学期返回 403 HISTORY_READONLY。同一 SQLite 事务内复检：同教师或同教室在同学周同节次区间相交报 409 TIME_CONFLICT_TEACHER/ROOM；改容量小于已选人数报 409 CAPACITY_LT_ENROLLED，改时段致已选学生课程相交报 409 STUDENT_TIME_CONFLICT，均不自动退选。",
+      "reason": "用结构化节次区间在同事务内复检，可覆盖第1-2节与第2-3节重叠、历史只读和改排课不破坏既有选课。",
+      "cost_days": 1.5,
+      "satisfies": "full",
+      "risk": "区间相交若漏判端点或跨天条件会放过冲突排课"
+    },
+    {
+      "id": "A-DEC-04",
+      "requirement_ids": [
+        "R-04"
+      ],
+      "scope": "系统以种子数据中唯一标记的最新学期作为当前学期，无需管理员配置；管理员可控制当前学期选课开放或关闭，选课、课表与成绩录入按该标记过滤，仅当前学期可写，历史学期只读。",
+      "choice": "term 模块以 terms.is_current=1（唯一约束）为唯一当前学期来源，不提供管理员配置入口；GET /api/terms 返回 {terms,current_term_id}；GET/PUT /api/admin/switch {is_open} 仅操作当前学期 enrollment_switch，历史学期写请求一律 403 HISTORY_READONLY。enroll、grade 的查询与写入均按当前学期标记过滤。",
+      "reason": "单一标记避免多处学期状态漂移，开关与排课/选课/课表/录成绩同源。",
+      "cost_days": 0.5,
+      "satisfies": "full",
+      "risk": "种子或恢复时若出现多个 is_current=1 会导致当前学期歧义"
+    },
+    {
+      "id": "A-DEC-05",
+      "requirement_ids": [
+        "R-05"
+      ],
+      "scope": "学生登录后浏览当前学期课程与教学班，在选课开放且满足容量、无重复与时间冲突条件下选课或退课；校验与落库由后端在同一SQLite事务内完成，页面明确反馈结果。",
+      "choice": "enroll 模块提供 GET /api/student/classes（当前学期教学班、余量、开关状态）、POST /api/enrollments {class_id} 与 DELETE /api/enrollments/{class_id}。选课在同一事务内依次校验开关开放、班级属当前学期、人数<容量、无重复、与本人已选课程节次不相交，失败分别返回 409 SWITCH_CLOSED/FULL/DUPLICATE/TIME_CONFLICT；退课同事务删除选课记录及关联 grades，供统计重算。",
+      "reason": "校验与落库同事务保证余量、课表与名单一致；退课级联删成绩满足学分绩点重算要求。",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "退课删成绩与教师班级统计需同源读取现存选课，否则统计口径不一致"
+    },
+    {
+      "id": "A-DEC-06",
+      "requirement_ids": [
+        "R-06"
+      ],
+      "scope": "学生登录后查看当前学期与以往学期个人课表，以及历年成绩、已修学分和平均绩点；数据由后端读SQLite按现存选课与成绩记录返回，历史学期只读。",
+      "choice": "grade 模块提供 GET /api/student/timetable?term_id= 返回 {classes:[{class_id,course_name,teacher_name,day_of_week,start_period,end_period,classroom,credit,score}]}（历史学期只读无写入口），GET /api/student/grades 按现存选课与成绩返回 {records,earned_credits,avg_gpa}：score>=60 计入已修学分，学分点=score/10-5 且不及格计0，平均绩点按学分加权含不及格学分，百分制展示。",
+      "reason": "后端按现存记录实时计算，退课后自动重算，无需冗余汇总表。",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "绩点公式与学分加权口径需与种子样本逐条核对"
+    },
+    {
+      "id": "A-DEC-07",
+      "requirement_ids": [
+        "R-07"
+      ],
+      "scope": "教师登录后可查看本人当前学期教学班及选课学生名单，录入或修改成绩并查看班级成绩统计；后端按会话身份校验教学班归属并持久化至 SQLite。",
+      "choice": "grade 模块提供 GET /api/teacher/classes 返回本人当前学期教学班、选课学生名单及 avg_score/pass_rate；PUT /api/grades {class_id,student_id,score}（0-100）先按会话 user_id 校验 teaching_classes.teacher_id 与当前学期，否则 403 NOT_OWNER/HISTORY_READONLY，合法则 upsert grades 并同事务重算班级统计，持久化后刷新或重启保留。",
+      "reason": "归属校验放在后端会话身份上，页面隐藏入口不能替代权限控制；统计从现存选课与成绩派生。",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "教师归属变更后需以库中 teaching_classes.teacher_id 实时校验而非缓存"
+    },
+    {
+      "id": "A-DEC-08",
+      "requirement_ids": [
+        "R-08"
+      ],
+      "scope": "管理员登录后可查看当前学期各教学班的选课人数、容量占用与选课学生名单，并可筛选定位；查询由后端按当前学期标记读 SQLite 返回。",
+      "choice": "enroll 模块提供 GET /api/admin/enrollments?course_id=&teacher_id=（管理员会话）按当前学期标记聚合 teaching_classes、enrollments 与 users，返回 {items:[{class_id,course_name,teacher_name,enrolled_count,capacity,students:[{student_id,username,name}]}]}；按课程或教师筛选，零人选课返回 0 人与空名单。",
+      "reason": "人数与名单由同一查询派生，保证与 R-05 满额拦截退课结果一致。",
+      "cost_days": 0.5,
+      "satisfies": "full",
+      "risk": "筛选参数若未限定当前学期会混入历史数据"
+    },
+    {
+      "id": "A-DEC-09",
+      "requirement_ids": [
+        "R-09"
+      ],
+      "scope": "教务管理员登录后可对初始示例数据执行一键恢复。系统须先展示二次确认，确认后以单一数据库事务重建本地 SQLite 整库，覆盖用户账号与角色、学期、课程、教学班、选课记录、成绩与选课开关全部表，恢复至预置多学期种子初始态；同时失效全部既有登录会话。恢复后当前学期与选课开关回到种子初始状态，刷新页面或重启系统后仍保持初始态，预置示例账号与初始密码可再次正常登录。",
+      "choice": "data 模块提供 POST /api/admin/restore {confirm:true}：仅 admin 会话可调用，未确认返回 400 CONFIRM_REQUIRED；在单一 SQLite 事务内清空并重建 users/sessions/terms/courses/teaching_classes/enrollments/grades/enrollment_switch 全部种子数据，并 DELETE FROM sessions 失效全部既有会话，返回 {restored:true,message:'请重新登录'}；中途失败整事务回滚。管理员页面先弹二次确认，取消不发请求。",
+      "reason": "sessions 存于同一库使全库重建与会话失效可在单事务内原子完成，且预置账号密码回到种子态。",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "若采用 DROP/CREATE 且未释放旧连接，可能引发锁等待或重建后残留连接报错"
+    },
+    {
+      "id": "A-DEC-10",
+      "requirement_ids": [
+        "R-10"
+      ],
+      "scope": "希望预置多个学期的示例数据，界面清晰、页面导航明确，本地一键启动即可使用",
+      "choice": "httpapi 映射独立多页面路由并做角色门控：/login->web/login.html，/admin/schedule、/admin/switch、/admin/enrollments、/admin/restore，/teacher/grades，/student/enroll、/student/timetable、/student/grades；各角色导航仅列本角色入口，公共 web/style.css、web/common.js。交付映射：多页面前端文件=web/*.html；本地后端服务=backend/server.py、app.py、{auth,data,term,enroll,grade,seed}.py；SQLite数据库与多学期种子数据=data/campus.db 与 backend/seed.py；一键启动脚本=start.bat（执行后监听 127.0.0.1:8000 并打印示例账号）。",
+      "reason": "多页面直接访问路径加后端角色门控同时满足导航清晰与越权拦截，纯本地脚本一键可达。",
+      "cost_days": 1.0,
+      "satisfies": "full",
+      "risk": "静态页面若绕过角色门控直出，会暴露导航结构（不含业务数据）"
+    }
+  ],
+  "claims": [
+    {
+      "id": "A-01",
+      "text": "模块边界按 features 给定键划分：auth(R-01)、data(R-02/R-09)、term(R-04)、enroll(R-03/R-05/R-08)、grade(R-06/R-07)；技术支持模块 httpapi 导出 runtime_capabilities 要求的 handle_request(method: str, path: str, payload: dict) -> tuple[int, dict] 并承担鉴权分发与页面路由，webui 承载多页面静态资源。",
+      "evidence": "rule",
+      "requirement_ids": [
+        "R-01",
+        "R-02",
+        "R-10"
+      ]
+    },
+    {
+      "id": "A-02",
+      "text": "共享资源唯一维护方为 data 模块：data/campus.db 的建表、种子与事务上下文由其独占，auth/term/enroll/grade 仅通过 with db.transaction() 读写同一库；业务状态不落浏览器本地存储。",
+      "evidence": "rule",
+      "requirement_ids": [
+        "R-02",
+        "R-09"
+      ]
+    },
+    {
+      "id": "A-03",
+      "text": "接口契约统一为 JSON：成功 {ok:true,data}，失败 {ok:false,code,message}（400/401/403/409/500）；身份由 HttpOnly session cookie 传递，所有业务接口的参数、返回与错误码按所属模块定义，httpapi 只做路由与鉴权分发，不代替业务校验。",
+      "evidence": "rule",
+      "requirement_ids": [
+        "R-01",
+        "R-03",
+        "R-05",
+        "R-07",
+        "R-09"
+      ]
+    },
+    {
+      "id": "A-04",
+      "text": "真实依赖仅 Python 3 标准库（sqlite3、http.server、hashlib、secrets、json）与原生 HTML/CSS/JS；实际交付路径为 start.bat -> python backend/server.py -> handle_request -> data/campus.db，浏览器访问 http://127.0.0.1:8000/login。",
+      "evidence": "rule",
+      "requirement_ids": [
+        "R-02",
+        "R-10",
+        "C-03",
+        "C-04"
+      ]
+    },
+    {
+      "id": "A-05",
+      "text": "R-01 示例账号展示与 R-09 整库恢复共享 backend/seed.py 同一份种子定义，故恢复后登录页示例账号与数据库账号及初始密码仍一致。",
+      "evidence": "rule",
+      "requirement_ids": [
+        "R-01",
+        "R-09"
+      ]
+    }
+  ],
+  "assumptions": [
+    {
+      "text": "运行环境提供 Python 3 与标准库 sqlite3，可无第三方包启动本地 HTTP 服务",
+      "verify_by": "执行 start.bat 核对服务监听与 data/campus.db 生成"
+    },
+    {
+      "text": "按 R-09 前提为本地单用户演示、无并发写入者，故单进程 + SQLite 事务即可满足一致性",
+      "verify_by": "按单用户流程完成选课、录成绩与恢复验收"
+    },
+    {
+      "text": "上课时间以 day_of_week + start_period/end_period 整数节次表示，重叠判定采用区间相交",
+      "verify_by": "用第1-2节与第2-3节同教师/同教室提交排课冲突用例"
+    },
+    {
+      "text": "成绩区间为 0-100 整数或浮点，学分取自 courses.credit，绩点与已修学分由后端按现存记录实时计算",
+      "verify_by": "用及格与不及格样本核对已修学分、平均绩点及退课后重算结果"
+    }
+  ],
+  "risks": [
+    "纯标准库 HTTP 层需自行实现路由、cookie、静态文件与错误映射；分发或页面路由漏挂 auth.require 会直接违反 C-01/C-02",
+    "R-09 单事务整库重建若未串行化旧连接，可能触发数据库锁或恢复后连接报错",
+    "R-06 绩点公式与学分加权含不及格学分的口径需与种子样本逐项核对，否则样本校验不一致",
+    "登录页明文展示示例密码而数据库存哈希，需在启动说明中区分展示凭据与落库形式，避免误判为明文存储"
+  ],
+  "constraints_checked": [
+    {
+      "constraint_id": "C-01",
+      "note": "按约束执行",
+      "complies": true
+    },
+    {
+      "constraint_id": "C-02",
+      "note": "按约束执行",
+      "complies": true
+    },
+    {
+      "constraint_id": "C-03",
+      "note": "按约束执行",
+      "complies": true
+    },
+    {
+      "constraint_id": "C-04",
+      "note": "方案包含被约束排除的内容：外部数据库",
+      "complies": false
+    },
+    {
+      "constraint_id": "C-05",
+      "note": "按约束执行",
+      "complies": true
+    },
+    {
+      "constraint_id": "C-06",
+      "note": "方案包含被约束排除的内容：跨学期写入",
+      "complies": false
+    }
+  ],
+  "packages": [
+    {
+      "name": "实现 R-01",
+      "optimistic": 1.2,
+      "likely": 1.5,
+      "pessimistic": 2.4
+    },
+    {
+      "name": "实现 R-02",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "实现 R-03",
+      "optimistic": 1.2,
+      "likely": 1.5,
+      "pessimistic": 2.4
+    },
+    {
+      "name": "实现 R-04",
+      "optimistic": 0.4,
+      "likely": 0.5,
+      "pessimistic": 0.8
+    },
+    {
+      "name": "实现 R-05",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "实现 R-06",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "实现 R-07",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "实现 R-08",
+      "optimistic": 0.4,
+      "likely": 0.5,
+      "pessimistic": 0.8
+    },
+    {
+      "name": "实现 R-09",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "实现 R-10",
+      "optimistic": 0.8,
+      "likely": 1.0,
+      "pessimistic": 1.6
+    },
+    {
+      "name": "联调、验收与演示准备",
+      "optimistic": 2.0,
+      "likely": 3.0,
+      "pessimistic": 5.0
+    }
+  ],
+  "estimate": {
+    "rows": [
+      {
+        "name": "实现 R-01",
+        "optimistic": 1.2,
+        "likely": 1.5,
+        "pessimistic": 2.4,
+        "expected": 1.6,
+        "deviation": 0.2
+      },
+      {
+        "name": "实现 R-02",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-03",
+        "optimistic": 1.2,
+        "likely": 1.5,
+        "pessimistic": 2.4,
+        "expected": 1.6,
+        "deviation": 0.2
+      },
+      {
+        "name": "实现 R-04",
+        "optimistic": 0.4,
+        "likely": 0.5,
+        "pessimistic": 0.8,
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-05",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-06",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-07",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-08",
+        "optimistic": 0.4,
+        "likely": 0.5,
+        "pessimistic": 0.8,
+        "expected": 0.5,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-09",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "实现 R-10",
+        "optimistic": 0.8,
+        "likely": 1.0,
+        "pessimistic": 1.6,
+        "expected": 1.1,
+        "deviation": 0.1
+      },
+      {
+        "name": "联调、验收与演示准备",
+        "optimistic": 2.0,
+        "likely": 3.0,
+        "pessimistic": 5.0,
+        "expected": 3.2,
+        "deviation": 0.5
+      }
+    ],
+    "expected_total": 13.8,
+    "deviation_total": 0.7,
+    "commit_days": 14.5,
+    "buffer_low": 1.4,
+    "buffer_high": 2.8
+  },
+  "declined_requirements": [],
+  "features_fingerprint": "cd1914b5367a15e67464f3c496aacc1b58fd3e56f4f04ce742779e1beecd1284",
+  "protocol_version": "engineering-v1",
+  "design": {
+    "modules": [
+      {
+        "calls": [
+          "data"
+        ],
+        "depends_on": [
+          "data"
+        ],
+        "interfaces": [
+          {
+            "acceptance_ids": [
+              "ACC-R-01-01",
+              "ACC-R-10-01"
+            ],
+            "caller": "web_api",
+            "errors": [
+              {
+                "condition": "账号不存在或 PBKDF2 校验不通过",
+                "message": "账号或密码错误"
+              },
+              {
+                "condition": "数据库未初始化",
+                "message": "本地服务未就绪，无法登录"
+              }
+            ],
+            "name": "auth.login",
+            "operation": "按用户名查 users 表做 PBKDF2 密码校验，签发 sid 写入 sessions 表并返回角色对应首页",
+            "parameters": [
+              {
+                "description": "登录账号，对应三类预置示例账号",
+                "name": "username",
+                "type": "str"
+              },
+              {
+                "description": "明文初始密码，与 users.password_hash 做 PBKDF2 比对",
+                "name": "password",
+                "type": "str"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-10"
+            ],
+            "returns": {
+              "description": "含 sid、user_id、username、role、redirect_path（admin/teacher/student 对应首页路径）",
+              "type": "dict"
+            },
+            "signature": "login(username: str, password: str) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-01-03",
+              "ACC-R-09-01"
+            ],
+            "caller": "web_api",
+            "errors": [],
+            "name": "auth.verify_session",
+            "operation": "按 Cookie sid 查 sessions 与 users 表返回有效身份；R-09 整库重建后会话行消失自然失效",
+            "parameters": [
+              {
+                "description": "登录签发的会话标识，从请求 Cookie 读取",
+                "name": "sid",
+                "type": "str"
+              }
+            ],
+            "requirement_ids": [
+              "R-01"
+            ],
+            "returns": {
+              "description": "有效返回 user_id、username、role；无会话或已删除返回 None",
+              "type": "dict | None"
+            },
+            "signature": "verify_session(sid: str) -> dict | None"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-01-02",
+              "ACC-R-01-03",
+              "ACC-R-01-04",
+              "ACC-R-10-02"
+            ],
+            "caller": "web_api",
+            "errors": [
+              {
+                "condition": "会话不存在或已失效",
+                "message": "未登录或会话失效，引导回登录页"
+              },
+              {
+                "condition": "当前角色不在 allowed_roles",
+                "message": "无权访问该页面或接口，引导回登录页且不返回业务数据"
+              }
+            ],
+            "name": "auth.authorize",
+            "operation": "先调用 verify_session 校验身份，再按允许角色列表拦截越权访问",
+            "parameters": [
+              {
+                "description": "请求 Cookie 中的会话标识",
+                "name": "sid",
+                "type": "str"
+              },
+              {
+                "description": "目标页面或接口允许的角色集合，取 admin/teacher/student 子集",
+                "name": "allowed_roles",
+                "type": "list[str]"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-10"
+            ],
+            "returns": {
+              "description": "校验通过返回 user_id、username、role",
+              "type": "dict"
+            },
+            "signature": "authorize(sid: str, allowed_roles: list[str]) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-01-04"
+            ],
+            "caller": "web_api",
+            "errors": [],
+            "name": "auth.logout",
+            "operation": "删除 sessions 表中对应 sid，使原会话不可复用",
+            "parameters": [
+              {
+                "description": "当前会话标识",
+                "name": "sid",
+                "type": "str"
+              }
+            ],
+            "requirement_ids": [
+              "R-01"
+            ],
+            "returns": {
+              "description": "会话已删除，后续业务请求需重新登录",
+              "type": "None"
+            },
+            "signature": "logout(sid: str) -> None"
+          }
+        ],
+        "kind": "business",
+        "module_key": "auth",
+        "name": "认证权限",
+        "necessity": "需求直接要求",
+        "requirement_ids": [
+          "R-01",
+          "R-10"
+        ],
+        "responsibility": "管理用户账号、密码PBKDF2哈希与会话；登录校验三类示例账号并签发Cookie sid写入sessions表，按角色跳转对应首页；退出删除会话；auth.verify_session供web_api统一鉴权，R-09整库重建后会话自然失效。",
+        "source": "R-01,R-10",
+        "write_paths": [
+          "auth.py"
+        ]
+      },
+      {
+        "calls": [],
+        "depends_on": [],
+        "interfaces": [
+          {
+            "acceptance_ids": [
+              "ACC-R-02-01",
+              "ACC-R-10-01"
+            ],
+            "caller": "一键启动脚本 / web_api",
+            "errors": [
+              {
+                "condition": "data/app.db 不可写或 data/seed.sql 缺失",
+                "message": "本地数据库初始化失败"
+              }
+            ],
+            "name": "data.init_db",
+            "operation": "首次启动创建 db_path 指向的 data/app.db 表结构并按 seed_path 指向的 data/seed.sql 导入多连续学期种子与三类 PBKDF2 哈希账号，幂等不覆盖已有数据",
+            "parameters": [
+              {
+                "description": "本地 SQLite 文件路径，固定为 data/app.db，由 data 模块独占创建",
+                "name": "db_path",
+                "type": "str"
+              },
+              {
+                "description": "种子脚本路径，固定为 data/seed.sql，含 4 个连续学期与三类 PBKDF2 哈希示例账号",
+                "name": "seed_path",
+                "type": "str"
+              }
+            ],
+            "requirement_ids": [
+              "R-02",
+              "R-10"
+            ],
+            "returns": {
+              "description": "本地 SQLite 文件就绪，可供后端访问",
+              "type": "None"
+            },
+            "signature": "init_db(db_path: str, seed_path: str) -> None"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-02-01",
+              "ACC-R-02-03"
+            ],
+            "caller": "auth, web_api 及各业务模块",
+            "errors": [
+              {
+                "condition": "数据库文件缺失或不可访问",
+                "message": "本地数据库不可用"
+              }
+            ],
+            "name": "data.get_connection",
+            "operation": "提供唯一指向 db_path(data/app.db) 的 sqlite3 连接入口，业务数据只经后端读写，不使用浏览器本地存储或外部数据库",
+            "parameters": [
+              {
+                "description": "目标本地 SQLite 文件路径，固定为 data/app.db，由 data 模块独占维护",
+                "name": "db_path",
+                "type": "str"
+              }
+            ],
+            "requirement_ids": [
+              "R-02"
+            ],
+            "returns": {
+              "description": "指向本地 data/app.db 的连接对象，由调用方在事务内使用",
+              "type": "sqlite3.Connection"
+            },
+            "signature": "get_connection(db_path: str) -> sqlite3.Connection"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-02-03",
+              "ACC-R-09-05"
+            ],
+            "caller": "auth, term, enroll, grade, web_api",
+            "errors": [
+              {
+                "condition": "work 抛出异常",
+                "message": "事务整体回滚，业务变更不落库并向调用方传播异常"
+              }
+            ],
+            "name": "data.execute_transaction",
+            "operation": "在单一 SQLite 事务内执行传入的写操作，成功提交，任意异常整体回滚",
+            "parameters": [
+              {
+                "description": "接收 conn 的业务写逻辑，在事务内执行；抛出异常触发整体回滚",
+                "name": "work",
+                "type": "Callable[[sqlite3.Connection], T]"
+              }
+            ],
+            "requirement_ids": [
+              "R-02",
+              "R-09"
+            ],
+            "returns": {
+              "description": "work 的返回值，事务提交后返回给调用方",
+              "type": "T"
+            },
+            "signature": "execute_transaction(work: Callable[[sqlite3.Connection], T]) -> T"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-09-01",
+              "ACC-R-09-03",
+              "ACC-R-09-05"
+            ],
+            "caller": "web_api（仅管理员二次确认后调用）",
+            "errors": [
+              {
+                "condition": "重建事务中任意步骤失败",
+                "message": "整事务回滚，恢复前后选课、成绩与选课开关保持一致"
+              }
+            ],
+            "name": "data.reset_to_seed",
+            "operation": "仅 confirm=true 时在单一事务内清空并按 seed_path 的 data/seed.sql 重建含 sessions 在内的全库表至种子初始态，失败整体回滚",
+            "parameters": [
+              {
+                "description": "管理员二次确认标志，仅 true 时执行重建；由 web_api 校验后传入",
+                "name": "confirm",
+                "type": "bool"
+              },
+              {
+                "description": "种子脚本路径，固定为 data/seed.sql，用于单事务内重建全库表",
+                "name": "seed_path",
+                "type": "str"
+              }
+            ],
+            "requirement_ids": [
+              "R-09",
+              "R-02"
+            ],
+            "returns": {
+              "description": "全库回到种子初始态，当前学期与选课开关复位，全部既有会话失效",
+              "type": "None"
+            },
+            "signature": "reset_to_seed(confirm: bool, seed_path: str) -> None"
+          }
+        ],
+        "kind": "business",
+        "module_key": "data",
+        "name": "数据持久化",
+        "necessity": "需求直接要求",
+        "requirement_ids": [
+          "R-02",
+          "R-09"
+        ],
+        "responsibility": "唯一维护data/app.db与data/seed.sql；首次启动建表并导入多连续学期种子及三类哈希账号，统一提供sqlite3连接与事务；业务数据只经后端读写；R-09在单事务内重建含sessions的全库至种子初始态，失败整体回滚。",
+        "source": "R-02,R-09",
+        "write_paths": [
+          "data.py",
+          "data/seed.sql",
+          "data/app.db"
+        ]
+      },
+      {
+        "calls": [
+          "data"
+        ],
+        "depends_on": [
+          "data"
+        ],
+        "interfaces": [
+          {
+            "acceptance_ids": [
+              "ACC-R-04-01",
+              "ACC-R-10-01"
+            ],
+            "caller": "HTTP后端/term/enroll/grade",
+            "errors": [
+              {
+                "condition": "terms表is_current=1行不存在或多于一行",
+                "message": "当前学期种子标记异常，拒绝业务查询"
+              }
+            ],
+            "name": "current",
+            "operation": "读取唯一当前学期及选课开关",
+            "parameters": [
+              {
+                "description": "由 data.get_connection 提供的本地库连接，用于读取 terms 表 is_current=1 唯一行",
+                "name": "conn",
+                "type": "sqlite3.Connection"
+              }
+            ],
+            "requirement_ids": [
+              "R-04",
+              "R-10"
+            ],
+            "returns": {
+              "description": "{'term_id': int, 'name': str, 'is_current': true, 'enrollment_switch': bool}；经data读取terms表is_current=1唯一行，供排课、选课、开关、名单与课表一致过滤",
+              "type": "dict"
+            },
+            "signature": "current(conn: sqlite3.Connection) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-04-01",
+              "ACC-R-06-01",
+              "ACC-R-10-01"
+            ],
+            "caller": "HTTP后端/grade/term",
+            "errors": [
+              {
+                "condition": "terms表为空",
+                "message": "未找到学期数据"
+              }
+            ],
+            "name": "list_terms",
+            "operation": "列出全部连续学期供只读切换",
+            "parameters": [
+              {
+                "description": "由 data.get_connection 提供的本地库连接，用于按学期顺序读取 terms 表",
+                "name": "conn",
+                "type": "sqlite3.Connection"
+              }
+            ],
+            "requirement_ids": [
+              "R-04",
+              "R-06",
+              "R-10"
+            ],
+            "returns": {
+              "description": "按学期顺序返回{'term_id': int, 'name': str, 'is_current': bool}，经data读terms表，用于学生课表与成绩分学期查看，历史学期仅可读",
+              "type": "list[dict]"
+            },
+            "signature": "list_terms(conn: sqlite3.Connection) -> list[dict]"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-03-03",
+              "ACC-R-04-04",
+              "ACC-R-07-04",
+              "ACC-R-08-06"
+            ],
+            "caller": "term/enroll/grade",
+            "errors": [
+              {
+                "condition": "term_id不等于当前学期或学期不存在",
+                "message": "历史学期只读，拒绝写入"
+              }
+            ],
+            "name": "assert_writable",
+            "operation": "校验目标学期为当前可写学期",
+            "parameters": [
+              {
+                "description": "待写入业务数据所属学期ID",
+                "name": "term_id",
+                "type": "int"
+              }
+            ],
+            "requirement_ids": [
+              "R-03",
+              "R-04",
+              "R-05",
+              "R-06",
+              "R-07",
+              "R-08"
+            ],
+            "returns": {
+              "description": "等于 terms.is_current=1 对应 term_id 时返回 true；所有跨学期及历史学期写入入口均须先调用此方法",
+              "type": "bool"
+            },
+            "signature": "assert_writable(term_id: int) -> bool"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-04-03",
+              "ACC-R-05-02"
+            ],
+            "caller": "enroll",
+            "errors": [
+              {
+                "condition": "当前学期enrollment_switch为false",
+                "message": "当前学期选课未开放"
+              }
+            ],
+            "name": "assert_enrollment_open",
+            "operation": "校验当前学期选课开关已开放",
+            "parameters": [
+              {
+                "description": "选退课所属学期ID，须为当前学期",
+                "name": "term_id",
+                "type": "int"
+              }
+            ],
+            "requirement_ids": [
+              "R-04",
+              "R-05"
+            ],
+            "returns": {
+              "description": "当前学期enrollment_switch为true时返回true；须与选退课落库处于同一SQLite事务",
+              "type": "bool"
+            },
+            "signature": "assert_enrollment_open(term_id: int) -> bool"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-04-02",
+              "ACC-R-04-03",
+              "ACC-R-04-04",
+              "ACC-R-05-02"
+            ],
+            "caller": "HTTP后端(管理员)",
+            "errors": [
+              {
+                "condition": "term_id非当前学期",
+                "message": "历史学期只读，不可切换开关"
+              },
+              {
+                "condition": "is_open非布尔值",
+                "message": "开关状态参数无效"
+              }
+            ],
+            "name": "set_enrollment_switch",
+            "operation": "管理员切换当前学期选课开关并持久化",
+            "parameters": [
+              {
+                "description": "目标学期ID，须为当前学期",
+                "name": "term_id",
+                "type": "int"
+              },
+              {
+                "description": "true为开放选课，false为关闭选课",
+                "name": "is_open",
+                "type": "bool"
+              }
+            ],
+            "requirement_ids": [
+              "R-04",
+              "R-05"
+            ],
+            "returns": {
+              "description": "{'term_id': int, 'enrollment_switch': bool}；经data单事务更新terms.enrollment_switch，刷新或重启后保持",
+              "type": "dict"
+            },
+            "signature": "set_enrollment_switch(term_id: int, is_open: bool) -> dict"
+          }
+        ],
+        "kind": "business",
+        "module_key": "term",
+        "name": "学期与开关",
+        "necessity": "需求直接要求",
+        "requirement_ids": [
+          "R-04",
+          "R-03",
+          "R-05",
+          "R-06",
+          "R-07",
+          "R-08",
+          "R-10"
+        ],
+        "responsibility": "维护terms.is_current唯一当前学期标记与enrollment_switch；term.current返回当前学期，term.assert_writable拒绝历史学期写操作；选课、课表、成绩与名单按当前学期过滤，开关状态持久化。",
+        "source": "R-04",
+        "write_paths": [
+          "term.py"
+        ]
+      },
+      {
+        "calls": [
+          "data",
+          "term"
+        ],
+        "depends_on": [
+          "data",
+          "term"
+        ],
+        "interfaces": [
+          {
+            "acceptance_ids": [
+              "ACC-R-03-01",
+              "ACC-R-06-02"
+            ],
+            "caller": "HTTP后端(管理员)",
+            "errors": [
+              {
+                "condition": "code已存在且course_id不同",
+                "message": "课程编号重复"
+              },
+              {
+                "condition": "credit不大于0或名称为空",
+                "message": "课程信息无效"
+              }
+            ],
+            "name": "upsert_course",
+            "operation": "管理员新增或修改课程主数据",
+            "parameters": [
+              {
+                "description": "空表示新增，非空表示修改已有课程",
+                "name": "course_id",
+                "type": "int | None"
+              },
+              {
+                "description": "课程编号，全局唯一",
+                "name": "code",
+                "type": "str"
+              },
+              {
+                "description": "课程名称",
+                "name": "name",
+                "type": "str"
+              },
+              {
+                "description": "学分，大于0",
+                "name": "credit",
+                "type": "float"
+              }
+            ],
+            "requirement_ids": [
+              "R-03",
+              "R-06"
+            ],
+            "returns": {
+              "description": "{'course_id': int, 'code': str, 'name': str, 'credit': float}；经data写入courses表，供教学班与学分统计使用",
+              "type": "dict"
+            },
+            "signature": "upsert_course(course_id: int | None, code: str, name: str, credit: float) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-03-01",
+              "ACC-R-03-02",
+              "ACC-R-03-03",
+              "ACC-R-03-04",
+              "ACC-R-04-04"
+            ],
+            "caller": "HTTP后端(管理员)",
+            "errors": [
+              {
+                "condition": "term_id非当前学期",
+                "message": "历史学期只读，不可修改排课"
+              },
+              {
+                "condition": "同一教师同一星期节次区间重叠",
+                "message": "教师时间冲突，未新增或修改教学班"
+              },
+              {
+                "condition": "同一教室同一星期节次区间重叠",
+                "message": "教室时间冲突，未新增或修改教学班"
+              },
+              {
+                "condition": "capacity小于当前已选人数",
+                "message": "容量不得小于已选人数，未自动退选"
+              },
+              {
+                "condition": "修改后时段与任一已选学生其他课程重叠",
+                "message": "学生时间冲突，原排课与选课记录不变"
+              }
+            ],
+            "name": "save_section",
+            "operation": "管理员新增或修改当前学期教学班并复检排课冲突",
+            "parameters": [
+              {
+                "description": "空表示新增，非空表示修改当前学期教学班",
+                "name": "section_id",
+                "type": "int | None"
+              },
+              {
+                "description": "教学班学期ID，须等于当前学期",
+                "name": "term_id",
+                "type": "int"
+              },
+              {
+                "description": "课程ID",
+                "name": "course_id",
+                "type": "int"
+              },
+              {
+                "description": "授课教师用户ID",
+                "name": "teacher_id",
+                "type": "int"
+              },
+              {
+                "description": "星期几，1-7",
+                "name": "weekday",
+                "type": "int"
+              },
+              {
+                "description": "起始节次",
+                "name": "start_period",
+                "type": "int"
+              },
+              {
+                "description": "结束节次",
+                "name": "end_period",
+                "type": "int"
+              },
+              {
+                "description": "教室名称",
+                "name": "room",
+                "type": "str"
+              },
+              {
+                "description": "容量上限，不得小于已选人数",
+                "name": "capacity",
+                "type": "int"
+              }
+            ],
+            "requirement_ids": [
+              "R-03",
+              "R-04"
+            ],
+            "returns": {
+              "description": "{'section_id': int, 'term_id': int, 'capacity': int, 'enrolled_count': int, 'remaining': int}；经data在同一SQLite事务内先调用term.assert_writable，再按同weekday且start_period<=对方end_period且对方start_period<=end_period的端点重叠规则复检同teacher_id与同room冲突，复检capacity>=已选人数后写sections",
+              "type": "dict"
+            },
+            "signature": "save_section(section_id: int | None, term_id: int, course_id: int, teacher_id: int, weekday: int, start_period: int, end_period: int, room: str, capacity: int) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-03-03",
+              "ACC-R-04-04"
+            ],
+            "caller": "HTTP后端(管理员)",
+            "errors": [
+              {
+                "condition": "教学班属历史学期",
+                "message": "历史学期只读，不可删除排课"
+              },
+              {
+                "condition": "教学班不存在",
+                "message": "教学班不存在"
+              }
+            ],
+            "name": "delete_section",
+            "operation": "管理员删除当前学期教学班",
+            "parameters": [
+              {
+                "description": "待删除的教学班ID",
+                "name": "section_id",
+                "type": "int"
+              }
+            ],
+            "requirement_ids": [
+              "R-03",
+              "R-04"
+            ],
+            "returns": {
+              "description": "{'deleted': true, 'removed_enrollments': int}；经data在同一事务内调用term.assert_writable后删除sections及关联enrollments、grades，历史学期不可删",
+              "type": "dict"
+            },
+            "signature": "delete_section(section_id: int) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-03-01",
+              "ACC-R-05-01",
+              "ACC-R-08-01",
+              "ACC-R-08-04"
+            ],
+            "caller": "HTTP后端(管理员/学生)",
+            "errors": [
+              {
+                "condition": "term_id不等于当前学期",
+                "message": "仅当前学期可查询排课与选课清单"
+              }
+            ],
+            "name": "list_sections",
+            "operation": "按当前学期与课程或教师列出教学班及容量余量",
+            "parameters": [
+              {
+                "description": "学期ID，须等于当前学期",
+                "name": "term_id",
+                "type": "int"
+              },
+              {
+                "description": "可选课程筛选",
+                "name": "course_id",
+                "type": "int | None"
+              },
+              {
+                "description": "可选教师筛选",
+                "name": "teacher_id",
+                "type": "int | None"
+              }
+            ],
+            "requirement_ids": [
+              "R-03",
+              "R-05",
+              "R-08"
+            ],
+            "returns": {
+              "description": "经data聚合sections、courses、users与enrollments返回当前学期匹配教学班：{'section_id': int, 'course_id': int, 'course_name': str, 'credit': float, 'teacher_id': int, 'teacher_name': str, 'weekday': int, 'start_period': int, 'end_period': int, 'room': str, 'capacity': int, 'enrolled_count': int, 'remaining': int}",
+              "type": "list[dict]"
+            },
+            "signature": "list_sections(term_id: int, course_id: int | None, teacher_id: int | None) -> list[dict]"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-05-01",
+              "ACC-R-05-02",
+              "ACC-R-05-03",
+              "ACC-R-04-04"
+            ],
+            "caller": "HTTP后端(学生)",
+            "errors": [
+              {
+                "condition": "当前学期选课未开放",
+                "message": "当前学期选课未开放"
+              },
+              {
+                "condition": "教学班不存在或不属于当前学期",
+                "message": "教学班不存在或不可选"
+              },
+              {
+                "condition": "enrolled_count >= capacity",
+                "message": "教学班已满额"
+              },
+              {
+                "condition": "已存在同一教学班选课记录",
+                "message": "重复选课"
+              },
+              {
+                "condition": "与本人已选课程时间重叠",
+                "message": "时间冲突，选课失败"
+              }
+            ],
+            "name": "enroll_section",
+            "operation": "学生选课并同事务校验开关、余量、重复与时间冲突",
+            "parameters": [
+              {
+                "description": "会话归属的学生用户ID",
+                "name": "student_id",
+                "type": "int"
+              },
+              {
+                "description": "目标教学班ID",
+                "name": "section_id",
+                "type": "int"
+              }
+            ],
+            "requirement_ids": [
+              "R-04",
+              "R-05"
+            ],
+            "returns": {
+              "description": "{'enrollment_id': int, 'remaining': int}；经data在同一SQLite事务内依次执行term.assert_writable、term.assert_enrollment_open、余量>0、无重复选课、与本人当前学期已选课程按同weekday节次端点重叠规则无冲突后插入enrollments",
+              "type": "dict"
+            },
+            "signature": "enroll_section(student_id: int, section_id: int) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-05-02",
+              "ACC-R-05-04",
+              "ACC-R-06-03",
+              "ACC-R-07-05",
+              "ACC-R-08-05"
+            ],
+            "caller": "HTTP后端(学生)",
+            "errors": [
+              {
+                "condition": "当前学期选课未开放",
+                "message": "当前学期选课未开放"
+              },
+              {
+                "condition": "不存在该生对应选课记录",
+                "message": "未选该教学班，无法退课"
+              },
+              {
+                "condition": "目标教学班属历史学期",
+                "message": "历史学期只读，不可退课"
+              }
+            ],
+            "name": "drop_section",
+            "operation": "学生退课并级联删除关联成绩",
+            "parameters": [
+              {
+                "description": "会话归属的学生用户ID",
+                "name": "student_id",
+                "type": "int"
+              },
+              {
+                "description": "目标教学班ID",
+                "name": "section_id",
+                "type": "int"
+              }
+            ],
+            "requirement_ids": [
+              "R-04",
+              "R-05",
+              "R-06",
+              "R-07",
+              "R-08"
+            ],
+            "returns": {
+              "description": "{'deleted': true, 'deleted_grade': bool}；经data在同一SQLite事务内校验当前学期与选课开关后删除enrollment及该生该教学班关联grades，课表、成绩、学分绩点、教师统计与管理员名单按现存记录重算",
+              "type": "dict"
+            },
+            "signature": "drop_section(student_id: int, section_id: int) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-08-01",
+              "ACC-R-08-02",
+              "ACC-R-08-03",
+              "ACC-R-08-04",
+              "ACC-R-08-05",
+              "ACC-R-08-06"
+            ],
+            "caller": "HTTP后端(管理员)",
+            "errors": [
+              {
+                "condition": "term_id不等于当前学期",
+                "message": "仅当前学期可查看选课名单"
+              },
+              {
+                "condition": "非管理员会话直接调用",
+                "message": "无权限访问名单"
+              }
+            ],
+            "name": "get_roster",
+            "operation": "管理员查询当前学期教学班人数容量与选课名单",
+            "parameters": [
+              {
+                "description": "学期ID，须等于当前学期",
+                "name": "term_id",
+                "type": "int"
+              },
+              {
+                "description": "可选课程筛选",
+                "name": "course_id",
+                "type": "int | None"
+              },
+              {
+                "description": "可选教师筛选",
+                "name": "teacher_id",
+                "type": "int | None"
+              }
+            ],
+            "requirement_ids": [
+              "R-08",
+              "R-04"
+            ],
+            "returns": {
+              "description": "经data按当前学期及可选条件聚合返回{'section_id': int, 'course_name': str, 'teacher_name': str, 'capacity': int, 'enrolled_count': int, 'students': [{'student_id': int, 'username': str, 'name': str}]}，零人选课返回空students数组",
+              "type": "list[dict]"
+            },
+            "signature": "get_roster(term_id: int, course_id: int | None, teacher_id: int | None) -> list[dict]"
+          }
+        ],
+        "kind": "business",
+        "module_key": "enroll",
+        "name": "排课选课",
+        "necessity": "需求直接要求",
+        "requirement_ids": [
+          "R-03",
+          "R-05",
+          "R-08"
+        ],
+        "responsibility": "维护courses/sections/enrollments；管理员增删改当前学期教学班时同事务复检教师与教室时段重叠、容量不低于已选人数；学生选退课同事务校验开关、余量、重复与时间冲突，退课级联删成绩；管理员按当前学期及课程或教师筛选返回人数、容量与名单。",
+        "source": "R-03,R-05,R-08",
+        "write_paths": [
+          "enroll.py"
+        ]
+      },
+      {
+        "calls": [
+          "data",
+          "term"
+        ],
+        "depends_on": [
+          "data",
+          "term"
+        ],
+        "interfaces": [
+          {
+            "acceptance_ids": [
+              "ACC-R-06-01"
+            ],
+            "caller": "web_api",
+            "errors": [
+              {
+                "condition": "term_id 不存在于学期表",
+                "message": "学期不存在"
+              },
+              {
+                "condition": "user_id 不存在",
+                "message": "用户不存在"
+              }
+            ],
+            "name": "get_student_schedule",
+            "operation": "按 term 提供的学期ID读取学生现存选课课表；历史学期只读，不含选退课动作，经 data 只读查询",
+            "parameters": [
+              {
+                "description": "会话中的学生用户ID",
+                "name": "user_id",
+                "type": "int"
+              },
+              {
+                "description": "term 给出的当前或历史学期ID",
+                "name": "term_id",
+                "type": "int"
+              }
+            ],
+            "requirement_ids": [
+              "R-06",
+              "R-04"
+            ],
+            "returns": {
+              "description": "dict：term_id:int, term_name:str, is_current:bool, readonly:bool, courses:list[dict]{class_id:int, course_code:str, course_name:str, teacher_name:str, weekday:int, start_period:int, end_period:int, room:str, credit:float, score:int|null}；按现存选课返回",
+              "type": "dict"
+            },
+            "signature": "get_student_schedule(user_id: int, term_id: int) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-06-02",
+              "ACC-R-06-03"
+            ],
+            "caller": "web_api",
+            "errors": [
+              {
+                "condition": "user_id 不存在",
+                "message": "用户不存在"
+              }
+            ],
+            "name": "get_student_academic_summary",
+            "operation": "按现存选课与成绩计算历年百分制成绩、已修学分(>=60)与加权平均绩点(score/10-5，不及格计0，分母含不及格学分，保留两位小数)；退课删除关联成绩后经 data 只读重算",
+            "parameters": [
+              {
+                "description": "会话中的学生用户ID",
+                "name": "user_id",
+                "type": "int"
+              }
+            ],
+            "requirement_ids": [
+              "R-06"
+            ],
+            "returns": {
+              "description": "dict：grades:list[dict]{term_id:int, class_id:int, course_name:str, credit:float, score:int, passed:bool, grade_point:float}, earned_credits:float, weighted_gpa:float；earned_credits=sum(credit where score>=60)，weighted_gpa=round(sum(credit*max(score/10-5,0))/sum(credit),2)，无成绩时为0.0",
+              "type": "dict"
+            },
+            "signature": "get_student_academic_summary(user_id: int) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-07-01",
+              "ACC-R-07-05"
+            ],
+            "caller": "web_api",
+            "errors": [
+              {
+                "condition": "term_id 非当前学期",
+                "message": "历史学期只读，不返回可写班级"
+              },
+              {
+                "condition": "user_id 非教师",
+                "message": "无权限查看教师班级"
+              }
+            ],
+            "name": "list_teacher_class_grades",
+            "operation": "按会话 user_id 过滤本人当前学期教学班与现存选课名单，并给出班级平均分与及格率；经 term 取当前学期、data 只读查询，历史学期不返回可写班级",
+            "parameters": [
+              {
+                "description": "会话中的教师用户ID，用于归属过滤",
+                "name": "user_id",
+                "type": "int"
+              },
+              {
+                "description": "term 给出的当前学期ID",
+                "name": "term_id",
+                "type": "int"
+              }
+            ],
+            "requirement_ids": [
+              "R-07",
+              "R-04"
+            ],
+            "returns": {
+              "description": "dict：term_id:int, is_current:bool, classes:list[dict]{class_id:int, course_name:str, class_name:str, capacity:int, enrolled_count:int, graded_count:int, average_score:float|null, pass_rate:float|null, roster:list[dict]{enrollment_id:int, student_id:int, student_no:str, student_name:str, score:int|null}}；average_score=round(sum(score)/graded_count,2)，pass_rate=round(及格人数/enrolled_count,2)，仅按现存选课统计",
+              "type": "dict"
+            },
+            "signature": "list_teacher_class_grades(user_id: int, term_id: int) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-07-02",
+              "ACC-R-07-03",
+              "ACC-R-07-04"
+            ],
+            "caller": "web_api",
+            "errors": [
+              {
+                "condition": "教学班不属于 user_id 或 term_id 非当前学期",
+                "message": "无权限或历史学期只读，拒绝写入"
+              },
+              {
+                "condition": "enrollment_id 不属于 class_id 或选课记录已因退课删除",
+                "message": "选课记录不存在"
+              },
+              {
+                "condition": "score 非 0-100 整数",
+                "message": "成绩须为 0-100 整数"
+              }
+            ],
+            "name": "save_grade",
+            "operation": "教师按会话 user_id 对本人在当前学期教学班的现存选课学员录入或修改百分制成绩；经 data 单一 SQLite 事务校验归属与学期后写入并重算班级平均分与及格率",
+            "parameters": [
+              {
+                "description": "会话中的教师用户ID，用于归属校验",
+                "name": "user_id",
+                "type": "int"
+              },
+              {
+                "description": "目标教学班ID",
+                "name": "class_id",
+                "type": "int"
+              },
+              {
+                "description": "现存选课记录ID",
+                "name": "enrollment_id",
+                "type": "int"
+              },
+              {
+                "description": "百分制整数成绩 0-100",
+                "name": "score",
+                "type": "int"
+              }
+            ],
+            "requirement_ids": [
+              "R-07",
+              "R-04"
+            ],
+            "returns": {
+              "description": "dict：class_id:int, enrollment_id:int, score:int, average_score:float|null, pass_rate:float|null, graded_count:int, enrolled_count:int；同事务持久化并重算，统计口径同 list_teacher_class_grades",
+              "type": "dict"
+            },
+            "signature": "save_grade(user_id: int, class_id: int, enrollment_id: int, score: int) -> dict"
+          }
+        ],
+        "kind": "business",
+        "module_key": "grade",
+        "name": "成绩统计",
+        "necessity": "需求直接要求",
+        "requirement_ids": [
+          "R-06",
+          "R-07",
+          "R-04"
+        ],
+        "responsibility": "学生侧按现存选课与成绩返回分学期课表、百分制成绩、已修学分(>=60)及加权平均绩点(分数/10-5，不及格计0，含不及格学分，保留两位小数)；教师侧按会话user_id过滤本人当前学期教学班与名单，录改成绩并重算班级平均分与及格率。",
+        "source": "R-06,R-07",
+        "write_paths": [
+          "grade.py"
+        ]
+      },
+      {
+        "calls": [
+          "auth",
+          "term",
+          "enroll",
+          "grade",
+          "data"
+        ],
+        "depends_on": [
+          "auth",
+          "term",
+          "enroll",
+          "grade",
+          "data"
+        ],
+        "interfaces": [
+          {
+            "acceptance_ids": [
+              "ACC-R-01-01",
+              "ACC-R-01-02",
+              "ACC-R-01-03",
+              "ACC-R-01-04",
+              "ACC-R-02-01",
+              "ACC-R-02-03",
+              "ACC-R-09-01",
+              "ACC-R-09-04",
+              "ACC-R-09-05",
+              "ACC-R-10-02"
+            ],
+            "caller": "浏览器/本地HTTP客户端",
+            "errors": [
+              {
+                "condition": "未登录或会话失效访问业务页面/接口",
+                "message": "401，code=UNAUTHENTICATED，redirect=/login.html，不返回业务数据"
+              },
+              {
+                "condition": "会话角色与目标页面/接口所需角色不符",
+                "message": "403，code=FORBIDDEN，redirect=/login.html，不返回越权数据"
+              },
+              {
+                "condition": "data 写入事务失败",
+                "message": "500，code=TX_FAILED，返回失败提示且不写入浏览器本地存储替代数据"
+              },
+              {
+                "condition": "未知路径或方法",
+                "message": "404，code=NOT_FOUND"
+              }
+            ],
+            "name": "handle_request",
+            "operation": "本地 HTTP 服务唯一入口：托管登录页与三类角色页面静态路由；对页面路由与 /api/* 统一调用 auth.verify_session 和角色校验，未登录/失效/越权拒绝并引导回登录页；按方法+路径分发至 auth/term/enroll/grade/data，统一错误码与 JSON 返回；/api/data/restore 仅管理员且 confirm=true 时调用 data.reset_to_seed(confirm=True, seed_path='data/seed.sql') 并失效会话",
+            "parameters": [
+              {
+                "description": "HTTP 方法 GET/POST",
+                "name": "method",
+                "type": "str"
+              },
+              {
+                "description": "静态页面路径或 /api/auth/login、/api/auth/logout、/api/term/current、/api/term/switch、/api/enroll/*、/api/grade/*、/api/data/restore",
+                "name": "path",
+                "type": "str"
+              },
+              {
+                "description": "JSON 请求体与查询参数合并后的字典；静态或 GET 可为空 dict",
+                "name": "payload",
+                "type": "dict"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-02",
+              "R-09",
+              "R-10"
+            ],
+            "returns": {
+              "description": "/api/* 成功为 (200,{code:OK,data:...})，失败为 {code:UNAUTHENTICATED|FORBIDDEN|VALIDATION_ERROR|CONFLICT|TX_FAILED|NOT_FOUND,message:str}，认证/越权附 redirect:/login.html；页面与静态资源返回 {content_type:text/html|text/css|application/javascript,body:str} 或 {redirect:/login.html}",
+              "type": "tuple[int, dict]"
+            },
+            "signature": "handle_request(method: str, path: str, payload: dict) -> tuple[int, dict]"
+          }
+        ],
+        "kind": "support",
+        "module_key": "web_api",
+        "name": "本地HTTP服务与路由",
+        "necessity": "运行能力要求后端模块导出handle_request，且交付契约为本地HTTP服务",
+        "requirement_ids": [
+          "R-01",
+          "R-02",
+          "R-09",
+          "R-10"
+        ],
+        "responsibility": "导出handle_request(method: str, path: str, payload: dict) -> tuple[int, dict]；托管静态页面，对页面路由与/api/*统一调用auth.verify_session与角色校验，拒绝未登录或越权并引导回登录页；按路由分发至auth/term/enroll/grade/data，统一错误码与JSON返回。",
+        "source": "runtime_capabilities.backend; delivery_contract.launch/http",
+        "write_paths": [
+          "server.py"
+        ]
+      },
+      {
+        "calls": [
+          "web_api"
+        ],
+        "depends_on": [
+          "web_api"
+        ],
+        "interfaces": [
+          {
+            "acceptance_ids": [
+              "ACC-R-01-02",
+              "ACC-R-01-03",
+              "ACC-R-04-01",
+              "ACC-R-10-01",
+              "ACC-R-10-02"
+            ],
+            "caller": "浏览器页面(web/js/app.js)",
+            "errors": [
+              {
+                "condition": "未登录、会话失效或路由非本角色",
+                "message": "后端拒绝页面直访或前端跳转登录页，不渲染业务内容与导航"
+              },
+              {
+                "condition": "当前学期标记缺失",
+                "message": "显示加载失败，禁止业务写入"
+              }
+            ],
+            "name": "pageBootstrap",
+            "operation": "页面直访鉴权与角色导航初始化",
+            "parameters": [
+              {
+                "description": "枚举：/web/login.html；管理员 /web/admin/{schedule,switch,roster,reset}.html；教师 /web/teacher/{classes,grades,stats}.html；学生 /web/student/{enroll,schedule,grades}.html",
+                "name": "route",
+                "type": "PageRoute"
+              },
+              {
+                "description": "GET /api/auth/session 返回的会话；null=未登录",
+                "name": "session",
+                "type": "Session | null"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-04",
+              "R-10"
+            ],
+            "returns": {
+              "description": "{role,page_key,nav,term,redirect_to}；term来自/api/terms/current唯一当前学期，未授权时redirect_to=/web/login.html",
+              "type": "PageContext"
+            },
+            "signature": "pageBootstrap(route: PageRoute, session: Session | null) -> PageContext"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-01-01",
+              "ACC-R-02-01"
+            ],
+            "caller": "登录页(web/login.html)",
+            "errors": [
+              {
+                "condition": "演示账号接口失败",
+                "message": "显示启动说明路径，不在前端硬编码凭据"
+              }
+            ],
+            "name": "loadDemoAccounts",
+            "operation": "登录页按 endpoint 调 GET /api/auth/demo-accounts 展示三类预置示例账号与初始密码（与 backend/seed.py 同源）",
+            "parameters": [
+              {
+                "description": "示例账号接口路径 /api/auth/demo-accounts；由 web_api 从种子用户数据返回三类账号与初始密码",
+                "name": "endpoint",
+                "type": "str"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-02"
+            ],
+            "returns": {
+              "description": "三项{role,account,initial_password}，来自后端种子数据GET /api/auth/demo-accounts",
+              "type": "list[AccountHint]"
+            },
+            "signature": "loadDemoAccounts(endpoint: str) -> list[AccountHint]"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-01-01",
+              "ACC-R-10-01"
+            ],
+            "caller": "登录页(web/login.html)",
+            "errors": [
+              {
+                "condition": "账号或密码错误",
+                "message": "后端返回401，登录页提示错误且不跳转"
+              },
+              {
+                "condition": "会话写入失败",
+                "message": "提示重试，不本地伪造登录态"
+              }
+            ],
+            "name": "submitLogin",
+            "operation": "账号密码登录并按角色跳转",
+            "parameters": [
+              {
+                "description": "用户输入账号",
+                "name": "account",
+                "type": "str"
+              },
+              {
+                "description": "用户输入初始或预置密码",
+                "name": "password",
+                "type": "str"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-10"
+            ],
+            "returns": {
+              "description": "{session_id,role,display_name}；POST /api/auth/login，按role进入对应首页，会话由后端保持",
+              "type": "Session"
+            },
+            "signature": "submitLogin(account: str, password: str) -> Session"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-01-04"
+            ],
+            "caller": "已登录页面(web/js/app.js)",
+            "errors": [
+              {
+                "condition": "后端logout失败或会话已失效",
+                "message": "仍跳转登录页且不复用原会话"
+              }
+            ],
+            "name": "submitLogout",
+            "operation": "按 endpoint 调 POST /api/logout 使当前会话不可用",
+            "parameters": [
+              {
+                "description": "退出接口路径 /api/logout；浏览器自动携带 HttpOnly Cookie sid 由后端删除 sessions 行",
+                "name": "endpoint",
+                "type": "str"
+              }
+            ],
+            "requirement_ids": [
+              "R-01"
+            ],
+            "returns": {
+              "description": "{redirect_to:'/web/login.html',message:'请重新登录'}；POST /api/auth/logout",
+              "type": "dict"
+            },
+            "signature": "submitLogout(endpoint: str) -> dict"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-10-02",
+              "ACC-R-01-02"
+            ],
+            "caller": "业务页壳(web/js/app.js)",
+            "errors": [
+              {
+                "condition": "role非法或缺失",
+                "message": "返回空导航并跳转登录页"
+              }
+            ],
+            "name": "renderNavigation",
+            "operation": "按会话角色渲染导航并隐藏越权入口",
+            "parameters": [
+              {
+                "description": "三类之一：admin、teacher、student",
+                "name": "role",
+                "type": "Role"
+              }
+            ],
+            "requirement_ids": [
+              "R-10"
+            ],
+            "returns": {
+              "description": "{role,items:[{label,path,page_key}]}；admin仅排课/开关/名单/恢复，teacher仅班级名单/录改成绩/统计，student仅选退课/课表/成绩学分绩点",
+              "type": "NavModel"
+            },
+            "signature": "renderNavigation(role: Role) -> NavModel"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-01-02",
+              "ACC-R-01-03",
+              "ACC-R-02-01",
+              "ACC-R-02-03"
+            ],
+            "caller": "业务页(web/js/app.js)",
+            "errors": [
+              {
+                "condition": "401或403",
+                "message": "跳转登录页且不展示越权数据"
+              },
+              {
+                "condition": "4xx或5xx业务失败",
+                "message": "展示后端message，不写入本地替代数据"
+              }
+            ],
+            "name": "fetchBackendApi",
+            "operation": "统一经后端API读写业务数据",
+            "parameters": [
+              {
+                "description": "GET或POST",
+                "name": "method",
+                "type": "HttpMethod"
+              },
+              {
+                "description": "仅web_api提供的/api/*路径，对应web_api.handle_request的path",
+                "name": "path",
+                "type": "ApiPath"
+              },
+              {
+                "description": "请求体或查询参数，不含本地伪造业务数据",
+                "name": "payload",
+                "type": "dict"
+              }
+            ],
+            "requirement_ids": [
+              "R-01",
+              "R-02"
+            ],
+            "returns": {
+              "description": "后端状态码与JSON体；前端仅据此渲染，不以localStorage存业务数据",
+              "type": "tuple[int, dict]"
+            },
+            "signature": "fetchBackendApi(method: HttpMethod, path: ApiPath, payload: dict) -> tuple[int, dict]"
+          },
+          {
+            "acceptance_ids": [
+              "ACC-R-09-01",
+              "ACC-R-09-02",
+              "ACC-R-09-04",
+              "ACC-R-09-05"
+            ],
+            "caller": "管理员恢复页(web/admin/reset.html)",
+            "errors": [
+              {
+                "condition": "confirmed=false",
+                "message": "不发恢复请求，选课、成绩、开关和会话保持原状"
+              },
+              {
+                "condition": "非管理员或重建事务失败",
+                "message": "显示后端拒绝或回滚提示，提示重新登录或数据未变"
+              }
+            ],
+            "name": "confirmDataReset",
+            "operation": "一键恢复初始示例数据的二次确认与提交",
+            "parameters": [
+              {
+                "description": "false=取消且不发请求；true=确认后POST /api/admin/reset",
+                "name": "confirmed",
+                "type": "bool"
+              }
+            ],
+            "requirement_ids": [
+              "R-09",
+              "R-10"
+            ],
+            "returns": {
+              "description": "{cancelled,message,redirect_to}；成功后提示重新登录，既有会话由后端失效",
+              "type": "dict"
+            },
+            "signature": "confirmDataReset(confirmed: bool) -> dict"
+          }
+        ],
+        "kind": "support",
+        "module_key": "ui_pages",
+        "name": "多页面前端",
+        "necessity": "运行能力要求至少两个不同route/path且交付契约要求多页面前端文件",
+        "requirement_ids": [
+          "R-01",
+          "R-02",
+          "R-04",
+          "R-09",
+          "R-10"
+        ],
+        "responsibility": "提供登录页与三角色共10个业务页，按会话角色渲染导航且不展示非本角色入口；业务数据全部经fetch调用web_api的/api/*，不以localStorage存业务数据；页面直访由后端鉴权后放行或跳转登录页。",
+        "source": "runtime_capabilities.multi_page; delivery_contract.required_artifacts",
+        "write_paths": [
+          "web/login.html",
+          "web/admin/schedule.html",
+          "web/admin/switch.html",
+          "web/admin/roster.html",
+          "web/admin/reset.html",
+          "web/teacher/classes.html",
+          "web/teacher/grades.html",
+          "web/teacher/stats.html",
+          "web/student/enroll.html",
+          "web/student/schedule.html",
+          "web/student/grades.html",
+          "web/css/app.css",
+          "web/js/app.js"
+        ]
+      },
+      {
+        "calls": [
+          "web_api"
+        ],
+        "depends_on": [
+          "web_api"
+        ],
+        "interfaces": [
+          {
+            "acceptance_ids": [
+              "ACC-R-02-01",
+              "ACC-R-10-01"
+            ],
+            "caller": "本地用户(start.bat)",
+            "errors": [
+              {
+                "condition": "未找到本地Python解释器",
+                "message": "打印安装或配置Python提示并退出，不访问外网"
+              },
+              {
+                "condition": "server.py缺失或本地端口被占用",
+                "message": "打印具体错误并退出，不写入替代业务数据"
+              }
+            ],
+            "name": "start_local_service",
+            "operation": "启动本地HTTP服务并打印登录页地址",
+            "parameters": [
+              {
+                "description": "本地Python命令(python或py -3)，由start.bat探测，不下载依赖",
+                "name": "python_cmd",
+                "type": "str"
+              },
+              {
+                "description": "server.py相对路径，由web_api模块实现；start.bat仅调用不承载业务逻辑",
+                "name": "server_script",
+                "type": "str"
+              }
+            ],
+            "requirement_ids": [
+              "R-02",
+              "R-10"
+            ],
+            "returns": {
+              "description": "server.py进程退出码；启动后stdout打印本地访问地址 http://127.0.0.1:<port>/web/login.html，仅本机访问",
+              "type": "int"
+            },
+            "signature": "start_local_service(python_cmd: str, server_script: str) -> int"
+          }
+        ],
+        "kind": "support",
+        "module_key": "launcher",
+        "name": "一键启动脚本",
+        "necessity": "交付契约要求一键启动脚本并执行脚本后浏览器访问本地地址",
+        "requirement_ids": [
+          "R-02",
+          "R-10"
+        ],
+        "responsibility": "提供start.bat，启动python server.py本地HTTP服务并打印本地访问地址，不承载业务逻辑，不访问外网。",
+        "source": "delivery_contract.required_artifacts; delivery_contract.start",
+        "write_paths": [
+          "start.bat"
+        ]
+      }
+    ],
+    "shared_resources": [
+      {
+        "access_interface": "data.connect() -> sqlite3.Connection；data.transaction() 上下文管理器",
+        "consumers": [
+          "auth",
+          "term",
+          "enroll",
+          "grade",
+          "web_api"
+        ],
+        "contract": {
+          "markers": "sessions.sid为登录凭证；terms.is_current=1唯一",
+          "path": "data/app.db",
+          "seed": "data/seed.sql多连续学期加三类示例账号PBKDF2哈希",
+          "tables": [
+            "users",
+            "sessions",
+            "terms",
+            "courses",
+            "sections",
+            "enrollments",
+            "grades",
+            "enrollment_switch"
+          ],
+          "transaction": "业务写入同事务复检后提交，失败整体回滚"
+        },
+        "contract_version": "v1",
+        "id": "sqlite_db",
+        "owner_module": "data"
+      },
+      {
+        "access_interface": "auth.verify_session(sid) -> {user_id, role} | None",
+        "consumers": [
+          "web_api"
+        ],
+        "contract": {
+          "carrier": "HTTP-only Cookie sid",
+          "identity": [
+            "user_id",
+            "role"
+          ],
+          "invalidation": "退出删除行；R-09重建sessions表清空",
+          "store": "sqlite_db.sessions"
+        },
+        "contract_version": "v1",
+        "id": "session_context",
+        "owner_module": "auth"
+      },
+      {
+        "access_interface": "term.current(conn: sqlite3.Connection) -> dict；term.list_terms(conn: sqlite3.Connection) -> list[dict]；term.assert_writable(term_id: int) -> bool",
+        "consumers": [
+          "enroll",
+          "grade",
+          "web_api",
+          "ui_pages"
+        ],
+        "contract": {
+          "marker": "terms.is_current=1唯一行",
+          "read": "term.current(conn)、term.list_terms(conn)",
+          "switch": "enrollment_switch(term_id, is_open)",
+          "write_guard": "term.assert_writable()仅当前学期可写"
+        },
+        "contract_version": "v1",
+        "id": "current_term",
+        "owner_module": "term"
+      },
+      {
+        "access_interface": "web_api.handle_request(method, path, payload)",
+        "consumers": [
+          "ui_pages"
+        ],
+        "contract": {
+          "api_error": "401/403附message且不返回越权数据",
+          "export": "handle_request(method: str, path: str, payload: dict) -> tuple[int, dict]",
+          "page_guard": "未登录或越权返回登录页重定向"
+        },
+        "contract_version": "v1",
+        "id": "http_contract",
+        "owner_module": "web_api"
+      }
+    ],
+    "deliverables": {
+      "entry": "start.bat",
+      "pages": [
+        {
+          "direct_access": true,
+          "id": "login",
+          "navigation": [
+            "admin_schedule",
+            "teacher_classes",
+            "student_enroll"
+          ],
+          "path": "web/login.html",
+          "route": "/"
+        },
+        {
+          "direct_access": true,
+          "id": "admin_schedule",
+          "navigation": [
+            "admin_switch",
+            "admin_roster",
+            "admin_reset",
+            "login"
+          ],
+          "path": "web/admin/schedule.html",
+          "route": "/admin/schedule"
+        },
+        {
+          "direct_access": true,
+          "id": "admin_switch",
+          "navigation": [
+            "admin_schedule",
+            "admin_roster",
+            "admin_reset",
+            "login"
+          ],
+          "path": "web/admin/switch.html",
+          "route": "/admin/switch"
+        },
+        {
+          "direct_access": true,
+          "id": "admin_roster",
+          "navigation": [
+            "admin_schedule",
+            "admin_switch",
+            "admin_reset",
+            "login"
+          ],
+          "path": "web/admin/roster.html",
+          "route": "/admin/roster"
+        },
+        {
+          "direct_access": true,
+          "id": "admin_reset",
+          "navigation": [
+            "admin_schedule",
+            "admin_switch",
+            "admin_roster",
+            "login"
+          ],
+          "path": "web/admin/reset.html",
+          "route": "/admin/reset"
+        },
+        {
+          "direct_access": true,
+          "id": "teacher_classes",
+          "navigation": [
+            "teacher_grades",
+            "teacher_stats",
+            "login"
+          ],
+          "path": "web/teacher/classes.html",
+          "route": "/teacher/classes"
+        },
+        {
+          "direct_access": true,
+          "id": "teacher_grades",
+          "navigation": [
+            "teacher_classes",
+            "teacher_stats",
+            "login"
+          ],
+          "path": "web/teacher/grades.html",
+          "route": "/teacher/grades"
+        },
+        {
+          "direct_access": true,
+          "id": "teacher_stats",
+          "navigation": [
+            "teacher_classes",
+            "teacher_grades",
+            "login"
+          ],
+          "path": "web/teacher/stats.html",
+          "route": "/teacher/stats"
+        },
+        {
+          "direct_access": true,
+          "id": "student_enroll",
+          "navigation": [
+            "student_schedule",
+            "student_grades",
+            "login"
+          ],
+          "path": "web/student/enroll.html",
+          "route": "/student/enroll"
+        },
+        {
+          "direct_access": true,
+          "id": "student_schedule",
+          "navigation": [
+            "student_enroll",
+            "student_grades",
+            "login"
+          ],
+          "path": "web/student/schedule.html",
+          "route": "/student/schedule"
+        },
+        {
+          "direct_access": true,
+          "id": "student_grades",
+          "navigation": [
+            "student_enroll",
+            "student_schedule",
+            "login"
+          ],
+          "path": "web/student/grades.html",
+          "route": "/student/grades"
+        }
+      ],
+      "required": [
+        {
+          "category": "多页面前端文件",
+          "kind": "pages",
+          "path": "web/login.html"
+        },
+        {
+          "category": "本地后端服务",
+          "kind": "service",
+          "path": "server.py"
+        },
+        {
+          "category": "SQLite数据库与多学期种子数据",
+          "kind": "data",
+          "path": "data/seed.sql"
+        },
+        {
+          "category": "一键启动脚本",
+          "kind": "entry",
+          "path": "start.bat"
+        }
+      ],
+      "runtime_generated": [
+        {
+          "mechanism": "启动时创建",
+          "module_id": "data",
+          "path": "data/app.db"
+        }
+      ],
+      "seed_data": [
+        {
+          "path": "data/seed.sql"
+        }
+      ],
+      "startup": {
+        "auto_open": false,
+        "backend_module": "web_api",
+        "connection": "start.bat执行python server.py启动handle_request本地HTTP服务并打印本地访问地址，用户按提示访问http://127.0.0.1:8000/",
+        "entry_module": "launcher"
+      },
+      "static_assets": [
+        {
+          "path": "web/css/app.css"
+        },
+        {
+          "path": "web/js/app.js"
+        }
+      ]
+    },
+    "design_gaps": []
+  }
+}

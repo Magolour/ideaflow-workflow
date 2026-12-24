@@ -400,6 +400,7 @@ ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/req/checkpoints", "requirements"),
     ("/api/req/rollback", "requirements"),
     ("/api/req/suggestions", "requirements"),
+    ("/api/req/confirm_snapshot", "requirements"),
     ("/api/progress", "orchestrator"),
     ("/api/projects", "orchestrator"),
     ("/api/saves", "orchestrator"),
@@ -614,6 +615,57 @@ class Handler(BaseHTTPRequestHandler):
                 return upstream
         return None
 
+    def _tacc_evidence(self, query: dict[str, list[str]]) -> None:
+        """按路径读取 T-ACC 证据文件（浏览器截图 / web_evidence.json 等）。
+
+        只允许读取编排器工作区及其同级 ``<name>-tacc-control`` 控制区，避免把任意本机路径暴露给浏览器。
+        编排器未提供图片接口，截图由本服务按白名单后缀读取并直接返回二进制。
+        """
+        raw = (query.get("path") or [""])[0].strip()
+        if not raw:
+            self._error(400, "MISSING_PATH", "需要 path 参数")
+            return
+        status, workspace = _http_json(
+            "GET", Config.upstream("orchestrator") + "/api/workspace", timeout=Config.timeout)
+        if status != 200 or not isinstance(workspace, dict):
+            self._error(502, "UPSTREAM_UNAVAILABLE", "编排器不可用")
+            return
+        root_text = str(workspace.get("root_dir") or workspace.get("root") or "").strip()
+        if not root_text:
+            self._error(404, "WORKSPACE_NOT_FOUND", "当前工作区不可用")
+            return
+        root = Path(root_text).resolve()
+        control = root.parent / f"{root.name}-tacc-control"
+        target = Path(raw)
+        if not target.is_absolute():
+            target = root / target
+        target = target.resolve()
+        allowed = any(target == base or base in target.parents for base in (root, control))
+        if not allowed or not target.is_file():
+            self._error(404, "EVIDENCE_NOT_FOUND", "找不到验收证据文件")
+            return
+        content_type = {
+            ".json": "application/json; charset=utf-8",
+            ".txt": "text/plain; charset=utf-8",
+            ".md": "text/markdown; charset=utf-8",
+            ".log": "text/plain; charset=utf-8",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".svg": "image/svg+xml",
+        }.get(target.suffix.lower())
+        if not content_type:
+            self._error(400, "EVIDENCE_TYPE_UNSUPPORTED", "不支持的验收证据文件类型")
+            return
+        try:
+            body = target.read_bytes()
+        except OSError:
+            self._error(404, "EVIDENCE_NOT_FOUND", "读取验收证据失败")
+            return
+        self._send(200, body, content_type)
+
     def _proxy(self, method: str) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         upstream = self._route(parsed.path)
@@ -628,8 +680,8 @@ class Handler(BaseHTTPRequestHandler):
                                        or "application/json; charset=utf-8")
         request = urllib.request.Request(url, data=body or None, headers=headers,
                                          method=method)
-        timeout = 180.0 if (parsed.path.startswith(("/api/projects", "/api/feedback", "/api/iterations", "/api/recovery", "/api/baseline"))
-                            or parsed.path in {"/api/start", "/api/saves", "/api/saves/load"}) else Config.timeout
+        timeout = 180.0 if (parsed.path.startswith(("/api/projects", "/api/feedback", "/api/iterations", "/api/delivery", "/api/recovery", "/api/baseline"))
+                            or parsed.path in {"/api/start", "/api/saves", "/api/saves/load", "/api/human_op", "/api/packet"}) else Config.timeout
         try:
             with _NO_PROXY_OPENER.open(request, timeout=timeout) as response:
                 raw = response.read()
@@ -714,15 +766,50 @@ class Handler(BaseHTTPRequestHandler):
         if codegen in ("0", "off", "false", "no"):
             headers["X-IdeFlow-Codegen"] = "off"
             headers["X-IdeFlow-Deps"] = "off"  # 离线模式整轮不调模型
-        request = urllib.request.Request(
-            Config.upstream("orchestrator") + "/api/start", data=body, method="POST",
-            headers=headers)
+        def _post_start(req_headers: dict[str, str]):
+            req = urllib.request.Request(
+                Config.upstream("orchestrator") + "/api/start", data=body, method="POST",
+                headers=req_headers)
+            return _NO_PROXY_OPENER.open(req, timeout=180.0)
+
         try:
-            with _NO_PROXY_OPENER.open(request, timeout=180.0) as response:
+            with _post_start(headers) as response:
                 self._send(response.status, response.read(),
                            response.headers.get("Content-Type") or "application/json")
         except urllib.error.HTTPError as error:
-            self._send(error.code, error.read() or b"", "application/json")
+            raw_err = error.read() or b""
+            # 服务重启后尚未启动编排任务的工程默认处于 paused=True，用户主动发起 /api/start-from-run 时自动恢复并重试一次。
+            if error.code == 409 and "请先恢复工程" in raw_err.decode("utf-8", "replace"):
+                proj_headers = _project_headers(self.headers)
+                prog_status, prog = _http_json(
+                    "GET", Config.upstream("orchestrator") + "/api/progress", headers=proj_headers)
+                if prog_status == 200 and isinstance(prog, dict) and prog.get("paused") and not prog.get("started"):
+                    pid = (proj_headers.get("X-IdeaFlow-Project")
+                           or prog.get("project_id") or prog.get("active_project_id") or "")
+                    if pid:
+                        res_status, res_body = _http_json(
+                            "POST",
+                            Config.upstream("orchestrator") + f"/api/projects/{urllib.parse.quote(str(pid), safe='')}/resume",
+                            {},
+                            headers=proj_headers,
+                        )
+                        if res_status == 200:
+                            retry_headers = dict(headers)
+                            if isinstance(res_body, dict) and res_body.get("active_epoch") is not None:
+                                retry_headers["X-IdeaFlow-Epoch"] = str(res_body["active_epoch"])
+                            try:
+                                with _post_start(retry_headers) as response:
+                                    self._send(response.status, response.read(),
+                                               response.headers.get("Content-Type") or "application/json")
+                                return
+                            except urllib.error.HTTPError as retry_err:
+                                self._send(retry_err.code, retry_err.read() or b"", "application/json")
+                                return
+                            except (urllib.error.URLError, socket.timeout, ConnectionError) as retry_err:
+                                self._error(502, "UPSTREAM_UNAVAILABLE", "编排器不可用",
+                                            reason=str(getattr(retry_err, "reason", retry_err)))
+                                return
+            self._send(error.code, raw_err, "application/json")
         except (urllib.error.URLError, socket.timeout, ConnectionError) as error:
             self._error(502, "UPSTREAM_UNAVAILABLE", "编排器不可用",
                         reason=str(getattr(error, "reason", error)))
@@ -810,6 +897,8 @@ class Handler(BaseHTTPRequestHandler):
             self._full_replay(path, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
         elif path == "/api/start-from-run":
             self._start_from_run(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
+        elif path == "/api/tacc/evidence":
+            self._tacc_evidence(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
         elif path.startswith("/api/"):
             self._proxy("GET")
         else:

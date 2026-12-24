@@ -203,9 +203,14 @@ def _module_write_paths(module: dict, app_type: str) -> list[str]:
     return paths
 
 
-def _module_file_path(module: dict, package: str, app_type: str = "cli") -> str:
+def _module_files(module: dict, package: str, app_type: str = "cli") -> list[str]:
+    """模块绑定的文件清单：首个为主文件，其余为 Web 资源附加文件。
+
+    一个模块只能有一个 Python 源文件；Web 场景允许同一模块声明多个页面或
+    静态资源（例如多页面 HTML），由主文件与 additional_files 一并交付。
+    """
     paths = _module_write_paths(module, app_type)
-    if len(paths) > 1:
+    if len(paths) > 1 and any(p.lower().endswith(".py") for p in paths):
         code = "MULTI_PYTHON_PATH" if all(p.lower().endswith(".py") for p in paths) else "MULTI_PATH"
         raise ScaffoldError(
             code,
@@ -216,8 +221,8 @@ def _module_file_path(module: dict, package: str, app_type: str = "cli") -> str:
         if app_type != "web" and not paths[0].lower().endswith(".py"):
             raise ScaffoldError(
                 "UNSUPPORTED_FILE", f"模块 {module.get('id')} 只能绑定 .py 文件：{paths[0]}")
-        return paths[0]
-    return f"{DEFAULT_PACKAGE_ROOT}/{package}/{_slug(module.get('id') or module.get('name'))}.py"
+        return paths
+    return [f"{DEFAULT_PACKAGE_ROOT}/{package}/{_slug(module.get('id') or module.get('name'))}.py"]
 
 
 def _parse_interface(interface, module_label: str, module: dict | None = None,
@@ -468,6 +473,111 @@ def _test_file_path(test_dir: str, file_path: str, used: set[str]) -> str:
     return candidate
 
 
+_DB_SPEC_HINTS = (
+    "sqlite", "sqlite3", "sql", "database", "数据库", "建表", "表结构", "schema", "ddl", "持久化",
+)
+_DATA_LAYER_HINTS = (
+    "sqlite", "sql", "db", "database", "schema", "storage", "store", "repo",
+    "repository", "model", "models", "init_db", "get_conn", "connect",
+    "数据层", "数据库", "存储", "建表", "表结构", "持久化", "数据访问", "初始化",
+)
+
+
+def identify_shared_schema_owner(spec: dict | None, scaffold: dict | None) -> dict | None:
+    """识别多模块共享数据库/SQLite 时的唯一 Schema 负责模块（如数据层 M-01）。"""
+    modules = [m for m in ((scaffold or {}).get("modules") or [])
+               if isinstance(m, dict) and m.get("language", "python") == "python"]
+    if len(modules) < 2:
+        return None
+    spec_text_parts = [str((spec or {}).get("architecture") or "")]
+    for dec in (spec or {}).get("decisions") or []:
+        if isinstance(dec, dict):
+            spec_text_parts.extend(str(dec.get(k) or "") for k in ("scope", "choice", "reason"))
+    for mod in (spec or {}).get("modules") or []:
+        if isinstance(mod, dict):
+            spec_text_parts.extend(str(mod.get(k) or "") for k in ("name", "responsibility"))
+    for mod in modules:
+        spec_text_parts.append(str(mod.get("responsibility") or ""))
+        spec_text_parts.append(str(mod.get("file_path") or ""))
+    joined = " ".join(spec_text_parts).lower()
+    if not any(hint in joined for hint in _DB_SPEC_HINTS):
+        return None
+    storage = "sqlite" if "sqlite" in joined else "database"
+    in_degree: dict[str, int] = {str(m.get("module_id") or ""): 0 for m in modules}
+    for mod in modules:
+        for dep in mod.get("allowed_imports") or []:
+            if dep in in_degree:
+                in_degree[dep] += 1
+    best_mod = None
+    best_score = -1
+    for idx, mod in enumerate(modules):
+        mid = str(mod.get("module_id") or "")
+        exports = [str(e.get("name") or "") for e in (mod.get("exports") or []) if isinstance(e, dict)]
+        blob = " ".join([
+            mid, str(mod.get("file_path") or ""), str(mod.get("import_path") or ""),
+            str(mod.get("responsibility") or ""), " ".join(exports),
+        ]).lower()
+        score = 0
+        if not (mod.get("allowed_imports") or []):
+            score += 10
+        if any(hint in blob for hint in _DATA_LAYER_HINTS):
+            score += 8
+        score += 2 * in_degree.get(mid, 0)
+        if idx == 0 or mid.endswith("M-01"):
+            score += 1
+        if score > best_score:
+            best_score = score
+            best_mod = mod
+    if best_mod is None or best_score < 11:
+        return None
+    return {
+        "module_id": str(best_mod["module_id"]),
+        "file_path": str(best_mod["file_path"]),
+        "import_path": str(best_mod["import_path"]),
+        "exports": [str(e.get("name") or "") for e in (best_mod.get("exports") or []) if isinstance(e, dict)],
+        "storage": storage,
+    }
+
+
+def shared_schema_prompt_rule(spec: dict | None, scaffold: dict | None, module: dict | None) -> str:
+    """生成防多模块 SQLite/数据库表结构漂移的统一 Schema 约束提示。"""
+    if not isinstance(module, dict) or module.get("language", "python") != "python":
+        return ""
+    owner = identify_shared_schema_owner(spec, scaffold)
+    if not owner:
+        return ""
+    if str(module.get("module_id") or "") == owner["module_id"]:
+        return (
+            f"【共享 Schema 唯一来源】本模块（{owner['module_id']} / {owner['file_path']}）是全工程 "
+            f"{owner['storage']} 表结构的唯一权威定义层：请集中定义并导出统一的建表 DDL（CREATE TABLE IF NOT EXISTS ...）、"
+            "完整列类型与约束（NOT NULL/UNIQUE/CHECK/FOREIGN KEY）以及数据库连接/初始化接口，供其他业务模块直接复用。"
+        )
+    exports_hint = f"（可用导出：{', '.join(owner['exports'][:10])}）" if owner["exports"] else ""
+    return (
+        f"【禁止重复建表】全工程 {owner['storage']} 表结构唯一来源为 {owner['module_id']}"
+        f"（{owner['file_path']}，导入路径 {owner['import_path']}）{exports_hint}。"
+        f"严禁在本模块独立编写 CREATE TABLE / DDL 建表语句或另起一套列约束定义；"
+        f"必须直接 import 并复用 {owner['import_path']} 提供的统一 Schema、表初始化与数据库连接接口，避免多模块表结构漂移。"
+    )
+
+
+def _bind_shared_schema_imports(spec: dict, modules: list[dict]) -> None:
+    """当工程存在无上游依赖的共享数据层（如 M-01）时，授权其余业务 Python 模块导入该数据层。"""
+    owner = identify_shared_schema_owner(spec, {"modules": modules})
+    if not owner:
+        return
+    owner_mod = next((m for m in modules if m.get("module_id") == owner["module_id"]), None)
+    if not owner_mod or owner_mod.get("allowed_imports"):
+        return
+    for mod in modules:
+        if mod.get("language", "python") != "python":
+            continue
+        if mod["module_id"] == owner["module_id"]:
+            continue
+        if owner["module_id"] not in mod["allowed_imports"]:
+            mod["allowed_imports"].append(owner["module_id"])
+
+
 def _check_import_graph(modules: list[dict]) -> None:
     known = {module["module_id"] for module in modules}
     for module in modules:
@@ -573,6 +683,29 @@ def delivery_entry_file(contract: dict) -> str:
     return DEFAULT_ENTRY_FILE
 
 
+def _static_file_owners(modules):
+    """Keep one physical scaffold row per entry, retaining the individual task scopes."""
+    owners = {}
+    for row in modules:
+        path = row["file_path"]
+        owner = owners.setdefault(path, row)
+        if owner is row:
+            continue
+        if row["language"] == "python" or owner["language"] != row["language"]:
+            raise ScaffoldError("PATH_CONFLICT", path)
+        if "shared_tasks" not in owner:
+            owner["shared_tasks"] = [copy.deepcopy(owner)]
+        owner["shared_tasks"].append(row)
+        for key in ("acceptance_ids", "requirement_ids"):
+            owner[key] = list(dict.fromkeys(owner[key] + row[key]))
+        paths = list(dict.fromkeys(
+            p for task in owner["shared_tasks"]
+            for p in task.get("owned_paths") or [path, *task.get("additional_files", [])]))
+        if len(paths) > 1:
+            owner["additional_files"] = [p for p in paths if p != path]
+    return list(owners.values())
+
+
 def build_scaffold_contract(
     spec: dict,
     *,
@@ -584,6 +717,7 @@ def build_scaffold_contract(
     entry_file: str = DEFAULT_ENTRY_FILE,
     manifest_path: str = DEFAULT_MANIFEST_PATH,
     framework: str = DEFAULT_FRAMEWORK,
+    physical_assets: bool = False,
 ) -> dict:
     """规格 -> 骨架契约（`scaffold_contract.json` 的内存结构）。"""
     spec_id = str(spec.get("spec_id") or "")
@@ -675,8 +809,12 @@ def build_scaffold_contract(
     modules: list[dict] = []
     for index, module in enumerate(spec_modules):
         kind = module.get("scope_kind", "file")
+        if static_web and kind == "file" and not module.get("write_paths"):
+            module = dict(module, write_paths=[entry_file])
+        module_files = []
         if kind == "file":
-            file_path = _module_file_path(module, package_name, app_type)
+            module_files = _module_files(module, package_name, app_type)
+            file_path = module_files[0]
         elif kind in {"package", "asset_bundle"}:
             import file_scope
             try:
@@ -684,25 +822,38 @@ def build_scaffold_contract(
                                (module.get("owned_paths") or module.get("write_paths") or []))
                 if not owned or len(owned) > module.get("max_files", len(owned)):
                     raise ValueError("invalid file count")
-                package_root = file_scope.normalize(module.get("package_root") or
-                                                    Path(owned[0]).parent.as_posix())
+                default_root = Path(owned[0]).parent.as_posix()
+                if static_web and kind == "asset_bundle":
+                    default_root = posixpath.commonpath([posixpath.dirname(p) for p in owned]) or "."
+                raw_root = module.get("package_root") or default_root
+                package_root = ("" if kind == "asset_bundle" and static_web and raw_root == "."
+                                else file_scope.normalize(raw_root))
                 extensions = {".py"} if kind == "package" else set(ASSET_SUFFIXES)
                 if kind == "asset_bundle" and app_type != "web":
                     raise ValueError("assets require web")
                 if module.get("allowed_extensions"):
                     extensions &= set(module["allowed_extensions"])
-                if any(not p.startswith(package_root + "/") or Path(p).suffix not in extensions
+                if any((package_root and not p.startswith(package_root + "/")) or Path(p).suffix not in extensions
                        or p.startswith("tests/") for p in owned):
                     raise ValueError("scope escape or extension")
                 file_path = package_root + "/__init__.py" if kind == "package" else owned[0]
+                if static_web and entry_file in owned:
+                    file_path = entry_file
                 if file_path not in owned:
                     raise ValueError("missing package facade")
-                module = dict(module, owned_paths=owned, package_root=package_root)
+                module = dict(module, owned_paths=owned)
+                if package_root:
+                    module["package_root"] = package_root
+                else:
+                    module.pop("package_root", None)
             except ValueError as exc:
                 raise ScaffoldError("INVALID_SCOPE", str(exc)) from exc
         else:
             raise ScaffoldError("INVALID_SCOPE", str(kind))
         language = _module_language(file_path)
+        if static_web and (language == "python" or any(
+                p.casefold().startswith("tests/") for p in (module_files if kind == "file" else owned))):
+            raise ScaffoldError("INVALID_SCOPE", file_path)
         if app_type == "web" and not file_path.lower().endswith((".py", ".html", ".css", ".js")):
             raise ScaffoldError(
                 "UNSUPPORTED_FILE", f"Web 模块 {module.get('id')} 不支持的文件类型：{file_path}")
@@ -757,6 +908,10 @@ def build_scaffold_contract(
                       "public_submodules", "test_paths", "package_root", "shared_layer"):
             if field in module:
                 module_row[field] = copy.deepcopy(module[field])
+        if len(module_files) > 1:
+            module_row["additional_files"] = list(module_files[1:])
+            if static_web and v2:
+                module_row["owned_paths"] = list(module_files)
         if isinstance(module.get("logical_units"), list):
             module_row["logical_units"] = copy.deepcopy(module["logical_units"])
         if isinstance(module.get("state_changes"), list):
@@ -770,12 +925,17 @@ def build_scaffold_contract(
         if isinstance(data, dict) and owner and _module_id(owner) not in python:
             raise ScaffoldError("INVALID_DATA_OWNER", owner)
         shared = {}
-        claimed = set()
+        claimed = {}
         for raw, row in zip(spec_modules, modules):
-            for name in row.get("owned_paths") or [row["file_path"]]:
-                if name.casefold() in claimed:
+            paths = row.get("owned_paths") or [row["file_path"], *row.get("additional_files", [])]
+            for name in paths:
+                previous = claimed.setdefault(name.casefold(), (name, row))
+                if previous[1] is not row and not (
+                        static_web and previous[0] == name and row["language"] != "python"
+                        and previous[1]["language"] != "python"):
                     raise ScaffoldError("PATH_CONFLICT", name)
-                claimed.add(name.casefold())
+            if len(set(paths)) != len(paths):
+                raise ScaffoldError("PATH_CONFLICT", row["file_path"])
             if row["language"] != "python":
                 row["allowed_imports"] = []
                 continue
@@ -790,8 +950,32 @@ def build_scaffold_contract(
             if row["language"] == "python":
                 row["allowed_imports"] = sorted((set(row["allowed_imports"]) & python) |
                     {mid for mid, tier in shared.items() if tier < row["shared_tier"]})
+    else:
+        # A3 规格升版新增的独立公共模块（无外部依赖，保证不形成环），自动放行给其他 Python 业务模块使用
+        shared_spec_ids = {
+            _module_id(str(raw.get("id") or ""))
+            for raw in (spec.get("modules") or [])
+            if isinstance(raw, dict) and raw.get("shared_upgrade_module")
+        }
+        shared_ids = [
+            m["module_id"] for m in modules
+            if m["module_id"] in shared_spec_ids and m.get("language") == "python" and not m.get("allowed_imports")
+        ]
+        if shared_ids:
+            for m in modules:
+                if m.get("language") == "python" and m["module_id"] not in shared_ids:
+                    for sid in shared_ids:
+                        if sid not in m["allowed_imports"]:
+                            m["allowed_imports"].append(sid)
+
+    _bind_shared_schema_imports(spec, modules)
     _check_import_graph(modules)
-    file_paths = [p for m in modules for p in m.get("owned_paths") or [m["file_path"]]]
+    # Planning needs every logical ID. The delivery inventory checks physical files once.
+    if static_web and physical_assets:
+        modules = _static_file_owners(modules)
+
+    file_paths = [path for module in modules
+                  for path in module.get("owned_paths") or [module["file_path"], *(module.get("additional_files") or [])]]
     scaffold = {
         "schema_version": SCHEMA_VERSION,
         "scaffold_id": f"SCF-{spec_id[len('SPEC-'):]}",
@@ -1022,7 +1206,7 @@ def build_manifest_draft(
         if not isinstance(web_runtime, dict):
             if not static_web:
                 raise ScaffoldError("MISSING_WEB_RUNTIME", "Web 成品清单必须包含 web 运行契约")
-            web_runtime = {"delivery": "single_file",
+            web_runtime = {"delivery": delivery_contract.get("delivery", "single_file"),
                            "entry": str(assembly.get("entry_file") or "index.html")}
         manifest["web_runtime"] = copy.deepcopy(web_runtime)
         url = str(web_runtime.get("url") or "")

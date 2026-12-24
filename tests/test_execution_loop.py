@@ -77,7 +77,7 @@ class CandidateTest(unittest.TestCase):
         replace.assert_called_once()
         src, dst = map(Path, replace.call_args.args)
         self.assertEqual(src.parent, dst.parent)
-        self.assertEqual(dst, self.source)
+        self.assertEqual(dst, self.source.resolve())
 
     def test_failure_preserves_source(self):
         result = self.verify(b"VALUE = 2\n")
@@ -146,6 +146,25 @@ class CandidateTest(unittest.TestCase):
     def test_path_escape(self):
         self.module["file_path"] = "../outside.py"
         self.assertIn("UNSAFE_PATH", self.verify()["detail"])
+
+    def test_windows_short_path_workspace_is_accepted(self):
+        if os.name != "nt":
+            return
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(1024)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(self.root), buffer, 1024)
+        if not length:
+            return
+        short_root = Path(buffer.value)
+
+        def repair(work):
+            (work / "value.py").write_bytes(b"VALUE = 1\n")
+            return {"changed": True}
+
+        result = execution_loop.verify_candidate_repair(
+            short_root, self.module, repair, round_no=1, timeout=10)
+        self.assertTrue(result["committed"], result)
+        self.assertEqual(self.source.read_bytes(), b"VALUE = 1\n")
 
     def test_directory_link_is_rejected_before_repair(self):
         folder = self.root / "real"
@@ -216,3 +235,15 @@ class AgentTest(unittest.TestCase):
         verify.assert_not_called()
         self.assertIn("_repair_proposal", task)
         self.assertNotIn("candidate_repair", app._latest_evidence(task))
+
+    def test_canonical_safe_root_allows_non_symlink_short_path_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp).resolve()
+            # 模拟 Windows 8.3 短路径（如 RUNNER~1 vs runneradmin）：无符号链接且 samefile 为真时允许通过
+            canonical = execution_loop._canonical_safe_root(str(real_dir).lower() if os.name == "nt" else real_dir)
+            self.assertEqual(canonical, real_dir)
+            # 若任意祖先存在 reparse point / symlink，仍必须拒绝
+            with patch.object(Path, "resolve", return_value=real_dir.parent / "different"), \
+                    patch("os.path.samefile", return_value=False):
+                with self.assertRaisesRegex(ValueError, "UNSAFE_PATH"):
+                    execution_loop._canonical_safe_root(real_dir)

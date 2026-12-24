@@ -237,6 +237,9 @@ def _split_parts(module: dict) -> list[dict]:
         return _chunk_acceptance(interfaces, acceptance, write_paths, needed, total_days)
     if len(write_paths) >= needed:
         return _chunk_paths(interfaces, acceptance, write_paths, needed, total_days)
+    if len(py_paths) == 1:
+        # 只有一个源码文件且接口/验收不足，硬拆会让多个任务写同一个 .py。
+        return [_make_part("", interfaces, acceptance, write_paths, total_days)]
 
     # 兜底：按工期均分，label 用阶段号
     return [{"label": f"阶段 {i + 1}", "interfaces": list(interfaces),

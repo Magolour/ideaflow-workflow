@@ -11,12 +11,16 @@ from uuid import uuid4
 from .storage import read_json, replace_with_retry, write_json
 
 
-STAGES = {"req_discussion_gate": "讨论待答复", "req_discussion_done": "讨论完成",
-          "req_snapshot_ready": "需求快照已生成", "req_drafts_ready": "草案评审完成",
+STAGES = {"req_discussion_gate": "讨论待答复", "req_change_preview": "等待确认修改预览",
+          "req_discussion_done": "讨论完成",
+          "req_snapshot_ready": "需求快照已生成",
+          "req_snapshot_confirm": "等待确认需求快照",
+          "req_drafts_ready": "草案评审完成",
           "req_spec_ready": "规格已生成", "manual": "手动存档", "pre_rollback": "回退前存档"}
 JOB_FIELDS = ("idea", "constraints", "answers", "answered_questions", "max_rounds", "threshold",
               "flow", "case", "confirmed_by", "live", "backend", "await_answers", "answer_timeout",
-              "confirm_inputs", "state", "live_progress")
+              "confirm_inputs", "require_snapshot_confirmation", "state", "live_progress",
+              "waiting_type", "waiting_message")
 
 
 def _fs_path(path):

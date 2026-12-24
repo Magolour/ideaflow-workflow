@@ -1,6 +1,7 @@
 """Version-bound human suggestions and isolated repair of their affected stages."""
 
 from copy import deepcopy
+import os
 from pathlib import Path
 import re
 from shutil import copyfile
@@ -13,7 +14,7 @@ from .req_checkpoints import _cleanup, _copytree, _safe
 from .resolutions import _answer_lock
 from .revisions import upstream_compliance_problems
 from .snapshot import load as load_snapshot
-from .spec import build_spec, effort_for, load_spec
+from .spec import build_spec, effort_for, load_spec, spec_binding_problems
 from .storage import content_hash, now_iso, read_json, replace_with_retry, write_json
 
 
@@ -26,6 +27,26 @@ def _required(payload, key, limit):
 
 def _ref(obj):
     return {"version": obj.version, "hash": obj.hash}
+
+
+def _short_windows_path(path: Path) -> Path:
+    if os.name != "nt":
+        return path
+    try:
+        import ctypes
+        current = Path(path)
+        missing: list[str] = []
+        while not current.exists() and current != current.parent:
+            missing.append(current.name)
+            current = current.parent
+        buffer = ctypes.create_unicode_buffer(1024)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(current), buffer, 1024)
+        base = Path(buffer.value) if length and buffer.value else current
+        for part in reversed(missing):
+            base = base / part
+        return base
+    except Exception:  # noqa: BLE001 - 无短名支持时退回原路径
+        return path
 
 
 def next_version(root, artifact, current):
@@ -213,6 +234,11 @@ def apply_spec_feedback(target, snapshot, drafts, reviews, features, claim_refs,
     design_only = suggestion["impact"]["stage"] == "spec"
     if design_only:
         spec = deepcopy(previous)
+        binding_problems = spec_binding_problems(
+            spec, snapshot, features=features, drafts=drafts)
+        if binding_problems:
+            raise ContractError("SOURCE_BINDING_MISMATCH",
+                                "；".join(binding_problems), "spec")
         row = next(row for row in spec.modules if row["id"] == row_id)
         row[field] = suggestion["text"]
         if field == "name":
@@ -282,7 +308,10 @@ class FeedbackStore:
     def _work_dir(self, result_run_id):
         target = self.checkpoints.target(result_run_id)
         # 临时工作目录保持短路径：结果运行名直接放在 .fbwork 下，避免长路径复制和归档失败。
-        work = _safe(self.checkpoints.base / ".fbwork" / target.name)
+        base = _short_windows_path(self.checkpoints.base)
+        if len(str(base)) > len(str(self.checkpoints.base)):
+            base = self.checkpoints.base
+        work = _safe(base / ".fbwork" / target.name)
         return target, work
 
     def _read(self, path):
@@ -409,7 +438,8 @@ class FeedbackStore:
             names.update(path.name for path in source.glob(pattern))
         if design_only:
             _copytree(_safe(source / "drafts"), work / "drafts")
-            names.update({"snapshot.json", "features.json", "race.json", "review.json", "baseline.json", "prd.md"})
+            names.update({"snapshot.json", "features.json", "features_state.json",
+                          "race.json", "review.json", "baseline.json", "prd.md"})
         for name in sorted(names):
             path = _safe(source / name)
             if path.is_file():
