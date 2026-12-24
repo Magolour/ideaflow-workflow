@@ -3715,3 +3715,18 @@ table.tradeoff-grid td.tradeoff-cell { padding: 8px 0; border: 0; vertical-align
 .spec-acc-head { display:flex; align-items:center; gap:8px; margin-bottom:6px; flex-wrap:wrap; }
 .spec-acc-body { line-height:1.7; word-break:break-word; }
 .spec-acc-expected { margin-top:6px; color:#475467; line-height:1.6; word-break:break-word; }
+
+/* U03 验收状态分层 */
+.acceptance-layers-card { margin: 14px 0; }
+.acceptance-layers-card > header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.acceptance-layer-list { display: flex; flex-direction: column; gap: 8px; }
+.acceptance-layer { border: 1px solid #E5EAF2; border-radius: 10px; padding: 9px 11px; background: #FBFCFE; }
+.acceptance-layer-head { display: flex; align-items: center; gap: 8px; }
+.acceptance-layer-head .grow { flex: 1; }
+.acceptance-layer-body { margin: 6px 0 0 30px; font-size: 12px; line-height: 1.55; }
+.tacc-layer-detail { display: flex; flex-direction: column; gap: 3px; }
+.tacc-shot-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.tacc-shot { display: inline-block; width: 92px; height: 62px; border-radius: 6px; overflow: hidden; border: 1px solid #DCE4F0; background: #F3F6FB; }
+.tacc-shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.acceptance-gate-reasons { margin: 4px 0 2px 18px; padding: 0; color: #B42318; }
+.acceptance-gate-body p { margin: 3px 0; }

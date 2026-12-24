@@ -974,6 +974,188 @@ async function getJson(url) {
             self.assertIn(token, self.js, f"需求待答提示缺少 {token}")
         self.assertIn('if (reqPendingNow.length) { selectStage("discussion"); return; }', self.js)
 
+    def test_download_binding_and_stale_page_prompt(self):
+        """U01：下载请求携带工程/运行/修订绑定；非 2xx 时给出页面过期提示并同步上下文。"""
+        for token in ("data-download-zip", "downloadBinding", "downloadUrl(",
+                      "project_id", "run_id", "revision", "页面已过期",
+                      "downloadWorkspaceZip", "handleDownloadFailure",
+                      "syncProjectContext({ forceReload: true, silent: true })",
+                      'downloadUrl("/api/file", { path })',
+                      "data-download-hint", ".crdownload"):
+            self.assertIn(token, self.js, f"下载绑定缺少 {token}")
+
+    def test_acceptance_layers_card_and_blocking(self):
+        """U03：五层验收状态分层展示；can_confirm=false 时禁止确认并列出阻断。"""
+        for token in ("acceptanceLayersCard", "验收状态分层", "代码生成", "模块测试",
+                      "T-ACC 独立验收（HTTP + 浏览器）", "最终语义评审", "是否允许确认交付",
+                      "data-acceptance-layer", "交付被阻断", "禁止确认", "允许确认",
+                      "可确认（未技术验收）", "确认按钮已禁用"):
+            self.assertIn(token, self.js, f"验收分层缺少 {token}")
+        self.assertIn("if (gate && gate.can_confirm === true)", self.js)
+        self.assertIn("viewState()?.delivery_gate?.can_confirm !== true", self.js)
+        self.assertIn("p.delivery_gate?.can_confirm ? \"\" : \"disabled\"", self.js)
+
+    def test_tacc_evidence_route(self):
+        """U03：可视化服务按白名单读取 T-ACC 证据（含浏览器截图）。"""
+        for token in ("_tacc_evidence", "/api/tacc/evidence", "tacc-control",
+                      "EVEDENCE_TYPE_UNSUPPORTED" if False else "EVIDENCE_TYPE_UNSUPPORTED",
+                      "image/png"):
+            self.assertIn(token, self.server, f"证据读取路由缺少 {token}")
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证下载绑定与过期冲突处理")
+    def test_download_binding_query_and_stale_conflict(self):
+        """U01：下载 URL 携带 project_id/run_id/revision；409 过期响应给出提示并同步工程上下文。"""
+        js = (Path(__file__).resolve().parents[1] / "modules" / "visualization" / "web" / "app.js").read_text(encoding="utf-8")
+        start = js.index("/* U01：下载请求绑定当前工程")
+        end = js.index("function closeFileView()")
+        script = r"""
+const assert = require("node:assert/strict");
+const S = { activeProjectId: "prj_a", activeEpoch: 5, progressRun: "run_a" };
+const state = { status: "delivery_pending", run_id: "run_a", instance_id: "inst_a",
+  project_id: "prj_a", active_epoch: 5, revision: 7 };
+const viewState = () => state;
+const toasts = [];
+const toast = (m, t) => toasts.push({ m, t });
+const errorMessage = (e) => e.message;
+let synced = 0;
+const syncProjectContext = async () => { synced += 1; };
+const fetchCalls = [];
+let nextResponse = {
+  ok: true, status: 200,
+  headers: { get: () => 'attachment; filename="ideaflow-demo.zip"' },
+  blob: async () => ({}),
+  json: async () => ({}),
+};
+global.fetch = async (url) => { fetchCalls.push(url); return nextResponse; };
+const setTimeout = (fn) => fn();
+const document = {
+  createElement: () => ({ click() {}, remove() {} }),
+  body: { appendChild() {} },
+};
+const URL = { createObjectURL: () => "blob:x", revokeObjectURL: () => {} };
+""" + js[start:end] + r"""
+(async () => {
+  // 1. 绑定参数：优先 progress.revision / project_id / run_id
+  assert.equal(downloadBinding().project_id, "prj_a");
+  assert.equal(downloadBinding().run_id, "run_a");
+  assert.equal(downloadBinding().revision, "7");
+  assert.equal(downloadUrl("/api/workspace/download"),
+    "/api/workspace/download?project_id=prj_a&run_id=run_a&revision=7");
+  assert.match(downloadUrl("/api/file", { path: "a b.txt" }),
+    /\/api\/file\?project_id=prj_a&run_id=run_a&revision=7&path=a\+b\.txt$/);
+
+  // 2. ZIP 下载走 fetch，成功时不弹错
+  const ok = await downloadWorkspaceZip();
+  assert.equal(ok, true);
+  assert.ok(fetchCalls[0].startsWith("/api/workspace/download?project_id=prj_a"));
+  assert.equal(toasts.length, 0);
+
+  // 3. 409 过期：提示页面过期并触发工程上下文同步，而不是把错误页当文件下载
+  nextResponse = { ok: false, status: 409, json: async () => ({
+    error: { code: "PROJECT_CONTEXT_CHANGED", message: "活跃工程已改变" } }) };
+  const ok2 = await downloadWorkspaceZip();
+  assert.equal(ok2, false);
+  assert.equal(synced, 1);
+  assert.match(toasts[toasts.length - 1].m, /页面已过期/);
+  assert.match(toasts[toasts.length - 1].m, /活跃工程已改变/);
+
+  // 4. 单文件下载同样携带绑定；非 2xx 不抛未捕获异常
+  nextResponse = { ok: true, status: 200, json: async () => ({ content: "hello" }) };
+  await downloadWorkspaceFile("README.md");
+  assert.ok(fetchCalls[fetchCalls.length - 1].includes("/api/file?"));
+  assert.ok(fetchCalls[fetchCalls.length - 1].includes("path=README.md"));
+  nextResponse = { ok: false, status: 404, json: async () => ({ error: "FILE_NOT_FOUND", message: "文件不存在" }) };
+  await downloadWorkspaceFile("missing.txt");
+  assert.match(toasts[toasts.length - 1].m, /下载失败/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证验收分层渲染")
+    def test_acceptance_layers_render_states(self):
+        """U03：分层卡片渲染失败阻断、可确认交付、等待人工门三种状态，并展示 T-ACC 截图证据。"""
+        js = (Path(__file__).resolve().parents[1] / "modules" / "visualization" / "web" / "app.js").read_text(encoding="utf-8")
+        start = js.index("function acceptanceLayersCard()")
+        end = js.index("function deliveryStatStrip(")
+        script = r"""
+const assert = require("node:assert/strict");
+const S = { mode: "live", betaLoaded: true };
+let state = {};
+const allTasks = [];
+let review = null;
+const viewState = () => state;
+const tasks = () => allTasks;
+const finalReviewOf = () => review;
+const icon = () => "";
+const esc = (v) => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+const fullReplay = () => false;
+const loadBetaArtifacts = () => {};
+""" + js[start:end] + r"""
+const shot = "C:\\Projects\\IdeaFlow\\demo-tacc-control\\attempts\\attempt-01\\web\\screenshots\\home.png";
+S.beta = {
+  report: { status: "failed", exit_code: 1, checks: [{ status: "passed" }, { status: "failed" }],
+    evidence: [{ kind: "web_evidence", path: "C:\\Projects\\IdeaFlow\\demo-tacc-control\\attempts\\attempt-01\\web\\web_evidence.json" },
+               { kind: "home", path: shot }] },
+  webEvidence: { runtime: { url: "http://127.0.0.1:8000/" }, screenshots: [shot], console_errors: ["x"] },
+};
+allTasks.push({ task_id: "T1", kind: "code", status: "done" },
+              { task_id: "T2", kind: "code", status: "failed" },
+              { task_id: "T1T", kind: "test", status: "done" },
+              { task_id: "T2T", kind: "test", status: "pending" });
+review = { verdict: "issues_found", findings: [{ id: "F1" }], summary: "验收证据不足" };
+state = {
+  waiting_on: null,
+  delivery_gate: { can_confirm: false, reasons: ["T-ACC 尚未通过", "最终语义评审未通过"] },
+};
+const blocked = acceptanceLayersCard();
+assert.match(blocked, /验收状态分层/);
+assert.match(blocked, /data-acceptance-layer="code"/);
+assert.match(blocked, /data-acceptance-layer="test"/);
+assert.match(blocked, /data-acceptance-layer="tacc"/);
+assert.match(blocked, /data-acceptance-layer="review"/);
+assert.match(blocked, /data-acceptance-layer="delivery"/);
+assert.match(blocked, /禁止确认/);
+assert.match(blocked, /当前版本不允许确认交付/);
+assert.match(blocked, /T-ACC 尚未通过/);
+assert.match(blocked, /最终语义评审未通过/);
+assert.match(blocked, /1\/2 个代码任务完成，失败：T2/);
+assert.match(blocked, /1\/3 个测试任务完成|1\/2 个测试任务完成/);
+assert.match(blocked, /T-ACC 独立验收（HTTP \+ 浏览器）/);
+assert.match(blocked, /http:\/\/127\.0\.0\.1:8000\//);
+assert.match(blocked, /控制台错误 1 条/);
+assert.match(blocked, /浏览器截图：<\/b>1 张/);
+assert.match(blocked, /\/api\/tacc\/evidence\?path=/);
+assert.match(blocked, /home\.png/);
+assert.match(blocked, /发现问题 · 发现 1 项/);
+
+state = { waiting_on: null, delivery_gate: { can_confirm: true, technical_verified: true, reasons: [] } };
+const passed = acceptanceLayersCard();
+assert.match(passed, /允许确认/);
+assert.match(passed, /均已通过，可以确认交付/);
+assert.doesNotMatch(passed, /当前版本不允许确认交付/);
+
+state = { waiting_on: null, delivery_gate: { can_confirm: true, technical_verified: false,
+  reasons: ["历史任务或离线演示仅确认记录，不代表技术验收通过。"] } };
+const mockOk = acceptanceLayersCard();
+assert.match(mockOk, /可确认（未技术验收）/);
+assert.match(mockOk, /历史任务或离线演示仅确认记录/);
+assert.match(mockOk, /没有「技术验收通过」记录/);
+
+state = { waiting_on: { gate_type: "plan_approval", object_id: "PLAN-X" },
+  delivery_gate: { can_confirm: false, reasons: ["仍有未完成任务或人工门"] } };
+allTasks.length = 0;
+S.beta = null;
+const waiting = acceptanceLayersCard();
+assert.match(waiting, /等待人工门/);
+assert.match(waiting, /当前等待人工门：plan_approval · PLAN-X/);
+assert.match(waiting, /正常等待，不是卡死/);
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     def test_imported_spec_and_execution_ui(self):
         self.assertIn('id="specBindingSummary"', self.html)
         css = (self.web / "app.css").read_text(encoding="utf-8")
@@ -3300,7 +3482,7 @@ render = () => {};
 
   const fullHtml = pageDelivery();
   assert.match(fullHtml, /获取与运行成品/);
-  assert.match(fullHtml, /<a class="btn primary delivery-download-btn" href="\/api\/workspace\/download" download>/);
+  assert.match(fullHtml, /<a class="btn primary delivery-download-btn" href="\/api\/workspace\/download"[^>]*data-download-zip="1"[^>]*>/);
   assert.match(fullHtml, /下载成品压缩包 \(\.zip\)/);
   assert.match(fullHtml, /C:\\Projects\\IdeaFlow\\demo_calc/);
   assert.match(fullHtml, /data-copy="C:\\Projects\\IdeaFlow\\demo_calc"/);
