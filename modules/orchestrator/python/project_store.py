@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from uuid import uuid4
 
 
@@ -13,7 +14,15 @@ def atomic_write(path: Path, data: bytes):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        temp.replace(path)
+        delays = (0.05, 0.10, 0.15, 0.20)
+        for attempt in range(len(delays) + 1):
+            try:
+                temp.replace(path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt >= len(delays):
+                    raise
+                time.sleep(delays[attempt])
     finally:
         temp.unlink(missing_ok=True)
 
