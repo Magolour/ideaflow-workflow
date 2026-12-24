@@ -354,6 +354,17 @@ def _tacc_report_summary(t_acc: dict) -> dict:
     return summary
 
 
+def _quality_summary(checks):
+    from web_quality_probes import redact_data
+    quality = (checks.get("web_quality") or (checks.get("t_acc") or {}).get("web_quality")
+               or (checks.get("agentic") or {}).get("web_quality") or {})
+    clean = redact_data(quality)
+    text = json.dumps(clean, ensure_ascii=False)
+    if len(text) <= 3000:
+        return clean
+    return {"status": clean.get("status"), "detail": text[:2500], "truncated": True}
+
+
 def build_context(root, spec: dict, *, plan: dict | None = None,
                   scaffold: dict | None = None, tasks=None,
                   delivery_checks: dict | None = None) -> dict:
@@ -395,6 +406,7 @@ def build_context(root, spec: dict, *, plan: dict | None = None,
     return {
         "review_version": REVIEW_VERSION,
         "deterministic_evidence": {
+            "web_quality": _quality_summary(delivery_checks or {}),
             "t_acc": t_acc_summary,
             "accepted_task_count": sum(1 for row in task_rows if row.get("status") == "done"),
             "reviews": _existing_reviews(root),
@@ -740,6 +752,7 @@ def _compact_context(context: dict, *, file_char_budget: int, per_file_cap: int)
         },
         "spec": compact_spec,
         "deterministic_evidence": {
+            "web_quality": evidence.get("web_quality", {}),
             "t_acc": {k: t_acc.get(k) for k in ("status", "exit_code", "detail", "coverage", "checks") if k in t_acc},
             "checks": {k: v.get("status") for k, v in checks.items() if isinstance(v, dict)},
             "test_tasks": test_tasks,
@@ -1266,6 +1279,16 @@ def run_review(provider, root, spec: dict, *, context: dict | None = None,
     context = context or build_context(root, spec)
     known_req, known_acc = _known_ids(spec or {})
     provider_name = getattr(provider, "name", "model")
+    quality = (context.get("deterministic_evidence") or {}).get("web_quality") or {}
+
+    def persist(report):
+        if quality:
+            report["deterministic_evidence"] = {"web_quality": quality}
+            if quality.get("status") != "passed" and report.get("status") == "passed":
+                report.update(status="manual_required", verdict="manual_required",
+                              summary="Web 质量门禁未通过，禁止语义评审放行")
+        return write_report(root, report)
+
     _, full_user = build_prompt(context)
 
     if _should_shard_review(context, spec or {}, len(full_user)):
@@ -1288,7 +1311,7 @@ def run_review(provider, root, spec: dict, *, context: dict | None = None,
                     "errors": errs, "attempts": attempts,
                 })
             report = _merge_shard_reports(shard_results, spec or {}, provider_name=provider_name)
-            json_rel, md_rel, report_hash = write_report(root, report)
+            json_rel, md_rel, report_hash = persist(report)
             summary = {
                 "status": report["status"], "verdict": report["verdict"],
                 "report_path": str(root / json_rel), "report_json": json_rel,
@@ -1299,6 +1322,7 @@ def run_review(provider, root, spec: dict, *, context: dict | None = None,
                 "findings": report["findings"][:20], "errors": report.get("errors") or [],
                 "sharded": report["sharded"],
             }
+            summary["web_quality"] = quality
             return summary, report
 
     report, errors, total_attempts, _ = _run_single_review_pass(
@@ -1309,7 +1333,7 @@ def run_review(provider, root, spec: dict, *, context: dict | None = None,
         report["reviewer"] = {**(report.get("reviewer") or {}),
                               "provider": provider_name,
                               "role": "final_review"}
-        json_rel, md_rel, report_hash = write_report(root, report)
+        json_rel, md_rel, report_hash = persist(report)
         summary = {
             "status": report["status"], "verdict": report["verdict"],
             "report_path": str(root / json_rel), "report_json": json_rel,
@@ -1319,6 +1343,7 @@ def run_review(provider, root, spec: dict, *, context: dict | None = None,
             "checked_acceptance": report["checked_acceptance"],
             "findings": report["findings"][:20], "errors": [],
         }
+        summary["web_quality"] = quality
         return summary, report
 
     # Reviewer failed or output could not be validated: never mark passed.
@@ -1330,13 +1355,13 @@ def run_review(provider, root, spec: dict, *, context: dict | None = None,
         "findings": [], "counts": {"blocking": 0, "advisory": 0, "total": 0},
         "errors": errors, "created_at": _now(),
     }
-    json_rel, md_rel, report_hash = write_report(root, report)
+    json_rel, md_rel, report_hash = persist(report)
     summary = {
         "status": "manual_required", "verdict": "manual_required",
         "report_path": str(root / json_rel), "report_json": json_rel,
         "report_md": md_rel, "report_hash": report_hash,
         "counts": report["counts"], "summary": report["summary"],
         "reviewer": report["reviewer"], "attempts": total_attempts,
-        "checked_acceptance": [], "findings": [], "errors": errors,
+        "checked_acceptance": [], "findings": [], "errors": errors, "web_quality": quality,
     }
     return summary, report

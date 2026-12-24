@@ -1091,6 +1091,8 @@ def web_check_external_cases(spec: dict, profile: dict) -> list[dict]:
             if problem:
                 raise TestgenError("BAD_CASE", f"Web 浏览器检查 {check_id} 不合法：{problem}")
             execution = {"steps": steps, "timeout_ms": int(check.get("timeout_ms") or 15000)}
+            from web_quality_probes import network_options
+            execution.update(network_options(check))
             if "fail_on_console_error" in check:
                 execution["fail_on_console_error"] = bool(check["fail_on_console_error"])
             row = {"executor": "browser", "execution": execution,
@@ -1238,6 +1240,11 @@ def case_mapping_entries(spec: dict, scaffold: dict, plan: dict, *,
             problem = _browser_steps_problem(steps)
             if problem:
                 raise TestgenError("BAD_CASE", f"浏览器用例 {acc} 不合法：{problem}")
+            from web_quality_probes import network_options
+            try:
+                network_options(execution)
+            except ValueError as exc:
+                raise TestgenError("BAD_CASE", str(exc)) from exc
             normalized_execution = dict(execution)
         test_ref = str(raw.get("test_ref") or "")
         if len(test_ref) < 3:

@@ -221,7 +221,9 @@ def resolve_agentic_cli(repo_root: Path | None = None) -> dict:
     return {"command": [*prefix, *command[1:]], "model": model}
 
 
-def prepare_agentic(out_dir: Path, spec: dict) -> dict:
+def prepare_agentic(out_dir: Path, spec: dict, *, web_quality_policy="legacy") -> dict:
+    if web_quality_policy not in ("legacy", "v2"):
+        raise ValueError("invalid web_quality_policy")
     scaffold = scaffold_contract.build_scaffold_contract(
         spec, created_at=spec.get("created_at"), physical_assets=True)
     previous = file_scope.resolve_inside(out_dir, "scaffold_contract.json")
@@ -261,6 +263,7 @@ def prepare_agentic(out_dir: Path, spec: dict) -> dict:
         if not init.exists():
             init.touch()
     return {"mode": "agentic", "scaffold": scaffold, "profile": profile,
+            "web_quality_policy": web_quality_policy,
             "plan": {}, "cases": {"cases": []}, "done": []}
 
 
@@ -460,6 +463,16 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
               + ("Python 文件必须自行执行 python -m py_compile 和 python -B -m unittest，清理本次产生的字节码，"
                  "失败则修复并复测，全绿后简报命令与结果。Python 行宽不超过 100 字符。" if has_py else
                  "当前目标为非 Python 前端/静态资源文件，聚焦修改目标文件本身，无需运行 Python 单测。"))
+    if build.get("web_quality_policy") == "v2" and build["profile"]["capability"] == "web_service":
+        from web_quality_probes import redact_data
+        contract = scaffold_contract.derive_http_contract(spec, build["profile"], root)
+        prompt += ("\nHTTP 契约：" + json.dumps(redact_data(contract), ensure_ascii=False)
+                   + "\nThreadingHTTPServer 并发处理；路由用 path，转发保留原始 query。"
+                   "parse_qs(keep_blank_values=True)，拒绝空白和冲突重复值，整数 fullmatch "
+                   "-?(?:0|[1-9][0-9]*)，正整数 [1-9][0-9]*，布尔只收 true/1、false/0，禁止 bool(raw)。"
+                   "保留字符串 ID。认证按冻结需求选择登录表单、会话 Cookie、Bearer 令牌、"
+                   "角色切换或账号选择器（兼容 DEC-02）。切换须重新鉴权、清除旧凭据与缓存、"
+                   "刷新身份和权限数据，退出后旧会话失效，越权返回 401/403，不自行增加登录限制。")
     if not has_py:
         prompt += "\n先阅读已有文件，增量实现当前模块，保留其他模块已实现的行为与 DOM。"
     if isinstance(change_ctx, dict) and change_ctx:
@@ -699,6 +712,8 @@ def _input_binding(spec: dict, build: dict) -> str:
     scaffold = build.get("scaffold") or {}
     payload = {"spec_hash": spec.get("hash"), "scaffold_hash": scaffold.get("contract_hash"),
                "schema": scaffold.get("schema_version")}
+    if build.get("web_quality_policy") == "v2":
+        payload["web_quality_policy"] = "v2"
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -1850,6 +1865,14 @@ def _assemble(out_dir, spec, build, runner, timeout):
     manifest = scaffold_contract.build_manifest_draft(
         spec, scaffold, profile=profile, created_at=scaffold["created_at"])
     if web:
+        if build.get("web_quality_policy") == "v2":
+            from web_quality_probes import check_single_threaded_server_ast
+            issues = check_single_threaded_server_ast(root / entry)
+            if issues:
+                evidence = dict(status="failed", ast=dict(status="failed", issues=issues))
+                _write_json(root / "artifacts/agentic_delivery.json",
+                            dict(status="failed", web_quality=evidence))
+                raise AgenticExecutionError("WEB-SINGLE-THREADED-SERVER", entry)
         if not probed or missing:
             try:
                 with protect_files(root, tests=True):
@@ -2097,10 +2120,30 @@ def refresh_agentic_g1_controlled(root: Path, allowed_write_paths: list[str],
     return changed
 
 
+def _service_quality(root, spec, build, deadline):
+    from project_adapters import WebAdapter
+    from t_acc_pipeline import static_http_tools
+    from web_quality_probes import evaluate_service
+    _, run_cases = static_http_tools()
+    profile = build["profile"]
+    contract = scaffold_contract.derive_http_contract(spec, profile, root)
+    adapter = WebAdapter()
+    session = adapter.start(root, contract=profile["web"], timeout=max(.01, deadline - time.monotonic()))
+    try:
+        cases = [case for case in build["cases"]["cases"] if case.get("executor") == "browser"]
+        results = run_cases(cases, root, deadline=deadline, web={
+            "session": session, "adapter": adapter, "require_real_browser": True})
+        return evaluate_service(root, profile["entry_file"], session, contract, results, deadline)
+    finally:
+        adapter.stop(session)
+
+
 def verify_agentic_delivery(out_dir: Path, spec: dict, build: dict, *, timeout: int = 60) -> dict:
     """仅检查启动、单测冒烟和服务探活。正式验收由 run_t_acc 独立执行。"""
     root = out_dir.resolve()
     checks = []
+    required = build.get("web_quality_policy") == "v2" and build["profile"]["capability"] == "web_service"
+    quality = {"status": "blocked"} if required else None
     deadline = time.monotonic() + timeout
     try:
         with protect_files(root, tests=True):
@@ -2123,6 +2166,8 @@ def verify_agentic_delivery(out_dir: Path, spec: dict, build: dict, *, timeout: 
                 raise AgenticExecutionError("NO_TESTS", "缺少 CLI 单元测试")
             if build["profile"]["capability"] == "web_service":
                 checks.append(probe_upgrade(root, spec, build, deadline - time.monotonic()))
+                if required:
+                    quality = _service_quality(root, spec, build, deadline)
             elif build["profile"]["capability"] == "static_web":
                 checks.append(_probe_static(root, spec, build, deadline - time.monotonic()))
     except (OSError, ValueError, RuntimeError, SyntaxError, subprocess.SubprocessError) as exc:
@@ -2131,5 +2176,9 @@ def verify_agentic_delivery(out_dir: Path, spec: dict, build: dict, *, timeout: 
     path = file_scope.resolve_inside(root, "artifacts/agentic_delivery.json")
     result = {"kind": "smoke", "status": "passed" if passed else "failed", "checks": checks,
               "report_path": str(path), "exit_code": 0 if passed else 1}
+    if required:
+        result["web_quality"] = quality
+        if quality["status"] != "passed":
+            result.update(status="failed", exit_code=1 if quality["status"] == "failed" else 3)
     scaffold_contract.write_json(path, result)
     return result

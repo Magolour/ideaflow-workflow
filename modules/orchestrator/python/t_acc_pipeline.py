@@ -130,7 +130,8 @@ def _baseline_meta(path: Path) -> dict:
     data = _load_report(path) or {}
     version = data.get("version")
     return {"version": version if isinstance(version, int) else None,
-            "baseline_id": data.get("baseline_id")}
+            "baseline_id": data.get("baseline_id"),
+            **{key: data[key] for key in ("policy_version", "capability") if key in data}}
 
 
 def static_http_tools():
@@ -174,7 +175,8 @@ def baseline_drift(out_dir, baseline_path, spec_path=None) -> list[dict]:
 
 
 def ensure_baseline(out_dir, spec_path=None, *, scope=None, parent_baseline_path=None,
-                    parent_hash=None, approved_by=None, reason=None, legacy_same_spec=False) -> dict:
+                    parent_hash=None, approved_by=None, reason=None, legacy_same_spec=False,
+                    policy_version="legacy", capability=None) -> dict:
     """自修前冻结可信基线；已冻结就复用，绝不写进被测工程。"""
     workspace = Path(out_dir).resolve()
     if parent_baseline_path is not None:
@@ -219,6 +221,10 @@ def ensure_baseline(out_dir, spec_path=None, *, scope=None, parent_baseline_path
                "--out", str(target),
                "--approved-by", approved_by or "policy:ideaflow-auto-freeze",
                "--reason", reason or "进入一级自修前按自动策略冻结基线"]
+    if policy_version != "legacy" or capability:
+        command.extend(["--policy-version", policy_version])
+        if capability:
+            command.extend(["--capability", capability])
     code, _, stderr = _run_command(command, workspace.parent, 300)
     if code == EXIT_PASSED and target.is_file():
         return {"status": "frozen", "path": str(target), "reused": False,
@@ -238,7 +244,7 @@ def _base_result(attempt: int, attempt_dir: Path) -> dict:
 
 
 def run_t_acc(out_dir, spec_path=None, attempt: int = 1,
-              baseline=None, timeout: int = 600) -> dict:
+              baseline=None, timeout: int = 600, *, policy_version=None, capability=None) -> dict:
     """跑一次 T-ACC attempt；返回状态、退出码类别与证据位置。"""
     started = time.perf_counter()
     workspace = Path(out_dir).resolve()
@@ -284,7 +290,8 @@ def run_t_acc(out_dir, spec_path=None, attempt: int = 1,
         _write_pipeline_meta(attempt_dir, result)
         return result
 
-    state = baseline if isinstance(baseline, dict) else ensure_baseline(workspace, spec)
+    state = baseline if isinstance(baseline, dict) else ensure_baseline(
+        workspace, spec, policy_version=policy_version or "legacy", capability=capability)
     if state.get('status') == 'pending_approval':
         result.update(status='input_error', exit_code=EXIT_INPUT, category='input', repair_eligible=False,
                       error=state['error'], http_status=422, diff_summary=state['diff_summary'],
@@ -316,16 +323,42 @@ def run_t_acc(out_dir, spec_path=None, attempt: int = 1,
                "--out", str(report_path),
                "--baseline", str(baseline_path),
                "--attempt-id", attempt_dir.name]
+    trusted = _load_report(baseline_path) or {}
+    policy_version = policy_version or state.get("policy_version") or trusted.get("policy_version", "legacy")
+    capability = capability or state.get("capability") or trusted.get("capability")
+    if policy_version != "legacy" or capability:
+        command.extend(["--policy-version", policy_version])
+        if capability:
+            command.extend(["--capability", capability])
+    if (state.get("hash") and state["hash"] != _sha256_file(baseline_path)
+            and (policy_version == "v2" or capability)):
+        result.update(status="input_error", exit_code=EXIT_INPUT, category="input",
+                      repair_eligible=False, detail="BASELINE_CONFLICT")
+        _write_pipeline_meta(attempt_dir, result)
+        return result
     if state.get("coordinator_dir"):
         import coordinator
         with coordinator.transaction(state["coordinator_dir"]) as record:
             record.update(attempt_id=attempt_dir.name, report_path=str(report_path),
+                          policy_version=policy_version, capability=capability,
                           baseline_hash=_sha256_file(baseline_path), pending_generation=state["generation"],
                           transition_pin=state["transition_pin"])
             coordinator.set_state(record, "T_ACC_RUNNING")
     code, stdout_tail, stderr_tail = _run_command(command, runner.parent.parent, timeout)
 
     report = _load_report(report_path)
+    if policy_version == "v2" and capability == "web_service":
+        quality = _load_report(attempt_dir / "web_quality.json")
+        result["web_quality"] = quality or {"status": "blocked"}
+        if code == 0:
+            from acceptance_report import validate_acceptance_report
+            try:
+                validate_acceptance_report(report or {}, policy_version=policy_version,
+                                           capability=capability, report_path=report_path)
+                if report["baseline_ref"]["hash"] != _sha256_file(baseline_path):
+                    raise ValueError("BASELINE_CONFLICT")
+            except (ValueError, TypeError, AttributeError, KeyError) as exc:
+                code, stderr_tail = 3, str(exc)
     failures = []
     if report:
         for row in (report.get("failures") or [])[:5]:

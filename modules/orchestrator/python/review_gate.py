@@ -422,7 +422,7 @@ def _test_quality(source: str, module: dict, scaffold: dict) -> list[str]:
 
 def _review_single(root: Path, module: dict, scaffold: dict, *, task_id: str,
                    spec: dict | None, profile: dict | None,
-                   run_tests: bool, behavior_checker) -> dict:
+                   run_tests: bool, behavior_checker, web_quality_policy) -> dict:
     root = Path(root)
     issues: list[dict] = []
     files: list[str] = []
@@ -440,6 +440,13 @@ def _review_single(root: Path, module: dict, scaffold: dict, *, task_id: str,
             issues.append(_issue("REVIEW-FILE-UNREADABLE", "blocking", relative, 1, 1,
                                  str(exc), module=module, spec=spec))
             continue
+        if path.suffix == ".py":
+            from web_quality_probes import check_single_threaded_server_ast
+            for match in check_single_threaded_server_ast(path):
+                severity = "blocking" if web_quality_policy == "v2" else "advisory"
+                issues.append(_issue(match["rule"], severity, relative, match["line"],
+                                     match["column"], "Use ThreadingHTTPServer",
+                                     module=module, spec=spec))
         sources[relative] = text
         if not text.strip():
             issues.append(_issue("REVIEW-FILE-EMPTY", "blocking", relative, 1, 1,
@@ -522,7 +529,7 @@ def _review_single(root: Path, module: dict, scaffold: dict, *, task_id: str,
 
 def review_module(root, module, scaffold: dict, *, task_id: str = "",
                   spec: dict | None = None, profile: dict | None = None,
-                  run_tests: bool = True, behavior_checker=None) -> dict:
+                  run_tests: bool = True, behavior_checker=None, web_quality_policy="legacy") -> dict:
     """Review one module or every module in a declared multi-target list."""
     if isinstance(module, (list, tuple)):
         modules = [item for item in module if isinstance(item, dict)]
@@ -530,7 +537,7 @@ def review_module(root, module, scaffold: dict, *, task_id: str = "",
             raise ValueError("review_module 没有可审查模块")
         reports = [_review_single(Path(root), item, scaffold, task_id=task_id,
                                   spec=spec, profile=profile, run_tests=run_tests,
-                                  behavior_checker=behavior_checker)
+                                  behavior_checker=behavior_checker, web_quality_policy=web_quality_policy)
                    for item in modules]
         issues = [row for report in reports for row in report["issues"]]
         issues.sort(key=lambda item: (item["severity"] != "blocking", item["file"],
@@ -570,7 +577,7 @@ def review_module(root, module, scaffold: dict, *, task_id: str = "",
         }
     return _review_single(Path(root), module, scaffold, task_id=task_id,
                           spec=spec, profile=profile, run_tests=run_tests,
-                          behavior_checker=behavior_checker)
+                          behavior_checker=behavior_checker, web_quality_policy=web_quality_policy)
 
 
 def render(report: dict) -> str:

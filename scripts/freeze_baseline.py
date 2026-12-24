@@ -37,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--policy", default=str(DEFAULT_POLICY), help="测试考纲 JSON")
     parser.add_argument("--approved-by", default="", help="批准人，例如 human:成员4")
     parser.add_argument("--reason", default="", help="批准理由")
+    parser.add_argument("--policy-version", choices=("legacy", "v2"), default="legacy")
+    parser.add_argument("--capability", choices=("cli", "static_web", "web_service"))
     args = parser.parse_args(argv)
 
     workspace = Path(args.workspace).resolve()
@@ -77,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
         baseline = create_baseline(
             workspace=workspace, cases_path=cases, policy_path=policy,
             spec_path=spec, approved_by=args.approved_by.strip(),
-            reason=args.reason)
+            reason=args.reason, policy_version=args.policy_version, capability=args.capability)
         save_baseline(baseline, out)
     except (OSError, ValueError) as error:
         return _fail(f"冻结失败：{type(error).__name__}: {error}")

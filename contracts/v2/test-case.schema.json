@@ -304,6 +304,22 @@
               "type": "integer",
               "minimum": 1
             },
+            "fail_on_network_error": {"type": "boolean"},
+            "fail_on_request_failed": {"type": "boolean"},
+            "wait_for_requests_ms": {"type": "integer", "minimum": 0},
+            "expected_network_errors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["method", "path", "status"],
+                "properties": {
+                  "method": {"type": "string", "pattern": "^[a-zA-Z]+$"},
+                  "path": {"type": "string", "pattern": "^/"},
+                  "status": {"type": "integer", "minimum": 400, "maximum": 599}
+                }
+              }
+            },
             "fail_on_console_error": {
               "type": "boolean"
             }

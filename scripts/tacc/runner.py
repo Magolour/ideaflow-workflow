@@ -24,6 +24,7 @@ from win_process import hidden_process_kwargs, run_managed_tree
 
 import file_scope
 import project_adapters
+from web_quality_probes import network_options, redact_data
 
 
 class StaticHTTPAdapter(project_adapters.StaticWebAdapter):
@@ -86,8 +87,10 @@ class StaticHTTPAdapter(project_adapters.StaticWebAdapter):
                 if path == "/":
                     step["path"] = "/" + session.contract["entry"]
         row = project_adapters.WebAdapter._run_browser_check(
-            self, session, {"steps": steps, "timeout_ms": check.get("timeout_ms"),
-                            "fail_on_console_error": True}, check_id, target)
+            self, session, {**network_options(check), "steps": steps,
+                            **({"_deadline": check["_deadline"]} if "_deadline" in check else {}),
+                            "timeout_ms": check.get("timeout_ms"), "fail_on_console_error": True},
+            check_id, target)
         errors = (row.get("evidence") or {}).get("console_errors")
         if errors:
             row.update(status="failed", detail="; ".join(errors[:5]))
@@ -578,6 +581,7 @@ def _web_check_from_case(case: dict[str, Any]) -> dict[str, Any]:
         if expected.get("not_contains"):
             check["must_not_contain"] = list(expected["not_contains"])
     else:
+        check.update(network_options(execution))
         for key in ("steps", "timeout_ms", "fail_on_console_error"):
             if key in execution:
                 check[key] = execution[key]
@@ -601,8 +605,12 @@ def _run_web_case(case: dict[str, Any], workspace: Path, web: dict[str, Any] | N
     adapter = web.get("adapter")
     session = web.get("session")
     check = _web_check_from_case(case)
+    if executor == "browser":
+        check["_deadline"] = started + timeout
+        if web.get("require_real_browser"):
+            check.update(fail_on_network_error=True, fail_on_request_failed=True)
     try:
-        outcome = adapter.run_functional_checks(session, [check])
+        outcome = redact_data(adapter.run_functional_checks(session, [check]))
     except Exception as error:  # noqa: BLE001 - 执行器异常必须可定位
         return {**base, "status": "error", "code": "WEB_EXEC_ERROR",
                 "duration_ms": int((time.perf_counter() - started) * 1000),
@@ -623,7 +631,7 @@ def _run_web_case(case: dict[str, Any], workspace: Path, web: dict[str, Any] | N
                 "duration_ms": duration, "web_evidence": evidence,
                 "resolved_test_ids": [str(case["test_ref"])], "exec_complete": True}
     if status == "blocked":
-        return {**base, "status": "error", "code": "CHECK_BLOCKED",
+        return {**base, "status": "error", "code": row.get("code") or "CHECK_BLOCKED",
                 "detail": evidence.get("blocked_reason") or detail or "检查被阻塞",
                 "duration_ms": duration, "web_evidence": evidence}
     if status == "failed":
@@ -664,7 +672,7 @@ def run_case(case: dict[str, Any], workspace: str | Path, *,
         }
     try:
         if str(case.get("executor") or "cli") != "cli":
-            return _run_web_case(case, root, web, timeout, started)
+            return redact_data(_run_web_case(case, root, web, timeout, started))
         if case["level"] == "external":
             if execution_mode(case) == "stdin_session":
                 return _run_stdin_session(case, root, interpreter, env, timeout, started)

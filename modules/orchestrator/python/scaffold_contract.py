@@ -1334,3 +1334,111 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(main())
+
+
+def derive_http_contract(spec, profile=None, workspace=None):
+    """Read-only projection. Workspace observations can corroborate, never author a route."""
+    from urllib.parse import parse_qsl, urlsplit
+
+    routes, conflicts, gaps, hints = {}, [], [], []
+    literals = set()
+    if workspace:
+        for path in Path(workspace).rglob("*.py"):
+            if {"tests", ".venv", "venv", "fixtures"} & set(path.parts) or path.is_symlink():
+                continue
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+            except (OSError, SyntaxError, UnicodeError):
+                continue
+            literals.update(n.value for n in ast.walk(tree)
+                            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                            and n.value.startswith("/"))
+
+    def add(item, level):
+        if not isinstance(item, dict):
+            return
+        path = item.get("path") or item.get("endpoint") or item.get("route")
+        if not isinstance(path, str) or not path.startswith("/"):
+            return
+        parts = urlsplit(path)
+        if parts.path in {"", "/", "/health", "/api/health"}:
+            return
+        method = str(item.get("method", "GET")).upper()
+        key = method, parts.path
+        row = routes.setdefault(key, dict(method=method, path=parts.path, source=level,
+                                            query_params={}, sample={}))
+        params = item.get("query_params") or item.get("query") or {}
+        if isinstance(params, list):
+            params = {p["name"]: p for p in params if isinstance(p, dict) and p.get("name")}
+        if not isinstance(params, dict):
+            gaps.append(parts.path)
+            return
+        for name, desc in params.items():
+            previous = row["query_params"].get(name)
+            kind = desc.get("type") if isinstance(desc, dict) else desc
+            if previous is not None:
+                old = previous.get("type") if isinstance(previous, dict) else previous
+                if old != kind and kind and old:
+                    conflicts.append(f"{method} {parts.path} {name}")
+            else:
+                row["query_params"][name] = copy.deepcopy(desc)
+        seen = {}
+        for name, value in parse_qsl(parts.query, keep_blank_values=True):
+            if name in seen and seen[name] != value:
+                conflicts.append(f"{method} {parts.path} {name}")
+            seen[name] = value
+            row["sample"].setdefault(name, value)
+        for name, value in (item.get("sample") or {}).items():
+            row["sample"].setdefault(name, copy.deepcopy(value))
+
+    def declared(source, level):
+        delivery = source.get("delivery_contract") or {}
+        for container in (source, source.get("web") or {}, delivery,
+                          delivery.get("user_io") or {}, *source.get("modules", [])):
+            if not isinstance(container, dict):
+                continue
+            for field in ("http_contract", "routes", "endpoints", "api_endpoints"):
+                rows = container.get(field, [])
+                if isinstance(rows, dict):
+                    rows = rows.get("routes", rows.get("endpoints", []))
+                if isinstance(rows, list):
+                    for row in rows:
+                        add(row, level)
+
+    declared(spec, "L1")
+    if profile:
+        verified = profile.get("verified") is True or profile.get("stage") == "verified"
+        if not verified:
+            try:
+                from web_project import validate_web_profile
+                validate_web_profile(spec, copy.deepcopy(profile), build_scaffold_contract(spec))
+                verified = True
+            except (ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+                hints.append("unverified profile")
+        if verified:
+            declared(profile, "L2")
+            for check in (profile.get("web") or {}).get("checks", []):
+                if check.get("type") == "http":
+                    add(check, "L2")
+    pattern = r"\b(GET|POST|PUT|PATCH|DELETE)\s+(/[\w.~%/?=&{}:+-]+)"
+    for acc in spec.get("acceptance", []):
+        for field in ("input", "request", "expected", "verify", "criterion"):
+            value = acc.get(field)
+            if isinstance(value, dict):
+                add(value.get("request", value), "L3")
+            elif isinstance(value, str):
+                for method, path in re.findall(pattern, value):
+                    add(dict(method=method, path=path), "L3")
+    for row in routes.values():
+        if row["source"] == "L3" and row["path"] not in literals:
+            gaps.append(row["path"])
+        for name in row["sample"]:
+            if name not in row["query_params"]:
+                gaps.append(f"{row['path']}?{name}")
+                row["query_params"][name] = None
+    hints.extend(sorted(p for p in literals if p.startswith("/api/")
+                        and not any(p == key[1] for key in routes))[:30])
+    status = ("conflict" if conflicts else "partial" if gaps else
+              "verified" if routes else "unknown")
+    return dict(status=status, routes=list(routes.values()), conflicts=conflicts,
+                gaps=gaps, diagnostics={"L4": hints})

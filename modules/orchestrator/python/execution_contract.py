@@ -140,7 +140,8 @@ def gate_status(root, checks, pin, *, required=True, strict_report=False):
                       and set(gate) == {'status', 'exit_code', 'report_path'}
                       and type(gate['exit_code']) is int)
             if strict_report or not legacy:
-                validate_acceptance_report(body)
+                validate_acceptance_report(body, policy_version=pin.get("policy_version"),
+                                           capability=pin.get("capability"), report_path=report)
             if body.get('status') != 'passed':
                 reasons.append('验收报告正文未通过')
             if hashlib.sha256(raw).hexdigest() != pin.get('report_hash'):

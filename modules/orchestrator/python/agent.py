@@ -753,7 +753,10 @@ class RealtimeAgent:
 
     def __init__(self, out_dir: Path = ROOT / "output", mock: bool = False,
                  auto_exec: bool = False, upload_path: Path = UPLOAD_PATH, *, provider=None,
-                 backend=None) -> None:
+                 backend=None, web_quality_policy="legacy") -> None:
+        if web_quality_policy not in ("legacy", "v2"):
+            raise ValueError("invalid web_quality_policy")
+        self.web_quality_policy = web_quality_policy
         self.provider = provider
         self.backend = "mock" if mock else backend_name(backend)
         self._cli = json_provider() if self.backend == "cli" else None
@@ -2475,7 +2478,8 @@ class RealtimeAgent:
                               "profile_validation_failed", detail)
 
             if agentic:
-                build = agentic_executor.prepare_agentic(out_dir, spec)
+                build = agentic_executor.prepare_agentic(
+                    out_dir, spec, web_quality_policy=self.web_quality_policy)
             else:
                 build = workbench_tacc.prepare(out_dir, spec, provider,
                                                use_paired=use_paired,
@@ -3627,7 +3631,7 @@ class RealtimeAgent:
             module_arg = targets if len(targets) > 1 else targets[0]
             return review_gate.review_module(
                 self.out_dir, module_arg, scaffold, task_id=task_id,
-                spec=self.spec, profile=profile)
+                spec=self.spec, profile=profile, web_quality_policy=self.web_quality_policy)
 
         self.emit("system", "review", task_id, "review_started",
                   f'审查开始：{task_id}（{len(targets)} 个目标）')
@@ -4929,11 +4933,17 @@ class RealtimeAgent:
                 f"{name}={len(rows)}" for name, rows in groups.items() if rows),
         }
 
+    def _quality_binding(self):
+        if self.web_quality_policy == "v2" or (self._build or {}).get("web_quality_policy") == "v2":
+            capability = ((self.spec or {}).get("delivery_contract") or {}).get("capability")
+            return dict(policy_version="v2", capability=capability)
+        return {}
+
     def _ensure_tacc_baseline(self) -> dict:
         """第一次自修前把可信基线冻结到工程外的控制区，整个 run 只冻一次。"""
         if not self._tacc_baseline or self._tacc_baseline.get("status") != "frozen":
             spec = self.out_dir / "spec.json"
-            options = {"scope": (self._build or {}).get("baseline_scope")}
+            options = {"scope": (self._build or {}).get("baseline_scope"), **self._quality_binding()}
             if self._upgrade:
                 if not self._upgrade.get('parent'):
                     raise ValueError('规格升版缺少可信父基线，禁止重新冻结 v1')
@@ -5008,6 +5018,8 @@ class RealtimeAgent:
             except (OSError, RuntimeError, ValueError) as exc:
                 report = {"status": "failed", "detail": str(exc)}
             checks["agentic"] = report
+            if report.get("web_quality"):
+                checks["web_quality"] = report["web_quality"]
             self.delivery_checks = checks
             status = report["status"]
             detail = str(report.get("detail") or report.get("report_path") or status)
@@ -5115,7 +5127,7 @@ class RealtimeAgent:
                             transition_pin=transition_pin, generation=self.iteration_id)
         with self._without_lock():
             t_acc = run_t_acc(out_dir, spec_path=out_dir / "spec.json",
-                              attempt=attempt_no, baseline=baseline)
+                              attempt=attempt_no, baseline=baseline, **self._quality_binding())
         unchanged = execution.workspace_files(self.out_dir) == tested_files
         if strict:
             if not unchanged:
@@ -5131,6 +5143,8 @@ class RealtimeAgent:
             t_acc = {**t_acc, 'status': 'input_error', 'exit_code': 2,
                      'detail': '工程在验收期间变化，本次报告不能绑定当前工程'}
         self._verification_pin = None
+        if t_acc.get("web_quality"):
+            checks["web_quality"] = t_acc["web_quality"]
         self.delivery_checks = {**checks, "scaffold": scaffold, "manifest": manifest, "t_acc": t_acc}
         status = str(t_acc.get("status") or "skipped")
         failures = t_acc.get("failures") or []
@@ -5156,7 +5170,7 @@ class RealtimeAgent:
                     return
             self._verification_pin = ({'workspace_hash': execution.digest(execution.workspace_files(self.out_dir)),
                                        'report_hash': _file_hash(report), 'verified_at': verified_at,
-                                       'verification_inputs': verification_inputs}
+                                       'verification_inputs': verification_inputs, **self._quality_binding()}
                                       if report.is_file() else None)
             if report.is_file():
                 try:
@@ -5443,7 +5457,7 @@ class RealtimeAgent:
                         report = review_gate.review_module(
                             work, module, scaffold,
                             task_id=f"{task_id}:{identifier}", spec=self.spec,
-                            profile=profile, run_tests=True)
+                            profile=profile, run_tests=True, web_quality_policy=self.web_quality_policy)
                         rechecks.append({
                             "target": identifier,
                             "module_id": module.get("module_id"),

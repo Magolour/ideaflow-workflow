@@ -57,7 +57,9 @@ def snapshot(workspace: str | Path) -> list[dict[str, Any]]:
 def baseline_candidate_core(candidate):
     return {key: candidate[key] for key in (
         "schema_version", "baseline_id", "version", "parent_hash", "spec_ref", "policy_ref",
-        "case_manifest_hash", "protected_globs", "protected_files", "diff_summary", "policy_migration_hash") if key in candidate or key != "policy_migration_hash"}
+        "case_manifest_hash", "protected_globs", "protected_files", "diff_summary", "policy_migration_hash",
+        "policy_version", "capability") if key in candidate or key not in {
+            "policy_migration_hash", "policy_version", "capability"}}
 
 
 def candidate_hash(candidate):
@@ -118,7 +120,7 @@ class _BaselineDocument(dict):
 
 def create_baseline(*, workspace: str | Path, cases_path: str | Path,
                     policy_path: str | Path, spec_path: str | Path,
-                    approved_by: str, reason: str = "") -> dict[str, Any]:
+                    approved_by: str, reason: str = "", policy_version="legacy", capability=None) -> dict[str, Any]:
     root = Path(workspace).resolve()
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     policy = json.loads(Path(policy_path).read_text(encoding="utf-8"))
@@ -157,6 +159,16 @@ def create_baseline(*, workspace: str | Path, cases_path: str | Path,
             "reason": reason,
         },
     })
+    if policy_version not in ("legacy", "v2"):
+        raise ValueError("invalid Web quality policy")
+    if policy_version == "v2" or capability:
+        expected = (spec.get("delivery_contract") or {}).get("capability")
+        if expected and capability and expected != capability:
+            raise ValueError("capability mismatch")
+        capability = capability or expected
+        if capability not in ("cli", "static_web", "web_service"):
+            raise ValueError("missing trusted capability")
+        document.update(policy_version=policy_version, capability=capability)
     document.spec_bytes = Path(spec_path).read_bytes()
     document.case_bytes = case_bytes
     return document
@@ -182,7 +194,8 @@ def baseline_candidate(workspace, parent_baseline_path, *, cases_path=None, spec
     if not spec_path and not spec_file.exists():
         spec_file = root.parent / 'spec.json'
     candidate = create_baseline(workspace=root, spec_path=spec_file, cases_path=cases,
-                                policy_path=policy, approved_by='')
+                                policy_path=policy, approved_by='', policy_version=parent.get("policy_version", "legacy"),
+                                capability=parent.get("capability"))
     candidate['parent_hash'] = hashlib.sha256(raw).hexdigest()
     _migration(parent, candidate, policy_migration_authorization)
     if candidate['spec_ref']['spec_id'] != parent['spec_ref']['spec_id']:

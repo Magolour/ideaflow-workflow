@@ -22,11 +22,14 @@ from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "modules/orchestrator/python"))
+from web_quality_probes import network_options, redact_data
+
 BLOCKED_EXIT = 3
 
 
 def _emit(payload: dict) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(redact_data(payload), ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 
@@ -95,6 +98,64 @@ def _target_url(base: str, path: str, project_root: str | Path | None = None) ->
 
 
 def _run(page, request: dict, screenshot_dir: Path) -> dict:
+    options = network_options(request)
+    pending = {}
+    completed, failed, errors = [], [], []
+    expected = options.get("expected_network_errors", [])
+    origin = urlsplit(request.get("url", ""))
+    end = time.monotonic() + (request.get("timeout_ms") or 15000) / 1000
+
+    def describe(req):
+        return {"url": req.url, "method": req.method}
+
+    def finish(req):
+        completed.append(pending.pop(req, describe(req)))
+
+    def failure(req):
+        failed.append({**pending.pop(req, describe(req)), "error": req.failure})
+
+    def response(res):
+        if res.status < 400:
+            return
+        req = res.request
+        parts = urlsplit(res.url)
+        target = parts.path + ("?" + parts.query if parts.query else "")
+        match = dict(method=req.method, path=target, status=res.status)
+        local = (origin.scheme, origin.netloc) == (parts.scheme, parts.netloc)
+        exempt = local and (match in expected or match == dict(
+            method="GET", path="/favicon.ico", status=404))
+        errors.append({**describe(req), "status": res.status, "expected": exempt})
+
+    page.on("request", lambda req: pending.update({req: describe(req)}))
+    page.on("requestfinished", finish)
+    page.on("requestfailed", failure)
+    page.on("response", response)
+    result = {}
+    try:
+        result = _run_steps(page, request, screenshot_dir)
+    except Exception as exc:
+        result = dict(status="error", reason=str(exc))
+    finally:
+        wait = options.get("wait_for_requests_ms", 300)
+        try:
+            if wait and hasattr(page, "wait_for_timeout"):
+                page.wait_for_timeout(min(wait, max(0, int((end - time.monotonic()) * 1000))))
+        except Exception as exc:
+            result.update(status="error", reason=str(exc))
+        overdue = list(pending.values())
+        bad = ((options.get("fail_on_network_error", True)
+                and any(not item["expected"] for item in errors))
+               or (options.get("fail_on_request_failed", True) and (failed or overdue)))
+        if bad and result.get("status") == "passed":
+            result.update(status="failed", reason="Browser network request failed or overdue")
+        groups = dict(pending=overdue, completed=completed, failed_requests=failed,
+                      overdue_requests=overdue, http_errors=errors)
+        result["network"] = {k: rows[:20] for k, rows in groups.items()}
+        result["network"]["counts"] = {k: len(rows) for k, rows in groups.items()}
+    return redact_data(result)
+
+
+def _run_steps(page, request, screenshot_dir):
     base_url = str(request.get("url") or "")
     project_root = request.get("project_root") or None
     default_timeout = int(request.get("timeout_ms") or 15000)

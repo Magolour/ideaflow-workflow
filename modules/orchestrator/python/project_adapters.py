@@ -28,7 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from win_process import hidden_process_kwargs
+from win_process import hidden_process_kwargs, run_managed_tree
+from web_quality_probes import redact_url, redact_sensitive_text, redact_data, network_options
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -210,6 +211,7 @@ class WebSession:
     expected_port: int = 0
     exit_code: int | None = None
     health_path: str = "/health"
+    process_tree: object | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -689,12 +691,24 @@ class WebAdapter(ProjectAdapter):
             run_env.update({str(k): str(v) for k, v in contract["env"].items()})
         if env:
             run_env.update({str(k): str(v) for k, v in env.items()})
-        popen_kwargs: dict = hidden_process_kwargs(new_group=True)
+        tree = None
         try:
-            process = subprocess.Popen(
-                argv, cwd=str(workdir), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-                env=run_env, **popen_kwargs)
+            pipes = dict(cwd=str(workdir), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env)
+            if os.name == "nt":
+                # A venv launcher can exit before its interpreter releases the workspace.
+                import io
+                modules = str(ROOT / "modules")
+                if modules not in sys.path:
+                    sys.path.insert(0, modules)
+                from requirements.ideaflow.cli_process import start_windows_tree
+                process, tree = start_windows_tree(argv, **pipes)
+                for channel in ("stdout", "stderr"):
+                    setattr(process, channel, io.TextIOWrapper(getattr(process, channel),
+                                                              encoding="utf-8", errors="replace"))
+            else:
+                process = subprocess.Popen(
+                    argv, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                    **pipes, **hidden_process_kwargs(new_group=True))
         except OSError as error:
             raise RuntimeError(f"Web 启动失败：无法启动进程 {argv[0]}：{error}") from error
         max_lines = int(contract.get("max_log_lines") or 2000)
@@ -702,7 +716,7 @@ class WebAdapter(ProjectAdapter):
         log_lock = threading.Lock()
         messages: "queue.Queue[tuple[str, str]]" = queue.Queue()
         session = WebSession(
-            process=process, url="", port=fixed_port or allocated_port, workspace=root,
+            process=process, process_tree=tree, url="", port=fixed_port or allocated_port, workspace=root,
             attempt_dir=root, logs=logs, contract=contract, runtime_dir=runtime_dir,
             log_path=log_path, expected_port=fixed_port or allocated_port,
             health_path=str(contract.get("health_path") or ""))
@@ -712,7 +726,7 @@ class WebAdapter(ProjectAdapter):
                 for line in iter(stream.readline, ""):
                     clean = line.rstrip("\r\n")
                     with log_lock:
-                        logs.append(f"[{channel}] {clean}")
+                        logs.append(redact_sensitive_text(f"[{channel}] {clean}"))
                     messages.put((channel, clean))
             except (OSError, ValueError):
                 pass
@@ -1013,8 +1027,13 @@ class WebAdapter(ProjectAdapter):
                            target: str) -> dict:
         base = {"id": check_id, "type": "browser", "target": target}
         driver, reason = _resolve_browser_driver(session.contract)
+        trusted = (driver == [sys.executable, str(DEFAULT_BROWSER_DRIVER)]
+                   and not DEFAULT_BROWSER_DRIVER.resolve().is_relative_to(session.workspace.resolve()))
+        kind = "real_browser" if trusted else "stub"
+        base["driver_kind"] = kind
         if driver is None:
-            return {**base, "status": "blocked", "detail": reason}
+            return {**base, "status": "blocked", "code": "RUNNER_UNAVAILABLE",
+                    "detail": redact_sensitive_text(reason)}
         steps = normalize_browser_steps(check)
         problem = _browser_steps_problem(steps)
         if problem:
@@ -1023,6 +1042,7 @@ class WebAdapter(ProjectAdapter):
         screenshot_dir = Path(runtime_dir) / "screenshots"
         screenshot_dir.mkdir(parents=True, exist_ok=True)
         payload = {
+            **network_options(check),
             "url": session.url,
             "check_id": check_id,
             "steps": steps,
@@ -1032,8 +1052,11 @@ class WebAdapter(ProjectAdapter):
             "fail_on_console_error": bool(check.get("fail_on_console_error", True)),
         }
         timeout_s = float(check.get("timeout_ms") or 15000) / 1000.0 + 10.0
+        if "_deadline" in check:
+            timeout_s = min(timeout_s, max(.001, check["_deadline"] - time.monotonic()))
+            payload["timeout_ms"] = min(payload["timeout_ms"], max(1, int(timeout_s * 1000)))
         try:
-            completed = subprocess.run(
+            completed = run_managed_tree(
                 driver, input=json.dumps(payload, ensure_ascii=False), capture_output=True,
                 text=True, encoding="utf-8", errors="replace", timeout=timeout_s,
                 cwd=str(ROOT if (ROOT / "scripts").is_dir() else Path.cwd()),
@@ -1046,10 +1069,10 @@ class WebAdapter(ProjectAdapter):
         except OSError as error:
             return {**base, "status": "blocked", "code": "RUNNER_START_FAILED",
                     "category": "runner", "target": "runner",
-                    "detail": f"浏览器驱动无法启动：{error}"}
-        parsed = _parse_driver_output(completed.stdout)
+                    "detail": redact_sensitive_text(f"浏览器驱动无法启动：{error}")}
+        parsed = redact_data(_parse_driver_output(completed.stdout))
         if parsed is None:
-            detail = (completed.stderr or completed.stdout or "").strip()[:300]
+            detail = redact_sensitive_text(completed.stderr or completed.stdout or "").strip()[:300]
             if completed.returncode == 3:
                 return {**base, "status": "blocked", "code": "RUNNER_UNAVAILABLE",
                         "category": "runner", "target": "runner",
@@ -1059,6 +1082,8 @@ class WebAdapter(ProjectAdapter):
                     "detail": f"浏览器驱动输出无法解析（exit={completed.returncode}）：{detail}"}
         driver_status = str(parsed.get("status") or "failed")
         evidence = {
+            "driver_kind": kind,
+            "network": parsed.get("network") or {},
             "steps": parsed.get("steps") or [],
             "console_errors": parsed.get("console_errors") or [],
             "console_fatal_errors": parsed.get("console_fatal_errors") or [],
@@ -1086,7 +1111,7 @@ class WebAdapter(ProjectAdapter):
             return {"checks": results}
         self._write_log(session)
         return {
-            "url": session.url,
+            "url": redact_url(session.url),
             "port": session.port,
             "workspace": str(session.workspace),
             "runtime_dir": str(session.runtime_dir) if session.runtime_dir else "",
@@ -1175,6 +1200,12 @@ class WebAdapter(ProjectAdapter):
                                    timeout=10, **hidden_process_kwargs())
                 except (OSError, subprocess.SubprocessError):
                     pass
+            if session.process_tree is not None:
+                try:
+                    session.process_tree.stop()
+                finally:
+                    session.process_tree.close()
+                    session.process_tree = None
             self._terminate(session.process)
             if session.process is not None:
                 session.exit_code = session.process.poll()

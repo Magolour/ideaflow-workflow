@@ -51,6 +51,7 @@ SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules"}
 ATTEMPT_LOCK = ".tacc-attempt.lock"
 ACCEPTANCE_ID = re.compile(r"^ACC-[A-Za-z0-9_-]+$")
 from acceptance_report import REQUIRED_CHECK_IDS, validate_acceptance_report
+from web_quality_probes import redact_data, redact_sensitive_text
 REPORT_SCHEMA = ROOT / "contracts" / "v2" / "acceptance-report.schema.json"
 
 
@@ -392,7 +393,8 @@ def _validate_schema(payload: dict[str, Any], schema_path: Path, label: str) -> 
 def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                  out_path: Path, attempt_id: str,
                  cases_path: Path | None = None,
-                 baseline_path: Path | None = None) -> dict[str, Any]:
+                 baseline_path: Path | None = None, expected_policy_version=None,
+                 expected_capability=None) -> dict[str, Any]:
     if not workspace.is_dir():
         raise TaccInputError(f"工程目录不存在：{workspace}")
     spec = read_json(spec_path, "规格文件")
@@ -518,6 +520,26 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
         baseline = load_baseline(baseline_path)
     except (OSError, ValueError) as error:
         raise TaccInputError(f"基线不可读：{error}") from None
+    version = baseline.get("policy_version", "legacy")
+    capability = baseline.get("capability")
+    if (version not in ("legacy", "v2")
+            or (expected_policy_version and version != expected_policy_version)
+            or (expected_capability and capability != expected_capability)):
+        raise TaccInputError("WEB_POLICY_DOWNGRADE")
+    if version == "v2" or capability:
+        if capability not in ("web_service", "static_web", "cli"):
+            raise TaccInputError("missing trusted capability")
+        for document in (spec, manifest, scaffold):
+            delivery = document.get("delivery_contract") or {}
+            if (delivery.get("capability", capability) != capability
+                    or (capability == "web_service" and delivery.get("allows_backend") is False)
+                    or (document.get("app_type") and document["app_type"] !=
+                        ("cli" if capability == "cli" else "web"))):
+                raise TaccInputError("WEB_CAPABILITY_DOWNGRADE")
+        report["checks_profile"] = f"{version}:{capability}"
+    quality_required = version == "v2" and capability == "web_service"
+    if quality_required and (out_path.is_relative_to(workspace) or manifest.get("app_type") != "web"):
+        raise TaccInputError("WEB_QUALITY_UNTRUSTED_OUTPUT_OR_CAPABILITY")
     report["baseline_ref"] = {
         "baseline_id": str(baseline.get("baseline_id") or "BASELINE-UNKNOWN"),
         "version": int(baseline.get("version") or 0),
@@ -612,11 +634,32 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                 web_info = {"adapter": web_adapter, "session": None,
                             "runtime": runtime, "static": static_mode,
                             "delivery_contract": delivery_contract,
-                            "error": f"Web 服务启动失败：{type(error).__name__}: {error}"}
+                            "error": redact_sensitive_text(f"Web 服务启动失败：{type(error).__name__}: {error}")}
+        if quality_required:
+            if web_info.get("static"):
+                raise TaccInputError("WEB_CAPABILITY_DOWNGRADE")
+            web_info["require_real_browser"] = True
         results = run_cases(cases, context.project_root,
                             python=str(context.python_executable),
                             env=context.environment, deadline=context.deadline,
                             web=web_info if web_info.get("adapter") else None)
+        if quality_required:
+            from scaffold_contract import derive_http_contract
+            from web_quality_probes import evaluate_service
+            contract = derive_http_contract(spec, workspace=context.project_root)
+            quality = evaluate_service(context.project_root, scaffold["assembly"]["entry_file"],
+                                       web_info.get("session"), contract, results, context.deadline)
+            quality.update(attempt_id=attempt_id, baseline_hash=report["baseline_ref"]["hash"])
+            quality_path = out_path.parent / "web_quality.json"
+            atomic_write_json(quality_path, quality)
+            evidence.append(_evidence_entry(quality_path))
+            status = "error" if quality["status"] in ("blocked", "inconclusive") else quality["status"]
+            code = "OK" if status == "passed" else "WEB_QUALITY_" + quality["status"].upper()
+            checks.append(_check_row("web_quality", status, code, "Web service quality"))
+            if status != "passed":
+                failures.append(dict(code=code, category="environment" if status == "error" else "behavior",
+                                     target="web_quality", expected="passed", actual=quality["status"],
+                                     retryable=status == "error"))
         web_evidence_path = None
         if web_info.get("adapter") is not None:
             web_dir = out_path.parent / "web"
@@ -674,7 +717,7 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
                 web_info["adapter"].stop(web_info["session"])
                 web_info["session"] = None
             web_evidence_path = web_dir / "web_evidence.json"
-            atomic_write_json(web_evidence_path, web_evidence)
+            atomic_write_json(web_evidence_path, redact_data(web_evidence))
             evidence.append(_evidence_entry(web_evidence_path))
         case_evidence = out_path.parent / "acceptance_cases.json"
         atomic_write_json(case_evidence, {"schema_version": "1.0", "cases": results})
@@ -1016,7 +1059,7 @@ def build_report(*, workspace: Path, spec_path: Path, policy_path: Path,
 
     error_checks = [row for row in checks if row["status"] == "error"]
     failed_required = [row for row in checks
-                       if row["id"] in REQUIRED_CHECK_IDS and row["status"] == "failed"]
+                       if row["id"] in (*REQUIRED_CHECK_IDS, "web_quality") and row["status"] == "failed"]
     if error_checks or cleanup_bad:
         status, exit_code = "error", EXIT_INTERNAL
     elif (failed_required or not is_complete(coverage)
@@ -1252,7 +1295,7 @@ def input_error_report(*, workspace: Path, spec_path: Path, policy_path: Path,
 
 def _case_failure_category(code: str) -> str:
     if code.startswith("RUNNER_"):
-        return "runner"
+        return "environment"
     if code in {"CASE_TIMEOUT", "CASE_EXEC_ERROR", "WEB_SESSION_UNAVAILABLE",
                 "WEB_EXEC_ERROR", "CHECK_BLOCKED"}:
         return "environment"
@@ -1329,7 +1372,8 @@ def validate_report_semantics(report: dict[str, Any]) -> None:
 
 def run(*, workspace: str | Path, spec: str | Path, out: str | Path,
         policy: str | Path | None = None, attempt_id: str | None = None,
-        cases: str | Path | None = None, baseline: str | Path | None = None) -> int:
+        cases: str | Path | None = None, baseline: str | Path | None = None,
+        policy_version=None, capability=None) -> int:
     workspace_path = Path(workspace).resolve()
     spec_path = Path(spec).resolve()
     out_path = Path(out).resolve()
@@ -1347,7 +1391,8 @@ def run(*, workspace: str | Path, spec: str | Path, out: str | Path,
                                   policy_path=policy_path, out_path=out_path,
                                   attempt_id=attempt,
                                   cases_path=Path(cases).resolve() if cases else None,
-                                  baseline_path=Path(baseline).resolve() if baseline else None)
+                                  baseline_path=Path(baseline).resolve() if baseline else None,
+                                  expected_policy_version=policy_version, expected_capability=capability)
         except TaccInputError as error:
             report = input_error_report(workspace=workspace_path, spec_path=spec_path,
                                         policy_path=policy_path, out_path=out_path,
@@ -1373,11 +1418,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="case 映射，默认读 workspace/tests/t_acc_cases.json")
     parser.add_argument("--baseline", default=None,
                         help="工程目录外的已批准基线（缺失判输入错误 2）")
+    parser.add_argument("--policy-version", choices=("legacy", "v2"))
+    parser.add_argument("--capability", choices=("cli", "static_web", "web_service"))
     args = parser.parse_args(argv)
     try:
         code = run(workspace=args.workspace, spec=args.spec, out=args.out,
                    policy=args.policy, attempt_id=args.attempt_id,
-                   cases=args.cases, baseline=args.baseline)
+                   cases=args.cases, baseline=args.baseline,
+                   policy_version=args.policy_version, capability=args.capability)
     except TaccInputError as error:
         print(f"T-ACC 输入错误：{error}", file=sys.stderr)
         return EXIT_INPUT

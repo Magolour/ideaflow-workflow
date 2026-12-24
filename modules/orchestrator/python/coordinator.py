@@ -73,7 +73,12 @@ def absorb_attempt(state, report):
     try:
         if report.get('attempt_id') != attempt:
             raise ValueError('ATTEMPT_CONFLICT')
-        validate_acceptance_report(report)
+        validate_acceptance_report(report, policy_version=state.get("policy_version"),
+                                   capability=state.get("capability"),
+                                   report_path=state.get("report_path"))
+        if (state.get("policy_version") == "v2" and report.get("status") == "passed"
+                and state.get("baseline_hash") != report["baseline_ref"]["hash"]):
+            raise ValueError("BASELINE_CONFLICT")
         fingerprint = digest(report)
         previous = state['absorbed_attempts'].get(attempt)
         if previous and previous != fingerprint:

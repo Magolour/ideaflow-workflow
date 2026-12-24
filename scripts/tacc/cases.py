@@ -121,6 +121,11 @@ def load_cases(path: str | Path) -> list[dict[str, Any]]:
             if not isinstance(execution, dict) or not isinstance(execution.get("steps"), list) \
                     or not execution["steps"]:
                 raise CaseError("INVALID_CASE", f"{identifier}.execution.steps 必须是非空数组")
+            from web_quality_probes import network_options
+            try:
+                network_options(execution)
+            except ValueError as exc:
+                raise CaseError("INVALID_CASE", f"{identifier}: {exc}") from exc
             if set(expected) - {"status"}:
                 raise CaseError("INVALID_CASE", f"{identifier} 浏览器用例只允许 expected.status")
         normalized = {

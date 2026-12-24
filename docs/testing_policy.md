@@ -4,6 +4,16 @@
 > 机器可读版本：`docs/testing_policy.json`（由 `contracts/v2/testing-policy.schema.json` 校验）
 > 变更规则：任何修改必须走成员 6 审批、版本号 +1，并通知成员 3/4/1。
 
+## 服务型 Web 的可选质量策略 v2
+
+工程外调用方在冻结和验收时传入 `--policy-version v2 --capability web_service`，或在编排入口指定 `web_quality_policy="v2"`。版本与能力随可信基线继承。旧基线默认使用 legacy。CLI、静态 Web 和 legacy 保留原八项必过检查。
+
+服务型 Web 的 v2 验收还要求 `web_quality` 通过。它检查最终入口的 HTTPServer 绑定、双连接并发、已声明的查询参数和真实浏览器请求。每次尝试在报告同目录写入 `web_quality.json`，报告引用其 SHA256。恢复和交付复查第九项、尝试编号、基线哈希与证据文件。语义评审不能覆盖确定性失败。
+
+浏览器用例可在 `execution` 中声明布尔开关 `fail_on_network_error`、`fail_on_request_failed`，非负整数 `wait_for_requests_ms` 和精确的 `expected_network_errors` 数组。v2 强制开启两项失败检查。预期错误按同源、方法、路径（含查询串）和状态码匹配，默认仅忽略同源 `GET /favicon.ico 404`。错误裁定使用全部事件，证据每类最多保留 20 条并附总数。
+
+退出码 1 表示产品行为失败，2 表示输入或策略冲突，3 表示环境或证据不足。缺少真实浏览器、使用替身、探针受阻或未得出结论均不能签收。
+
 ## 1. 这份考纲管什么
 
 它管“生成出来的软件怎么算通过”，不管“业务代码怎么写”。成员 3 按它生成单测与集成测试，成员 4 按它执行 T-ACC，成员 6 按它判通过或退回，成员 1 按它签收。
