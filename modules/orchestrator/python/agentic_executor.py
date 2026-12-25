@@ -28,6 +28,7 @@ import assembly
 import scaffold_check
 import testgen
 import execution_loop
+import design_guide
 import execution_contract
 import file_scope
 from process_capture import run_command
@@ -475,6 +476,17 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
                    "刷新身份和权限数据，退出后旧会话失效，越权返回 401/403，不自行增加登录限制。")
     if not has_py:
         prompt += "\n先阅读已有文件，增量实现当前模块，保留其他模块已实现的行为与 DOM。"
+    design_prompt = design_guide.build_design_prompt(
+        workspace_root=root,
+        paths=paths,
+        capability=str((build.get("profile") or {}).get("capability") or ""),
+        failure=failure,
+        feedback_repair=feedback_repair,
+        test_repair=test_repair,
+        diagnosis_repair=diagnosis_repair,
+    )
+    if design_prompt:
+        prompt += "\n\n" + design_prompt
     if isinstance(change_ctx, dict) and change_ctx:
         prompt += ("\n【用户交付后变更/返修指令】本工程已有可运行代码，请先阅读目标文件现状再做最小化增量修改，"
                    "严禁破坏未提及的既有功能与接口，严禁删除或弱化冻结测试。变更上下文："
