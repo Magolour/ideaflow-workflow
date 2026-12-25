@@ -3177,7 +3177,7 @@ function render(force) {
   if (!force && active && ["SELECT", "INPUT", "TEXTAREA"].includes(active.tagName)) return;
   const signature = renderSignature();
   if (!force && signature === S.lastRenderSig) return;
-  const pageKey = [S.mode, S.view, S.stage, S.execView || "", S.planView || "", S.deliveryTab || ""].join(":");
+  const pageKey = [S.mode, S.view, S.stage].join(":");
   const samePage = S.lastRenderedPage === pageKey;
   const uiState = samePage ? captureUiState() : null;
   S.lastRenderSig = signature;

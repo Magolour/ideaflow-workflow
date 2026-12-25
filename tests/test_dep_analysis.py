@@ -57,6 +57,55 @@ class AnalyzeDependenciesTest(unittest.TestCase):
             edges, summary = analyze(TASKS, mock=False)
         self.assertEqual(len(edges), 1)
 
+    def test_single_task_skips_model_and_provider(self):
+        single = [{"task_id": "T1", "name": "Web 单页", "kind": "code",
+                   "deliverable": "index.html", "depends_on": []}]
+        called = {"n": 0}
+
+        def boom(*_args, **_kwargs):
+            called["n"] += 1
+            raise AssertionError("单任务清单不应调用模型/CLI 做依赖分析")
+
+        with mock.patch.object(agent_module, "chat_json", side_effect=boom):
+            edges, summary = analyze(single, mock=False, use_model=True, provider=boom)
+        self.assertEqual(edges, [])
+        self.assertEqual(called["n"], 0)
+        self.assertIn("单任务", summary)
+
+    def test_single_task_self_dependency_still_rejected(self):
+        single_cycle = [{"task_id": "T1", "name": "自环", "kind": "code",
+                         "deliverable": "index.html", "depends_on": ["T1"]}]
+        with self.assertRaises(ValueError):
+            analyze(single_cycle, mock=False, use_model=True)
+
+    def test_start_records_last_error_when_graph_build_fails(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ag = agent_module.RealtimeAgent(tmp_path, mock=True,
+                                            upload_path=tmp_path / "uploaded.json")
+            ag.auto_deps = False
+            payload = {
+                "tasks": [
+                    {"task_id": "T1", "name": "单页", "deliverable": "index.html",
+                     "depends_on": [], "acceptance_items": ["可离线打开"]},
+                ]
+            }
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            try:
+                with mock.patch.object(ag, "_build_plan_graph",
+                                       side_effect=RuntimeError("CLI_INVALID_DAG: test boom")):
+                    with self.assertRaises(RuntimeError):
+                        ag.start(payload, raw)
+                self.assertIn("CLI_INVALID_DAG: test boom", ag.last_error)
+                saved = json.loads((tmp_path / "runtime_state.json").read_text(encoding="utf-8"))
+                self.assertIn("CLI_INVALID_DAG: test boom",
+                              (saved.get("state") or {}).get("last_error", ""))
+            finally:
+                ag.close()
+
 
 if __name__ == "__main__":
     unittest.main()

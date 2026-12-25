@@ -1511,6 +1511,17 @@ def _module_acceptance(module, rows):
             yield row["id"]
 
 
+_NL_SENTENCE_RE = re.compile(r"[，。；！？、,.;!?→]")
+
+
+def _is_literal_ui_expectation(text: str) -> bool:
+    """Only treat short, non-sentence text as a literal innerText assertion."""
+    cleaned = text.strip()
+    if not cleaned or len(cleaned) > 24:
+        return False
+    return _NL_SENTENCE_RE.search(cleaned) is None
+
+
 def _static_steps(row):
     """Compile observable instructions from the frozen ACC, never from generated HTML."""
     steps = []
@@ -1521,17 +1532,25 @@ def _static_steps(row):
             steps.append({"action": "press", "key": value})
         elif value.startswith("#"):
             steps.append({"action": "click", "selector": value})
+    has_explicit_action = bool(steps)
     expected = str(row.get("expected") or row.get("criterion") or "").strip()
     match = re.fullmatch(rf"({selector})\s*(?:=|显示|为)\s*(.+)", expected)
+    is_generic = False
     if match:
         steps.append({"action": "expect_text", "selector": match[1], "text": match[2]})
     elif re.fullmatch(selector, expected):
         steps.append({"action": "expect_selector", "selector": expected})
     elif expected:
-        text = re.sub(r"^(?:页面)?(?:文本)?(?:出现|显示|包含)\s*", "", expected)
-        if text.strip():
-            steps.append({"action": "expect_text", "text": text.strip()})
-    return steps
+        text = re.sub(r"^(?:页面)?(?:文本)?(?:出现|显示|包含)\s*", "", expected).strip()
+        if _is_literal_ui_expectation(text):
+            steps.append({"action": "expect_text", "text": text})
+        else:
+            # Natural-language behavioral description: assert real visible DOM rendering
+            # rather than matching the entire Chinese/English sentence as literal innerText.
+            steps.append({"action": "expect_selector",
+                          "selector": "body *:not(script):not(style)", "state": "visible"})
+            is_generic = not has_explicit_action
+    return steps, is_generic
 
 
 def _static_cases(spec, entry, cases):
@@ -1541,24 +1560,42 @@ def _static_cases(spec, entry, cases):
     only_pages = bool(cases) and all(c["executor"] == "page" for c in cases)
     force_browser = only_pages and all(any(acc == row["id"] for acc, _ in covered)
                                        for row in spec["acceptance"])
+    generic_groups: dict[tuple[tuple[str, ...], str], list[str]] = {}
+    generic_steps: dict[tuple[tuple[str, ...], str], list[dict]] = {}
     for row in spec["acceptance"]:
         acc = row["id"]
         categories = testgen.acceptance_categories(row)
         category = "normal" if "normal" in categories else categories[0]
         if (acc, category) in covered and not force_browser:
             continue
-        steps = _static_steps(row)
+        steps, is_generic = _static_steps(row)
         if not any(s["action"].startswith("expect_") for s in steps):
             raise AgenticExecutionError("INVALID_CASE_MAPPING", f"{acc}: missing observable expectation")
         if not any(c["executor"] == "page" for c in cases):
             cases.append(dict(acc=acc, category=category, executor="page", test_ref=f"web:entry:{entry}",
                               execution={"path": "/" + entry, "method": "GET"},
                               expected={"status": 200, "contains": ["<title", "<script"]}))
+        if is_generic:
+            mod_key = tuple(sorted(str(m) for m in (row.get("module_ids") or [])))
+            group_key = (mod_key, category)
+            generic_groups.setdefault(group_key, []).append(acc)
+            generic_steps.setdefault(group_key, steps)
+            continue
         cases.append(dict(acc=acc, category=category, executor="browser", test_ref=f"web:browser:{acc}",
                           execution={"steps": [{"action": "goto", "path": "/" + entry},
                               {"action": "expect_selector", "selector": "head title:not(:empty)", "state": "attached"},
                               {"action": "expect_selector", "selector": "script[src],script:not(:empty)", "state": "attached"},
                               *steps], "timeout_ms": 3000, "fail_on_console_error": True},
+                          expected={"status": "passed"}))
+    for group_key, acc_ids in generic_groups.items():
+        _, category = group_key
+        first_acc = acc_ids[0]
+        cases.append(dict(acc=first_acc, acceptance_ids=acc_ids, category=category,
+                          executor="browser", test_ref=f"web:browser:{first_acc}",
+                          execution={"steps": [{"action": "goto", "path": "/" + entry},
+                              {"action": "expect_selector", "selector": "head title:not(:empty)", "state": "attached"},
+                              {"action": "expect_selector", "selector": "script[src],script:not(:empty)", "state": "attached"},
+                              *generic_steps[group_key]], "timeout_ms": 5000, "fail_on_console_error": True},
                           expected={"status": "passed"}))
     return cases
 

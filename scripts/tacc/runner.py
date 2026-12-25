@@ -591,9 +591,12 @@ def _web_check_from_case(case: dict[str, Any]) -> dict[str, Any]:
 def _run_web_case(case: dict[str, Any], workspace: Path, web: dict[str, Any] | None,
                   timeout: float, started: float) -> dict[str, Any]:
     executor = str(case.get("executor") or "")
+    test_ref = str(case["test_ref"])
+    prefix = f"web:{executor}:"
+    command = test_ref if test_ref.startswith(prefix) else f"{prefix}{test_ref}"
     base = {
         "case_id": case["case_id"], "executor": executor,
-        "command": f"web:{executor}:{case['test_ref']}", "exit_code": None,
+        "command": command, "exit_code": None,
         "stdout_tail": "", "stderr_tail": "", "resolved_test_ids": [],
         "exec_complete": False,
     }

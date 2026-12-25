@@ -19,6 +19,7 @@ from delivery_files import excluded as delivery_excluded
 
 REVIEW_VERSION = "final-review-v1"
 MAX_FILE_CHARS = 4500
+MAX_SMALL_PROJECT_FILE_CHARS = 40000
 MAX_TOTAL_FILE_CHARS = 85000
 MAX_FILES = 160
 SHARD_PROMPT_THRESHOLD = 60000
@@ -174,6 +175,16 @@ def project_files(root) -> tuple[list[dict], dict]:
         if path.is_file() and _is_product_file(path.relative_to(root), path)
     ]
     candidates.sort(key=lambda p: _path_priority(p.relative_to(root)))
+    text_candidate_count = sum(
+        1 for p in candidates
+        if not _is_redundant_metadata_file(p.relative_to(root))
+        and (p.suffix.lower() in TEXT_SUFFIXES or p.name in {"Dockerfile", "Makefile", "README"})
+    )
+    per_file_limit = (
+        min(MAX_SMALL_PROJECT_FILE_CHARS,
+            max(MAX_FILE_CHARS, MAX_TOTAL_FILE_CHARS // max(1, text_candidate_count)))
+        if text_candidate_count <= 6 else MAX_FILE_CHARS
+    )
     for path in candidates:
         relative = path.relative_to(root)
         suffix = path.suffix.lower()
@@ -193,7 +204,7 @@ def project_files(root) -> tuple[list[dict], dict]:
         if suffix in TEXT_SUFFIXES or path.name in {"Dockerfile", "Makefile", "README"}:
             text = _read_text(path)
             if text is not None and total_chars < MAX_TOTAL_FILE_CHARS and entries:
-                allowance = min(MAX_FILE_CHARS, MAX_TOTAL_FILE_CHARS - total_chars)
+                allowance = min(per_file_limit, MAX_TOTAL_FILE_CHARS - total_chars)
                 numbered, clipped = _numbered(text, allowance)
                 entries[-1]["content"] = numbered
                 entries[-1]["truncated"] = clipped
@@ -848,12 +859,22 @@ def _slim_spec_for_shard(spec: dict, *, acceptance_ids: set[str] | None = None,
 def _load_full_file_map(root: Path) -> dict[str, dict]:
     """按文件独立读取全部工程文本文件（不受 140KB 总量截断），供分片评审按需加载。"""
     file_map: dict[str, dict] = {}
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
+    all_paths = [
+        path for path in sorted(root.rglob("*"))
+        if path.is_file() and _is_product_file(path.relative_to(root), path)
+    ]
+    text_candidate_count = sum(
+        1 for p in all_paths
+        if not _is_redundant_metadata_file(p.relative_to(root))
+        and (p.suffix.lower() in TEXT_SUFFIXES or p.name in {"Dockerfile", "Makefile", "README"})
+    )
+    per_file_limit = (
+        min(MAX_SMALL_PROJECT_FILE_CHARS,
+            max(MAX_FILE_CHARS, MAX_TOTAL_FILE_CHARS // max(1, text_candidate_count)))
+        if text_candidate_count <= 6 else MAX_FILE_CHARS
+    )
+    for path in all_paths:
         relative = path.relative_to(root)
-        if not _is_product_file(relative, path):
-            continue
         posix = relative.as_posix()
         suffix = path.suffix.lower()
         language = LANGUAGE_BY_SUFFIX.get(suffix) or "other"
@@ -867,7 +888,7 @@ def _load_full_file_map(root: Path) -> dict[str, dict]:
         ):
             text = _read_text(path)
             if text is not None:
-                numbered, clipped = _numbered(text, MAX_FILE_CHARS)
+                numbered, clipped = _numbered(text, per_file_limit)
                 entry["content"] = numbered
                 entry["truncated"] = clipped
         file_map[posix] = entry

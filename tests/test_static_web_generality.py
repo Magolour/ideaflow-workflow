@@ -171,3 +171,99 @@ def test_partial_checks_and_static_candidate(tmp_path):
     assert repair(GAME)["committed"]
     assert page.read_text() == GAME
     assert (root / "tests/t_acc_cases.json").read_bytes() == frozen
+
+
+def test_natural_language_static_acceptance_uses_dom_checks(tmp_path):
+    root, spec, build = project(tmp_path, "single")
+    spec["acceptance"][0].update(
+        input="在断网且未启动本地服务器的桌面环境中，玩家直接打开唯一的 index.html",
+        expected="页面完整显示游戏，无需登录、下载资源或连接服务。",
+        criterion="打开 index.html → 页面完整显示游戏，无需登录、下载资源或连接服务。",
+    )
+    spec["acceptance"][1].update(
+        input="首次打开页面，玩家查看初始画面",
+        expected="可见20×20棋盘、中央向右的3格蛇、一个位于空闲格的食物、本局得分0、等待开始标识、开始按钮及键盘操作说明。",
+        criterion="首次打开页面 → 可见20×20棋盘与初始画面。",
+    )
+    (root / "spec.json").write_text(json.dumps(spec, ensure_ascii=False), encoding="utf8")
+    (root / "index.html").write_text(GAME, encoding="utf8")
+    cases = executor.build_agentic_case_mapping(root, spec, build["scaffold"], build["profile"])
+    browser_cases = [c for c in cases["cases"] if c["executor"] == "browser"]
+    assert len(browser_cases) == 1
+    assert set(browser_cases[0]["acceptance_ids"]) == {"ACC-01", "ACC-02"}
+    assert all(step.get("action") != "expect_text" for step in browser_cases[0]["execution"]["steps"])
+    smoke = executor.verify_agentic_delivery(root, spec, build)
+    assert smoke["status"] == "passed", smoke
+
+    # Broken script must still be rejected even for natural-language acceptance items.
+    (root / "index.html").write_text(GAME.replace("draw();", "throw Error('broken');"), encoding="utf8")
+    bad = executor.verify_agentic_delivery(root, spec, build)
+    assert bad["status"] == "failed" and "STATIC_CHECK_FAILED" in str(bad)
+
+
+def test_final_review_repair_routes_non_python_entry_to_agentic(tmp_path, monkeypatch):
+    import agent as agent_module
+    import repair as module_repair
+
+    root, spec, build = project(tmp_path, "single")
+    (root / "index.html").write_text(GAME, encoding="utf8")
+    ag = agent_module.RealtimeAgent(root, mock=True, upload_path=root / "uploaded.json")
+    try:
+        ag.spec = spec
+        ag._build = {**build, "mode": "agentic"}
+        ag.mock = False
+        ag._final_review_round = 1
+        ag.plan_id = "PLAN-SPEC-001"
+        ag.started = True
+        called = {}
+
+        def fake_repair_task(work, sp, bld, task, evidence, **kwargs):
+            called["write_paths"] = list(task.get("write_paths") or [])
+            called["command"] = evidence.get("command")
+            return {"changed": True, "committed": True, "path": "index.html",
+                    "changed_files": ["index.html"]}
+
+        def fail_python_entry(*_args, **_kwargs):
+            raise AssertionError("Non-Python entry must not call Python apply_integration_repair")
+
+        monkeypatch.setattr(ag, "_agentic_runner", lambda *_a, **_k: (lambda *_x, **_y: {"exit_code": 0}))
+        monkeypatch.setattr(ag, "_record_module_repair", lambda *_a, **_k: None)
+        monkeypatch.setattr(agent_module.agentic_executor, "repair_task", fake_repair_task)
+        monkeypatch.setattr(module_repair, "apply_integration_repair", fail_python_entry)
+
+        review = {
+            "status": "issues_found",
+            "summary": "契约不一致",
+            "findings": [{
+                "severity": "blocking",
+                "file": "index.html",
+                "line": 1,
+                "evidence": "棋盘数据结构不一致",
+                "suggestion": "按共享接口契约修复 index.html",
+            }],
+        }
+        ok = ag._schedule_final_review_repair(review)
+        assert ok is True
+        assert called["write_paths"] == ["index.html"]
+        assert called["command"] == "repair:final_review"
+        assert ag.tasks["FR-R1"]["status"] == "done"
+    finally:
+        ag.close()
+
+
+def test_project_review_does_not_truncate_single_file_static_web(tmp_path):
+    import project_review
+
+    root = tmp_path / "single_web"
+    root.mkdir()
+    body_lines = [f"// line {i}: snake logic step" for i in range(1, 501)]
+    html = "<!doctype html><html><head><title>Snake</title></head><body><script>\n" + "\n".join(body_lines) + "\n</script></body></html>"
+    assert len(html) > project_review.MAX_FILE_CHARS * 3
+    (root / "index.html").write_text(html, encoding="utf-8")
+    entries, summary = project_review.project_files(root)
+    idx = [e for e in entries if e["path"] == "index.html"][0]
+    assert idx["truncated"] is False
+    assert "line 500: snake logic step" in idx["content"]
+    all_map = project_review._load_full_file_map(root)
+    assert all_map["index.html"]["truncated"] is False
+    assert "line 500: snake logic step" in all_map["index.html"]["content"]

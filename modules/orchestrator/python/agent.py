@@ -585,6 +585,10 @@ def model_dependency_edges(tasks: list[dict], existing: list[dict], provider=Non
 
 
 def analyze(tasks: list[dict], mock: bool, use_model: bool = True, provider=None) -> tuple[list[dict], str]:
+    if len(tasks) <= 1:
+        edges = planned_edges(tasks)
+        topo_layers([task["task_id"] for task in tasks], edges)
+        return edges, "单任务清单，无需跨任务依赖分析"
     if any(task.get("depends_on") for task in tasks):
         edges = planned_edges(tasks)
         task_ids = [task["task_id"] for task in tasks]
@@ -1932,6 +1936,7 @@ class RealtimeAgent:
             if self.started:
                 raise RuntimeError("实例已启动，不能重复输入任务清单")
             self._starting = True
+            self.last_error = ""
             stale = self._has_run_outputs()
             if stale:
                 self._archive_outputs("stale")
@@ -1995,6 +2000,7 @@ class RealtimeAgent:
             with self.lock:
                 if self.started:
                     raise RuntimeError("实例已启动，不能重复输入任务清单")
+                self.last_error = ""
                 self.plan_review = plan_review
                 self.plan, self.spec = plan, spec_obj
                 self.plan_id, self.list_version = plan_id, entry.list_version
@@ -2032,6 +2038,16 @@ class RealtimeAgent:
                           f"建图完成：{len(tasks)} 个任务、{len(layers)} 个并行组、无环")
                 self._publish_plan_for_approval()
                 return self.snapshot()
+        except SpecGateError:
+            raise
+        except Exception as exc:
+            with self.lock:
+                self.last_error = str(exc)
+                try:
+                    self.save()
+                except OSError:
+                    pass
+            raise
         finally:
             with self.lock:
                 self._starting = False
@@ -5384,6 +5400,9 @@ class RealtimeAgent:
         proposals: list[dict] = []
         formal = (self._input_pin or {}).get("pin_version") == 2
         work = self._begin_formal_repair("final_review_issues") if formal else self.out_dir
+        agentic = bool(self._build and self._build.get("mode") == "agentic" and not self.mock)
+        entry_file = str((scaffold.get("assembly") or {}).get("entry_file")
+                         or profile.get("entry_file") or "")
         for identifier, group in groups.items():
             module = group["module"]
             failure = {
@@ -5394,11 +5413,52 @@ class RealtimeAgent:
                 },
                 "summary": review.get("summary") or "最终语义评审发现问题",
             }
+            is_non_python_entry = (
+                identifier == "entry"
+                and bool(entry_file)
+                and Path(entry_file).suffix.lower() != ".py"
+            )
             try:
                 if identifier in {"deterministic:docs", "deterministic:artifacts"}:
                     result = workbench_tacc.apply_deterministic_review_repair(
                         work, scaffold, profile, identifier,
                         round_no=self._final_review_round)
+                elif is_non_python_entry:
+                    target_mod = module
+                    if target_mod is None:
+                        for cand in scaffold.get("modules") or []:
+                            if (cand.get("file_path") == entry_file
+                                    or entry_file in (cand.get("write_paths") or [])):
+                                target_mod = cand
+                                break
+                    if agentic:
+                        write_paths = (agentic_executor._asset_paths(target_mod)
+                                       if target_mod is not None else [entry_file])
+                        repair_task = {
+                            "task_id": str((target_mod or {}).get("task_id") or task_id),
+                            "name": (target_mod or {}).get("responsibility") or f"修复入口 {entry_file}",
+                            "write_paths": write_paths or [entry_file],
+                            "design_refs": ([target_mod["module_id"]]
+                                            if target_mod and target_mod.get("module_id") else []),
+                            "requirement_refs": list((target_mod or {}).get("requirement_ids") or []),
+                            "repair_round": self._final_review_round,
+                        }
+                        result = agentic_executor.repair_task(
+                            work, self.spec or {}, self._build, repair_task,
+                            {"command": "repair:final_review",
+                             "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)},
+                            runner=self._agentic_runner("repair", f"{task_id}:entry"))
+                    elif isinstance(profile.get("web"), dict) and target_mod is not None:
+                        result = web_project.repair_target(
+                            work, self.spec or {}, scaffold, profile,
+                            str(target_mod.get("module_id") or identifier),
+                            {"final_review": failure["final_review"]},
+                            lambda system, user, _rid=f"repair:{task_id}:entry": self._provider(
+                                system, user, request_id=_rid),
+                            round_no=self._final_review_round)
+                    else:
+                        failures.append(f"entry: 非 Python 入口 {entry_file} 缺少 Agentic 或 Web 画像，无法返修")
+                        continue
                 elif identifier == "entry":
                     result = module_repair.apply_integration_repair(
                         work, scaffold, failure,
@@ -5407,15 +5467,30 @@ class RealtimeAgent:
                         round_no=self._final_review_round, preferred_target="entry",
                         spec=self.spec, profile=profile)
                 elif str(module.get("language") or "python") != "python":
-                    if not isinstance(profile.get("web"), dict):
+                    if agentic:
+                        repair_task = {
+                            "task_id": str(module.get("task_id") or identifier),
+                            "name": module.get("responsibility") or identifier,
+                            "write_paths": agentic_executor._asset_paths(module) or [module.get("file_path")],
+                            "design_refs": [module["module_id"]] if module.get("module_id") else [],
+                            "requirement_refs": list(module.get("requirement_ids") or []),
+                            "repair_round": self._final_review_round,
+                        }
+                        result = agentic_executor.repair_task(
+                            work, self.spec or {}, self._build, repair_task,
+                            {"command": "repair:final_review",
+                             "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)},
+                            runner=self._agentic_runner("repair", f"{task_id}:{identifier}"))
+                    elif not isinstance(profile.get("web"), dict):
                         failures.append(f"{identifier}: 缺少 Web 画像，无法返修前端资源")
                         continue
-                    result = web_project.repair_target(
-                        work, self.spec or {}, scaffold, profile, identifier,
-                        {"final_review": failure["final_review"]},
-                        lambda system, user, _rid=f"repair:{task_id}:{identifier}": self._provider(
-                            system, user, request_id=_rid),
-                        round_no=self._final_review_round)
+                    else:
+                        result = web_project.repair_target(
+                            work, self.spec or {}, scaffold, profile, identifier,
+                            {"final_review": failure["final_review"]},
+                            lambda system, user, _rid=f"repair:{task_id}:{identifier}": self._provider(
+                                system, user, request_id=_rid),
+                            round_no=self._final_review_round)
                 else:
                     repair_task = {
                         "task_id": str(module.get("task_id") or identifier),
