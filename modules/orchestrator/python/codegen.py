@@ -594,10 +594,35 @@ def _argument_contract(function) -> dict:
     }
 
 
+_TYPE_ALIASES = {
+    "string": "str",
+    "enum": "str",
+    "null": "None",
+    "none": "None",
+    "boolean": "bool",
+    "integer": "int",
+    "number": "float",
+    "object": "dict",
+    "array": "list",
+    "any": "Any",
+    "List": "list",
+    "Dict": "dict",
+    "Set": "set",
+    "Tuple": "tuple",
+}
+
+
 def _normalized_annotation(value: str | None) -> str | None:
     if value is None:
         return None
-    return " ".join(str(value).replace("typing.", "").split())
+    text = " ".join(str(value).replace("typing.", "").split())
+    text = re.sub(r"\bOptional\[([^\[\]]+)\]", r"\1 | None", text)
+    text = re.sub(
+        r"\b(" + "|".join(_TYPE_ALIASES) + r")\b",
+        lambda m: _TYPE_ALIASES[m.group(1)],
+        text,
+    )
+    return " ".join(text.split())
 
 
 def _signature_problems(export: dict, function) -> list[str]:

@@ -2420,7 +2420,17 @@ function nextActionInfo() {
   const pending = (job && Array.isArray(job.pending_questions) ? job.pending_questions : []).filter((row) => row && row.id);
   if (pending.length) return { label: `回答问题（${pending.length}）`, hint: "需求讨论正在等待你的答复", run: () => selectStage("discussion") };
   if (job && job.state === "awaiting_human" && job.waiting_type === "snapshot_confirmation") {
-    return { label: "确认需求快照", hint: "需求快照已生成，确认后才会继续生成方案与规格", run: () => selectStage("snapshot") };
+    return {
+      label: "确认需求快照",
+      hint: "需求快照已生成，确认后才会继续生成方案与规格",
+      run: () => {
+        if (S.stage === "snapshot") {
+          const btn = document.querySelector("[data-confirm-snapshot]");
+          if (btn) { btn.click(); return; }
+        }
+        selectStage("snapshot");
+      },
+    };
   }
   if (S.mode === "live" && specHumanGate().ready) return { label: "确认规格", hint: "设计规格已生成，等待人工核对签核", run: () => selectStage("spec") };
   const waiting = p.waiting_on || null;
@@ -6419,7 +6429,7 @@ async function ensureLiveSpec(live) {
   if (!live || !live.spec_id) return;
   const key = `${live.spec_id}|${live.version ?? ""}|${live.hash || ""}`;
   if (S.liveSpecKey === key && specMatchesLive(S.liveSpec, live)) return;
-  if (S.liveSpecLoading === key) return;
+  if (S.liveSpecLoading === key || S.liveSpecMissingKey === key) return;
   S.liveSpecLoading = key;
   try {
     const body = await getJson("/api/file?path=" + encodeURIComponent("spec.json"));
@@ -6427,8 +6437,9 @@ async function ensureLiveSpec(live) {
     if (specMatchesLive(parsed, live)) {
       S.liveSpec = parsed;
       S.liveSpecKey = key;
+      S.liveSpecMissingKey = "";
     }
-  } catch { /* 保持进度摘要兜底，不阻塞页面 */ }
+  } catch { S.liveSpecMissingKey = key; /* 保持进度摘要兜底，不阻塞页面 */ }
   finally {
     if (S.liveSpecLoading === key) S.liveSpecLoading = "";
     if (S.liveSpecKey === key) render();

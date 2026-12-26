@@ -3458,8 +3458,17 @@ class RealtimeAgent:
                     if str(latest.get("command") or "") == "assemble:agentic":
                         module = agentic_executor.match_module(build["scaffold"], task)
                         target = str((module or {}).get("file_path") or "")
+                        entry_file = str(((build.get("scaffold") or {}).get("assembly") or {}).get("entry_file") or "")
+                        latest_tail = str(latest.get("stdout_tail") or "")
+                        entry_probe_failed = bool(
+                            target and target == entry_file
+                            and any(code in latest_tail for code in (
+                                "WEB_PROBE_FAILED", "WEB_HEALTH_FAILED", "WEB_EXITED",
+                                "WEB_WIRING_FAILED", "WEB_REDIRECT_", "WEB-SINGLE-THREADED-SERVER",
+                            ))
+                        )
                         path = Path(self.out_dir) / target if target else None
-                        if path is not None and path.is_file():
+                        if path is not None and path.is_file() and not entry_probe_failed:
                             try:
                                 data = path.read_bytes()
                                 compile(data, target, "exec")
@@ -3894,6 +3903,22 @@ class RealtimeAgent:
                 with self._without_lock():
                     agentic_executor.assemble_agentic(out_dir, spec, build, runner)
                 build["assembled"] = True
+                if not self.mock and not build.get("_ui_polished"):
+                    import ui_polish
+                    if ui_polish.is_enabled() and ui_polish.select_polish_targets(out_dir, build):
+                        build["_ui_polished"] = True
+                        polish_runner = self._agentic_runner("ui_polish", "UI-POLISH")
+                        with self._without_lock():
+                            polish_res = ui_polish.run_ui_polish(
+                                out_dir, spec or {}, build, runner=polish_runner)
+                        self.emit(
+                            "system", "delivery", self.plan_id or self.instance_id,
+                            f"ui_polish_{polish_res.get('status', 'skipped')}",
+                            "前端独立美化：" + (
+                                "、".join(polish_res.get("changed_files") or [])
+                                or str(polish_res.get("reason") or polish_res.get("status"))
+                            ),
+                        )
             finally:
                 build["_assembling"] = False
 
@@ -5041,6 +5066,51 @@ class RealtimeAgent:
             detail = str(report.get("detail") or report.get("report_path") or status)
             self.emit("system", "delivery", self.plan_id, f"agentic_checks_{status}", detail)
             if status != "passed":
+                unit_fail = next(
+                    (c for c in (report.get("checks") or [])
+                     if isinstance(c, dict) and c.get("kind") == "unittest" and c.get("status") != "passed"),
+                    None,
+                )
+                if (unit_fail and self._final_review_round > 0
+                        and self._t_acc_round < MAX_T_ACC_REPAIR_ROUNDS + self._final_review_round
+                        and self.auto_execute and not self.mock):
+                    fr_task = self.tasks.get(f"FR-R{self._final_review_round}") or {}
+                    fr_blob = json.dumps(fr_task, ensure_ascii=False)
+                    target_mod = next(
+                        (m for m in (build.get("scaffold", {}).get("modules") or [])
+                         if isinstance(m, dict) and m.get("file_path") and str(m["file_path"]).endswith(".py")
+                         and (str(m["file_path"]) in fr_blob or Path(str(m["file_path"])).name in fr_blob)),
+                        None,
+                    )
+                    if target_mod is None:
+                        target_mod = agentic_executor._resolve_repair_module_from_evidence(
+                            build.get("scaffold") or {}, unit_fail)
+                    if target_mod is not None and target_mod.get("file_path"):
+                        self._t_acc_round += 1
+                        repair_id = f"T-ACC-R{self._t_acc_round}"
+                        repair_task = {
+                            "task_id": repair_id,
+                            "name": (f"修复 {target_mod['file_path']} 以恢复全量单测"
+                                     "（必须保证 python -B -m unittest discover -s tests 全部通过，禁止修改测试文件）"),
+                            "write_paths": [target_mod["file_path"]],
+                            "design_refs": [target_mod["module_id"]] if target_mod.get("module_id") else [],
+                            "requirement_refs": list(target_mod.get("requirement_ids") or []),
+                            "repair_round": self._t_acc_round,
+                        }
+                        self.emit("system", "t_acc", "T-ACC", "t_acc_repair_dispatched",
+                                  f"全量单测回归失败，自动派发 {repair_id} 修复 {target_mod['file_path']}")
+                        try:
+                            runner = self._agentic_runner("repair", repair_id)
+                            with self._without_lock():
+                                with agentic_executor._workspace_lock(out_dir):
+                                    agentic_executor._execute(
+                                        out_dir, spec, build, repair_task, runner,
+                                        agentic_executor._default_timeout(), failure=unit_fail)
+                                    agentic_executor.refresh_agentic_g1(out_dir)
+                            self._run_delivery_checks()
+                            return
+                        except Exception as exc:
+                            detail = f"{detail}；自动回归返修失败：{exc}"
                 self._open_gate("t_acc_failed", "T-ACC", detail, reason=detail)
                 return
         out_dir = self.out_dir
@@ -5325,32 +5395,53 @@ class RealtimeAgent:
                                                    "acceptance_failures": []})
             group["findings"].append(finding)
 
+        spec_write_paths_by_mid: dict[str, set[str]] = {}
+        for smod in (self.spec or {}).get("modules") or []:
+            if isinstance(smod, dict) and smod.get("id"):
+                spec_write_paths_by_mid[f"MOD-{smod['id']}"] = {
+                    str(p).replace("\\", "/").lstrip("./")
+                    for p in (smod.get("write_paths") or []) if isinstance(p, str)
+                }
+        covered_acc_by_finding: set[str] = set()
         for finding in findings:
             raw_file = str(finding.get("file") or "").replace("\\", "/").lstrip("./")
             target_module = None
             for module in modules:
-                files = {str(module.get("file_path") or ""), str(module.get("test_file") or "")}
-                if raw_file in files or raw_file in {str(p) for p in module.get("write_paths") or []}:
+                mid = str(module.get("module_id") or "")
+                files = {
+                    str(module.get("file_path") or "").replace("\\", "/").lstrip("./"),
+                    str(module.get("test_file") or "").replace("\\", "/").lstrip("./"),
+                    *{str(p).replace("\\", "/").lstrip("./") for p in module.get("write_paths") or []},
+                    *{str(p).replace("\\", "/").lstrip("./") for p in agentic_executor._asset_paths(module)},
+                    *spec_write_paths_by_mid.get(mid, set()),
+                }
+                if raw_file and raw_file in files:
                     target_module = module
                     break
             if raw_file == entry_file:
                 add_target("entry", None, finding)
+                covered_acc_by_finding.update(str(a) for a in (finding.get("acceptance_refs") or []) if a)
             elif target_module is not None:
                 if raw_file == str(target_module.get("test_file") or ""):
                     unrepairable.append(raw_file)
                     continue
                 add_target(str(target_module["module_id"]), target_module, finding)
+                covered_acc_by_finding.update(str(a) for a in (finding.get("acceptance_refs") or []) if a)
             else:
                 det_kind = workbench_tacc.classify_deterministic_review_finding(
                     finding, scaffold, root=self.out_dir)
                 if det_kind:
                     add_target(det_kind, None, finding)
+                    covered_acc_by_finding.update(str(a) for a in (finding.get("acceptance_refs") or []) if a)
                 elif raw_file:
                     unrepairable.append(raw_file)
         for row in checked:
             if not isinstance(row, dict) or row.get("status") == "covered":
                 continue
-            acc = spec_acceptance.get(str(row.get("acceptance_id") or "")) or {}
+            acc_id = str(row.get("acceptance_id") or "")
+            if acc_id and acc_id in covered_acc_by_finding:
+                continue
+            acc = spec_acceptance.get(acc_id) or {}
             module_ids = [str(item) for item in acc.get("module_ids") or []]
             for spec_module_id in module_ids:
                 module = module_by_id.get(f"MOD-{spec_module_id}")
@@ -5492,25 +5583,44 @@ class RealtimeAgent:
                                 system, user, request_id=_rid),
                             round_no=self._final_review_round)
                 else:
+                    finding_files = [
+                        str(f.get("file") or "").replace("\\", "/").lstrip("./")
+                        for f in group["findings"]
+                        if isinstance(f, dict) and f.get("file")
+                    ]
+                    mod_assets = set(agentic_executor._asset_paths(module)) | {str(module.get("file_path") or "")}
+                    target_paths = [p for p in dict.fromkeys(finding_files) if p in mod_assets]
+                    if not target_paths:
+                        target_paths = [module.get("file_path")]
                     repair_task = {
                         "task_id": str(module.get("task_id") or identifier),
-                        "name": module.get("responsibility") or identifier,
-                        "write_paths": [module.get("file_path")],
+                        "name": (str(module.get("responsibility") or identifier)
+                                 + "（修复最终评审 blocking finding，必须保证全量 python -B -m unittest discover -s tests 通过，禁止修改测试文件）"),
+                        "write_paths": target_paths,
                         "design_refs": [module.get("module_id")],
                         "requirement_refs": list(module.get("requirement_ids") or []),
                         "repair_round": self._final_review_round,
                     }
-                    try:
-                        result = workbench_tacc.repair_module(
-                            work, self._build, repair_task, self._provider, {},
-                            failure=failure)
-                    except Exception:
-                        result = module_repair.apply_module_repair(
-                            work, module, scaffold, failure,
-                            lambda system, user, _rid=f"repair:{task_id}:{identifier}": self._provider(
-                                system, user, request_id=_rid),
-                            round_no=self._final_review_round,
-                            spec=self.spec, profile=profile)
+                    if agentic:
+                        with agentic_executor._workspace_lock(work):
+                            result = agentic_executor._execute(
+                                work, self.spec or {}, self._build, repair_task,
+                                self._agentic_runner("repair", f"{task_id}:{identifier}"),
+                                agentic_executor._default_timeout(),
+                                failure={"command": "repair:final_review",
+                                         "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)})
+                    else:
+                        try:
+                            result = workbench_tacc.repair_module(
+                                work, self._build, repair_task, self._provider, {},
+                                failure=failure)
+                        except Exception:
+                            result = module_repair.apply_module_repair(
+                                work, module, scaffold, failure,
+                                lambda system, user, _rid=f"repair:{task_id}:{identifier}": self._provider(
+                                    system, user, request_id=_rid),
+                                round_no=self._final_review_round,
+                                spec=self.spec, profile=profile)
             except Exception as exc:  # noqa: BLE001 - 保留失败原因，继续尝试其他目标
                 failures.append(f"{identifier}: {type(exc).__name__}: {exc}")
                 continue
@@ -5580,7 +5690,7 @@ class RealtimeAgent:
                   "最终评审返修改动：" + "、".join(sorted(set(changed_paths)))
                   if changed_any else task["last_error"])
         succeeded = bool(changed_any and not failed_rechecks and not proposals)
-        if succeeded and not formal and self._build and (self.out_dir / "app_manifest.json").is_file():
+        if changed_any and not formal and self._build and (self.out_dir / "app_manifest.json").is_file():
             workbench_tacc.refresh_delivery_manifest(self.out_dir)
         self.delivery = None
         if succeeded:

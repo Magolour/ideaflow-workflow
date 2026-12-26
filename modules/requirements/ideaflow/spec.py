@@ -3178,6 +3178,22 @@ def _design_state_issues(snapshot: Snapshot, trial: dict[str, Any], *,
                         required_interface=required_handle_request_interface())
                 elif str(module.get("id") or "") not in http_modules:
                     http_modules.append(str(module.get("id") or ""))
+        if app_type_value == "web":
+            binary_exts = (".exe", ".dll", ".msi", ".dmg", ".apk")
+            web_static_exts = (".html", ".css", ".js")
+            for module in modules:
+                wpaths = [str(p or "").strip().lower() for p in (module.get("write_paths") or []) if str(p or "").strip()]
+                if not wpaths:
+                    continue
+                if any(p.endswith(binary_exts) for p in wpaths):
+                    add("DESIGN_CAPABILITY_GAP",
+                        f"模块 {module.get('id')} 声明了不支持的预编译二进制产物，请改为源码或静态资源文件",
+                        module_ids=[str(module.get("id") or "")], scope="capability")
+                elif allows_backend is False or capability == "static_web":
+                    if not any(p.endswith(web_static_exts) for p in wpaths):
+                        add("DESIGN_CAPABILITY_GAP",
+                            f"static_web 模块 {module.get('id')} 缺少 .html/.css/.js 前端文件，无法进入纯静态构建",
+                            module_ids=[str(module.get("id") or "")], scope="capability")
         if app_type_value == "web" and (allows_backend is False or capability == "static_web"):
             if http_modules:
                 add("DESIGN_CAPABILITY_GAP",
@@ -3281,13 +3297,17 @@ def _design_state_issues(snapshot: Snapshot, trial: dict[str, Any], *,
         entry_ref = resolve_module_id(startup_info.get("entry_module")
                                       or deliverables.get("entry_module"))
         entry_path = str(deliverables.get("entry") or "")
-        entry_ok = bool(entry_ref and entry_ref in all_ids and entry_path
-                        and _path_covered(module_by_id.get(entry_ref, {}).get("write_paths") or [],
-                                          _clean_path(entry_path)))
+        entry_mod_paths = module_by_id.get(entry_ref, {}).get("write_paths") or [] if entry_ref else []
+        all_mod_paths = [p for m in modules for p in (m.get("write_paths") or [])]
+        entry_covered = bool(entry_path and (
+            _path_covered(entry_mod_paths, _clean_path(entry_path))
+            or (bool(entry_mod_paths) and _path_covered(all_mod_paths, _clean_path(entry_path)))
+        ))
+        entry_ok = bool(entry_ref and entry_ref in all_ids and entry_covered)
         if not (auto_enabled and entry_ok):
             add("STARTUP_AUTO_OPEN_MISSING",
                 "冻结要求启动后自动打开首页，但设计未保存结构化自动打开行为"
-                "（startup.auto_open=true）及负责的启动入口模块", scope="deliverables")
+                "（startup.auto_open=true）或启动入口模块/首页入口路径未覆盖", scope="deliverables")
     for gap in design_gap_rows(trial.get("design") or {}):
         if gap.get("blocking"):
             add("DESIGN_GAP_UNRESOLVED",

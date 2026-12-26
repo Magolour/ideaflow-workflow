@@ -60,6 +60,38 @@ def _find_python() -> Path:
     return Path(sys.executable)
 
 
+def _apply_windows_system_proxy(env: dict[str, str]) -> None:
+    """Windows 开启系统代理但终端未配环境变量时，桥接 HTTP(S)_PROXY 并排除本地回环。"""
+    if os.name != "nt":
+        return
+    if env.get("HTTP_PROXY") or env.get("HTTPS_PROXY") or env.get("http_proxy") or env.get("https_proxy"):
+        env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+        return
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            server, _ = winreg.QueryValueEx(key, "ProxyServer")
+    except OSError:
+        return
+    if not enabled or not isinstance(server, str) or not server.strip():
+        return
+    proxy = server.strip()
+    if "=" in proxy:
+        parts = dict(item.split("=", 1) for item in proxy.split(";") if "=" in item)
+        proxy = (parts.get("https") or parts.get("http") or "").strip()
+    if not proxy:
+        return
+    if "://" not in proxy:
+        proxy = "http://" + proxy
+    env["HTTP_PROXY"] = proxy
+    env["HTTPS_PROXY"] = proxy
+    env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+
+
 def _load_dotenv(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     if not path.is_file():
@@ -122,6 +154,7 @@ def main() -> int:
     env = os.environ.copy()
     for key, val in dotenv.items():
         env.setdefault(key, val)
+    _apply_windows_system_proxy(env)
     if args.cli_config:
         config_path = args.cli_config.resolve()
         if not config_path.is_file():

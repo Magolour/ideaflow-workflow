@@ -322,8 +322,11 @@ def check_scaffold(out_dir) -> dict:
             except SyntaxError as exc:
                 issues.append(f"入口文件语法错误：{entry}:{exc.lineno} {exc.msg}")
                 names = set()
+            entry_norm = Path(str(entry)).as_posix()
             for module in must_import:
                 target_module = module_by_token.get(module)
+                if target_module is not None and Path(_module_path(target_module)).as_posix() == entry_norm:
+                    continue
                 candidates = {module, Path(module).stem}
                 if target_module is not None:
                     candidates.update(_module_tokens(target_module))

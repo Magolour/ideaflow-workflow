@@ -1,5 +1,7 @@
 """Repository-relative write scopes, shared by planning and execution."""
 from collections import deque
+import ctypes
+import os
 from pathlib import Path
 import re
 
@@ -128,6 +130,50 @@ def allows(path, scopes, *, strict=False):
         return False
 
 
+def _only_cloud_sync_hardlinks(path: Path, root: Path) -> bool:
+    """Windows 下仅当全部额外硬链接均为云盘同步临时目录（.tmp.driveupload）时放行；其他情况一律拒绝。"""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes.wintypes as wt
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.FindFirstFileNameW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.POINTER(wt.DWORD), wt.LPWSTR]
+        k32.FindFirstFileNameW.restype = wt.HANDLE
+        k32.FindNextFileNameW.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD), wt.LPWSTR]
+        k32.FindNextFileNameW.restype = wt.BOOL
+        k32.FindClose.argtypes = [wt.HANDLE]
+        invalid = wt.HANDLE(-1).value
+        buf = ctypes.create_unicode_buffer(1024)
+        length = wt.DWORD(1024)
+        handle = k32.FindFirstFileNameW(str(path), 0, ctypes.byref(length), buf)
+        if handle == invalid:
+            return False
+        links: list[str] = []
+        try:
+            links.append(buf.value)
+            while True:
+                length = wt.DWORD(1024)
+                if not k32.FindNextFileNameW(handle, ctypes.byref(length), buf):
+                    break
+                links.append(buf.value)
+        finally:
+            k32.FindClose(handle)
+        if len(links) < 2:
+            return False
+        self_rel = os.path.normcase(os.path.splitdrive(str(path.resolve()))[1])
+        root_rel = os.path.normcase(os.path.splitdrive(str(root.resolve()))[1]).rstrip("\\") + "\\"
+        others = [lnk for lnk in links if os.path.normcase(lnk) != self_rel]
+        if not others:
+            return False
+        return all(
+            not os.path.normcase(lnk).startswith(root_rel)
+            and Path(lnk).parent.name.casefold() == ".tmp.driveupload"
+            for lnk in others
+        )
+    except Exception:
+        return False
+
+
 def check_fs_structural_conflict(root, paths):
     """Reject aliases, reparse points and file/ancestor collisions before any write."""
     import stat
@@ -160,7 +206,8 @@ def check_fs_structural_conflict(root, paths):
             if index and not any(child.name == part for child in current.parent.iterdir()):
                 raise ValueError("PATH_ALIAS: " + relative)
             if leaf:
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                if not stat.S_ISREG(info.st_mode) or (
+                        info.st_nlink != 1 and not _only_cloud_sync_hardlinks(current, root)):
                     raise ValueError("UNSAFE_FILE: " + relative)
             elif not stat.S_ISDIR(info.st_mode):
                 raise ValueError("PATH_CONFLICT: " + relative)

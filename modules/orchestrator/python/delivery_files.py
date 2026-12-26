@@ -79,8 +79,44 @@ def is_allowed_product_file(relative: str | Path, contract: dict) -> bool:
     return False
 
 
+def _spec_declared_paths(root: Path) -> set[str]:
+    """收集冻结 spec.json 中显式声明的 write_paths 与 deliverables.files 路径。"""
+    spec_path = root / "spec.json"
+    if not spec_path.is_file():
+        return set()
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(spec, dict):
+        return set()
+    declared: set[str] = set()
+    raw_paths: list[str] = []
+    for mod in spec.get("modules") or []:
+        if isinstance(mod, dict):
+            for p in mod.get("write_paths") or []:
+                if isinstance(p, str):
+                    raw_paths.append(p)
+    for container in (spec.get("deliverables"), (spec.get("delivery_contract") or {}).get("deliverables")):
+        if isinstance(container, dict):
+            for item in container.get("files") or []:
+                if isinstance(item, dict) and isinstance(item.get("path"), str):
+                    raw_paths.append(item["path"])
+    import file_scope
+    for raw in raw_paths:
+        text = raw.strip().replace("\\", "/")
+        if not text or any(ch in text for ch in "*?<>|"):
+            continue
+        try:
+            declared.add(file_scope.normalize(text))
+        except ValueError:
+            continue
+    return declared
+
+
 def canonical_product_files(root: str | Path, contract: dict) -> list[str]:
     root = Path(root).resolve()
+    extra_allowed = _spec_declared_paths(root)
     rows = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
@@ -88,7 +124,7 @@ def canonical_product_files(root: str | Path, contract: dict) -> list[str]:
         relative = path.relative_to(root)
         if excluded(relative):
             continue
-        if not is_allowed_product_file(relative, contract):
+        if not is_allowed_product_file(relative, contract) and relative.as_posix() not in extra_allowed:
             continue
         rows.append(relative.as_posix())
     return rows
@@ -96,6 +132,7 @@ def canonical_product_files(root: str | Path, contract: dict) -> list[str]:
 
 def unexpected_product_files(root: str | Path, contract: dict) -> list[str]:
     root = Path(root).resolve()
+    extra_allowed = _spec_declared_paths(root)
     rows = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
@@ -103,7 +140,7 @@ def unexpected_product_files(root: str | Path, contract: dict) -> list[str]:
         relative = path.relative_to(root)
         if excluded(relative):
             continue
-        if not is_allowed_product_file(relative, contract):
+        if not is_allowed_product_file(relative, contract) and relative.as_posix() not in extra_allowed:
             rows.append(relative.as_posix())
     return rows
 

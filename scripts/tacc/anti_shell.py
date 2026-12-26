@@ -146,13 +146,28 @@ def _dispatch_tables(tree: ast.Module, aliases: dict[str, str]) -> dict[str, lis
     """模块级路由表：以 (模块对象, '导出名') 登记的条目及可选路由键。"""
     tables: dict[str, list[dict[str, Any]]] = {}
 
-    def pair(node: ast.AST) -> tuple[str, str] | None:
-        if not isinstance(node, (ast.Tuple, ast.List)) or len(node.elts) < 2:
+    def pair(node: ast.AST) -> tuple[str, str, bool] | None:
+        if isinstance(node, ast.Attribute):
+            full = _call_path(node, aliases)
+            if full and "." in full:
+                mod, _, exp = full.rpartition(".")
+                if mod and exp:
+                    return mod, exp, True
             return None
-        module = _static_module_name(node.elts[0], aliases)
-        export = node.elts[1]
-        if module and isinstance(export, ast.Constant) and isinstance(export.value, str):
-            return module, export.value
+        if not isinstance(node, (ast.Tuple, ast.List)) or not node.elts:
+            return None
+        if len(node.elts) >= 2:
+            module = _static_module_name(node.elts[0], aliases)
+            export = node.elts[1]
+            if module and isinstance(export, ast.Constant) and isinstance(export.value, str):
+                return module, export.value, False
+        for elt in node.elts:
+            if isinstance(elt, ast.Attribute):
+                full = _call_path(elt, aliases)
+                if full and "." in full:
+                    mod, _, exp = full.rpartition(".")
+                    if mod and exp:
+                        return mod, exp, True
         return None
 
     for statement in tree.body:
@@ -168,13 +183,13 @@ def _dispatch_tables(tree: ast.Module, aliases: dict[str, str]) -> dict[str, lis
                 found = pair(item)
                 if found:
                     entries.append({"module": found[0], "export": found[1],
-                                    "route": _route_key(key)})
+                                    "route": _route_key(key), "direct": found[2]})
         elif isinstance(value, (ast.Tuple, ast.List)):
             for item in value.elts:
                 found = pair(item)
                 if found:
                     entries.append({"module": found[0], "export": found[1],
-                                    "route": None})
+                                    "route": None, "direct": found[2]})
         if not entries:
             continue
         for target in targets:
@@ -236,10 +251,13 @@ def _normalize_runtime_evidence(runtime_evidence):
 
 class _CallCollector(ast.NodeVisitor):
     def __init__(self, aliases: dict[str, str], *, skip_defs: bool,
-                 tables: dict[str, list[dict[str, Any]]] | None = None) -> None:
+                 tables: dict[str, list[dict[str, Any]]] | None = None,
+                 server_classes: set[str] | None = None) -> None:
         self.aliases = aliases
         self.skip_defs = skip_defs
         self.tables = tables or {}
+        self.server_classes = set(server_classes or {"http.server.HTTPServer", "http.server.ThreadingHTTPServer"})
+        self.server_vars: set[str] = set()
         self.paths: list[str] = []
         self.disabled = 0
         self.table_vars: dict[str, str] = {}
@@ -335,7 +353,19 @@ class _CallCollector(ast.NodeVisitor):
             for item in target.elts:
                 self._set_handler_vars(item, table)
 
+    def _is_server_expr(self, node: ast.AST) -> bool:
+        path = _call_path(node, self.aliases)
+        if path and path in self.server_classes:
+            return True
+        if isinstance(node, ast.Name) and node.id in self.server_vars:
+            return True
+        if isinstance(node, ast.IfExp):
+            return self._is_server_expr(node.body) or self._is_server_expr(node.orelse)
+        return False
+
     def _bind(self, target: ast.AST, value: ast.AST) -> None:
+        if isinstance(target, ast.Name) and self._is_server_expr(value):
+            self.server_vars.add(target.id)
         table = self._lookup_table(value)
         if table:
             self.lookup_tables.add(table)
@@ -373,6 +403,10 @@ class _CallCollector(ast.NodeVisitor):
                     self.fetched_tables.add(table)
             if isinstance(node.func, ast.Name) and node.func.id in self.handler_vars:
                 self.called_tables.add(self.handler_vars[node.func.id])
+            elif isinstance(node.func, ast.Name) and node.func.id in self.table_vars:
+                table = self.table_vars[node.func.id]
+                if any(entry.get("direct") for entry in self.tables.get(table, [])):
+                    self.called_tables.add(table)
             elif isinstance(node.func, ast.Call):
                 status, table = self._find_getattr(node.func)
                 if status == "resolved" and table:
@@ -380,7 +414,8 @@ class _CallCollector(ast.NodeVisitor):
             path = _call_path(node.func, self.aliases)
             if path:
                 self.paths.append(path)
-                if path in {"http.server.HTTPServer", "http.server.ThreadingHTTPServer"}:
+                if path in self.server_classes or (
+                        isinstance(node.func, ast.Name) and node.func.id in self.server_vars):
                     handler = (node.args[1] if len(node.args) > 1 else next(
                         (kw.value for kw in node.keywords if kw.arg == "RequestHandlerClass"), None))
                     if isinstance(handler, ast.Name):
@@ -405,11 +440,29 @@ def _module_defs(tree: ast.Module) -> dict[str, ast.AST]:
     return defs
 
 
+def _server_classes(tree: ast.Module, aliases: dict[str, str]) -> set[str]:
+    classes = {"http.server.HTTPServer", "http.server.ThreadingHTTPServer"}
+    changed = True
+    while changed:
+        changed = False
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef) or node.name in classes:
+                continue
+            for base in node.bases:
+                base_path = _call_path(base, aliases)
+                if base_path in classes:
+                    classes.add(node.name)
+                    changed = True
+                    break
+    return classes
+
+
 def _reachable_calls(tree: ast.Module, aliases: dict[str, str],
                      entry: str = "") -> tuple[list[str], dict[str, Any]]:
     """Only calls reachable from module level or entry functions count."""
     defs = _module_defs(tree)
     tables = _dispatch_tables(tree, aliases)
+    servers = _server_classes(tree, aliases)
     merged = {"called": set(), "fetched": set(), "lookup": set(), "unresolved": set()}
 
     def merge(collector: _CallCollector) -> None:
@@ -420,7 +473,7 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str],
 
     paths: list[str] = []
     pending: list[str] = [entry] if entry else []
-    module_collector = _CallCollector(aliases, skip_defs=True, tables=tables)
+    module_collector = _CallCollector(aliases, skip_defs=True, tables=tables, server_classes=servers)
     for statement in tree.body:
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
@@ -452,7 +505,7 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str],
             owner = name.rsplit(".", 1)[0]
             local_aliases["self"] = owner
             local_aliases["cls"] = owner
-        collector = _CallCollector(local_aliases, skip_defs=True, tables=tables)
+        collector = _CallCollector(local_aliases, skip_defs=True, tables=tables, server_classes=servers)
         for statement in getattr(defs[name], "body", []):
             collector.visit(statement)
         merge(collector)
@@ -609,14 +662,16 @@ def check(project_root: str | Path, scaffold: dict[str, Any],
 
     if not entry.is_file():
         return {"status": "failed", "code": "ENTRY_MISSING",
-                "message": f"入口文件不存在：{entry_rel}", "issues": [],
+                "message": f"入口文件不存在：{entry_rel}",
+                "issues": [{"code": "ENTRY_MISSING", "detail": f"入口文件不存在：{entry_rel}"}],
                 "modules": [], "pending_verification": []}
     try:
-        source = entry.read_text(encoding="utf-8")
+        source = entry.read_text(encoding="utf-8-sig")
         tree = ast.parse(source, filename=str(entry))
     except (OSError, UnicodeDecodeError, SyntaxError) as error:
         return {"status": "failed", "code": "ENTRY_UNREADABLE",
-                "message": f"入口不可解析：{error}", "issues": [],
+                "message": f"入口不可解析：{error}",
+                "issues": [{"code": "ENTRY_UNREADABLE", "detail": f"入口不可解析：{error}"}],
                 "modules": [], "pending_verification": []}
 
     package = _package_of(entry_rel, scaffold.get("root_package"))
@@ -638,8 +693,15 @@ def check(project_root: str | Path, scaffold: dict[str, Any],
                 raise ValueError("PUBLIC_API_NOT_CALLED")
         except (ValueError, OSError, SyntaxError) as exc:
             issues.append({"code": "INVALID_PACKAGE", "detail": str(exc)})
+    entry_norm = Path(str(entry_rel)).as_posix()
+    file_by_id = {
+        str(m.get("module_id") or ""): Path(str(m.get("file_path") or "")).as_posix()
+        for m in scaffold.get("modules", []) if isinstance(m, dict)
+    }
     module_rows = []
     for module_id in required_ids:
+        if file_by_id.get(module_id) == entry_norm:
+            continue
         imported_path = paths.get(module_id)
         if not imported_path:
             issues.append({"code": "MODULE_UNKNOWN", "module_id": module_id,

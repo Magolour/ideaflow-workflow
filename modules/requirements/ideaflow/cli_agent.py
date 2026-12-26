@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Any
 
 from .agents import LLMAgent
@@ -678,16 +679,31 @@ class CLIAgent:
 
         transport_chars: list[int | None] = [None]
 
+        _TRANSIENT_CLI_RE = re.compile(
+            r"\bEOF\b|tls handshake eof|connection reset|econnreset|etimedout|broken pipe",
+            re.IGNORECASE,
+        )
+
         def transport(messages, temperature, _json_mode):
-            try:
-                response = _call(profile, messages, stage=stage, role=role.id,
-                                 temperature=temperature, control=self.control, session=session)
-            except ContractError as error:
-                if error.code != "CLI_SESSION_EXPIRED" or session is None:
+            attempts = 0
+            while True:
+                try:
+                    response = _call(profile, messages, stage=stage, role=role.id,
+                                     temperature=temperature, control=self.control, session=session)
+                    break
+                except ContractError as error:
+                    if error.code == "CLI_SESSION_EXPIRED" and session is not None:
+                        session["id"] = None
+                        response = _call(profile, messages, stage=stage, role=role.id,
+                                         temperature=temperature, control=self.control, session=session)
+                        break
+                    if (error.code in {"CLI_EXIT_FAILED", "CLI_NETWORK_UNAVAILABLE"}
+                            and attempts < max(0, int(profile.retries))
+                            and _TRANSIENT_CLI_RE.search(str(error.message or ""))):
+                        attempts += 1
+                        time.sleep(1.5 * attempts)
+                        continue
                     raise
-                session["id"] = None
-                response = _call(profile, messages, stage=stage, role=role.id,
-                                 temperature=temperature, control=self.control, session=session)
             transport_chars[0] = getattr(_TRANSPORT_STATE, "stdout_chars", None)
             return response
 

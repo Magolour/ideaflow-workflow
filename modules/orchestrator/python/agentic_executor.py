@@ -154,7 +154,7 @@ def _workbuddy_agentic_command(command: list[str], model: str) -> list[str]:
     argv = list(command)
     if "-p" not in argv and "--print" not in argv:
         argv.append("-p")
-    argv += ["--permission-mode", "acceptEdits", "--tools", "default",
+    argv += ["--permission-mode", "bypassPermissions", "-y", "--tools", "default",
              "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
     if model:
         argv += ["--model", model]
@@ -384,7 +384,7 @@ def _run_cli(out_dir, prompt, timeout):
         raise AgenticExecutionError("CLI_START_FAILED", str(exc)) from exc
 
 
-def _default_timeout(default: int = 480) -> int:
+def _default_timeout(default: int = 600) -> int:
     raw = os.getenv("IDEAFLOW_AGENTIC_TIMEOUT", "").strip()
     if raw:
         try:
@@ -444,10 +444,18 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
     before = {p: p.read_bytes() for p in targets if p.is_file()}
     acc = [a for a in spec.get("acceptance", []) if isinstance(a, dict)
            and a.get("id") in module.get("acceptance_ids", [])]
+    req_ids = set(module.get("requirement_ids") or task.get("requirement_refs") or [])
+    matched_reqs = [
+        {k: r.get(k) for k in ("id", "name", "text", "rules", "exceptions") if r.get(k)}
+        for r in (spec.get("requirements") or [])
+        if isinstance(r, dict) and r.get("id") in req_ids
+    ]
     schema_owner = scaffold_contract.identify_shared_schema_owner(spec, build.get("scaffold"))
     schema_rule = scaffold_contract.shared_schema_prompt_rule(spec, build.get("scaffold"), module)
     context = {k: task.get(k) for k in ("task_id", "name", "requirement_refs", "acceptance_items")}
     context.update(module=module, acceptance=acc, write_paths=paths)
+    if matched_reqs:
+        context["requirements"] = matched_reqs
     change_ctx = task.get("change_context")
     if isinstance(change_ctx, dict) and change_ctx:
         context["confirmed_change"] = change_ctx
@@ -474,6 +482,16 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
                    "保留字符串 ID。认证按冻结需求选择登录表单、会话 Cookie、Bearer 令牌、"
                    "角色切换或账号选择器（兼容 DEC-02）。切换须重新鉴权、清除旧凭据与缓存、"
                    "刷新身份和权限数据，退出后旧会话失效，越权返回 401/403，不自行增加登录限制。")
+    entry_file = str(((build.get("scaffold") or {}).get("assembly") or {}).get("entry_file") or "")
+    profile = build.get("profile") or {}
+    if profile.get("capability") == "web_service" and entry_file and entry_file in paths:
+        health_path = str((profile.get("web") or {}).get("health_path") or "/api/health")
+        prompt += (
+            f"\n【Web 服务入口运行契约】{entry_file} 必须支持命令行参数 `--host`（默认 127.0.0.1）和 "
+            f"`--port`（默认读取环境变量 PORT 或 8000，允许以任意临时空闲端口启动）；"
+            f"必须提供 `GET {health_path}` 健康检查端点返回 HTTP 200 JSON（如 `{{\"status\": \"ok\"}}`），且 `GET /` 返回 HTTP 200 首页；"
+            "传入 `--port` 或环境变量 `IDEAFLOW_NO_BROWSER` 时不自动调用 `webbrowser.open()`。"
+        )
     if not has_py:
         prompt += "\n先阅读已有文件，增量实现当前模块，保留其他模块已实现的行为与 DOM。"
     design_prompt = design_guide.build_design_prompt(
@@ -1779,6 +1797,7 @@ def build_agentic_case_mapping(out_dir: Path, spec: dict, scaffold: dict, profil
     originals = {m["id"]: m for m in spec.get("modules", [])}
     all_acc_ids = [r["id"] for r in rows]
     candidates = {}
+    extra_category_refs: list[tuple[str, str]] = []
     topics = {r["id"]: _terms([r.get(k) for k in ("criterion", "input", "expected", "errors")])
               for r in rows}
     numbers = {r["id"]: set(re.findall(r"(?<![A-Za-z0-9])\d+(?!\d)",
@@ -1808,7 +1827,8 @@ def build_agentic_case_mapping(out_dir: Path, spec: dict, scaffold: dict, profil
                 raise AgenticExecutionError("INVALID_CASE_MAPPING", ref)
             targets = tagged or defaults
             if category and len(targets) == 1 and category not in categories[targets[0]]:
-                raise AgenticExecutionError("INVALID_CASE_MAPPING", ref)
+                extra_category_refs.append((targets[0], ref))
+                continue
             body = ast.unparse(ast.Module(body=node.body, type_ignores=[]))
             title, content = _terms(method), _terms(body)
             signals = {category: 100} if category else _scenario_signals(method, body)
@@ -1830,6 +1850,9 @@ def build_agentic_case_mapping(out_dir: Path, spec: dict, scaffold: dict, profil
                         if kind == "error" and "PermissionError" in body and "403" in numbers[acc]:
                             score += 12
                         candidates.setdefault((acc, kind), []).append((score, ref, module["module_id"]))
+    for acc_id, ref in extra_category_refs:
+        if not all((acc_id, kind) in candidates for kind in categories.get(acc_id, ())):
+            raise AgenticExecutionError("INVALID_CASE_MAPPING", ref)
     for (acc, kind), (ref, mid) in _assign_methods(candidates).items():
         add([acc], kind, ref, "unit", module_ids=[mid],
             executor="cli", execution={}, expected={"exit_code": 0})

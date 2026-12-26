@@ -393,6 +393,9 @@ def _normalize_product(raw: Any, idea: str, *, user_text: str | None = None) -> 
         result["delivery_contract"] = normalize_delivery_contract(
             raw.get("delivery_contract"), idea=idea, platform=platform,
             user_text=user_text)
+    for preserved_key in ("engineering_tasks", "fact_checks"):
+        if isinstance(raw.get(preserved_key), list):
+            result[preserved_key] = deepcopy(raw[preserved_key])
     return _normalize_requirement_refs(result)
 
 
@@ -450,11 +453,21 @@ def delivery_field_reference() -> dict[str, Any]:
     }
 
 
+_BINARY_ARTIFACT_RE = re.compile(r"\.(?:exe|dll|msi|dmg|apk)(?:\b|[）)\s]|$)", re.IGNORECASE)
+
+
+def _has_binary_artifact(text: str) -> bool:
+    return bool(_BINARY_ARTIFACT_RE.search(str(text or "")))
+
+
 def _rel_entry(value: Any, path: str) -> str:
     text = _text(value, path, required=False)
     if not text:
         return ""
-    if text.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", text) or ".." in text.replace("\\", "/").split("/"):
+    if (text.startswith(("/", "\\"))
+            or re.match(r"^[A-Za-z]:", text)
+            or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", text)
+            or ".." in text.replace("\\", "/").split("/")):
         raise ContractError("INVALID_FIELD", "入口必须是工程内相对路径", path)
     return text.replace("\\", "/")
 
@@ -719,6 +732,11 @@ def normalize_delivery_contract(raw: Any, *, idea: str = "",
     if delivery == "single_file" and len(required_artifacts) > 1:
         conflict("delivery=single_file 不能声明多个 required_artifacts",
                  "required_artifacts")
+    if _has_binary_artifact(entry):
+        conflict("交付入口不支持预编译二进制可执行组件（.exe/.dll/.msi 等），请改为源码入口", "entry")
+    if any(_has_binary_artifact(item) for item in required_artifacts):
+        conflict("required_artifacts 不支持预编译二进制可执行组件（.exe/.dll/.msi 等），请改为源码/静态资源产物",
+                 "required_artifacts")
 
     decisions: list[dict[str, Any]] = []
     for field in DELIVERY_REQUIRED_FIELDS:
@@ -939,6 +957,14 @@ def validate_frozen_delivery_contract(raw: Any, *, context: str = "") -> dict[st
     if app_type == "cli" and delivery == "service":
         raise ContractError("DELIVERY_CONFLICT", "命令行交付不能使用 service 交付方式",
                             f"{path}.delivery")
+    if _has_binary_artifact(entry):
+        raise ContractError("DELIVERY_CONFLICT",
+                            "交付入口不支持预编译二进制可执行组件（.exe/.dll/.msi 等）",
+                            f"{path}.entry")
+    if any(_has_binary_artifact(item) for item in required_artifacts):
+        raise ContractError("DELIVERY_CONFLICT",
+                            "required_artifacts 不支持预编译二进制可执行组件（.exe/.dll/.msi 等）",
+                            f"{path}.required_artifacts")
     capability = ("cli" if app_type == "cli" else
                   "static_web" if not bool_values["allows_backend"] else "web_service")
     contract = {

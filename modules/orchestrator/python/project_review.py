@@ -19,12 +19,13 @@ from delivery_files import excluded as delivery_excluded
 
 REVIEW_VERSION = "final-review-v1"
 MAX_FILE_CHARS = 4500
+MAX_SHARD_FILE_CHARS = 20000
 MAX_SMALL_PROJECT_FILE_CHARS = 40000
 MAX_TOTAL_FILE_CHARS = 85000
 MAX_FILES = 160
 SHARD_PROMPT_THRESHOLD = 60000
 SHARD_MULTI_MODULE_THRESHOLD = 36000
-SHARD_FILE_CHAR_BUDGET = 26000
+SHARD_FILE_CHAR_BUDGET = 60000
 TEXT_SUFFIXES = {
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
     ".java", ".kt", ".kts", ".go", ".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
@@ -182,8 +183,8 @@ def project_files(root) -> tuple[list[dict], dict]:
     )
     per_file_limit = (
         min(MAX_SMALL_PROJECT_FILE_CHARS,
-            max(MAX_FILE_CHARS, MAX_TOTAL_FILE_CHARS // max(1, text_candidate_count)))
-        if text_candidate_count <= 6 else MAX_FILE_CHARS
+            max(MAX_SHARD_FILE_CHARS, MAX_TOTAL_FILE_CHARS // max(1, text_candidate_count)))
+        if text_candidate_count <= 6 else MAX_SHARD_FILE_CHARS
     )
     for path in candidates:
         relative = path.relative_to(root)
@@ -870,8 +871,8 @@ def _load_full_file_map(root: Path) -> dict[str, dict]:
     )
     per_file_limit = (
         min(MAX_SMALL_PROJECT_FILE_CHARS,
-            max(MAX_FILE_CHARS, MAX_TOTAL_FILE_CHARS // max(1, text_candidate_count)))
-        if text_candidate_count <= 6 else MAX_FILE_CHARS
+            max(MAX_SHARD_FILE_CHARS, MAX_TOTAL_FILE_CHARS // max(1, text_candidate_count)))
+        if text_candidate_count <= 6 else MAX_SHARD_FILE_CHARS
     )
     for path in all_paths:
         relative = path.relative_to(root)
