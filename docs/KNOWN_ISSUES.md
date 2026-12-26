@@ -29,6 +29,15 @@
 | 规格级设计缺陷的自动补齐仍有限 | 草案阶段已支持缺 `design`、接口、共享资源、依赖或交付路径时的定向补齐、有限预算与失败上下文保存；规格自审查发现设计缺口时会生成 `design_repair_tasks` 并以 `design_pending` 状态停止，尚未自动重写规格级设计。本轮只做离线/回放回归，未重新运行真实模型全流程。 | 成员 2 |
 | 讨论中业务变更的真实模型效果 | 队列、去重、过期绑定、阶段边界接线与原子候选已落地；人工输入区分明确变更/问题/普通建议，先保存原文并生成绑定来源版本/哈希/序号的修改预览，待人工确认、补充或撤回后才提交候选基线；确认不等于独立复核通过或发布，仍需既有复核与门禁。请求状态覆盖已收到、生成预览中、待确认、候选待复核、已落实、需补充、处理受阻、已撤回；确认前相关内容变化会重新核对/生成预览。修订按问题保存合法候选并只补缺失项；验收结构检查保留稳定 ACC ID，语义变化交由独立复核，无依据删除与硬约束冲突继续阻断；删除了词语/数字相似度直接裁决冲突的分支。等待修改预览确认时任务进入 `awaiting_human`（不记为门禁失败、不进入快照/规格并释放执行线程），确认、补充或撤回后自动复用唯一恢复任务或从磁盘检查点恢复，不重置预算、不重复应用；确认必须携带预览编号、来源版本与哈希。初稿明确要求不再自动追加不完整空壳条目，改为保存原话覆盖待办并做语义定向分析（关联已有条目或生成完整条目）；恢复按来源分流，只有原始批次缺陷才进入批次重生成，程序补充条目与人工变更条目不做批次索引强校验，旧 `sources=explicit:idea` 保持兼容；确认预览恢复先在候选副本应用成功，再处理不完整条目与发布门禁。离线回归覆盖等待/自动恢复/重启后从磁盘恢复、覆盖待办分析、来源分流与原始批次损坏识别、确认预览候选应用/复核与内部失败持久化、两种业务预览确认、撤回、补充、过期预览、格式失败阻断、批次缺项恢复、验收改写复核、拒绝无依据删除及重复/恢复幂等；真实模型下的跨领域效果仍需补测 | 成员 2 |
 
+## 已解决（2026-12-26 P0 验收前稳定性收口）
+
+| 原问题 | 修复现状 | 证据 |
+| --- | --- | --- |
+| 交付页 `final_review.status == manual_required`（`blocking == 0`）禁灰无指引 | 保持 `delivery_gate()` 原始防篡改门禁零变更，前端交付页新增「人工复核指引卡」（展示异常摘要、跳转「验收证据」查看报告、一键重新运行最终评审与退回/返修指引）；受控人工复核签收排入验收后 P1-0 | `modules/visualization/web/app.js`；`tests/test_visualization.py` |
+| `review_defects_pending` 状态下全屏 `#overlay` 遮挡背后按钮 | 精确豁免 `stopReason === "review_defects_pending"`，降级为页内非阻断修订横幅，其余 `error` 状态仍保持全屏遮罩 | `modules/visualization/web/app.js`；`tests/test_visualization.py` |
+| 切换工程偶发 `/api/progress` `409 CHANGE_WRITER_ACTIVE` 抖动与 `#projectSel` 失败不回正 | 切换期间禁启新轮询 + 起止双递增 `workspaceGeneration` + 仅本地切换静默 409、外部冲突有界重试 3 次并同步；`#projectSel.value` 移出 `dataset.sig` 缓存块确保失败立即回正 | `modules/visualization/web/app.js`；`tests/test_visualization.py` |
+| `ui_polish` CSS 括号校验误判字符串花括号；最终评审纯 CSS 返修存在越权修改后端 `app.py` 风险 | `_css_braces_balanced` 改为词法跳过字符串/转义/注释；`_schedule_final_review_repair` 对纯 CSS 分组实施「分组级 `before_group`/`after_group` 白名单校验 + 提交前批次全量校验」双层硬隔离，非 Agentic 路径默认转人工 | `modules/orchestrator/python/ui_polish.py`、`agent.py`；`tests/test_ui_polish.py`、`tests/test_project_review.py` |
+
 ## 已解决（2026-11-26 复核）
 
 | 原限制 | 现状 | 证据 |

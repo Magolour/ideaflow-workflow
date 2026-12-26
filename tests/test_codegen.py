@@ -600,6 +600,79 @@ class WorkbenchCodegenIntegrationTest(unittest.TestCase):
         self.assertEqual(agent._acceptance_for_task(task), "unverified")
         self.assertIn("CODEGEN", evidence["stdout_tail"])
 
+    def test_bare_container_contract_accepts_parameterized_generics_only(self):
+        """裸容器契约（dict/list/tuple 等）允许同类型参数化泛型细化，严禁反向放宽、跨类型或顶层联合 None。"""
+        import codegen
+
+        positive_pairs = [
+            ("dict", "dict[str, Any]"),
+            ("dict", "dict[str, str]"),
+            ("dict", "Dict[str, Any]"),
+            ("list", "list[dict]"),
+            ("list", "list[dict[str, Any]]"),
+            ("tuple", "tuple[int, str]"),
+        ]
+        for expected, actual in positive_pairs:
+            self.assertTrue(
+                codegen._annotation_compatible(expected, actual),
+                f"Expected {expected} to accept {actual}",
+            )
+
+        negative_pairs = [
+            ("dict[str, int]", "dict"),
+            ("dict[str, int]", "dict[str, str]"),
+            ("dict", "list[dict]"),
+            ("dict", "dict[str, Any] | None"),
+        ]
+        for expected, actual in negative_pairs:
+            self.assertFalse(
+                codegen._annotation_compatible(expected, actual),
+                f"Expected {expected} to reject {actual}",
+            )
+
+    def test_contextmanager_decorator_accepts_iterator_and_generator_returns(self):
+        """@contextmanager 修饰函数标注 Iterator[T] / Generator[T, None, None] 应兼容 ContextManager[T]，未修饰或类型不匹配仍拒绝。"""
+        import ast
+        import codegen
+
+        export = {
+            "name": "open_session",
+            "signature": "open_session(epoch: int | None, write: bool) -> ContextManager[StoreSession]",
+        }
+        src_ok = (
+            "from contextlib import contextmanager\n"
+            "@contextmanager\n"
+            "def open_session(epoch: int | None, write: bool) -> Iterator[StoreSession]:\n"
+            "    yield None\n"
+        )
+        fn_ok = ast.parse(src_ok).body[1]
+        self.assertEqual(codegen._signature_problems(export, fn_ok), [])
+
+        src_gen_ok = (
+            "@contextlib.contextmanager\n"
+            "def open_session(epoch: int | None, write: bool) -> Generator[StoreSession, None, None]:\n"
+            "    yield None\n"
+        )
+        fn_gen_ok = ast.parse(src_gen_ok).body[0]
+        self.assertEqual(codegen._signature_problems(export, fn_gen_ok), [])
+
+        # Without @contextmanager decorator, Iterator[StoreSession] must still be rejected
+        src_no_dec = (
+            "def open_session(epoch: int | None, write: bool) -> Iterator[StoreSession]:\n"
+            "    yield None\n"
+        )
+        fn_no_dec = ast.parse(src_no_dec).body[0]
+        self.assertTrue(codegen._signature_problems(export, fn_no_dec))
+
+        # Wrong yielded type must still be rejected
+        src_wrong_inner = (
+            "@contextmanager\n"
+            "def open_session(epoch: int | None, write: bool) -> Iterator[OtherSession]:\n"
+            "    yield None\n"
+        )
+        fn_wrong_inner = ast.parse(src_wrong_inner).body[0]
+        self.assertTrue(codegen._signature_problems(export, fn_wrong_inner))
+
 
 if __name__ == "__main__":
     unittest.main()

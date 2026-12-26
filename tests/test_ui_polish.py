@@ -150,6 +150,30 @@ class UiPolishTest(unittest.TestCase):
             self.assertIn("startBtn", res["reason"])
             self.assertEqual((root / "index.html").read_text(encoding="utf-8"), orig_html)
 
+    def test_css_braces_balanced_handles_strings_comments_and_escapes(self):
+        valid_cases = [
+            '.a::before { content: "{"; }',
+            '.b::after { content: "}"; }',
+            '.c { content: "/* example */"; }',
+            '/* { } */ body { margin: 0; }',
+            r'.d::before { content: "\"{"; }',
+            r'.e::before { content: "\\"; }',
+            r'.\{escaped\} { color: red; }',
+            ".f::after { content: '}'; }",
+        ]
+        for css in valid_cases:
+            self.assertTrue(ui_polish._css_braces_balanced(css), f"Expected valid CSS: {css}")
+
+        invalid_cases = [
+            'body { color: red;',
+            'body } { color: red; }',
+            '.a { content: "unclosed; }',
+            "/* unclosed comment body { color: red; }",
+            '.a { content: "\\"',
+        ]
+        for css in invalid_cases:
+            self.assertFalse(ui_polish._css_braces_balanced(css), f"Expected invalid CSS: {css}")
+
 
 if __name__ == "__main__":
     unittest.main()

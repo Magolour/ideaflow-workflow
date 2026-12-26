@@ -5494,6 +5494,11 @@ class RealtimeAgent:
         agentic = bool(self._build and self._build.get("mode") == "agentic" and not self.mock)
         entry_file = str((scaffold.get("assembly") or {}).get("entry_file")
                          or profile.get("entry_file") or "")
+        import execution_contract
+        before_work = execution_contract.workspace_files(work)
+        has_pure_css_group = False
+        batch_allowed_paths: set[str] | None = set()
+        batch_aborted = False
         for identifier, group in groups.items():
             module = group["module"]
             failure = {
@@ -5504,13 +5509,85 @@ class RealtimeAgent:
                 },
                 "summary": review.get("summary") or "最终语义评审发现问题",
             }
+            group_finding_files = [
+                str(f.get("file") or "").replace("\\", "/").lstrip("./")
+                for f in group["findings"]
+                if isinstance(f, dict) and str(f.get("file") or "").strip()
+            ]
+            is_pure_css_group = (
+                identifier not in {"deterministic:docs", "deterministic:artifacts"}
+                and bool(group_finding_files)
+                and all(p.lower().endswith(".css") for p in group_finding_files)
+            )
+            css_whitelist: list[str] = []
+            before_group: dict[str, str] = {}
+            before_group_bytes: dict[str, bytes] = {}
+            if is_pure_css_group:
+                has_pure_css_group = True
+                if not agentic:
+                    unrepairable.append(f"{identifier}: 非 Agentic 路径未证明纯样式写入隔离，已停止自动返修转人工")
+                    failures.append(f"{identifier}: 纯样式返修需人工处理（非 Agentic 路径）")
+                    continue
+                try:
+                    for rel in dict.fromkeys(group_finding_files):
+                        resolved = file_scope.resolve_inside(work, rel)
+                        norm_rel = resolved.relative_to(Path(work).resolve()).as_posix()
+                        if norm_rel not in css_whitelist:
+                            css_whitelist.append(norm_rel)
+                except ValueError as exc:
+                    failures.append(f"{identifier}: PATH_VIOLATION 非法样式路径：{exc}")
+                    batch_aborted = True
+                    break
+                before_group = execution_contract.workspace_files(work)
+                if not formal:
+                    before_group_bytes = {
+                        rel: (Path(work) / rel).read_bytes()
+                        for rel in before_group
+                        if (Path(work) / rel).is_file()
+                    }
+                if batch_allowed_paths is not None:
+                    batch_allowed_paths.update(css_whitelist)
+            else:
+                # Non-CSS group: record known module/entry paths if finite, else disable union narrowing for non-CSS
+                if batch_allowed_paths is not None:
+                    known_paths: set[str] = set(group_finding_files)
+                    if module is not None:
+                        if module.get("file_path"):
+                            known_paths.add(str(module["file_path"]).replace("\\", "/").lstrip("./"))
+                        for p in module.get("write_paths") or []:
+                            if isinstance(p, str) and p.strip():
+                                known_paths.add(p.replace("\\", "/").lstrip("./"))
+                        for p in agentic_executor._asset_paths(module):
+                            known_paths.add(str(p).replace("\\", "/").lstrip("./"))
+                    elif identifier == "entry" and entry_file:
+                        known_paths.add(entry_file.replace("\\", "/").lstrip("./"))
+                    if known_paths and identifier not in {"deterministic:docs", "deterministic:artifacts"}:
+                        batch_allowed_paths.update(known_paths)
+                    else:
+                        batch_allowed_paths = None
             is_non_python_entry = (
                 identifier == "entry"
                 and bool(entry_file)
                 and Path(entry_file).suffix.lower() != ".py"
             )
             try:
-                if identifier in {"deterministic:docs", "deterministic:artifacts"}:
+                if is_pure_css_group:
+                    repair_task = {
+                        "task_id": str((module or {}).get("task_id") or identifier),
+                        "name": (str((module or {}).get("responsibility") or identifier)
+                                 + "（纯样式返修：严禁修改非 CSS 文件与后端 .py 代码）"),
+                        "write_paths": list(css_whitelist),
+                        "design_refs": ([module["module_id"]]
+                                        if module and module.get("module_id") else []),
+                        "requirement_refs": list((module or {}).get("requirement_ids") or []),
+                        "repair_round": self._final_review_round,
+                    }
+                    result = agentic_executor.repair_task(
+                        work, self.spec or {}, self._build, repair_task,
+                        {"command": "repair:final_review",
+                         "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)},
+                        runner=self._agentic_runner("repair", f"{task_id}:{identifier}"))
+                elif identifier in {"deterministic:docs", "deterministic:artifacts"}:
                     result = workbench_tacc.apply_deterministic_review_repair(
                         work, scaffold, profile, identifier,
                         round_no=self._final_review_round)
@@ -5622,8 +5699,65 @@ class RealtimeAgent:
                                 round_no=self._final_review_round,
                                 spec=self.spec, profile=profile)
             except Exception as exc:  # noqa: BLE001 - 保留失败原因，继续尝试其他目标
+                if is_pure_css_group:
+                    # First line of defense: check whether work was already mutated outside whitelist before exception
+                    after_exc = execution_contract.workspace_files(work)
+                    bad_exc = sorted(
+                        rel for rel in (before_group.keys() | after_exc.keys())
+                        if before_group.get(rel) != after_exc.get(rel)
+                        and rel not in set(css_whitelist)
+                    )
+                    if bad_exc:
+                        if not formal and before_group_bytes:
+                            for rel in sorted(set(after_exc) - set(before_group)):
+                                stray = Path(work) / rel
+                                if stray.is_file():
+                                    try:
+                                        stray.unlink()
+                                    except OSError:
+                                        pass
+                            for rel, data in before_group_bytes.items():
+                                dst = Path(work) / rel
+                                if not dst.is_file() or dst.read_bytes() != data:
+                                    dst.parent.mkdir(parents=True, exist_ok=True)
+                                    dst.write_bytes(data)
+                        failures.append(f"{identifier}: PATH_VIOLATION 纯样式返修越权修改：{', '.join(bad_exc[:10])}")
+                        batch_aborted = True
+                        break
                 failures.append(f"{identifier}: {type(exc).__name__}: {exc}")
                 continue
+            if is_pure_css_group:
+                # Defense Layer 1 (per-group diff gate): strictly verify mutations against THIS group's CSS whitelist
+                after_group = execution_contract.workspace_files(work)
+                allowed_group_set = set(css_whitelist)
+                bad_paths: list[str] = []
+                for rel in sorted(before_group.keys() | after_group.keys()):
+                    if before_group.get(rel) == after_group.get(rel):
+                        continue
+                    try:
+                        file_scope.resolve_inside(work, rel)
+                    except ValueError:
+                        bad_paths.append(rel)
+                        continue
+                    if rel not in allowed_group_set:
+                        bad_paths.append(rel)
+                if bad_paths:
+                    if not formal and before_group_bytes:
+                        for rel in sorted(set(after_group) - set(before_group)):
+                            stray = Path(work) / rel
+                            if stray.is_file():
+                                try:
+                                    stray.unlink()
+                                except OSError:
+                                    pass
+                        for rel, data in before_group_bytes.items():
+                            dst = Path(work) / rel
+                            if not dst.is_file() or dst.read_bytes() != data:
+                                dst.parent.mkdir(parents=True, exist_ok=True)
+                                dst.write_bytes(data)
+                    failures.append(f"{identifier}: PATH_VIOLATION 纯样式返修越权修改非白名单文件：{', '.join(bad_paths[:10])}")
+                    batch_aborted = True
+                    break
             if result.get("proposal"):
                 proposals.append({"target": identifier, "proposal": result["proposal"]})
                 failures.append(f"{identifier}: 返修需要上游契约修订，不能直接编码修复")
@@ -5654,14 +5788,26 @@ class RealtimeAgent:
                     except Exception as exc:  # noqa: BLE001
                         rechecks.append({"target": identifier, "status": "failed",
                                          "detail": f"{type(exc).__name__}: {exc}"})
-        changed_any = bool(changed_paths)
+        changed_any = bool(changed_paths) and not batch_aborted
         failed_rechecks = [row for row in rechecks if row.get("status") not in {"passed", None}]
-        if formal and changed_any and not failed_rechecks and not proposals:
+        if not batch_aborted and has_pure_css_group and batch_allowed_paths is not None:
+            # Defense Layer 2 (batch pre-commit diff gate)
+            after_work = execution_contract.workspace_files(work)
+            batch_bad = sorted(
+                rel for rel in (before_work.keys() | after_work.keys())
+                if before_work.get(rel) != after_work.get(rel)
+                and rel not in batch_allowed_paths
+            )
+            if batch_bad:
+                failures.append(f"batch: PATH_VIOLATION 提交前全量校验发现越权文件：{', '.join(batch_bad[:10])}")
+                batch_aborted = True
+                changed_any = False
+        if formal and changed_any and not failed_rechecks and not proposals and not batch_aborted:
             if failures:
                 changed_any = False
             else:
                 repair_commit.commit_repair(self.out_dir, self.iteration_store.root, work)
-        task["status"] = "done" if changed_any and not failed_rechecks and not proposals else "failed"
+        task["status"] = "done" if changed_any and not failed_rechecks and not proposals and not batch_aborted else "failed"
         if not changed_any:
             task["last_error"] = "；".join(failures)[:400] or "返修未产生有效变更"
         elif failed_rechecks:

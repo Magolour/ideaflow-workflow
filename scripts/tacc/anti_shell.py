@@ -198,6 +198,45 @@ def _dispatch_tables(tree: ast.Module, aliases: dict[str, str]) -> dict[str, lis
     return tables
 
 
+def _local_dispatch_tables(tree: ast.Module, defs: dict[str, ast.AST]) -> dict[str, set[str]]:
+    """模块级本地路由表：登记本模块内函数名（含单层嵌套配置字典中的 handler）。"""
+    tables: dict[str, set[str]] = {}
+
+    def collect_names(node: ast.AST | None, depth: int = 0) -> set[str]:
+        if node is None or depth > 2:
+            return set()
+        if isinstance(node, ast.Name) and node.id in defs:
+            return {node.id}
+        if isinstance(node, ast.Dict):
+            found: set[str] = set()
+            for item in node.values:
+                found.update(collect_names(item, depth + 1))
+            return found
+        if isinstance(node, (ast.Tuple, ast.List)):
+            found = set()
+            for item in node.elts:
+                found.update(collect_names(item, depth + 1))
+            return found
+        return set()
+
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            targets, value = statement.targets, statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            targets, value = [statement.target], statement.value
+        else:
+            continue
+        if not isinstance(value, (ast.Dict, ast.Tuple, ast.List)):
+            continue
+        names = collect_names(value, 0)
+        if not names:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                tables[target.id] = set(names)
+    return tables
+
+
 def _module_exports(tree: ast.Module) -> set[str]:
     exports: set[str] = set()
     for node in tree.body:
@@ -252,10 +291,12 @@ def _normalize_runtime_evidence(runtime_evidence):
 class _CallCollector(ast.NodeVisitor):
     def __init__(self, aliases: dict[str, str], *, skip_defs: bool,
                  tables: dict[str, list[dict[str, Any]]] | None = None,
+                 local_tables: dict[str, set[str]] | None = None,
                  server_classes: set[str] | None = None) -> None:
         self.aliases = aliases
         self.skip_defs = skip_defs
         self.tables = tables or {}
+        self.local_tables = local_tables or {}
         self.server_classes = set(server_classes or {"http.server.HTTPServer", "http.server.ThreadingHTTPServer"})
         self.server_vars: set[str] = set()
         self.paths: list[str] = []
@@ -309,11 +350,21 @@ class _CallCollector(ast.NodeVisitor):
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                 and isinstance(node.func.value, ast.Name)
                 and node.func.attr in {"get", "pop", "setdefault"}
-                and node.func.value.id in self.tables):
+                and (node.func.value.id in self.tables or node.func.value.id in self.local_tables)):
             return node.func.value.id
         if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
-                and node.value.id in self.tables):
+                and (node.value.id in self.tables or node.value.id in self.local_tables)):
             return node.value.id
+        return None
+
+    def _lookup_table_field(self, node: ast.AST) -> str | None:
+        """Recognize nested field extraction from a looked-up route entry (e.g. spec['handler'])."""
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            return self.table_vars.get(node.value.id)
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.attr in {"get", "pop"}):
+            return self.table_vars.get(node.func.value.id)
         return None
 
     def _find_getattr(self, node: ast.AST) -> tuple[str | None, str | None]:
@@ -376,6 +427,11 @@ class _CallCollector(ast.NodeVisitor):
             self.lookup_tables.add(table)
             self._set_table_vars(target, table)
             return
+        field_table = self._lookup_table_field(value)
+        if field_table:
+            self.fetched_tables.add(field_table)
+            self._set_handler_vars(target, field_table)
+            return
         status, table = self._find_getattr(value)
         if status == "resolved" and table:
             self.fetched_tables.add(table)
@@ -405,7 +461,13 @@ class _CallCollector(ast.NodeVisitor):
                 self.called_tables.add(self.handler_vars[node.func.id])
             elif isinstance(node.func, ast.Name) and node.func.id in self.table_vars:
                 table = self.table_vars[node.func.id]
-                if any(entry.get("direct") for entry in self.tables.get(table, [])):
+                if (any(entry.get("direct") for entry in self.tables.get(table, []))
+                        or table in self.local_tables):
+                    self.called_tables.add(table)
+            elif self._lookup_table_field(node.func):
+                table = self._lookup_table_field(node.func)
+                if table and (any(entry.get("direct") for entry in self.tables.get(table, []))
+                              or table in self.local_tables):
                     self.called_tables.add(table)
             elif isinstance(node.func, ast.Call):
                 status, table = self._find_getattr(node.func)
@@ -462,6 +524,7 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str],
     """Only calls reachable from module level or entry functions count."""
     defs = _module_defs(tree)
     tables = _dispatch_tables(tree, aliases)
+    local_tables = _local_dispatch_tables(tree, defs)
     servers = _server_classes(tree, aliases)
     merged = {"called": set(), "fetched": set(), "lookup": set(), "unresolved": set()}
 
@@ -473,12 +536,17 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str],
 
     paths: list[str] = []
     pending: list[str] = [entry] if entry else []
-    module_collector = _CallCollector(aliases, skip_defs=True, tables=tables, server_classes=servers)
+    module_collector = _CallCollector(
+        aliases, skip_defs=True, tables=tables, local_tables=local_tables, server_classes=servers)
     for statement in tree.body:
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         module_collector.visit(statement)
     merge(module_collector)
+    for tbl in module_collector.called_tables:
+        for fn_name in sorted(local_tables.get(tbl, ())):
+            if fn_name in defs:
+                pending.append(fn_name)
     module_paths = list(module_collector.paths)
     paths.extend(module_paths)
     for path in module_paths:
@@ -505,10 +573,15 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str],
             owner = name.rsplit(".", 1)[0]
             local_aliases["self"] = owner
             local_aliases["cls"] = owner
-        collector = _CallCollector(local_aliases, skip_defs=True, tables=tables, server_classes=servers)
+        collector = _CallCollector(
+            local_aliases, skip_defs=True, tables=tables, local_tables=local_tables, server_classes=servers)
         for statement in getattr(defs[name], "body", []):
             collector.visit(statement)
         merge(collector)
+        for tbl in collector.called_tables:
+            for fn_name in sorted(local_tables.get(tbl, ())):
+                if fn_name in defs and fn_name not in seen:
+                    pending.append(fn_name)
         paths.extend(collector.paths)
         for path in collector.paths:
             if (path in defs or path.endswith(".do_*")) and path not in seen:

@@ -5549,6 +5549,169 @@ vm.runInContext(sliceBetween("function baselineApprovalCard(", "function deliver
                                 capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    def test_p0_manual_required_guide_overlay_race_409_and_project_sel_sync(self):
+        """P0-A/B/C/D 行为回归：manual_required 指引、review_defects_pending 解除遮挡、同代轮询竞态、409 精确范围、#projectSel 失败回正。"""
+        js_path = ROOT / "modules" / "visualization" / "web" / "app.js"
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[2], "utf8");
+const code = src.slice(0, src.lastIndexOf("init();")) + "\nthis.S = S;\n";
+
+const nodes = new Map();
+function makeNode(id) {
+  const n = {
+    id, hidden: false, textContent: "", innerHTML: "", value: "", title: "",
+    dataset: {}, style: {}, className: "",
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    addEventListener() {}, querySelector() { return makeNode(id + ":q"); },
+    querySelectorAll() { return []; }, setAttribute() {}, removeAttribute() {},
+    closest() { return null; },
+  };
+  nodes.set(id, n);
+  return n;
+}
+[
+  "#overlay", "#overlayTitle", "#overlayText", "#overlayRetry", "#overlayNewRun",
+  "#projectSel", "#runSel", "#fileModal", "#view-graph", "#view-board", "#view-process",
+  "#stageRail", "#inspector", "#topbar", "#toast", "#statusBar", "#recoveryBanner",
+].forEach(makeNode);
+
+let fetchImpl = async () => ({ ok: true, status: 200, text: async () => "{}" });
+const timers = [];
+const ctx = vm.createContext({
+  console, setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+  clearTimeout: (id) => { const t = timers.find((x) => x.id === id); if (t) t.cleared = true; },
+  setInterval: () => 0, clearInterval: () => {},
+  AbortController, URL, URLSearchParams, Date, Math, JSON, Object, Array, Set, Map, Promise, Error, RegExp, String, Number, Boolean,
+  location: { href: "http://127.0.0.1:8780/", search: "", pathname: "/" },
+  history: { replaceState() {} },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  document: {
+    querySelector: (sel) => nodes.get(sel) || makeNode(sel),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    body: makeNode("body"),
+  },
+  window: { addEventListener() {} },
+  fetch: (...args) => fetchImpl(...args),
+});
+vm.runInContext(code, ctx);
+ctx.render = () => {};
+ctx.renderAuto = () => {};
+ctx.toast = () => {};
+ctx.refreshProjects = async () => {};
+ctx.refreshReqRuns = async () => {};
+ctx.loadJob = async () => {};
+
+(async () => {
+  // P0-A: manual_required guidance card without unlocking can_confirm
+  ctx.S.mode = "live";
+  ctx.S.progress = {
+    status: "delivery_pending",
+    delivery_gate: { can_confirm: false, technical_verified: false, reasons: ["最终语义评审未通过（manual_required）"] },
+    delivery_checks: {
+      final_review: {
+        status: "manual_required",
+        verdict: "manual_required",
+        summary: "最终语义评审超时",
+        counts: { blocking: 0, total: 0 },
+        errors: ["TimeoutError: cli timed out"],
+      },
+    },
+    tasks: [{ task_id: "T-1", status: "done" }],
+  };
+  const gateHtml = ctx.deliveryGateCard();
+  assert.match(gateHtml, /data-manual-review-guide="1"/);
+  assert.match(gateHtml, /重新运行最终评审/);
+  assert.match(gateHtml, /查看评审报告与证据/);
+  assert.equal(ctx.S.progress.delivery_gate.can_confirm, false);
+
+  // P0-B: review_defects_pending hides #overlay & renders non-blocking banner, while other error keeps #overlay visible
+  ctx.S.job = { state: "error", error: { stop_reason: "review_defects_pending", message: "审查发现新缺陷", remaining_issues: [{ text: "缺少边界校验" }] } };
+  ctx.renderOverlay();
+  assert.equal(nodes.get("#overlay").hidden, true, "review_defects_pending 不应拉起全屏 #overlay");
+  const banner = ctx.reviewDefectsBannerHtml(ctx.S.job);
+  assert.match(banner, /data-review-defects-banner="1"/);
+
+  ctx.S.job = { state: "error", error: { stop_reason: "fatal_crash", message: "致命错误" } };
+  ctx.renderOverlay();
+  assert.equal(nodes.get("#overlay").hidden, false, "其他 error 状态仍应显示 #overlay");
+
+  // P0-D: failed switchProject snaps #projectSel.value back to S.activeProjectId even when projSig unchanged
+  ctx.S.activeProjectId = "proj-A";
+  ctx.S.activeEpoch = 1;
+  ctx.S.projects = [
+    { project_id: "proj-A", name: "工程A", lifecycle: "idle" },
+    { project_id: "proj-B", name: "工程B", lifecycle: "idle" },
+  ];
+  ctx.renderTopbar();
+  const sel = nodes.get("#projectSel");
+  assert.equal(sel.value, "proj-A");
+  sel.value = "proj-B"; // user selects proj-B in DOM
+  fetchImpl = async () => ({ ok: false, status: 500, text: async () => JSON.stringify({ error: "SWITCH_FAILED", message: "boom" }) });
+  await ctx.switchProject("proj-B");
+  assert.equal(ctx.S.activeProjectId, "proj-A");
+  assert.equal(sel.value, "proj-A", "切换失败后 #projectSel 必须回正为当前活动工程");
+
+  // P0-C (R01): in-flight pollProgress returning old project A data is discarded after switchProject starts
+  let resolveOldPoll;
+  fetchImpl = (path) => {
+    if (String(path).startsWith("/api/progress")) {
+      return new Promise((resolve) => { resolveOldPoll = resolve; });
+    }
+    if (String(path).includes("/switch")) {
+      return Promise.resolve({
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          project: { project_id: "proj-B", name: "工程B", lifecycle: "idle" },
+          active_project_id: "proj-B", active_epoch: 2,
+          progress: { project_id: "proj-B", active_epoch: 2, status: "created" },
+        }),
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, text: async () => "{}" });
+  };
+  const oldPollPromise = ctx.pollProgress();
+  // Start switchProject while oldPoll is in flight
+  const swPromise = ctx.switchProject("proj-B");
+  // Resolve old poll with stale proj-A data
+  resolveOldPoll({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({ project_id: "proj-A", active_epoch: 1, status: "running" }),
+  });
+  await oldPollPromise;
+  // Also ensure subsequent progress inside applyProjectSnapshot returns proj-B
+  fetchImpl = async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({ project_id: "proj-B", active_epoch: 2, status: "created" }),
+  });
+  await swPromise;
+  assert.equal(ctx.S.activeProjectId, "proj-B");
+  assert.equal(ctx.S.progress.project_id, "proj-B", "旧轮询不得覆盖新工程状态");
+
+  // P0-C (R02): non-local sustained 409 CHANGE_WRITER_ACTIVE exhausts bounded retries and surfaces progress error
+  ctx.S.errors.progress = null;
+  let syncCalls = 0;
+  ctx.syncProjectContext = async () => { syncCalls += 1; };
+  fetchImpl = async () => ({
+    ok: false, status: 409,
+    text: async () => JSON.stringify({ error: "CHANGE_WRITER_ACTIVE", message: "工程写操作正在进行" }),
+  });
+  for (let i = 0; i < 4; i += 1) {
+    await ctx.pollProgress();
+  }
+  assert.equal(syncCalls, 3, "非本地 409 应有界重试 3 次并触发上下文同步");
+  assert.ok(ctx.S.errors.progress && ctx.S.errors.progress.code === "CHANGE_WRITER_ACTIVE",
+    "重试耗尽后必须暴露 progress 错误，不得无限静默");
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-", str(js_path)], input=script.encode("utf-8"),
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

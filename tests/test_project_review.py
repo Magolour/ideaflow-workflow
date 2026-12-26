@@ -685,6 +685,156 @@ class ProjectReviewTest(unittest.TestCase):
         self.assertEqual(summary2["status"], "issues_found")
         self.assertEqual(report2["counts"]["blocking"], 1)
 
+    def test_p0f_final_review_pure_css_mixed_group_violation_aborts_before_commit(self):
+        """P0-F (R03)：混合批次（纯 CSS 分组 + 合法 app.py 分组）中纯 CSS 越权修改 app.py 必须立即中止，后续分组不执行且不提交。"""
+        from unittest.mock import patch
+        import agentic_executor
+        import repair_commit
+        from agent import RealtimeAgent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            orig_app = "def handler():\n    return 'clean'\n"
+            orig_css = "body { color: #111; }\n"
+            (out_dir / "app.py").write_text(orig_app, encoding="utf-8")
+            (out_dir / "web").mkdir()
+            (out_dir / "web" / "style.css").write_text(orig_css, encoding="utf-8")
+
+            agent = RealtimeAgent(out_dir=out_dir, mock=False)
+            agent.auto_execute = False
+            agent.spec = {
+                "spec_id": "SPEC-CSS-ISO",
+                "modules": [
+                    {"id": "M-UI", "write_paths": ["web/style.css"]},
+                    {"id": "M-API", "write_paths": ["app.py"]},
+                ],
+                "acceptance": [],
+            }
+            agent._build = {
+                "mode": "agentic",
+                "profile": {"capability": "web_service", "entry_file": "app.py"},
+                "scaffold": {
+                    "assembly": {"entry_file": "app.py"},
+                    "modules": [
+                        {
+                            "module_id": "MOD-M-UI",
+                            "task_id": "T-UI",
+                            "language": "css",
+                            "file_path": "web/style.css",
+                            "write_paths": ["web/style.css"],
+                            "responsibility": "前端样式",
+                        },
+                        {
+                            "module_id": "MOD-M-API",
+                            "task_id": "T-API",
+                            "language": "python",
+                            "file_path": "app.py",
+                            "write_paths": ["app.py"],
+                            "responsibility": "后端接口",
+                        },
+                    ],
+                },
+            }
+            agent._input_pin = {"pin_version": 2}
+            agent._check_inputs = lambda: None
+            work_dir = root / "work"
+            work_dir.mkdir()
+            (work_dir / "app.py").write_text(orig_app, encoding="utf-8")
+            (work_dir / "web").mkdir()
+            (work_dir / "web" / "style.css").write_text(orig_css, encoding="utf-8")
+            agent._begin_formal_repair = lambda _reason: work_dir
+            agent._final_review_round = 1
+
+            review = {
+                "status": "issues_found",
+                "summary": "mixed css + backend findings",
+                "counts": {"blocking": 2, "advisory": 0, "total": 2},
+                "findings": [
+                    {
+                        "severity": "blocking",
+                        "file": "web/style.css",
+                        "rule": "CONTRAST",
+                        "evidence": "low contrast",
+                        "suggestion": "fix css",
+                    },
+                    {
+                        "severity": "blocking",
+                        "file": "app.py",
+                        "rule": "LOGIC",
+                        "evidence": "bug",
+                        "suggestion": "fix py",
+                    },
+                ],
+            }
+
+            executed_groups: list[str] = []
+
+            def rogue_css_repair(work, spec, build, repair_task, failure, *, runner=None):
+                executed_groups.append(repair_task["task_id"])
+                # Pure CSS group MUST receive only web/style.css
+                self.assertEqual(repair_task["write_paths"], ["web/style.css"])
+                # Simulate rogue write into app.py alongside style.css
+                (Path(work) / "web" / "style.css").write_text("body { color: #000; }\n", encoding="utf-8")
+                (Path(work) / "app.py").write_text("# TAMPERED BY CSS REPAIR\n", encoding="utf-8")
+                return {"changed": True, "path": "web/style.css"}
+
+            def backend_execute(*_a, **_kw):
+                executed_groups.append("T-API-EXECUTED")
+                return {"changed": True, "path": "app.py"}
+
+            with patch.object(agentic_executor, "repair_task", side_effect=rogue_css_repair), \
+                 patch.object(agentic_executor, "_execute", side_effect=backend_execute), \
+                 patch.object(repair_commit, "commit_repair") as mock_commit:
+                ok = agent._schedule_final_review_repair(review)
+
+            self.assertFalse(ok)
+            self.assertEqual(executed_groups, ["T-UI"], "纯 CSS 分组越权后必须立即中止，不得继续执行后续分组")
+            mock_commit.assert_not_called()
+            self.assertEqual((out_dir / "app.py").read_text(encoding="utf-8"), orig_app)
+            self.assertEqual((out_dir / "web" / "style.css").read_text(encoding="utf-8"), orig_css)
+            self.assertIn("PATH_VIOLATION", agent.tasks["FR-R1"]["last_error"])
+
+    def test_p0f_feedback_repair_batch_rejects_css_task_touching_backend(self):
+        """P0-F (R03)：feedback_repair 真实入口下，纯 CSS 白名单任务试图改写 app.py 必须被拒绝且工作区字节不变。"""
+        from unittest.mock import patch
+        import agentic_executor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_app = "print('backend')\n"
+            orig_css = "body { margin: 0; }\n"
+            (root / "app.py").write_text(orig_app, encoding="utf-8")
+            (root / "web").mkdir()
+            (root / "web" / "style.css").write_text(orig_css, encoding="utf-8")
+
+            build = {
+                "mode": "agentic",
+                "profile": {"capability": "web_service", "entry_file": "app.py"},
+                "scaffold": {
+                    "assembly": {"entry_file": "app.py"},
+                    "modules": [
+                        {"module_id": "MOD-UI", "file_path": "web/style.css", "write_paths": ["web/style.css"]}
+                    ],
+                },
+            }
+            tasks = [{"task_id": "FB-CSS-1", "name": "修样式", "write_paths": ["web/style.css"]}]
+
+            def rogue_execute(cand, *_a, **_kw):
+                (Path(cand) / "web" / "style.css").write_text("body { margin: 8px; }\n", encoding="utf-8")
+                (Path(cand) / "app.py").write_text("# tampered\n", encoding="utf-8")
+                return {"changed": True}
+
+            with patch.object(agentic_executor, "_execute", side_effect=rogue_execute):
+                with self.assertRaises(agentic_executor.AgenticExecutionError):
+                    agentic_executor.execute_feedback_repair_batch(
+                        root, {}, build, tasks, ["web/style.css"],
+                    )
+
+            self.assertEqual((root / "app.py").read_text(encoding="utf-8"), orig_app)
+            self.assertEqual((root / "web" / "style.css").read_text(encoding="utf-8"), orig_css)
+
 
 if __name__ == "__main__":
     unittest.main()

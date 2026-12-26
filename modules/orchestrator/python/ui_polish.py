@@ -119,16 +119,48 @@ def _extract_html_ids(text: str) -> set[str]:
 
 
 def _css_braces_balanced(text: str) -> bool:
-    # Strip CSS comments before counting braces
-    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    """Lexical brace balance check skipping CSS strings, comments, and escapes."""
+    n = len(text)
+    i = 0
     depth = 0
-    for ch in cleaned:
+    while i < n:
+        ch = text[i]
+        # Skip CSS block comments /* ... */
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                return False
+            i = end + 2
+            continue
+        # Skip quoted strings "..." or '...' honoring backslash escapes
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            closed = False
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return False
+            continue
+        # Skip CSS backslash escapes outside strings (e.g. \{ or \})
+        if ch == "\\":
+            i += 2
+            continue
         if ch == "{":
             depth += 1
         elif ch == "}":
             depth -= 1
             if depth < 0:
                 return False
+        i += 1
     return depth == 0
 
 

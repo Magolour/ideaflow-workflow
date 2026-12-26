@@ -625,6 +625,88 @@ def _normalized_annotation(value: str | None) -> str | None:
     return " ".join(text.split())
 
 
+_BARE_CONTAINER_TYPES = frozenset({
+    "dict", "list", "set", "tuple", "frozenset",
+    "Mapping", "Sequence", "Iterable",
+})
+
+
+def _annotation_compatible(expected: str | None, actual: str | None) -> bool:
+    expected = _normalized_annotation(expected)
+    actual = _normalized_annotation(actual)
+    if expected == actual:
+        return True
+    if expected not in _BARE_CONTAINER_TYPES or not actual:
+        return False
+    if not actual.startswith(f"{expected}[") or not actual.endswith("]"):
+        return False
+    try:
+        node = ast.parse(actual, mode="eval").body
+    except SyntaxError:
+        return False
+    return (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == expected
+    )
+
+
+def _decorator_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Call):
+        node = node.func
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _has_contextmanager_decorator(function) -> bool:
+    decorators = getattr(function, "decorator_list", None) or []
+    target = "asynccontextmanager" if isinstance(function, ast.AsyncFunctionDef) else "contextmanager"
+    return any(_decorator_name(dec) == target for dec in decorators)
+
+
+def _contextmanager_return_compatible(expected: str | None, actual: str | None, *,
+                                      is_async: bool = False) -> bool:
+    exp_text = _normalized_annotation(expected)
+    act_text = _normalized_annotation(actual)
+    if not exp_text or not act_text:
+        return False
+    cm_name = "AsyncContextManager" if is_async else "ContextManager"
+    iter_names = {"AsyncIterator", "AsyncGenerator"} if is_async else {"Iterator", "Generator"}
+    try:
+        exp_node = ast.parse(exp_text, mode="eval").body
+        act_node = ast.parse(act_text, mode="eval").body
+    except SyntaxError:
+        return False
+    # Parse expected ContextManager or ContextManager[T]
+    if isinstance(exp_node, ast.Name) and exp_node.id == cm_name:
+        exp_inner = None
+    elif (isinstance(exp_node, ast.Subscript)
+          and isinstance(exp_node.value, ast.Name)
+          and exp_node.value.id == cm_name):
+        exp_inner = ast.unparse(exp_node.slice)
+    else:
+        return False
+    # Parse actual Iterator/Generator or Iterator[T] / Generator[T, ...]
+    if isinstance(act_node, ast.Name) and act_node.id in iter_names:
+        return exp_inner is None
+    if not (isinstance(act_node, ast.Subscript)
+            and isinstance(act_node.value, ast.Name)
+            and act_node.value.id in iter_names):
+        return False
+    if exp_inner is None:
+        return True
+    if act_node.value.id in {"Generator", "AsyncGenerator"} and isinstance(act_node.slice, ast.Tuple):
+        if not act_node.slice.elts:
+            return False
+        act_inner = ast.unparse(act_node.slice.elts[0])
+    else:
+        act_inner = ast.unparse(act_node.slice)
+    return _annotation_compatible(exp_inner, act_inner)
+
+
 def _signature_problems(export: dict, function) -> list[str]:
     expected = _signature_ast(str(export.get("signature") or ""), str(export.get("name") or ""))
     if expected is None:
@@ -647,15 +729,16 @@ def _signature_problems(export: dict, function) -> list[str]:
             if need["default"] != have["default"]:
                 problems.append(
                     f"{label}（{need['name']}）默认值应为 {need['default']}，实际 {have['default']}")
-            if need["annotation"] is not None and (
-                    _normalized_annotation(need["annotation"])
-                    != _normalized_annotation(have["annotation"])):
+            if need["annotation"] is not None and not _annotation_compatible(
+                    need["annotation"], have["annotation"]):
                 problems.append(
                     f"{label}（{need['name']}）声明类型应为 {need['annotation']}，实际 {have['annotation']}")
-    if want["return"] is not None and (
-            _normalized_annotation(want["return"])
-            != _normalized_annotation(got["return"])):
-        problems.append(f"返回类型应为 {want['return']}，实际 {got['return']}")
+    if want["return"] is not None and not _annotation_compatible(
+            want["return"], got["return"]):
+        if not (_has_contextmanager_decorator(function)
+                and _contextmanager_return_compatible(
+                    want["return"], got["return"], is_async=bool(want["async"]))):
+            problems.append(f"返回类型应为 {want['return']}，实际 {got['return']}")
     return problems
 
 

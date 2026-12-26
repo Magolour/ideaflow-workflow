@@ -301,6 +301,86 @@ print(dispatch(("GET", "/run"), "add"))
             self.assertEqual("failed", result["status"])
             self.assertEqual("ENTRY_MISSING", result["code"])
 
+    def test_nested_route_table_local_handlers_pass_only_when_called_and_real(self) -> None:
+        """嵌套路由字典（route -> {'handler': _fn}）经入口真实调用时通过；未调用、if False 或空壳处理器仍拒绝。"""
+        with tempfile.TemporaryDirectory() as folder:
+            # 1. Positive: entry -> dispatch -> ROUTES[path]['handler'] -> calc.core.add
+            project = self.write(Path(folder) / "ok", """
+from calc import core
+
+def _h_add(x, y):
+    return core.add(x, y)
+
+ROUTES = {
+    "/api/add": {"method": "POST", "handler": _h_add},
+}
+
+def handle_request(path, x, y):
+    spec = ROUTES[path]
+    handler = spec["handler"]
+    return handler(x, y)
+
+print(handle_request("/api/add", 1, 2))
+""")
+            (project / "src/calc/core.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+            res_ok = anti_shell.check(project, make_scaffold(["MOD-CORE"]), "src/calc/cli.py")
+            self.assertEqual("passed", res_ok["status"], res_ok["issues"])
+
+            # 2. Negative: route table looked up / handler fetched, but never called
+            project_uncalled = self.write(Path(folder) / "uncalled", """
+from calc import core
+
+def _h_add(x, y):
+    return core.add(x, y)
+
+ROUTES = {"/api/add": {"handler": _h_add}}
+
+def handle_request(path):
+    spec = ROUTES[path]
+    handler = spec["handler"]
+    return bool(handler)
+
+print(handle_request("/api/add"))
+""")
+            res_uncalled = anti_shell.check(project_uncalled, make_scaffold(["MOD-CORE"]), "src/calc/cli.py")
+            self.assertEqual("failed", res_uncalled["status"])
+            self.assertIn("MODULE_NOT_CALLED", {i["code"] for i in res_uncalled["issues"]})
+
+            # 3. Negative: route table called, but handler is a stub that never calls calc.core
+            project_stub = self.write(Path(folder) / "stub", """
+from calc import core
+
+def _h_add(x, y):
+    return x + y
+
+ROUTES = {"/api/add": {"handler": _h_add}}
+
+def handle_request(path, x, y):
+    return ROUTES[path]["handler"](x, y)
+
+print(handle_request("/api/add", 1, 2))
+""")
+            res_stub = anti_shell.check(project_stub, make_scaffold(["MOD-CORE"]), "src/calc/cli.py")
+            self.assertEqual("failed", res_stub["status"])
+            self.assertIn("MODULE_NOT_CALLED", {i["code"] for i in res_stub["issues"]})
+
+            # 4. Negative: route table only called inside `if False:`
+            project_dead = self.write(Path(folder) / "dead", """
+from calc import core
+
+def _h_add(x, y):
+    return core.add(x, y)
+
+ROUTES = {"/api/add": {"handler": _h_add}}
+
+if False:
+    spec = ROUTES["/api/add"]
+    spec["handler"](1, 2)
+""")
+            res_dead = anti_shell.check(project_dead, make_scaffold(["MOD-CORE"]), "src/calc/cli.py")
+            self.assertEqual("failed", res_dead["status"])
+            self.assertIn("MODULE_NOT_CALLED", {i["code"] for i in res_dead["issues"]})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -807,22 +807,57 @@ function setError(channel, error) {
 
 let workspaceGeneration = 0;
 let switchingSave = false;
+let pollAbortController = null;
+let writerActiveRetryCount = 0;
+let writerActiveRetryTimer = null;
+const WRITER_ACTIVE_RETRY_MAX = 3;
 
-async function pollProgress() {
-  if (switchingSave || specHandoffBusy) return;
+function clearWriterActiveRetry() {
+  if (writerActiveRetryTimer != null) {
+    clearTimeout(writerActiveRetryTimer);
+    writerActiveRetryTimer = null;
+  }
+}
+
+function abortActivePolls() {
+  if (pollAbortController) {
+    try { pollAbortController.abort(); } catch {}
+    pollAbortController = null;
+  }
+}
+
+function beginWorkspaceTransition() {
+  workspaceGeneration += 1;
+  abortActivePolls();
+  clearWriterActiveRetry();
+  writerActiveRetryCount = 0;
+}
+
+function endWorkspaceTransition() {
+  workspaceGeneration += 1;
+}
+
+async function pollProgress(opts = null) {
+  const allowDuringSwitch = Boolean(opts && opts.allowDuringSwitch);
+  if ((!allowDuringSwitch && (switchingSave || projectContextSyncing)) || specHandoffBusy) return;
   const generation = workspaceGeneration;
   if (S.mode === "replay") return;   // 回放时暂停实时轮询，退出后从最后 seq 继续增量（文档 5.2）
+  const ctrl = (typeof AbortController === "function") ? new AbortController() : null;
+  if (ctrl) pollAbortController = ctrl;
   try {
-    const data = await getJson(`/api/progress?since=${S.cursor}&limit=200`);
+    const data = await api(`/api/progress?since=${S.cursor}&limit=200`, ctrl ? { signal: ctrl.signal } : undefined);
     if (generation !== workspaceGeneration) return;
+    if (!allowDuringSwitch && switchingSave) return;
     if (S.mode === "replay") return;
+    writerActiveRetryCount = 0;
+    clearWriterActiveRetry();
     const incomingRun = String(data.run_id || data.instance_id || "");
     if (incomingRun && S.progressRun && incomingRun !== S.progressRun) {
       /* 新运行复用同一工作区时序号会从头开始：清空旧运行事件并从 seq 0 重新拉取 */
       S.events = [];
       S.cursor = 0;
       S.progressRun = incomingRun;
-      return pollProgress();
+      return pollProgress(opts);
     }
     if (incomingRun && !S.progressRun) S.progressRun = incomingRun;
     if (S.progress?.status !== data.status || S.progress?.done !== data.done) {
@@ -835,6 +870,12 @@ async function pollProgress() {
     if (data.project_id) S.activeProjectId = data.project_id;
     if (data.active_epoch != null) S.activeEpoch = data.active_epoch;
     if (data.lifecycle) S.projectLifecycle = data.lifecycle;
+    if (Array.isArray(S.projects) && S.activeProjectId && data.lifecycle) {
+      const curProj = S.projects.find((row) => row && row.project_id === S.activeProjectId);
+      if (curProj && curProj.lifecycle !== data.lifecycle) {
+        curProj.lifecycle = data.lifecycle;
+      }
+    }
     if ((prevProjectId && data.project_id && prevProjectId !== data.project_id)
         || (prevEpoch != null && data.active_epoch != null && prevEpoch !== data.active_epoch)) {
       S.progress = data;
@@ -868,9 +909,26 @@ async function pollProgress() {
     }
     renderAuto();
   } catch (error) {
+    if (error && error.name === "AbortError") return;
     if (generation !== workspaceGeneration) return;
+    if (error && error.status === 409 && errorCode(error) === "CHANGE_WRITER_ACTIVE") {
+      if (switchingSave) return;
+      if (writerActiveRetryCount < WRITER_ACTIVE_RETRY_MAX) {
+        writerActiveRetryCount += 1;
+        clearWriterActiveRetry();
+        const delayMs = 400 * writerActiveRetryCount;
+        void syncProjectContext({ forceReload: true, silent: false });
+        writerActiveRetryTimer = setTimeout(() => {
+          writerActiveRetryTimer = null;
+          void pollProgress();
+        }, delayMs);
+        return;
+      }
+    }
     setError("progress", error);
     renderAuto();
+  } finally {
+    if (ctrl && pollAbortController === ctrl) pollAbortController = null;
   }
 }
 
@@ -913,8 +971,9 @@ function isDeliveryWaitingOn(waiting) {
   return false;
 }
 
-async function loadJob(force = true) {
-  if (S.mode === "replay" || switchingSave || (jobLoading && !force)) return;
+async function loadJob(force = true, opts = null) {
+  const allowDuringSwitch = Boolean(opts && opts.allowDuringSwitch);
+  if (S.mode === "replay" || (!allowDuringSwitch && (switchingSave || projectContextSyncing)) || (jobLoading && !force)) return;
   const generation = workspaceGeneration;
   const paint = force ? () => render() : renderAuto;
   const urlRunId = runIdFromUrl();
@@ -2848,7 +2907,9 @@ function renderTopbar() {
           const lc = PROJECT_LIFECYCLE_LABEL[row.lifecycle] || row.lifecycle || "空闲";
           return `<option value="${esc(row.project_id)}">${esc(row.name)} · ${esc(lc)}</option>`;
         }).join("");
-        if (S.activeProjectId) projectSel.value = S.activeProjectId;
+      }
+      if (S.activeProjectId && projectSel.value !== S.activeProjectId) {
+        projectSel.value = S.activeProjectId;
       }
     } else {
       const jobId = jobIdFromUrl();
@@ -4413,13 +4474,54 @@ async function submitBaselineApproval() {
   }
 }
 
+function isReviewDefectsPendingJob(job) {
+  if (!job || job.state !== "error") return false;
+  const info = jobFailureInfo(job);
+  return info && info.stopReason === "review_defects_pending";
+}
+
+function reviewDefectsBannerHtml(job) {
+  if (!isReviewDefectsPendingJob(job)) return "";
+  const info = jobFailureInfo(job);
+  const summary = info.remaining.length
+    ? `剩余核心问题 ${info.remaining.length} 项：${info.remaining.slice(0, 3).map((row) => row.text).join("；")}`
+    : (info.message || "审查发现待修订缺陷，请查看具体问题并修订后重试。");
+  return `<div class="gate-banner" data-review-defects-banner="1" role="alert" style="margin-bottom:12px">
+    <div>
+      <strong>${esc(info.title || "审查发现新缺陷，待修订")}</strong>
+      <p style="margin:4px 0 0">${esc(summary)}</p>
+      <p class="muted" style="margin:4px 0 0">停止原因：${esc(info.stopReason)} · 当前动作：${esc(info.action || "—")} · 可直接操作下方页面按钮进行修订或查看</p>
+    </div>
+  </div>`;
+}
+
 function deliveryGateCard() {
   const p = viewState() || {}, gate = p.delivery_gate;
   if (!gate) return `<div class="card"><p>当前服务未提供版本验收状态，请刷新或更新服务。</p></div>`;
   const reason = (gate.reasons || []).map(esc).join("；");
+  const finalReview = (typeof finalReviewOf === "function" ? finalReviewOf() : null)
+    || p.delivery_checks?.final_review || p.final_review || null;
+  const frStatus = String(finalReview?.status || finalReview?.verdict || "");
+  const frBlocking = Number((finalReview?.counts || {}).blocking || 0);
+  const manualGuide = (frStatus === "manual_required" && frBlocking === 0)
+    ? `<div class="gate-banner" data-manual-review-guide="1" style="margin:10px 0 6px">
+        <div>
+          <strong>最终语义评审需人工复核（manual_required，blocking 0）</strong>
+          <p style="margin:4px 0 0">${esc(finalReview?.summary || "自动评审未产出自动放行结论，当前交付门禁保持锁定，不会自动放行。")}</p>
+          ${Array.isArray(finalReview?.errors) && finalReview.errors.length
+            ? `<p class="muted" style="margin:4px 0 0">异常详情：${esc(finalReview.errors.slice(0, 2).join("；"))}</p>` : ""}
+          <p class="muted" style="margin:4px 0 0">指引：请先切换到「验收证据」查看评审报告，确认环境/模型恢复后点击「重新验收当前版本」重评；若需修改代码，请点击「退回交付」后发起返修。</p>
+          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn ghost small" data-delivery-tab="evidence">查看评审报告与证据</button>
+            ${S.mode === "live" ? '<button type="button" class="btn primary small" data-delivery-recheck="1">重新运行最终评审</button>' : ""}
+          </div>
+        </div>
+      </div>`
+    : "";
   return `<div class="card workflow-quality" role="status">
     <h4>${gate.technical_verified ? "当前工程已通过独立验收" : "当前工程尚未获得有效验收"}</h4>
     <p>${reason || "报告与当前规格、工程、测试基线一致。"}</p>
+    ${manualGuide}
     ${S.mode === "live" && tasks().length && tasks().every(t => t.status === "done")
       ? '<button class="btn ghost" data-delivery-recheck="1">重新验收当前版本</button>' : ""}
     ${p.model_usage ? `<p class="muted">模型调用 ${esc(p.model_usage.calls)} / ${esc(p.model_usage.budget)} · Token 与费用以实际提供的数据为准</p>` : ""}
@@ -4494,6 +4596,16 @@ function stagePage(key) {
     case "execution": html = pageExecution(); break;
     case "delivery": html = pageDelivery(); break;
     default: html = pageDiscussion();
+  }
+  const defectBanner = reviewDefectsBannerHtml(viewJob());
+  if (defectBanner) {
+    if (html.includes('<div class="page">')) {
+      html = html.replace('<div class="page">', `<div class="page">${defectBanner}`);
+    } else if (/<div class="page"[^>]*>/.test(html)) {
+      html = html.replace(/<div class="page"[^>]*>/, (tag) => `${tag}${defectBanner}`);
+    } else {
+      html = `${defectBanner}${html}`;
+    }
   }
   const phaseKey = ["discussion", "snapshot"].includes(key)
     ? "requirements" : (["draft", "review", "spec"].includes(key) ? "solution" : "");
@@ -8805,13 +8917,28 @@ function acceptanceLayersCard() {
       <div class="tacc-shots">${shotsHtml}</div>
     </div>`;
   const reviewBody = `<span class="muted">${review ? `${esc(reviewLabels[reviewVerdict] || reviewVerdict || "已生成")}${reviewFindings ? ` · 发现 ${reviewFindings} 项` : ""}${review.summary ? `：${esc(String(review.summary).slice(0, 120))}` : ""}` : "尚未生成最终语义评审结果"}</span>`;
+  const formatGateReason = (reason) => {
+    const raw = String(reason || "").trim();
+    if (raw.length <= 160) return `<li>${esc(raw)}</li>`;
+    const head = raw.startsWith("最终语义评审未通过") && review
+      ? `最终语义评审未通过（${esc(reviewVerdict || "manual_required")}）：阻断 ${Number((review.counts || {}).blocking || 0)} 项、建议 ${Number((review.counts || {}).advisory || 0)} 项${Array.isArray(review.errors) && review.errors.length ? ` · 含 ${review.errors.length} 条评审异常` : ""}`
+      : `${esc(raw.slice(0, 140))}…`;
+    return `<li><div>${head}</div><details class="gate-reason-detail" style="margin-top:4px"><summary class="muted" style="cursor:pointer">展开完整阻断详情（${raw.length} 字）</summary><div class="muted" style="margin-top:4px;white-space:pre-wrap;word-break:break-word">${esc(raw)}</div></details></li>`;
+  };
+  const gateActionsHtml = (!canConfirm && review && reviewVerdict === "manual_required")
+    ? `<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn ghost small" data-delivery-tab="evidence">查看评审报告与详情</button>
+        ${S.mode === "live" ? '<button type="button" class="btn primary small" data-delivery-recheck="1">重新运行最终评审</button>' : ""}
+      </div>`
+    : "";
   const gateBody = `<div class="acceptance-gate-body">
       <p>${canConfirm
         ? (technicalVerified ? "当前版本的 T-ACC、最终语义评审与产物一致性检查均已通过，可以确认交付。"
           : "后端允许确认交付，但当前没有「技术验收通过」记录。请核对下列说明后再决定是否确认：")
         : (gateLayerState === "waiting" ? "当前版本暂不可确认交付：尚未完成前置阶段并取得当前版本的验收结果。确认按钮会被禁用，剩余阻断如下："
           : "当前版本不允许确认交付。确认按钮已禁用，请先消除以下阻断：")}</p>
-      ${showGateReasons ? `<ul class="acceptance-gate-reasons">${reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul>` : ""}
+      ${showGateReasons ? `<ul class="acceptance-gate-reasons">${reasons.map(formatGateReason).join("")}</ul>` : ""}
+      ${gateActionsHtml}
       ${(!canConfirm && !reasons.length) ? `<p class="muted">尚未取得当前版本的有效验收结果。</p>` : ""}
       ${waiting ? `<p class="muted">当前等待人工门：${esc(waiting.gate_type || "")} · ${esc(waiting.object_id || "")}（正常等待，不是卡死）。</p>` : ""}
     </div>`;
@@ -8967,7 +9094,7 @@ function renderOverlay() {
     const suffix = /[。！？.!?]$/.test(errMsg) ? "" : "。";
     text = `${errMsg}${suffix}请确认编排器已启动（python modules/orchestrator/python/agent.py serve）。`;
     retry = true;
-  } else if (job && job.state === "error") {
+  } else if (job && job.state === "error" && !isReviewDefectsPendingJob(job)) {
     show = true;
     kind = "error";
     const info = jobFailureInfo(job);
@@ -12213,7 +12340,7 @@ async function init() {
     S.selected = null;
     if (!location.hash) S.view = "overview";
   }
-  if ((S.progress && S.progress.status === "completed") || (S.progress && S.progress.status === "delivery_pending")) {
+  if (S.progress && ["completed", "blocked", "aborted"].includes(S.progress.status)) {
     loadSummary();
   }
   render();
@@ -14803,7 +14930,8 @@ async function applyProjectSnapshot(payload, { toastMsg = "", keepUrl = false } 
     url.searchParams.set("run", reqRunId);
     history.replaceState(null, "", url);
   }
-  await Promise.all([pollProgress(), loadJob(true)]);
+  endWorkspaceTransition();
+  await Promise.all([pollProgress({ allowDuringSwitch: true }), loadJob(true, { allowDuringSwitch: true })]);
   if (hasReqRollback && reqRunId && (!S.runDetail || S.runDetail.id !== reqRunId) && typeof getJson === "function") {
     try { S.runDetail = await getJson(`/api/run?id=${encodeURIComponent(reqRunId)}`); } catch {}
   }
@@ -14833,11 +14961,13 @@ async function syncProjectContext({ forceReload = false, silent = false } = {}) 
 
 async function createIsolatedProject(name, idea = "") {
   switchingSave = true;
+  beginWorkspaceTransition();
   try {
     const res = await postJson("/api/projects", { name: (name || "未命名工程").trim().slice(0, 160), idea: idea || "", switch: true });
     await applyProjectSnapshot(res, { toastMsg: `已新建并切换到隔离工程「${res.project?.name || name}」` });
     return res;
   } finally {
+    endWorkspaceTransition();
     switchingSave = false;
   }
 }
@@ -14845,6 +14975,7 @@ async function createIsolatedProject(name, idea = "") {
 async function switchProject(projectId) {
   if (!projectId || projectId === S.activeProjectId) return;
   switchingSave = true;
+  beginWorkspaceTransition();
   try {
     const res = await postJson(`/api/projects/${encodeURIComponent(projectId)}/switch`, {});
     await applyProjectSnapshot(res, { toastMsg: `已切换到工程「${res.project?.name || projectId}」` });
@@ -14852,6 +14983,7 @@ async function switchProject(projectId) {
     toast(`切换工程失败：${errorMessage(error)}`, "error");
     renderTopbar();
   } finally {
+    endWorkspaceTransition();
     switchingSave = false;
   }
 }
@@ -14985,7 +15117,8 @@ async function loadSavedWorkspace(id) {
     switchingSave = false;
   }
   if (loaded) {
-    await Promise.all([pollProgress(), loadJob(true)]);
+    endWorkspaceTransition();
+  await Promise.all([pollProgress({ allowDuringSwitch: true }), loadJob(true, { allowDuringSwitch: true })]);
     toast(loaded.progress.paused ? "已读档（当前已暂停，点击顶栏「继续运行」即可恢复执行）" : "已读档", "ok");
   }
 }
