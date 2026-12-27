@@ -8,6 +8,7 @@ import re
 from threading import RLock
 from uuid import uuid4
 
+import coordinator
 from project_store import _child, _read, _write, atomic_write
 
 
@@ -238,7 +239,7 @@ class IterationStore:
             stream.flush()
             os.fsync(stream.fileno())
 
-    def finish_rollback(self, checkpoint_id, evidence, delivery_seq):
+    def finish_rollback(self, checkpoint_id, evidence, delivery_seq, *, target_iteration_id=None):
         with _LOCK:
             for draft in self._rows('drafts'):
                 if draft.get('status') not in CLOSED | {'applied', 'confirmed', 'consumed', 'rejected'}:
@@ -251,4 +252,5 @@ class IterationStore:
             ledger = self.ledger()
             _write(self._ledger, dict(ledger, active_feedback_id=None,
                                       delivery_seq=max(delivery_seq, ledger['delivery_seq'])))
+            coordinator.reset_on_rollback(self.root, target_iteration_id=target_iteration_id)
             self.append_audit('rollback', dict(checkpoint_id=checkpoint_id, evidence=evidence))

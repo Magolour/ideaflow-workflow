@@ -522,7 +522,9 @@ class ProjectManager:
                     remote_restore(rid, req_res["pre_rollback_checkpoint_id"])
                 raise
             old.close()
-            replacement.iteration_store.finish_rollback(cid, evidence, replacement.delivery_seq)
+            target_iter = replacement.iteration_id if getattr(replacement, "_upgrade", None) else None
+            replacement.iteration_store.finish_rollback(
+                cid, evidence, replacement.delivery_seq, target_iteration_id=target_iter)
             replacement._recover_iterations()
             replacement.persist_session()
             return dict(self._result(pid), checkpoint=target, pre_rollback_checkpoint_id=protection["checkpoint_id"],

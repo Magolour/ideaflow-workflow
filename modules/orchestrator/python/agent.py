@@ -1457,6 +1457,8 @@ class RealtimeAgent:
                 iteration_id = self.begin_iteration(phase="awaiting_plan_approval")
                 with coordinator.transaction(self.iteration_store.root) as generation:
                     generation.update(pending_generation=iteration_id, repair_rounds=0, repair_origin=None,
+                        absorbed_attempts={}, attempt_id=None, report_path=None,
+                        transition_pin=None, repair_path=None, repair_hash=None,
                         feature_change_manifest={k: change.get(k) for k in ("change_id", "added_modules",
                             "modified_modules", "added_acceptance_ids", "amended_acceptance_ids")},
                         authorization_diff=change.get("feature_authorization"))

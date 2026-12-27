@@ -65,6 +65,29 @@ def set_state(state, phase, reason=None):
                  recovery_blocker=phase if phase in BLOCKED else None)
 
 
+def reset_on_rollback(directory, *, target_iteration_id=None):
+    """Clear discarded-iteration coordinator locks and attempt hashes after an audited checkpoint rollback."""
+    with writer_lock(directory):
+        path = Path(directory) / 'generation.json'
+        if not path.exists():
+            return None
+        state = load_state(directory)
+        state.update(
+            absorbed_attempts={},
+            repair_rounds=0,
+            repair_origin=None,
+            pending_generation=target_iteration_id,
+            attempt_id=None,
+            report_path=None,
+            transition_pin=None,
+            repair_path=None,
+            repair_hash=None,
+        )
+        set_state(state, 'PENDING' if target_iteration_id else 'IDLE', None)
+        atomic_json(path, state)
+        return state
+
+
 def absorb_attempt(state, report):
     attempt = state['attempt_id']
     if report is None:
