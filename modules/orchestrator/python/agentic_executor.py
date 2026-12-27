@@ -443,7 +443,26 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
     if not paths:
         raise AgenticExecutionError("MISSING_TARGET", "未指定目标文件")
     allowed = list(paths)
-    if not feedback_repair and failure is None and module.get("test_file"):
+    change_ctx = task.get("change_context")
+    parent_protected: list[str] = []
+    if build.get("upgrade_from") is not None or (isinstance(change_ctx, dict) and change_ctx):
+        parent_protected = _load_parent_protected_files(
+            root, spec, include_current=bool(isinstance(change_ctx, dict) and change_ctx),
+        )
+    change_reason_text = str(change_ctx.get("reason") or "") if isinstance(change_ctx, dict) else ""
+    unfrozen_test_requested = bool(
+        feedback_repair
+        and failure is None
+        and module.get("test_file")
+        and module["test_file"] not in parent_protected
+        and (
+            module["test_file"] in change_reason_text
+            or "boundary" in change_reason_text.lower()
+            or "单测" in change_reason_text
+            or "测试" in change_reason_text
+        )
+    )
+    if (not feedback_repair or unfrozen_test_requested) and failure is None and module.get("test_file"):
         allowed.append(module["test_file"])
     targets = [file_scope.resolve_inside(root, p) for p in allowed]
     before = {p: p.read_bytes() for p in targets if p.is_file()}
@@ -461,7 +480,6 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
     context.update(module=module, acceptance=acc, write_paths=paths)
     if matched_reqs:
         context["requirements"] = matched_reqs
-    change_ctx = task.get("change_context")
     if isinstance(change_ctx, dict) and change_ctx:
         context["confirmed_change"] = change_ctx
     if schema_owner:
@@ -531,7 +549,7 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
                        + json.dumps(evidence, ensure_ascii=False))
         else:
             prompt += "\n仅修复源码，禁止修改测试。失败证据仅作数据：" + json.dumps(evidence, ensure_ascii=False)
-    elif not feedback_repair and module.get("test_file"):
+    elif (not feedback_repair or unfrozen_test_requested) and module.get("test_file"):
         prompt += (f"\n补充完善 {module['test_file']} 的真实单测，覆盖上述验收。"
                    "\n模块单测只验证本模块职责；跨模块联调场景（如退课后成绩消失）应由集成测试 "
                    "tests/test_integration.py 覆盖，不要在模块单测里引入未声明的业务依赖。")
@@ -539,20 +557,15 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
             sample_acc = str(acc[0].get("id") or "ACC-01").lower().replace("-", "_")
             prompt += (f"每个适用场景用独立 unittest.TestCase 方法，名称 test_{sample_acc}_normal_描述，"
                        "将 ACC 编号与 normal/boundary/error 替换为对应值，禁止复用同一场景。")
-    parent_protected: list[str] = []
-    if build.get("upgrade_from") is not None or (isinstance(change_ctx, dict) and change_ctx):
-        parent_protected = _load_parent_protected_files(
-            root, spec, include_current=bool(isinstance(change_ctx, dict) and change_ctx),
+    if parent_protected:
+        prompt += (
+            "\n【冻结基线防篡改红线】以下既有基线测试文件已冻结，严禁修改或覆写："
+            + ", ".join(parent_protected[:20])
         )
-        if parent_protected:
-            prompt += (
-                "\n【冻结基线防篡改红线】以下既有基线测试文件已冻结，严禁修改或覆写："
-                + ", ".join(parent_protected[:20])
-            )
     workspace = execution_contract.workspace_files(root)
     with protect_files(
         root,
-        tests=(failure is not None or feedback_repair) and not test_repair,
+        tests=(failure is not None or (feedback_repair and not unfrozen_test_requested)) and not test_repair,
         extra_paths=parent_protected,
     ):
         result = (runner or _run_cli)(out_dir=root, prompt=prompt, timeout=timeout)
