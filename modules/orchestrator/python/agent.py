@@ -7483,7 +7483,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                 with self.agent.lock:
                     self.agent._refresh_pending_baseline_candidate()
                     self.agent.require_baseline_approval()
-                    if self.agent._active_tasks or any(t['status'] != 'done' for t in self.agent.tasks.values()):
+                    if self.agent._active_tasks or any(t['status'] not in {'done', 'skipped'} for t in self.agent.tasks.values()):
                         raise ValueError('请先完成任务再重新验收')
                     if any(not row['gate_type'].startswith('t_acc_') for row in self.agent.pending_gates):
                         raise ValueError('仍有未处理的人工决定')
