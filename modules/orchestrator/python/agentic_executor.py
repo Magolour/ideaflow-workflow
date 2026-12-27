@@ -274,11 +274,16 @@ _FROZEN = ("spec.json", "spec.v*.json", "plan.json", "plan-*.json", "scaffold_co
 
 
 @contextmanager
-def protect_files(root, *, tests=False):
+def protect_files(root, *, tests=False, extra_paths=()):
     patterns = _FROZEN + (("tests/**/*.py", "tests/t_acc_cases.json") if tests else ())
 
     def paths():
-        return {p for pattern in patterns for p in root.glob(pattern)}
+        found = {p for pattern in patterns for p in root.glob(pattern)}
+        for rel in extra_paths or ():
+            candidate = file_scope.resolve_inside(root, rel)
+            if candidate.exists():
+                found.add(candidate)
+        return found
 
     before = {}
     for path in paths():
@@ -534,8 +539,22 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
             sample_acc = str(acc[0].get("id") or "ACC-01").lower().replace("-", "_")
             prompt += (f"每个适用场景用独立 unittest.TestCase 方法，名称 test_{sample_acc}_normal_描述，"
                        "将 ACC 编号与 normal/boundary/error 替换为对应值，禁止复用同一场景。")
+    parent_protected: list[str] = []
+    if build.get("upgrade_from") is not None or (isinstance(change_ctx, dict) and change_ctx):
+        parent_protected = _load_parent_protected_files(
+            root, spec, include_current=bool(isinstance(change_ctx, dict) and change_ctx),
+        )
+        if parent_protected:
+            prompt += (
+                "\n【冻结基线防篡改红线】以下既有基线测试文件已冻结，严禁修改或覆写："
+                + ", ".join(parent_protected[:20])
+            )
     workspace = execution_contract.workspace_files(root)
-    with protect_files(root, tests=(failure is not None or feedback_repair) and not test_repair):
+    with protect_files(
+        root,
+        tests=(failure is not None or feedback_repair) and not test_repair,
+        extra_paths=parent_protected,
+    ):
         result = (runner or _run_cli)(out_dir=root, prompt=prompt, timeout=timeout)
     after = execution_contract.workspace_files(root)
     violations = sorted(p for p in workspace.keys() | after.keys()
@@ -1776,6 +1795,111 @@ def _assign_methods(candidates):
     return matches
 
 
+def _load_parent_protected_files(root: Path, spec: dict, *, include_current: bool = False) -> list[str]:
+    """Return frozen baseline protected_files (excluding t_acc_cases.json) during spec upgrades or post-freeze reopens."""
+    spec_ver = int(spec.get("version") or 1)
+    if spec_ver <= 1 and not include_current:
+        return []
+    try:
+        import t_acc_pipeline
+        base_dir = t_acc_pipeline.control_root(root) / "baseline"
+    except Exception:
+        return []
+    if not base_dir.is_dir():
+        return []
+    best_ver = 0
+    best_files: list[str] = []
+    for bfile in sorted(base_dir.rglob("baseline-v*.json")):
+        try:
+            meta = json.loads(bfile.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        ver = int(meta.get("version") or 0)
+        if ver <= 0 or (ver > spec_ver if include_current else ver >= spec_ver) or ver < best_ver:
+            continue
+        rows = meta.get("protected_files") or []
+        files = [
+            str(r.get("path") or "").replace("\\", "/")
+            for r in rows
+            if isinstance(r, dict) and r.get("path")
+            and str(r.get("path") or "").replace("\\", "/") != "tests/t_acc_cases.json"
+        ]
+        if files:
+            best_ver = ver
+            best_files = files
+    return best_files
+
+
+def _load_parent_baseline_cases(root: Path, spec: dict) -> list[dict]:
+    """Load frozen parent baseline cases when upgrading spec version > 1 so existing case IDs/order stay immutable."""
+    spec_ver = int(spec.get("version") or 1)
+    if spec_ver <= 1:
+        return []
+    try:
+        import t_acc_pipeline
+        base_dir = t_acc_pipeline.control_root(root) / "baseline"
+    except Exception:
+        return []
+    if not base_dir.is_dir():
+        return []
+    best_ver = 0
+    best_cases: list[dict] = []
+    for bfile in sorted(base_dir.rglob("baseline-v*.json")):
+        try:
+            meta = json.loads(bfile.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        ver = int(meta.get("version") or 0)
+        if ver <= 0 or ver >= spec_ver or ver < best_ver:
+            continue
+        cfile = bfile.with_name(f"cases-v{ver}.json")
+        if not cfile.is_file():
+            continue
+        try:
+            cdoc = json.loads(cfile.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(cdoc, dict) and isinstance(cdoc.get("cases"), list) and cdoc["cases"]:
+            best_ver = ver
+            best_cases = cdoc["cases"]
+    return best_cases
+
+
+def _preserve_parent_cases(parent_cases: list[dict], incoming: list[dict]) -> list[dict]:
+    """Preserve frozen parent cases verbatim in exact order and append only new cases with fresh sequential IDs."""
+    if not parent_cases:
+        return incoming
+
+    def sig(case: dict) -> tuple:
+        return (
+            tuple(case.get("acceptance_ids") or ()),
+            str(case.get("category") or ""),
+            str(case.get("level") or ""),
+            str(case.get("test_ref") or ""),
+            str(case.get("executor") or ""),
+            json.dumps(case.get("execution") or {}, sort_keys=True, ensure_ascii=False),
+        )
+
+    merged: list[dict] = [dict(c) for c in parent_cases]
+    seen_sigs = {sig(c) for c in merged}
+    seen_ids = {str(c.get("case_id") or "") for c in merged}
+    for entry in incoming:
+        if sig(entry) in seen_sigs:
+            continue
+        ids = entry.get("acceptance_ids") or ["ACC"]
+        cat = str(entry.get("category") or "normal").upper()
+        seq = len(merged) + 1
+        cid = f"CASE-{ids[0]}-{cat}-{seq:03d}"
+        while cid in seen_ids:
+            seq += 1
+            cid = f"CASE-{ids[0]}-{cat}-{seq:03d}"
+        new_entry = dict(entry, case_id=cid)
+        merged.append(new_entry)
+        seen_sigs.add(sig(new_entry))
+        seen_ids.add(cid)
+    return merged
+
+
 def build_agentic_case_mapping(out_dir: Path, spec: dict, scaffold: dict, profile: dict,
                                *, write: bool = True) -> dict:
     root = out_dir.resolve()
@@ -1865,6 +1989,9 @@ def build_agentic_case_mapping(out_dir: Path, spec: dict, scaffold: dict, profil
         add(ids, raw["category"], raw["test_ref"], "external", **links,
             executor=raw.get("executor", "cli"), execution=raw["execution"], expected=raw["expected"],
             **{k: raw[k] for k in ("source_ref", "oracle_ref", "timeout_seconds") if k in raw})
+    parent_cases = _load_parent_baseline_cases(root, spec)
+    if parent_cases:
+        entries = _preserve_parent_cases(parent_cases, entries)
     doc = testgen.build_case_mapping_document(entries)
     if not entries:
         raise AgenticExecutionError("NO_TESTS", "未发现可追溯的验收用例")
@@ -1910,6 +2037,8 @@ def _assemble(out_dir, spec, build, runner, timeout):
                and name not in module_files]
     valid = _entry_ok(root, entry)
     probed = False
+    upgrade_wiring_needed = False
+    upgrade_wiring_detail = ""
     if valid and web and not missing:
         try:
             with protect_files(root, tests=True):
@@ -1920,16 +2049,38 @@ def _assemble(out_dir, spec, build, runner, timeout):
                                 "WEB_REDIRECT_LOOP", "WEB_REDIRECT_INVALID",
                                 "WEB_REDIRECT_EXTERNAL"}:
                 raise
-            # 探测失败来自装配检查/既有代码，不自动调用模型改写业务入口。
-            raise AgenticExecutionError(
-                "WEB_PROBE_FAILED", f"{exc.code}: {exc}") from exc
-    if not valid or missing:
-        name = "整合已有模块，按冻结交付契约实现入口"
-        if web:
-            name += f"，接入 web/ 资源，支持 --host 和 --port，启动自测 {health} 和 / 后关闭服务"
-        execute_code_task(root, spec, build, {"task_id": "ASSEMBLE", "name": name,
-                                             "write_paths": ([] if valid else [entry]) + missing},
-                          runner=runner, timeout=timeout)
+            if build.get("upgrade_from") is not None and exc.code == "WEB_WIRING_FAILED":
+                # 规格升版后新增模块尚未接入既有入口与前端页面：交由 ASSEMBLE 阶段完成接线，随后仍由下方 probe_upgrade 严格复验。
+                upgrade_wiring_needed = True
+                upgrade_wiring_detail = str(exc)
+            else:
+                # 探测失败来自装配检查/既有代码，不自动调用模型改写业务入口。
+                raise AgenticExecutionError(
+                    "WEB_PROBE_FAILED", f"{exc.code}: {exc}") from exc
+    if not valid or missing or upgrade_wiring_needed:
+        if upgrade_wiring_needed:
+            web_dir = root / "web"
+            web_assets = sorted(
+                p.relative_to(root).as_posix()
+                for p in (web_dir.rglob("*") if web_dir.is_dir() else [])
+                if p.is_file() and p.suffix.lower() in {".html", ".htm", ".js", ".css"}
+            )
+            wiring_paths = list(dict.fromkeys([entry, *web_assets, *missing]))
+            name = (
+                f"规格升版接线：将新增模块接入入口 {entry} 及前端页面（{upgrade_wiring_detail}），"
+                f"保留全部既有功能与接口，新增对应的后端路由与前端交互界面（如登录页、管理员账号发放、修改密码等），"
+                f"支持 --host 和 --port，启动自测 {health} 和 / 后关闭服务"
+            )
+            execute_code_task(root, spec, build, {"task_id": "ASSEMBLE", "name": name,
+                                                 "write_paths": wiring_paths},
+                              runner=runner, timeout=max(timeout, _default_timeout()))
+        else:
+            name = "整合已有模块，按冻结交付契约实现入口"
+            if web:
+                name += f"，接入 web/ 资源，支持 --host 和 --port，启动自测 {health} 和 / 后关闭服务"
+            execute_code_task(root, spec, build, {"task_id": "ASSEMBLE", "name": name,
+                                                 "write_paths": ([] if valid else [entry]) + missing},
+                              runner=runner, timeout=timeout)
     if not _entry_ok(root, entry):
         raise AgenticExecutionError("INVALID_ENTRY", entry)
     path = file_scope.resolve_inside(root, "app_manifest.json")

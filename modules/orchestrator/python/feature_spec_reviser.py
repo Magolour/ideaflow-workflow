@@ -187,7 +187,7 @@ def revise_and_review_spec(
             "每个 added_modules 的 interfaces 必须是结构化对象数组（合法英文 Python 函数名与带类型注解的 signature，严禁写中文自然语言路由字符串）。"
             "输出严格 JSON："
             '{"added_requirements":[{"id":"R-99","title":"...","description":"...","priority":"P1"}],'
-            '"added_modules":[{"id":"m_auth","name":"...","summary":"...","requirement_ids":["R-99"],'
+            '"added_modules":[{"id":"m_auth","name":"...","summary":"...","estimate_days":1,"requirement_ids":["R-99"],'
             '"interfaces":[{"name":"login_user","signature":"login_user(payload: dict) -> dict","input_contract":"payload: dict","output_contract":"dict","errors":[]}]}],'
             '"added_acceptance":[{"id":"ACC-99","title":"...","given":"...","when":"...","then":"...",'
             '"criteria":["..."],"module_ids":["m_auth"],"requirement_ids":["R-99"],"source_req":"R-99"}]}'
@@ -334,12 +334,53 @@ def revise_and_review_spec(
     if reviewer_provider is not None:
         if budget_hook is not None:
             budget_hook("independent_spec_reviewer")
-        prompt = ("你是独立规格复审官。比较父规格与候选稿，检查需求来源、快照连续性和旧验收。"
-                  "返回 JSON，逐项据实判断，存在阻断时拒绝。通过格式为 " +
+        prompt = ("你是独立规格复审官。比较父规格摘要与本次增量候选稿，核查：新增需求是否来自用户反馈、快照链是否连续、"
+                  "既有模块与既有验收是否完整保留（无删改）、新增模块接口与新增验收是否清晰可测。"
+                  "返回严格 JSON，逐项据实判断，仅在存在真正阻断问题时拒绝。通过格式为 " +
                   json.dumps(dict(verdict="approved", checks=checks, issues=[], blocking=0,
                                   removed_modules=[], production_eligible=True)))
-        reply = reviewer_provider(prompt, json.dumps(dict(previous=old_spec, candidate=candidate,
-                                                          feedback=items), ensure_ascii=False))
+        old_mod_list = [m.get("id") for m in old_spec.get("modules") or [] if isinstance(m, dict)]
+        old_acc_list = [a.get("id") for a in old_spec.get("acceptance") or [] if isinstance(a, dict)]
+        old_req_list = [r.get("id") for r in old_spec.get("requirements") or [] if isinstance(r, dict)]
+        cand_mod_list = [m.get("id") for m in candidate.get("modules") or [] if isinstance(m, dict)]
+        cand_acc_list = [a.get("id") for a in candidate.get("acceptance") or [] if isinstance(a, dict)]
+        cand_req_list = [r.get("id") for r in candidate.get("requirements") or [] if isinstance(r, dict)]
+        removed_mods = [mid for mid in old_mod_list if mid not in set(cand_mod_list)]
+        review_payload = {
+            "previous": {
+                "spec_id": old_spec.get("spec_id"),
+                "version": old_spec.get("version"),
+                "app_type": old_spec.get("app_type"),
+                "snapshot_ref": old_spec.get("snapshot_ref"),
+                "module_ids": old_mod_list,
+                "requirement_ids": old_req_list,
+                "acceptance_count": len(old_acc_list),
+            },
+            "candidate": {
+                "spec_id": candidate.get("spec_id"),
+                "version": candidate.get("version"),
+                "parent_snapshot_ref": candidate.get("parent_snapshot_ref"),
+                "snapshot_ref": candidate.get("snapshot_ref"),
+                "module_ids": cand_mod_list,
+                "requirement_ids": cand_req_list,
+                "acceptance_count": len(cand_acc_list),
+                "open_items": candidate.get("open_items") or [],
+                "added_requirements": addition["added_requirements"],
+                "added_modules": [modules[mid] for mid in added_ids if mid in modules],
+                "added_acceptance": addition["added_acceptance"],
+            },
+            "deterministic_diff": {
+                "existing_modules_preserved": not removed_mods,
+                "removed_modules": removed_mods,
+                "existing_acceptance_preserved": set(old_acc_list) <= set(cand_acc_list),
+                "snapshot_chain_continuous": (
+                    candidate.get("parent_snapshot_ref") == old_spec.get("snapshot_ref")
+                    if isinstance(old_spec.get("snapshot_ref"), dict) else True
+                ),
+            },
+            "feedback": items,
+        }
+        reply = reviewer_provider(prompt, json.dumps(review_payload, ensure_ascii=False))
         if audit_hook is not None:
             audit_hook("independent_spec_review_call", {"feedback_id": feedback_id,
                        "reviewer_role": "independent_spec_reviewer", "ok": isinstance(reply, dict)})
@@ -356,7 +397,14 @@ def revise_and_review_spec(
                            or type(reply.get("blocking")) is not int or reply["blocking"] != 0
                            or reply.get("removed_modules") != []
                            or reply.get("production_eligible") is not True):
-            reject("生产复审未明确通过")
+            diag = (
+                f"verdict={reply.get('verdict')!r}, blocking={reply.get('blocking')!r}, "
+                f"removed_modules={reply.get('removed_modules')!r}, "
+                f"production_eligible={reply.get('production_eligible')!r}"
+            )
+            if issues:
+                diag += ", issues=" + json.dumps(issues[:2], ensure_ascii=False)[:240]
+            reject(f"生产复审未明确通过（{diag}）")
         checks.update(reply["checks"])
     checks["production_eligible"] = production is True
 

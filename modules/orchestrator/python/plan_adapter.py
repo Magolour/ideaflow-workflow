@@ -194,6 +194,9 @@ def _split_parts(module: dict) -> list[dict]:
                 if str(path).lower().endswith(".py")]
     if len(py_paths) > 1:
         return _split_by_python_paths(interfaces, acceptance, write_paths, total_days)
+    if len(py_paths) == 1:
+        # 硬约束：单个 .py 源码文件只能归属唯一 code 任务；拆分会导致跨任务覆写同一 .py 并在 _prepare_write_paths 报冲突。
+        return [_make_part("", interfaces, acceptance, write_paths, total_days)]
 
     MAX_PARTS = 4  # 最多拆 4 段，再多没意义
     PART_DAYS_MIN = 0.5

@@ -54,7 +54,7 @@ def _package_of(entry_rel: str, root_package: str | None) -> str:
     return ".".join(parts[:-1])
 
 
-def _aliases(tree: ast.AST, package: str, dynamic: list[str]) -> dict[str, str]:
+def _aliases(tree: ast.AST, package: str, dynamic: list[str], *, source_label: str = "") -> dict[str, str]:
     aliases: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -94,7 +94,8 @@ def _aliases(tree: ast.AST, package: str, dynamic: list[str]) -> dict[str, str]:
                     name = "importlib.import_module"
             if name and node.args and isinstance(node.args[0], ast.Constant) \
                     and isinstance(node.args[0].value, str):
-                dynamic.append(node.args[0].value)
+                target_mod = node.args[0].value
+                dynamic.append(f"{source_label} -> {target_mod}" if source_label else target_mod)
     return aliases
 
 
@@ -288,15 +289,33 @@ def _normalize_runtime_evidence(runtime_evidence):
     return calls, routes
 
 
+def _passthrough_guards(defs: dict[str, ast.AST]) -> set[str]:
+    """Identify local guard helpers like `def _require_module(mod, ...): ...; return mod`."""
+    guards: set[str] = set()
+    for name, node in defs.items():
+        if "." in name or not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        args = getattr(node.args, "posonlyargs", []) + getattr(node.args, "args", [])
+        if not args:
+            continue
+        first_arg = args[0].arg
+        returns = [n for n in ast.walk(node) if isinstance(n, ast.Return)]
+        if returns and all(isinstance(r.value, ast.Name) and r.value.id == first_arg for r in returns):
+            guards.add(name)
+    return guards
+
+
 class _CallCollector(ast.NodeVisitor):
     def __init__(self, aliases: dict[str, str], *, skip_defs: bool,
                  tables: dict[str, list[dict[str, Any]]] | None = None,
                  local_tables: dict[str, set[str]] | None = None,
+                 passthrough_guards: set[str] | None = None,
                  server_classes: set[str] | None = None) -> None:
         self.aliases = aliases
         self.skip_defs = skip_defs
         self.tables = tables or {}
         self.local_tables = local_tables or {}
+        self.passthrough_guards = passthrough_guards or set()
         self.server_classes = set(server_classes or {"http.server.HTTPServer", "http.server.ThreadingHTTPServer"})
         self.server_vars: set[str] = set()
         self.paths: list[str] = []
@@ -415,6 +434,12 @@ class _CallCollector(ast.NodeVisitor):
         return False
 
     def _bind(self, target: ast.AST, value: ast.AST) -> None:
+        if (isinstance(target, ast.Name) and isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id in self.passthrough_guards and value.args):
+            mod_name = _static_module_name(value.args[0], self.aliases)
+            if mod_name:
+                self.aliases[target.id] = mod_name
         if isinstance(target, ast.Name) and self._is_server_expr(value):
             self.server_vars.add(target.id)
         table = self._lookup_table(value)
@@ -463,6 +488,11 @@ class _CallCollector(ast.NodeVisitor):
                 table = self.table_vars[node.func.id]
                 if (any(entry.get("direct") for entry in self.tables.get(table, []))
                         or table in self.local_tables):
+                    self.called_tables.add(table)
+            elif self._lookup_table(node.func):
+                table = self._lookup_table(node.func)
+                if table and (any(entry.get("direct") for entry in self.tables.get(table, []))
+                              or table in self.local_tables):
                     self.called_tables.add(table)
             elif self._lookup_table_field(node.func):
                 table = self._lookup_table_field(node.func)
@@ -525,6 +555,7 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str],
     defs = _module_defs(tree)
     tables = _dispatch_tables(tree, aliases)
     local_tables = _local_dispatch_tables(tree, defs)
+    guards = _passthrough_guards(defs)
     servers = _server_classes(tree, aliases)
     merged = {"called": set(), "fetched": set(), "lookup": set(), "unresolved": set()}
 
@@ -537,7 +568,8 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str],
     paths: list[str] = []
     pending: list[str] = [entry] if entry else []
     module_collector = _CallCollector(
-        aliases, skip_defs=True, tables=tables, local_tables=local_tables, server_classes=servers)
+        dict(aliases), skip_defs=True, tables=tables, local_tables=local_tables,
+        passthrough_guards=guards, server_classes=servers)
     for statement in tree.body:
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
@@ -574,7 +606,8 @@ def _reachable_calls(tree: ast.Module, aliases: dict[str, str],
             local_aliases["self"] = owner
             local_aliases["cls"] = owner
         collector = _CallCollector(
-            local_aliases, skip_defs=True, tables=tables, local_tables=local_tables, server_classes=servers)
+            local_aliases, skip_defs=True, tables=tables, local_tables=local_tables,
+            passthrough_guards=guards, server_classes=servers)
         for statement in getattr(defs[name], "body", []):
             collector.visit(statement)
         merge(collector)
@@ -646,7 +679,8 @@ def _project_calls(root, scaffold, tree, aliases, dynamic, runtime_evidence=None
             child = ast.parse(files[module].read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeError, SyntaxError):
             return None
-        bindings = _aliases(child, module.rpartition(".")[0], dynamic)
+        rel_label = files[module].relative_to(root.resolve()).as_posix() if files[module].is_relative_to(root.resolve()) else module
+        bindings = _aliases(child, module.rpartition(".")[0], dynamic, source_label=rel_label)
         imported.update(bindings.values())
         parsed[module] = child, bindings
         return parsed[module]

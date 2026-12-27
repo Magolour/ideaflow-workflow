@@ -957,7 +957,9 @@ class RealtimeAgent:
     def can_start_feedback(self):
         with self.lock:
             active = self.iteration_store.active_feedback()
-            return self._feedback_ready() and (not active or active['status'] == 'awaiting_user')
+            return self._feedback_ready() and (
+                not active or active['status'] in {'awaiting_user', 'failed', 'interrupted'}
+            )
 
     def can_confirm_change(self):
         with self.lock:
@@ -1465,12 +1467,29 @@ class RealtimeAgent:
                 self._change_previews.pop(change['change_id'])
                 self.spec, self.plan = change['proposed_spec'], change['proposed_plan']
                 self.tasks = {}
+                additive_only = (
+                    not change.get('modified_modules')
+                    and not change.get('amended_acceptance_ids')
+                    and not change.get('removed_modules')
+                )
+                added_mod_set = set(change.get('added_modules') or ())
                 for item in normalized:
                     tid = item['task_id']
                     old = previous.get(change_control.stable_task_identity(item)) or {}
+                    item_mods = set(item.get('design_refs') or ())
+                    paths_exist = bool(item.get('write_paths')) and all(
+                        (self.out_dir / str(p)).is_file() for p in (item.get('write_paths') or [])
+                        if not str(p).endswith("/")
+                    )
+                    untouched_additive = (
+                        additive_only and old.get('status') == 'done'
+                        and item.get('kind', 'code') == 'code'
+                        and bool(item_mods) and not item_mods.intersection(added_mod_set)
+                        and paths_exist
+                    )
                     # 仅保留未受影响的 code 任务为 done；test 验证节点一律置为 pending 以产出当前版本真实证据，避免阻塞下游 _deps_done
-                    preserve = (tid in change['retained'] and old.get('status') == 'done'
-                                and item.get('kind', 'code') == 'code')
+                    preserve = ((tid in change['retained'] and old.get('status') == 'done'
+                                 and item.get('kind', 'code') == 'code') or untouched_additive)
                     self.tasks[tid] = {**item, 'status': 'done' if preserve else 'pending',
                                        'attempts': old.get('attempts', 0) if preserve else 0,
                                        'retained_from': old.get('task_id') if preserve else None,
@@ -1488,6 +1507,27 @@ class RealtimeAgent:
                 return self.snapshot()
             self._prepare_rework()
             self._change_previews.pop(change['change_id'])
+            # 清理已被本次人工变更取代的旧 T-ACC 失败门与 T-ACC-R* 返修任务，避免用户改完源码还要手动点跳过
+            cleared_gates = []
+            kept_gates = []
+            for gate in list(self.pending_gates or []):
+                gt = str(gate.get("gate_type") or "")
+                obj = str(gate.get("object_id") or "")
+                if gt.startswith("t_acc_") or (gt == "task_failed" and re.fullmatch(r"T-ACC-R\d+", obj)):
+                    cleared_gates.append(gate)
+                    old_repair = self.tasks.get(obj)
+                    if old_repair and old_repair.get("status") == "failed":
+                        old_repair["status"] = "skipped"
+                else:
+                    kept_gates.append(gate)
+            if cleared_gates:
+                self.pending_gates = kept_gates
+                self.waiting_on = kept_gates[0] if kept_gates else None
+                self.emit(
+                    "system", "instance", self.instance_id, "change_superseded_tacc_gate",
+                    "已因用户提交「修改现有工程」自动清理旧验收人工门："
+                    + "、".join(str(g.get("object_id") or g.get("gate_type")) for g in cleared_gates),
+                )
             for tid in ids:
                 task = self.tasks[tid]
                 task['change_context'] = {'change_id': change['change_id'], 'summary': change['summary']}
@@ -3503,6 +3543,9 @@ class RealtimeAgent:
                                 test_runner=self._agentic_runner("test_revision", task["task_id"]))
                     if result.get("status") in {"failed", "rejected", "stalled", "diagnosis"}:
                         raise ValueError(result.get("failure_summary") or result["detail"])
+                    if build.get("assembled") and task.get("change_context"):
+                        # 已装配工程通过「修改现有工程」重开单任务完成后，同步刷新 G1 清单哈希，避免进入 T-ACC 报哈希不一致
+                        agentic_executor.refresh_agentic_g1(self.out_dir)
                     generated = result
                 elif self._assembled:
                     generated = workbench_tacc.generate(
@@ -4077,7 +4120,7 @@ class RealtimeAgent:
                     status=409,
                 )
             active = self.iteration_store.active_feedback()
-            if active and active.get("status") == "awaiting_user":
+            if active and active.get("status") in {"awaiting_user", "failed", "interrupted"}:
                 self.iteration_store.update_feedback(
                     active["feedback_id"],
                     status="superseded_by_next_feedback",

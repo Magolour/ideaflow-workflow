@@ -3463,7 +3463,10 @@ function gateBanner(wait) {
       + `<button class="btn ghost small" data-task-op="return" data-task-id="${esc(wait.object_id)}">退回</button>`
       + `<button class="btn ghost small" data-task-op="skip" data-task-id="${esc(wait.object_id)}">跳过</button>`
     : "";
-  const gateActions = recheckGateButtons(wait, true) || taskExecBtn;
+  const taskFailedChangeBtn = S.mode === "live" && wait.gate_type === "task_failed"
+    ? `<button class="btn ghost small" data-change="1" title="按受影响模块重新打开源码任务进行定向修改并重跑验收">修改现有工程</button>`
+    : "";
+  const gateActions = (recheckGateButtons(wait, true) || taskExecBtn) + taskFailedChangeBtn;
   const actionWrap = (gateActions || gotoBtn)
     ? `<div class="gate-banner-actions">${gateActions}${gotoBtn}</div>` : "";
   const reasons = new Set([wait.detail, wait.reason].map(value => String(value || "").trim()).filter(Boolean));
@@ -3475,9 +3478,22 @@ function gateBanner(wait) {
     );
     if (scEv && scEv.detail) reasons.add(String(scEv.detail).trim());
   }
+  const isTaccGate = String(wait.object_id || "").startsWith("T-ACC") || isRecheckGateType(wait.gate_type);
+  const taccFailures = isTaccGate && Array.isArray(S.beta?.report?.failures) ? S.beta.report.failures : [];
+  const taccDetailHtml = taccFailures.length
+    ? `<span class="fail-reason">T-ACC 阻断明细：${esc(taccFailures.slice(0, 4).map((row) => {
+        const code = row.code || "FAILED";
+        const target = row.target || row.module_id || row.file || "";
+        const actual = row.detail || row.message || row.actual || "";
+        return `${code}${target ? ` (${target})` : ""}${actual ? `：${actual}` : ""}`;
+      }).join("；"))}</span>`
+    : "";
+  const hintHtml = wait.gate_type === "task_failed" && String(wait.object_id || "").startsWith("T-ACC")
+    ? `<span class="muted" style="display:block;margin-top:4px">处理指引：点击「修改现有工程」可按上述阻断模块勾选重开对应源码任务并附修改说明，完成后自动重跑验收。</span>`
+    : "";
   return `<div class="gate-banner">${icon("alert")}
     <span>流程停在人工门：<b>${esc(humanGateTitle(wait.gate_type))}</b>（${esc(wait.object_id || "")}），系统不会自己继续。
-      ${reasons.size ? `<span class="fail-reason">具体原因：${esc([...reasons].join("\n"))}</span>` : ""}</span>
+      ${reasons.size ? `<span class="fail-reason">具体原因：${esc([...reasons].join("\n"))}</span>` : ""}${taccDetailHtml}${hintHtml}</span>
     ${actionWrap}</div>`;
 }
 
@@ -3661,17 +3677,73 @@ async function requestChange() {
     });
     return;
   }
-  const selected = S.selected?.type === "task" ? [S.selected.id] : tasks().map(t => t.task_id);
+  const allTasks = tasks().filter((t) => t && t.task_id && !/^T-ACC-R\d+$/i.test(String(t.task_id)));
+  const preselected = new Set();
+  if (S.selected?.type === "task" && S.selected.id) {
+    preselected.add(S.selected.id);
+  } else {
+    const taccFails = Array.isArray(S.beta?.report?.failures) ? S.beta.report.failures : [];
+    const failTokens = new Set();
+    for (const row of taccFails) {
+      for (const raw of [row?.target, row?.module_id, row?.actual, row?.file]) {
+        const s = String(raw || "").trim();
+        if (s) {
+          failTokens.add(s);
+          if (s.startsWith("MOD-")) failTokens.add(s.slice(4));
+        }
+      }
+    }
+    for (const t of allTasks) {
+      if (t.kind !== "code") continue;
+      const refs = [...(t.design_refs || []), ...(t.write_paths || []), t.deliverable || ""].map(String);
+      if (refs.some((r) => failTokens.has(r) || [...failTokens].some((tok) => tok && r.includes(tok)))) {
+        preselected.add(t.task_id);
+      }
+    }
+    if (!preselected.size) {
+      allTasks.filter((t) => ["failed", "blocked"].includes(t.status)).forEach((t) => preselected.add(t.task_id));
+    }
+  }
+  const codeTasks = allTasks.filter((t) => (t.kind || "code") === "code");
+  const otherTasks = allTasks.filter((t) => (t.kind || "code") !== "code");
+  const orderedTasks = [...codeTasks, ...otherTasks];
+  const renderTaskRow = (t) => {
+    const checked = preselected.has(t.task_id) ? " checked" : "";
+    const fileHint = (Array.isArray(t.write_paths) && t.write_paths.length ? t.write_paths[0] : (t.deliverable || ""));
+    return `<label class="change-reopen-item">
+      <input type="checkbox" data-change-target value="${esc(t.task_id)}"${checked} />
+      <span class="mono">${esc(t.task_id)}</span>
+      <span class="change-reopen-name">${esc(t.name || "")}${fileHint ? ` <small class="muted mono">(${esc(fileHint)})</small>` : ""}</span>
+      ${badge(t.status)}
+    </label>`;
+  };
+  const selectContent = orderedTasks.length
+    ? `<section class="change-reopen-box">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+          <h4 style="margin:0">勾选需要修改并重开的目标任务（建议只选对应源码任务）</h4>
+          <span style="display:flex;gap:6px">
+            <button type="button" class="btn ghost small" onclick="document.querySelectorAll('#modalPreview input[data-change-target]').forEach(el=>{el.checked=true;})">全选</button>
+            <button type="button" class="btn ghost small" onclick="document.querySelectorAll('#modalPreview input[data-change-target]').forEach(el=>{el.checked=false;})">清空</button>
+          </span>
+        </div>
+        <div class="change-reopen-list" style="max-height:240px;overflow:auto">${orderedTasks.map(renderTaskRow).join("")}</div>
+      </section>`
+    : "";
   openModal({
     title: "预览修改范围",
-    hint: "修复现有规格下的行为。先查看影响范围，确认后才重开任务；新增功能请使用「修订规格」。",
+    hint: "勾选要修改的任务并填写说明，先查看影响范围，确认后才重开任务；新增功能请使用「修订规格」。",
+    content: selectContent,
     needReason: true,
     requireText: true,
     reasonLabel: "变更内容（必填）",
-    textLabel: "目标任务（用逗号分隔）",
-    textValue: selected.join(", "),
-    onOk: async (reason, text) => {
-      const ids = (text || "").split(/[,，\s]+/).filter(Boolean);
+    onOk: async (reason) => {
+      const ids = Array.from(document.querySelectorAll?.("#modalPreview input[data-change-target]:checked") || [])
+        .map((el) => el.value)
+        .filter(Boolean);
+      if (!ids.length) {
+        toast("请至少勾选一个目标任务", "error");
+        throw new Error("请至少勾选一个目标任务");
+      }
       const preview = await postJson("/api/change/preview", {
         summary: reason, task_ids: ids, signals: {local_fix: ids.length === 1, modules_touched: ids.length},
       });
@@ -3737,7 +3809,7 @@ const FEEDBACK_ERROR_LABEL = {
   CHANGE_VERSION_STALE: "工程或草案版本已变化，请刷新后重新规划",
   CHANGE_WRITER_ACTIVE: "当前工程正在执行或锁定中，暂不能提交或确认反馈",
   FROZEN_FILE_TAMPERED: "规划或修改触及冻结保护路径，已拦截",
-  SPEC_APPROVAL_REQUIRED: "当前阶段（A1 局部返修）不支持规格升版",
+  SPEC_APPROVAL_REQUIRED: "规格升版未通过独立复审或需要规格审批",
   UNSUPPORTED_CHANGE_SCOPE: "受影响范围没有可安全修改的产品文件路径",
   PROVIDER_UNAVAILABLE: "模型服务不可用或调用预算已耗尽",
   INVALID_FEEDBACK: "反馈内容不完整，请补充标题与描述",
@@ -4148,7 +4220,7 @@ async function refreshFeedbackDrawer() {
     const detail = S.feedbackForm.detailData;
     const iterId = (detail && detail.transaction && detail.transaction.iteration_id)
       || (detail && detail.feedback && detail.feedback.iteration_id)
-      || p.iteration_id
+      || (p.iteration_id && p.iteration_id !== "IT-0001" ? p.iteration_id : "")
       || "";
     if (iterId) {
       try {
@@ -4563,7 +4635,8 @@ function stageActions(key) {
     const id = esc(waiting.object_id);
     buttons.push(`<button class="btn primary" data-task-op="approve" data-task-id="${id}">放行</button>`,
       `<button class="btn ghost" data-task-op="retry" data-task-id="${id}">重试</button>`,
-      `<button class="btn ghost" data-task-op="skip" data-task-id="${id}">跳过</button>`);
+      `<button class="btn ghost" data-task-op="skip" data-task-id="${id}">跳过</button>`,
+      `<button class="btn ghost" data-change="1" title="按受影响模块重新打开源码任务进行定向修改并重跑验收">修改现有工程</button>`);
   }
   if (key === "execution" && S.mode === "live" && isTaskExecutionGate(waiting) && waiting.object_id) {
     const id = esc(waiting.object_id);
