@@ -52,11 +52,13 @@ def _cleanup(path):
             pass
 
 
-def _copy(source, target, *, unfrozen=False):
+def _copy(source, target, *, unfrozen=False, preserve_baselines=False):
     for name in TREES:
         src = _child(source, name)
         if unfrozen and name == "workspace-tacc-control":
             (target / name).mkdir()
+            if preserve_baselines and (src / "baseline").is_dir():
+                shutil.copytree(src / "baseline", target / name / "baseline", ignore=_ignore)
         else:
             shutil.copytree(src, target / name, ignore=_ignore)
 
@@ -167,6 +169,7 @@ class CheckpointStore:
         state = _read(_child(folder, "state.json"))
         ref = _read(_child(folder, "tacc_ref.json"))
         frozen = (ref["baseline"] or {}).get("status") == "frozen"
+        preserve_baselines = bool((state.get("_upgrade") or {}).get("parent"))
         state.update(global_paused=True, _tacc_baseline=ref["baseline"] if frozen else None,
                      _t_acc_round=ref["round"] if frozen else 0,
                      delivery_checks=ref["delivery_checks"] if frozen else None)
@@ -175,15 +178,16 @@ class CheckpointStore:
             state["delivery_checkpointed"] = False
         if not frozen or ref["baseline_scope"]:
             state["_build"] = dict(state["_build"] or {},
-                                   baseline_scope=ref["baseline_scope"] if frozen else uuid4().hex)
-        with self._replace(pid, cid, state, _child(folder, "files"), not frozen):
+                                   baseline_scope=ref["baseline_scope"] if (frozen or preserve_baselines) else uuid4().hex)
+        with self._replace(pid, cid, state, _child(folder, "files"), not frozen,
+                           preserve_baselines=preserve_baselines):
             yield state
 
     def reset_project_runtime(self, pid, state, cid=None):
         return self._replace(pid, cid, state)
 
     @contextmanager
-    def _replace(self, pid, cid, state, source=None, unfrozen=False):
+    def _replace(self, pid, cid, state, source=None, unfrozen=False, *, preserve_baselines=False):
         base = self.store.directory(pid)
         marker = _child(base, "rollback.json")
         if marker.exists():
@@ -197,7 +201,7 @@ class CheckpointStore:
                 for name in TREES:
                     (new / name).mkdir(parents=True)
             else:
-                _copy(source, new, unfrozen=unfrozen)
+                _copy(source, new, unfrozen=unfrozen, preserve_baselines=preserve_baselines)
             for key, dest in self._metadata(pid).items():
                 shutil.copyfile(dest, old / (key + ".json"))
             _write(marker, {"transaction": txn.name, "checkpoint_id": cid})
