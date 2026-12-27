@@ -3546,6 +3546,13 @@ class RealtimeAgent:
                     if result.get("status") in {"failed", "rejected", "stalled", "diagnosis"}:
                         raise ValueError(result.get("failure_summary") or result["detail"])
                     if build.get("assembled") and task.get("change_context"):
+                        # 基线尚未冻结时若重开任务补充了新模块单测，同步刷新 t_acc_cases.json（保留父基线既有顺序）
+                        if (self._tacc_baseline or {}).get("status") != "frozen":
+                            cases = agentic_executor.build_agentic_case_mapping(
+                                self.out_dir, self.spec, build["scaffold"], build["profile"])
+                            assembly.write_json(
+                                file_scope.resolve_inside(self.out_dir, "tests/t_acc_cases.json"),
+                                cases)
                         # 已装配工程通过「修改现有工程」重开单任务完成后，同步刷新 G1 清单哈希，避免进入 T-ACC 报哈希不一致
                         agentic_executor.refresh_agentic_g1(self.out_dir)
                     generated = result
