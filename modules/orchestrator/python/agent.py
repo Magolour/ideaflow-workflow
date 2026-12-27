@@ -5705,12 +5705,30 @@ class RealtimeAgent:
                         failures.append(f"entry: 非 Python 入口 {entry_file} 缺少 Agentic 或 Web 画像，无法返修")
                         continue
                 elif identifier == "entry":
-                    result = module_repair.apply_integration_repair(
-                        work, scaffold, failure,
-                        lambda system, user, _rid=f"repair:{task_id}:entry": self._provider(
-                            system, user, request_id=_rid),
-                        round_no=self._final_review_round, preferred_target="entry",
-                        spec=self.spec, profile=profile)
+                    if agentic and entry_file:
+                        repair_task = {
+                            "task_id": f"{task_id}:entry",
+                            "name": f"修复入口 {entry_file}（修复最终评审 blocking finding，禁止破坏既有路由与测试）",
+                            "write_paths": [entry_file],
+                            "design_refs": [],
+                            "requirement_refs": [],
+                            "repair_round": self._final_review_round,
+                        }
+                        with agentic_executor._workspace_lock(work):
+                            result = agentic_executor._execute(
+                                work, self.spec or {}, self._build, repair_task,
+                                self._agentic_runner("repair", f"{task_id}:entry"),
+                                agentic_executor._default_timeout(),
+                                failure={"command": "repair:final_review",
+                                         "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)},
+                                target_paths=[entry_file])
+                    else:
+                        result = module_repair.apply_integration_repair(
+                            work, scaffold, failure,
+                            lambda system, user, _rid=f"repair:{task_id}:entry": self._provider(
+                                system, user, request_id=_rid),
+                            round_no=self._final_review_round, preferred_target="entry",
+                            spec=self.spec, profile=profile)
                 elif str(module.get("language") or "python") != "python":
                     if agentic:
                         repair_task = {
@@ -5746,6 +5764,20 @@ class RealtimeAgent:
                     target_paths = [p for p in dict.fromkeys(finding_files) if p in mod_assets]
                     if not target_paths:
                         target_paths = [module.get("file_path")]
+                    # 若 finding 明确要求补齐 delivery_contract 冻结的非测试必需产物（如 seed/terms.json），允许该模块一并写入
+                    finding_text = " ".join(
+                        f"{f.get('evidence') or ''} {f.get('suggestion') or ''}"
+                        for f in group["findings"] if isinstance(f, dict)
+                    )
+                    for art in (profile.get("delivery_contract") or {}).get("required_artifacts") or []:
+                        norm_art = str(art or "").replace("\\", "/").lstrip("./")
+                        if (norm_art and agentic_executor._is_concrete_artifact_path(norm_art)
+                                and not norm_art.startswith("tests/")
+                                and norm_art in finding_text
+                                and norm_art not in target_paths):
+                            target_paths.append(norm_art)
+                            if batch_allowed_paths is not None:
+                                batch_allowed_paths.add(norm_art)
                     repair_task = {
                         "task_id": str(module.get("task_id") or identifier),
                         "name": (str(module.get("responsibility") or identifier)
@@ -5762,7 +5794,8 @@ class RealtimeAgent:
                                 self._agentic_runner("repair", f"{task_id}:{identifier}"),
                                 agentic_executor._default_timeout(),
                                 failure={"command": "repair:final_review",
-                                         "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)})
+                                         "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)},
+                                target_paths=target_paths)
                     else:
                         try:
                             result = workbench_tacc.repair_module(

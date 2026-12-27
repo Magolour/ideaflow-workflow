@@ -84,6 +84,8 @@ SYSTEM_PROMPT = (
     "已知契约语义：tests/t_acc_cases.json 的 source_hash 绑定的是 spec.acceptance 集合哈希，"
     "不等于 spec.json 正文 hash，二者不同是正常的，不要判为证据不一致；"
     "snapshot_ref/review_ref 为占位 hash 只说明历史来源未经上游验证，不要要求改成规格正文 hash；"
+    "升版规格（spec.version > 1）新增的需求与模块优先于旧版残留的 non_goals 或历史决策中的排除性描述，"
+    "严禁将已正式纳入本版 spec.requirements/spec.modules 的新增功能判为 SCOPE-01 越界；"
     "scaffold 条目 contract_source=legacy_compat_pending 或参数/返回类型为 pending 表示历史规格缺类型、"
     "应以补全契约的方式处理，不要要求实现迁就任意推断类型。"
 )
