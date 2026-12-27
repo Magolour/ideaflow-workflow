@@ -555,8 +555,9 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
                    "tests/test_integration.py 覆盖，不要在模块单测里引入未声明的业务依赖。")
         if acc:
             sample_acc = str(acc[0].get("id") or "ACC-01").lower().replace("-", "_")
-            prompt += (f"每个适用场景用独立 unittest.TestCase 方法，名称 test_{sample_acc}_normal_描述，"
-                       "将 ACC 编号与 normal/boundary/error 替换为对应值，禁止复用同一场景。")
+            prompt += (f"每条 ACC 编号都必须至少覆盖 normal、boundary、error 三类场景，且每个场景用独立 unittest.TestCase 方法，"
+                       f"名称形如 test_{sample_acc}_normal_描述 / test_{sample_acc}_boundary_描述 / test_{sample_acc}_error_描述，"
+                       "禁止遗漏任意一类或复用同一场景。")
     if parent_protected:
         prompt += (
             "\n【冻结基线防篡改红线】以下既有基线测试文件已冻结，严禁修改或覆写："

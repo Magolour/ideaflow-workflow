@@ -3555,6 +3555,8 @@ class RealtimeAgent:
                                 cases)
                         # 已装配工程通过「修改现有工程」重开单任务完成后，同步刷新 G1 清单哈希，避免进入 T-ACC 报哈希不一致
                         agentic_executor.refresh_agentic_g1(self.out_dir)
+                        if (self.waiting_on or {}).get("gate_type") == "baseline_approval":
+                            self._refresh_pending_baseline_candidate()
                     generated = result
                 elif self._assembled:
                     generated = workbench_tacc.generate(
@@ -4889,6 +4891,29 @@ class RealtimeAgent:
         if state.get('status') == 'pending_approval':
             raise SpecGateError(state['error'], state['detail'], status=422,
                                 details={'diff_summary': state['diff_summary']})
+
+    def _refresh_pending_baseline_candidate(self):
+        if (self.waiting_on or {}).get("gate_type") != "baseline_approval":
+            return
+        if (self._tacc_baseline or {}).get("status") != "pending_approval":
+            return
+        try:
+            refreshed = self._ensure_tacc_baseline()
+        except Exception:
+            return
+        if not isinstance(refreshed, dict) or refreshed.get("status") != "pending_approval":
+            return
+        self._tacc_baseline = refreshed
+        dc = dict(self.delivery_checks or {})
+        t_acc = {k: refreshed[k] for k in ("status", "http_status", "error", "detail", "diff_summary") if k in refreshed}
+        t_acc.update(
+            candidate_hash=(refreshed.get("candidate") or {}).get("candidate_hash"),
+            policy_migration_hash=(refreshed.get("candidate") or {}).get("policy_migration_hash"),
+            test_source_diff=(refreshed.get("diff_summary") or {}).get("test_source_diff"),
+        )
+        dc["t_acc"] = t_acc
+        self.delivery_checks = dc
+        self.save()
 
     def approve_baseline(self, iteration_id, packet):
         with self.lock:
@@ -7423,6 +7448,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                 self._send(200, {'progress': self.agent.confirm_change(data)})
             elif parsed.path == '/api/delivery/check':
                 with self.agent.lock:
+                    self.agent._refresh_pending_baseline_candidate()
                     self.agent.require_baseline_approval()
                     if self.agent._active_tasks or any(t['status'] != 'done' for t in self.agent.tasks.values()):
                         raise ValueError('请先完成任务再重新验收')
