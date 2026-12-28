@@ -7499,6 +7499,8 @@ class AgentHandler(BaseHTTPRequestHandler):
                         raise ValueError('仍有未处理的人工决定')
                     while self.agent.pending_gates:
                         self.agent._gate_pop('human:web')
+                    self.agent._archive_terminal_repair_tasks()
+                    self.agent._final_review_round = 0
                     self.agent._prepare_rework(save_checkpoint=False)
                     self.agent._run_delivery_checks()
                     if not self.agent.pending_gates:

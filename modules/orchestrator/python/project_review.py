@@ -19,13 +19,13 @@ from delivery_files import excluded as delivery_excluded
 
 REVIEW_VERSION = "final-review-v1"
 MAX_FILE_CHARS = 4500
-MAX_SHARD_FILE_CHARS = 20000
+MAX_SHARD_FILE_CHARS = 14000
 MAX_SMALL_PROJECT_FILE_CHARS = 40000
 MAX_TOTAL_FILE_CHARS = 85000
 MAX_FILES = 160
 SHARD_PROMPT_THRESHOLD = 60000
 SHARD_MULTI_MODULE_THRESHOLD = 36000
-SHARD_FILE_CHAR_BUDGET = 60000
+SHARD_FILE_CHAR_BUDGET = 40000
 TEXT_SUFFIXES = {
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
     ".java", ".kt", ".kts", ".go", ".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
