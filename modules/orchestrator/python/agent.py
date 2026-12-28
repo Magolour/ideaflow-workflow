@@ -1314,8 +1314,21 @@ class RealtimeAgent:
             if self._final_review_required():
                 review = (self.delivery_checks or {}).get('final_review') or {}
                 status = str(review.get('status') or '')
-                advisory_only = (status == 'issues_found'
-                                 and not self._final_review_has_blocking(review))
+                has_errors = bool(review.get('errors'))
+                wq_status = str((((self.delivery_checks or {}).get('agentic') or {})
+                                 .get('web_quality') or {}).get('status') or '')
+                uncovered_acc = any(
+                    isinstance(row, dict) and row.get('status') not in {'covered', None}
+                    for row in (review.get('checked_acceptance') or [])
+                )
+                advisory_only = (
+                    not self._final_review_has_blocking(review)
+                    and (
+                        status == 'issues_found'
+                        or (status == 'manual_required' and not has_errors
+                            and wq_status != 'failed' and not uncovered_acc)
+                    )
+                )
                 if not review:
                     result['reasons'].append('缺少最终语义评审结果')
                 elif status != 'passed' and not advisory_only:
@@ -2327,6 +2340,26 @@ class RealtimeAgent:
             if (self.status == "delivery_pending" and self.delivery
                     and self.delivery["status"] == "draft" and action in {"approve", "reject"}):
                 self._decide_delivery(action, reason, operator, expected_evidence=packet.get('evidence_hash'))
+                return
+            req_tid = str(packet.get("task_id") or "")
+            req_task = self.tasks.get(req_tid)
+            if (action == "retry" and req_tid.startswith("FR-R")
+                    and isinstance(req_task, dict) and req_task.get("status") == "failed"):
+                self._record_decision("approve", req_tid, reason or "人工重试最终评审返修", operator, "task")
+                self.tasks.pop(req_tid, None)
+                self.order = [tid for tid in self.order if tid != req_tid]
+                self.layers = [
+                    layer for layer in ([t for t in row if t != req_tid] for row in self.layers)
+                    if layer
+                ]
+                self._final_review_round = max(0, self._final_review_round - 1)
+                self.delivery_checks = None
+                if self._assembled and (self._build or {}).get("mode") == "agentic":
+                    agentic_executor.refresh_agentic_g1(self.out_dir)
+                self.status = "running"
+                self.emit(f"human:{operator}", "task", req_tid, "task_reopened",
+                          f"人工重试最终评审返修 {req_tid}，重新执行交付检查与返修")
+                self._maybe_complete()
                 return
             raise ValueError("当前没有等待中的人工节点")
         task_id = gate["object_id"]
@@ -4670,6 +4703,8 @@ class RealtimeAgent:
             return
         root = self.out_dir.resolve()
         target = (root / result["path"]).resolve()
+        round_no = (result.get("round") or result.get("repair_round")
+                    or getattr(self, "_final_review_round", 0) or 1)
         for owner in self.tasks.values():
             if owner.get("kind") != "code":
                 continue
@@ -4677,11 +4712,13 @@ class RealtimeAgent:
             if (previous.get("exit_code") == 0
                     and str(previous.get("command")).startswith("codegen:")
                     and self._verified_codegen_file(root, owner, result) == target):
+                content_hash = result.get("content_hash") or (
+                    _file_hash(target) if target.is_file() else "")
                 self._record_evidence(owner, {
                     "command": "codegen:repair",
                     "exit_code": 0,
-                    "content_hash": result["content_hash"],
-                    "stdout_tail": f"Level 1 repair {result['path']} round={result['round']}",
+                    "content_hash": content_hash,
+                    "stdout_tail": f"Level 1 repair {result['path']} round={round_no}",
                 })
                 return
 

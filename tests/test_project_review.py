@@ -835,6 +835,80 @@ class ProjectReviewTest(unittest.TestCase):
             self.assertEqual((root / "app.py").read_text(encoding="utf-8"), orig_app)
             self.assertEqual((root / "web" / "style.css").read_text(encoding="utf-8"), orig_css)
 
+    def test_record_module_repair_handles_agentic_result_without_round_key(self):
+        import hashlib
+        import agent as orch_agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp).resolve()
+            app_py = out_dir / "app.py"
+            app_py.write_text("def run():\n    return 1\n", encoding="utf-8")
+            digest = orch_agent._file_hash(app_py)
+            runtime = orch_agent.RealtimeAgent(
+                out_dir, mock=True, auto_exec=False, upload_path=out_dir / "uploaded.json",
+            )
+            runtime._build = {
+                "scaffold": {"modules": [{"task_id": "T1", "module_id": "MOD-M-01", "file_path": "app.py"}]},
+            }
+            runtime._final_review_round = 1
+            runtime.tasks["T1"] = {
+                "task_id": "T1",
+                "name": "主入口",
+                "status": "done",
+                "kind": "code",
+                "attempts": 1,
+                "suggested_role": "ai",
+                "priority": 1,
+                "deliverable": "app.py",
+                "acceptance_items": ["入口可用"],
+                "write_paths": ["app.py"],
+                "artifact_ids": [],
+                "evidence": [],
+            }
+            runtime._record_evidence(runtime.tasks["T1"], {
+                "command": "codegen:agentic",
+                "exit_code": 0,
+                "content_hash": digest,
+                "stdout_tail": "generated app.py",
+            })
+            runtime._record_module_repair({"changed": True, "path": "app.py", "content_hash": digest})
+            latest = runtime._latest_evidence(runtime.tasks["T1"])
+            self.assertEqual(latest["command"], "codegen:repair")
+            self.assertIn("round=1", latest["stdout_tail"])
+
+    def test_retry_failed_final_review_task_retriggers_delivery_checks(self):
+        from unittest.mock import patch
+        import agent as orch_agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp).resolve()
+            runtime = orch_agent.RealtimeAgent(
+                out_dir, mock=True, auto_exec=False, upload_path=out_dir / "uploaded.json",
+            )
+            runtime.started = True
+            runtime.status = "blocked"
+            runtime._final_review_round = 1
+            runtime.tasks["FR-R1"] = {
+                "task_id": "FR-R1",
+                "name": "最终评审返修（第 1/2 轮）",
+                "status": "failed",
+                "kind": "assembly",
+                "attempts": 1,
+                "suggested_role": "ai",
+                "priority": 1,
+                "deliverable": "返修代码",
+                "acceptance_items": ["修复 blocking finding"],
+            }
+            runtime.order = ["FR-R1"]
+            runtime.layers = [["FR-R1"]]
+            called = []
+            with patch.object(runtime, "_maybe_complete", side_effect=lambda: called.append("complete")):
+                runtime._human_op({"action": "retry", "task_id": "FR-R1", "operator": "tester"})
+            self.assertNotIn("FR-R1", runtime.tasks)
+            self.assertEqual(runtime._final_review_round, 0)
+            self.assertIsNone(runtime.delivery_checks)
+            self.assertEqual(called, ["complete"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -61,7 +61,7 @@ STATIC_TYPES = {
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
 }
-MAX_IDEA = 1200
+MAX_IDEA = 12000
 MAX_CONSTRAINTS = 12
 MAX_CONSTRAINT_LEN = 120
 MAX_BODY = 64 * 1024

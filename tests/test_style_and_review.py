@@ -157,6 +157,26 @@ class ReviewGateTest(unittest.TestCase):
         problems = review_gate._test_quality(source, module, scaffold)
         self.assertFalse(any("app.enroll" in row for row in problems), problems)
 
+    def test_domain_param_provider_import_allowed_in_tests(self):
+        module, scaffold, _ = greeter_setup()
+        module["exports"] = [{
+            "name": "hello",
+            "params": [{"name": "actor", "type": "Actor"}],
+            "returns": {"type": "dict"},
+        }]
+        scaffold["modules"].extend([
+            {"module_id": "MOD-AUTH", "import_path": "auth", "allowed_imports": [],
+             "exports": [{"name": "require_actor", "returns": {"type": "Actor"}}]},
+            {"module_id": "MOD-OTHER", "import_path": "other", "allowed_imports": [],
+             "exports": [{"name": "run", "returns": {"type": "dict"}}]},
+        ])
+        good = ("import unittest\nimport auth\nimport app.greeter as g\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_one(self): self.assertEqual(g.hello('a'), 'hi a')\n")
+        self.assertEqual([], review_gate._test_quality(good, module, scaffold))
+        bad = good.replace("import auth", "import other")
+        self.assertTrue(any("other" in row for row in review_gate._test_quality(bad, module, scaffold)))
+
     def test_expectation_edit_guard_only_allows_expected_changes(self):
         module, scaffold, _ = greeter_setup()
         original = CLEAN_TEST

@@ -391,6 +391,25 @@ def _test_quality(source: str, module: dict, scaffold: dict) -> list[str]:
             continue
         if own_acceptance & set(item.get("acceptance_ids") or []):
             allowed.add(item.get("import_path"))
+    # 模块公开接口参数引用了其他模块导出的领域类型（如 auth.require_actor -> Actor）时，
+    # 允许单测导入该类型提供方以构造真实输入对象。
+    domain_param_types = {
+        str(p.get("type") or "").strip()
+        for exp in module.get("exports") or []
+        for p in (exp.get("params") or [])
+        if codegen._DOMAIN_TYPE_IDENT.match(str(p.get("type") or "").strip())
+        and str(p.get("type") or "").strip() not in codegen._STRICT_PASCAL_TYPES
+    }
+    if domain_param_types:
+        for item in scaffold.get("modules", []):
+            if item.get("module_id") == module.get("module_id"):
+                continue
+            item_returns = {
+                str((exp.get("returns") or {}).get("type") or "").strip()
+                for exp in item.get("exports") or []
+            }
+            if domain_param_types & item_returns:
+                allowed.add(item.get("import_path"))
     packages = {path.rpartition(".")[0] for path in paths.values() if "." in path}
     business_roots = {path.split(".")[0] for path in paths.values()}
 

@@ -99,19 +99,32 @@ def _spec_declared_paths(root: Path) -> set[str]:
                     raw_paths.append(p)
     for container in (spec.get("deliverables"), (spec.get("delivery_contract") or {}).get("deliverables")):
         if isinstance(container, dict):
-            for item in container.get("files") or []:
-                if isinstance(item, dict) and isinstance(item.get("path"), str):
-                    raw_paths.append(item["path"])
+            for key in ("files", "required", "optional", "pages", "assets"):
+                for item in container.get(key) or []:
+                    if isinstance(item, dict) and isinstance(item.get("path"), str):
+                        raw_paths.append(item["path"])
+                    elif isinstance(item, str):
+                        raw_paths.append(item)
     import file_scope
     for raw in raw_paths:
         text = raw.strip().replace("\\", "/")
         if not text or any(ch in text for ch in "*?<>|"):
             continue
+        is_dir = text.endswith("/")
         try:
-            declared.add(file_scope.normalize(text))
+            norm = file_scope.normalize(text)
         except ValueError:
             continue
+        declared.add(norm)
+        if is_dir and norm:
+            declared.add(norm + "/")
     return declared
+
+
+def _matches_declared(posix_path: str, declared: set[str]) -> bool:
+    if posix_path in declared:
+        return True
+    return any(entry.endswith("/") and posix_path.startswith(entry) for entry in declared)
 
 
 def canonical_product_files(root: str | Path, contract: dict) -> list[str]:
@@ -124,7 +137,7 @@ def canonical_product_files(root: str | Path, contract: dict) -> list[str]:
         relative = path.relative_to(root)
         if excluded(relative):
             continue
-        if not is_allowed_product_file(relative, contract) and relative.as_posix() not in extra_allowed:
+        if not is_allowed_product_file(relative, contract) and not _matches_declared(relative.as_posix(), extra_allowed):
             continue
         rows.append(relative.as_posix())
     return rows
@@ -140,7 +153,7 @@ def unexpected_product_files(root: str | Path, contract: dict) -> list[str]:
         relative = path.relative_to(root)
         if excluded(relative):
             continue
-        if not is_allowed_product_file(relative, contract) and relative.as_posix() not in extra_allowed:
+        if not is_allowed_product_file(relative, contract) and not _matches_declared(relative.as_posix(), extra_allowed):
             rows.append(relative.as_posix())
     return rows
 

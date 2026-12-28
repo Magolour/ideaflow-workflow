@@ -2376,7 +2376,7 @@ def _service_quality(root, spec, build, deadline):
         adapter.stop(session)
 
 
-def verify_agentic_delivery(out_dir: Path, spec: dict, build: dict, *, timeout: int = 60) -> dict:
+def verify_agentic_delivery(out_dir: Path, spec: dict, build: dict, *, timeout: int = 180) -> dict:
     """仅检查启动、单测冒烟和服务探活。正式验收由 run_t_acc 独立执行。"""
     root = out_dir.resolve()
     checks = []

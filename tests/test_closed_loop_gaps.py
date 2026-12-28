@@ -101,6 +101,30 @@ class SignatureContractTest(unittest.TestCase):
             "def compute(left: int, right: int) -> int:\n    return left + right\n",
             self.module, self.contract))
 
+    def test_accepts_qualified_stdlib_and_domain_pseudotype_annotations(self):
+        mod = _module([
+            {"name": "init_db", "kind": "function",
+             "signature": "init_db(root: pathlib.Path) -> dict"},
+            {"name": "tx_scope", "kind": "function",
+             "signature": "tx_scope(write: bool) -> ContextManager[Tx]"},
+            {"name": "manage", "kind": "function",
+             "signature": "manage(tx: Tx, actor: Actor) -> dict"},
+        ])
+        code = (
+            "from contextlib import contextmanager\n"
+            "from pathlib import Path\n"
+            "import sqlite3\n"
+            "from typing import Any, Iterator\n"
+            "def init_db(root: Path) -> dict:\n    return {}\n"
+            "@contextmanager\n"
+            "def tx_scope(write: bool) -> Iterator[sqlite3.Connection]:\n    yield None\n"
+            "def manage(tx: sqlite3.Connection, actor: Any) -> dict:\n    return {}\n"
+        )
+        self.assertEqual([], codegen.validate_module_source(code, mod, self.contract))
+        # Untyped parameter for a domain pseudotype must still be rejected.
+        bad = code.replace("actor: Any", "actor")
+        self.assertTrue(codegen.validate_module_source(bad, mod, self.contract))
+
 
 class StageContextTest(unittest.TestCase):
     def test_pair_prompt_contains_requirement_acceptance_and_delivery(self):

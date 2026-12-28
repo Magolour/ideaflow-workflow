@@ -203,6 +203,25 @@ def _module_write_paths(module: dict, app_type: str) -> list[str]:
     return paths
 
 
+def _web_asset_dir_files(module: dict) -> list[str]:
+    """当 Web 前端模块只声明了目录路径（如 web/）且无 Python 接口时，展开为标准静态资源文件。"""
+    if module.get("interfaces"):
+        return []
+    dirs: list[str] = []
+    for raw in module.get("write_paths") or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        cleaned = _clean_relative(text, "write_paths")
+        if text.endswith(("/", "\\")) or not Path(cleaned).suffix:
+            if cleaned not in dirs:
+                dirs.append(cleaned)
+    if not dirs:
+        return []
+    root = dirs[0].rstrip("/")
+    return [f"{root}/index.html", f"{root}/app.css", f"{root}/app.js"]
+
+
 def _module_files(module: dict, package: str, app_type: str = "cli") -> list[str]:
     """模块绑定的文件清单：首个为主文件，其余为 Web 资源附加文件。
 
@@ -231,6 +250,10 @@ def _module_files(module: dict, package: str, app_type: str = "cli") -> list[str
             raise ScaffoldError(
                 "UNSUPPORTED_FILE", f"模块 {module.get('id')} 只能绑定 .py 文件：{paths[0]}")
         return paths
+    if app_type == "web":
+        asset_files = _web_asset_dir_files(module)
+        if asset_files:
+            return asset_files
     return [f"{DEFAULT_PACKAGE_ROOT}/{package}/{_slug(module.get('id') or module.get('name'))}.py"]
 
 

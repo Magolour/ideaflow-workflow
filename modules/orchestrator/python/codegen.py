@@ -629,6 +629,14 @@ _BARE_CONTAINER_TYPES = frozenset({
     "dict", "list", "set", "tuple", "frozenset",
     "Mapping", "Sequence", "Iterable",
 })
+_STRICT_PASCAL_TYPES = frozenset({
+    "Any", "Callable", "ContextManager", "AsyncContextManager",
+    "Iterator", "AsyncIterator", "Generator", "AsyncGenerator",
+    "Mapping", "Sequence", "Iterable", "Literal", "Union",
+    "Optional", "Final", "ClassVar", "Type", "Path",
+})
+_DOTTED_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_DOMAIN_TYPE_IDENT = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
 
 
 def _annotation_compatible(expected: str | None, actual: str | None) -> bool:
@@ -636,7 +644,18 @@ def _annotation_compatible(expected: str | None, actual: str | None) -> bool:
     actual = _normalized_annotation(actual)
     if expected == actual:
         return True
-    if expected not in _BARE_CONTAINER_TYPES or not actual:
+    if not expected or not actual:
+        return False
+    if _DOTTED_IDENT.match(expected) and _DOTTED_IDENT.match(actual):
+        if expected.rsplit(".", 1)[-1] == actual.rsplit(".", 1)[-1]:
+            return True
+    if _DOMAIN_TYPE_IDENT.match(expected) and expected not in _STRICT_PASCAL_TYPES:
+        if (actual == "Any"
+                or ("." in actual and _DOTTED_IDENT.match(actual))
+                or actual in {"dict", "object", "Mapping"}
+                or actual.startswith(("dict[", "Mapping["))):
+            return True
+    if expected not in _BARE_CONTAINER_TYPES:
         return False
     if not actual.startswith(f"{expected}[") or not actual.endswith("]"):
         return False

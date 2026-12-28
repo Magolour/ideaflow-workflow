@@ -558,11 +558,16 @@ def _delivery_value_grounded(field: str, value: Any, user_text: str) -> bool:
     text = str(user_text or "").lower()
     if not text:
         return False
-    mapping = _DELIVERY_FIELD_EVIDENCE.get(field) or {}
     if field == "entry":
         return bool(str(value or "").lower() and str(value).lower() in text)
+    if field == "start":
+        needle = " ".join(str(value or "").strip().lower().split())
+        haystack = " ".join(text.split())
+        return bool(needle and needle in haystack)
     if field == "required_artifacts":
         return bool(value) and all(str(item).lower() in text for item in value)
+    evidence_field = "app_type" if field == "interaction" else field
+    mapping = _DELIVERY_FIELD_EVIDENCE.get(evidence_field) or {}
     tokens = mapping.get(value)
     if not tokens:
         return False

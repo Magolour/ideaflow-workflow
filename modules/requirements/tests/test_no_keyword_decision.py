@@ -171,6 +171,24 @@ class ExplicitDeliveryContractTest(unittest.TestCase):
             user_text="做一个普通工具")
         self.assertEqual(contract2["source"], "reviewed_default")
 
+    def test_interaction_and_start_grounded_from_user_text(self):
+        raw = _contract(
+            start="python app.py",
+            decisions=[
+                {"field": field, "source": "user_requirement", "reason": "用户原文明确要求"}
+                for field in (*FIELDS, "start")
+            ],
+        )
+        contract = normalize_delivery_contract(
+            raw,
+            user_text="构建本地可运行 Web 端教务系统，单命令 python app.py 启动并自动打开浏览器",
+        )
+        by_field = {row["field"]: row for row in contract["decisions"]}
+        self.assertEqual(by_field["interaction"]["source"], "user_requirement")
+        self.assertNotIn("原始输入没有明确依据", by_field["interaction"]["reason"])
+        self.assertEqual(by_field["start"]["source"], "user_requirement")
+        self.assertNotIn("原始输入没有明确依据", by_field["start"]["reason"])
+
     def test_patch_effect_mismatch_rejects_reverted_program_result(self):
         b = _baseline()
         issue = _issue(b)

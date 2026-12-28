@@ -151,6 +151,33 @@ class ScaffoldContractTest(unittest.TestCase):
                          ["web/admin.html", "web/student.html"])
         self.assertEqual([], sc.validate_contract(contract, "scaffold-contract.schema.json"))
 
+    def test_web_directory_only_asset_module_expands_without_python_interfaces(self):
+        spec = {
+            "spec_id": "SPEC-WEB-DIR-1",
+            "app_type": "web",
+            "delivery_contract": {
+                "app_type": "web", "interaction": "web", "delivery": "multi_file",
+                "launch": "http", "entry": "app.py", "allows_backend": True,
+                "offline": True, "allows_network": False,
+                "allows_external_dependencies": False,
+                "required_artifacts": ["app.py", "web/index.html"],
+                "source": "user_requirement",
+            },
+            "acceptance": [{"id": "ACC-01", "text": "前端页面可用", "module_ids": ["M-10"]}],
+            "modules": [{
+                "id": "M-10", "name": "界面体验",
+                "write_paths": ["web/"],
+                "interfaces": [],
+            }],
+        }
+        contract = sc.build_scaffold_contract(spec)
+        module = contract["modules"][0]
+        self.assertEqual(module["language"], "html")
+        self.assertEqual(module["file_path"], "web/index.html")
+        self.assertEqual(module.get("additional_files"), ["web/app.css", "web/app.js"])
+        self.assertEqual(module["exports"], [])
+        self.assertEqual([], sc.validate_contract(contract, "scaffold-contract.schema.json"))
+
     def test_web_module_with_python_main_and_assets_keeps_additional_files(self):
         spec = {
             "spec_id": "SPEC-WEB-2",

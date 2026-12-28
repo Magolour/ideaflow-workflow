@@ -345,6 +345,14 @@ class ApiTest(unittest.TestCase):
             f"/api/download?run_id={quote(job['result']['run_id'])}&artifact=nope")
         self.assertEqual(status, 400)
 
+    def test_generate_accepts_detailed_idea_over_1200_chars(self) -> None:
+        detailed_idea = "构建高校教务管理系统，包含统一登录认证、课程排课、选课退课、成绩录入与审计日志。" * 60
+        self.assertGreater(len(detailed_idea), 1200)
+        status, body = self.post("/api/generate", {"idea": detailed_idea, "live": False})
+        self.assertEqual(status, 202, body.decode("utf-8", errors="replace"))
+        job = self.wait_job(json.loads(body)["job_id"], timeout=30)
+        self.assertEqual(job["state"], "done")
+
 
 
 if __name__ == "__main__":
