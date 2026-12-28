@@ -2856,6 +2856,13 @@ class RealtimeAgent:
                         self._gate_close("human:web", row=gate)
             task["status"] = "pending"
             task["attempts"] = 0
+            if summary:
+                existing_ctx = task.get("change_context")
+                if not isinstance(existing_ctx, dict) or existing_ctx.get("change_id") != change_id:
+                    task["change_context"] = {
+                        "change_id": change_id,
+                        "summary": summary,
+                    }
             reopened.append(task_id)
 
         self.list_version = self._bump(self.list_version, "v")
@@ -3578,7 +3585,8 @@ class RealtimeAgent:
                                 test_runner=self._agentic_runner("test_revision", task["task_id"]))
                     if result.get("status") in {"failed", "rejected", "stalled", "diagnosis"}:
                         raise ValueError(result.get("failure_summary") or result["detail"])
-                    if build.get("assembled") and task.get("change_context"):
+                    if build.get("assembled") and (
+                            task.get("change_context") or (self.out_dir / "manifest.json").is_file()):
                         # 基线尚未冻结时若重开任务补充了新模块单测，同步刷新 t_acc_cases.json（保留父基线既有顺序）
                         if (self._tacc_baseline or {}).get("status") != "frozen":
                             cases = agentic_executor.build_agentic_case_mapping(

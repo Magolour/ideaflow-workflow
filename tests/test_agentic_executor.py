@@ -1525,3 +1525,62 @@ class Check(unittest.TestCase):
             worker2.join(timeout=5)
         self.assertLess(elapsed2, 0.5)
         self.assertIn("tasks", snap2)
+
+    def test_zero_exit_quota_exhaustion_without_changes_raises_auth_required(self):
+        self.source.write_text("def split_words(text): return text.split()\n", encoding="utf-8")
+
+        def quota_runner(out_dir, prompt, timeout):
+            return {
+                "exit_code": 0,
+                "stdout_tail": "429 额度已用尽，请购买加量包以获取更多额度",
+                "stderr_tail": "",
+            }
+
+        with self.assertRaises(executor.AgenticExecutionError) as caught:
+            executor.execute_code_task(
+                self.root, self.spec, self.build, self.task, runner=quota_runner,
+            )
+        self.assertEqual(caught.exception.code, "CLI_AUTH_REQUIRED")
+
+    def test_reopen_tasks_attaches_change_context_and_requires_effective_change(self):
+        from unittest.mock import patch
+        runtime = agent.RealtimeAgent(self.root, mock=False, auto_exec=False,
+                                      upload_path=self.root / "uploaded.json")
+        base_task = {
+            "kind": "code", "status": "done", "priority": 1, "suggested_role": "ai",
+            "deliverable": "web/app.js", "acceptance_items": [], "attempts": 1,
+            "last_error": "", "artifact_ids": [], "evidence": [],
+        }
+        runtime.tasks = {
+            "T1": {**base_task, "task_id": "T1", "name": "界面体验"},
+            "T2": {
+                **base_task, "task_id": "T2", "name": "已有上下文",
+                "change_context": {"change_id": "CR-KEEP", "summary": "rich", "mode": "repair"},
+            },
+        }
+        runtime.edges = []
+        runtime.layers = [["T1", "T2"]]
+        runtime.order = ["T1", "T2"]
+        with patch.object(runtime, "_prepare_rework"), patch.object(runtime, "_dispatch_ready"):
+            runtime._reopen_tasks(["T1"], "CR-MANUAL-1", "修复三个前端交互细节")
+            runtime._reopen_tasks(["T2"], "CR-KEEP", "rich")
+        self.assertEqual(
+            runtime.tasks["T1"].get("change_context"),
+            {"change_id": "CR-MANUAL-1", "summary": "修复三个前端交互细节"},
+        )
+        self.assertEqual(runtime.tasks["T2"]["change_context"]["mode"], "repair")
+
+        self.source.write_text("def split_words(text): return text.split()\n", encoding="utf-8")
+        captured_prompts = []
+
+        def noop_runner(out_dir, prompt, timeout):
+            captured_prompts.append(prompt)
+            return {"exit_code": 0, "stdout_tail": "done", "stderr_tail": ""}
+
+        reopened_task = dict(self.task, change_context=runtime.tasks["T1"]["change_context"])
+        with self.assertRaises(executor.AgenticExecutionError) as caught:
+            executor.execute_code_task(
+                self.root, self.spec, self.build, reopened_task, runner=noop_runner,
+            )
+        self.assertEqual(caught.exception.code, "NO_EFFECTIVE_CHANGE")
+        self.assertIn("修复三个前端交互细节", captured_prompts[0])

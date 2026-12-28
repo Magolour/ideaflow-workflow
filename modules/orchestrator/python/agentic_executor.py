@@ -581,8 +581,11 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
                   "stderr_tail": _decode(result.stderr)}
     notes = "\n".join(filter(None, (_decode(result.get("stdout_tail") or result.get("stdout")),
                                     _decode(result.get("stderr_tail") or result.get("stderr")))))[-4000:]
+    quota_or_auth_pattern = (
+        r"\b(401|402|403|429)\b|余额不足|额度已用尽|额度不足|insufficient[_ ]quota|quota exceeded"
+    )
     if result.get("exit_code", result.get("returncode")) != 0:
-        code = ("CLI_AUTH_REQUIRED" if re.search(r"\b(401|402|403)\b|余额不足|insufficient quota", notes, re.I)
+        code = ("CLI_AUTH_REQUIRED" if re.search(quota_or_auth_pattern, notes, re.I)
                 else "CLI_FAILED")
         raise AgenticExecutionError(code, notes)
     for name in allowed:
@@ -610,7 +613,9 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
             raise AgenticExecutionError("MISSING_OR_EMPTY_TARGET", name)
         if data != before.get(path, b""):
             changed.append(name)
-    if feedback_repair and not changed:
+    if not changed and re.search(quota_or_auth_pattern, notes, re.I):
+        raise AgenticExecutionError("CLI_AUTH_REQUIRED", notes)
+    if (feedback_repair or (isinstance(change_ctx, dict) and change_ctx)) and not changed:
         raise AgenticExecutionError("NO_EFFECTIVE_CHANGE", "用户意见未产生有效代码改动")
     primary = targets[0].read_bytes()
     return {"path": paths[0], "lines": len(primary.splitlines()),
