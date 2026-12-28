@@ -4594,7 +4594,7 @@ function deliveryGateCard() {
     <h4>${gate.technical_verified ? "当前工程已通过独立验收" : "当前工程尚未获得有效验收"}</h4>
     <p>${reason || "报告与当前规格、工程、测试基线一致。"}</p>
     ${manualGuide}
-    ${S.mode === "live" && tasks().length && tasks().every(t => t.status === "done")
+    ${S.mode === "live" && tasks().length && tasks().every(t => ["done", "skipped"].includes(t.status))
       ? '<button class="btn ghost" data-delivery-recheck="1">重新验收当前版本</button>' : ""}
     ${p.model_usage ? `<p class="muted">模型调用 ${esc(p.model_usage.calls)} / ${esc(p.model_usage.budget)} · Token 与费用以实际提供的数据为准</p>` : ""}
   </div>`;
