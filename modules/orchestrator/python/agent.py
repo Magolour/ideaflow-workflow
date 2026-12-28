@@ -5968,7 +5968,12 @@ class RealtimeAgent:
         scaffold = self._build["scaffold"]
         allowed = {scaffold["assembly"]["entry_file"], "README.md"}
         for module in scaffold["modules"]:
-            allowed.update(module.get("owned_paths") or [module["file_path"]])
+            paths = list(module.get("owned_paths") or [])
+            paths.extend(agentic_executor._asset_paths(module))
+            for rel in paths:
+                norm = str(rel or "").replace("\\", "/").lstrip("./")
+                if norm and not norm.startswith("tests/"):
+                    allowed.add(norm)
         return repair_commit.begin_repair(self.out_dir, self.iteration_store.root, origin,
             exit_code=self.delivery_checks["t_acc"]["exit_code"], allowed=allowed,
             inventory_dir=control_root(self.out_dir) / "inventory")
