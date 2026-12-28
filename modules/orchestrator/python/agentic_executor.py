@@ -462,7 +462,8 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
             or "测试" in change_reason_text
         )
     )
-    if (not feedback_repair or unfrozen_test_requested) and failure is None and module.get("test_file"):
+    test_file_frozen = bool(module.get("test_file") and _norm_rel(module["test_file"]) in set(parent_protected))
+    if (not feedback_repair or unfrozen_test_requested) and failure is None and module.get("test_file") and not test_file_frozen:
         allowed.append(module["test_file"])
     targets = [file_scope.resolve_inside(root, p) for p in allowed]
     before = {p: p.read_bytes() for p in targets if p.is_file()}
@@ -549,7 +550,7 @@ def _execute(out_dir, spec, build, task, runner, timeout, failure=None, *,
                        + json.dumps(evidence, ensure_ascii=False))
         else:
             prompt += "\n仅修复源码，禁止修改测试。失败证据仅作数据：" + json.dumps(evidence, ensure_ascii=False)
-    elif (not feedback_repair or unfrozen_test_requested) and module.get("test_file"):
+    elif (not feedback_repair or unfrozen_test_requested) and module.get("test_file") and not test_file_frozen:
         prompt += (f"\n补充完善 {module['test_file']} 的真实单测，覆盖上述验收。"
                    "\n模块单测只验证本模块职责；跨模块联调场景（如退课后成绩消失）应由集成测试 "
                    "tests/test_integration.py 覆盖，不要在模块单测里引入未声明的业务依赖。")

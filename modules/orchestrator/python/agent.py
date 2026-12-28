@@ -5369,6 +5369,11 @@ class RealtimeAgent:
                         repaired = self._schedule_final_review_repair(review)
                     except Exception as exc:  # noqa: BLE001 - 返修失败保留原评审结果
                         repaired = False
+                        fr_tid = f"FR-R{self._final_review_round}"
+                        if fr_tid in self.tasks and self.tasks[fr_tid].get("status") == "running":
+                            self.tasks[fr_tid]["status"] = "failed"
+                            self.tasks[fr_tid]["finished_at"] = now_iso()
+                            self.tasks[fr_tid]["error"] = f"{type(exc).__name__}: {exc}"
                         self.emit("system", "final_review", self.plan_id or self.instance_id,
                                   "final_review_repair_error",
                                   f"最终评审返修失败：{type(exc).__name__}: {exc}")
