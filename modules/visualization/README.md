@@ -17,6 +17,16 @@ modules/visualization/
 
 ## 一、怎么跑
 
+推荐直接从仓库根目录使用统一启动器（自动拉起需求 `8011` + 编排 `8012` + 工作台 `8080`）：
+
+```bash
+python start_ideaflow.py --mock          # 离线模式
+python start_ideaflow.py                 # API 模型模式
+python start_ideaflow.py --orch-backend cli --cli-config <本地配置.json>
+```
+
+也可以手动分进程启动：
+
 ```bash
 # 1) 真上游
 python modules/orchestrator/python/agent.py serve --port 8000 --out output/demo --mock
@@ -142,8 +152,6 @@ OK  200  13 代理 /api/progress     OK  200  14 代理 /api/job
 
 证据：mock 执行器不真跑命令，交付三态全为 `unverified`（契约第 17/22 条，生成不等于验证），
 这是正确行为，不是缺数据。
-
-截图：`docs/screenshots/member5/`（规格共识矩阵、依赖图含 T{n}T、交付三态与总结卡、回放）。
 
 ## 八、自查
 

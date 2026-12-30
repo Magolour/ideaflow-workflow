@@ -1,7 +1,6 @@
 # 当前限制与待办
 
-> 说明：本文件最初记录首次导入时的状态。2026-11-26 复核后，已解决项移到文末，
-> 未解决项保留在上表。作业 3 的能力清单与排期见 `docs/W11_OBSERVABILITY.md`。
+> 说明：本文件持续记录当前尚未解决的已知限制与已关闭的历史问题。可观测框架说明见 `docs/OBSERVABILITY.md`。
 
 ## 服务型 Web 质量探针的边界
 
@@ -19,10 +18,10 @@
 | 无命令的任务仍要等 AI 回报完成 | 执行器已接入：`cmd:` 走真实命令，`codegen:<model>` 走 T-19 生成，其余记 `manual`；测试任务已能带命令，但只有单文件 Python 有默认命令（`py_compile`），其他技术栈仍 `unverified` | 成员 3/4 |
 | 工程恢复范围（M1–M3） | 8012 从工程会话或检查点重建实例，保留人工门。运行中异常中断标记为 `interrupted`。切换会协调已绑定的 8011 任务暂停，回退只恢复需求运行引用，不回放 8011 内存线程或撤销历史讨论。回退默认暂停，冻结前回退重新分配 T-ACC 作用域。旧工作区不会自动导入。 | 成员 4 |
 | 网页跳过提示与后端将 skipped 视为依赖满足的行为不一致 | 仍未对齐口径 | 成员 4/5 |
-| 未验证真实模型的拆解质量和跨产品通用性 | 真实模型只跑过校园二手书一个想法；估时与验收文案的质量问题见 `docs/SPEC_QUALITY.md` | 全员 |
+| 未验证真实模型的拆解质量和跨产品通用性 | 已用真实模型跑通校园二手书与高校教务管理系统 v2（10 模块 / 98 ACC 全栈 Web），仍需继续扩充更多异构领域案例 | 全员 |
 | 需求基线闭环目前主要用离线 Mock 回归验收 | `baseline` / `critique`（当前稿审查）/ `revise_draft` / `verify_fix` 契约与门禁已生效；真实模型输出不合格会重试或按预算停止，跨产品效果仍需实测 | 成员 2 |
 | 真实浏览器依赖需显式安装 | Web 适配器已接入生成/装配/自检/T-ACC/返修，`scripts/browser_driver.py` 使用 Playwright 执行真实页面动作，优先内置 Chromium，缺失时回退本机 Chrome/Edge；未安装 `playwright` 或没有可用浏览器时浏览器检查明确返回 `blocked`（不会退回 HTTP 判通过）。初始化：`python -m pip install playwright`，按需 `python -m playwright install chromium` | 成员 3/6 |
-| 需求→规格→Web 生成的整链真实模型验证仍有限 | 需求规格阶段已冻结 `app_type`，Web 想法会自动追加 `web_backend.py`（导出 `handle_request`）与 HTML/JS/CSS 资源模块；真实模型 Web 从显式 Web 规格/画像出发已跑通（含 HTML 资产契约自动返修、真实浏览器验收与 T-ACC 通过），但「想法→讨论→规格→画像→Web 交付」的整链真实模型长跑仍需补测 | 成员 2/3 |
+| 需求→规格→Web 生成的整链真实模型验证仍有限 | 需求规格阶段已冻结 `app_type`，已用真实模型（Codex + CodeBuddy CLI）完整跑通「入口 1 想法 → 讨论 → 规格冻结 → 计划 → 10 模块编码与 621 条单测 → T-ACC 100/100 → 最终语义评审 → 交付确认 → 交付后返修 → 真机浏览器实测」全栈 Web 闭环（高校教务管理系统 v2）；更多非教务类复杂 Web 场景仍可持续补测 | 成员 2/3 |
 | 接口契约仍可能退回泛化 `handleNN(payload)` | 验收已改为继承冻结需求；接口数据字段/错误语义/入口动作级契约尚未强制冻结，接口不兼容可能到集成或 T-ACC 才暴露 | 成员 3 |
 | 真实 T-ACC 返修遇到 `CLI_BAD_JSON` 时依赖有限重试 | `cli_provider` 已保留原始输出并在重试时反馈“必须是 JSON 对象”，`tacc_repair` 记录原始输出证据并做有限重试；跨模型/多轮复杂修复仍需真实样本验证 | 成员 3 |
 | 交接视图尚未被执行侧消费 | 规格导出已生成带来源版本/哈希的 `handoff.global.json` 与 `handoff.modules.json`，并支持核对；但 orchestrator 的任务上下文、`plan_adapter`、`project_review`/`final_review` 仍读取 `spec.json` 全文，尚未接入模块视图，因此 final_review 上下文截断问题未由本轮解决，需执行组在 `stage_context.py`、`project_review.py` 等接入 | 成员 3 |
@@ -30,6 +29,16 @@
 | 测试基线审批硬编码「成员 6」 | `scripts/tacc/baseline.py`、`modules/orchestrator/python/agent.py`、`t_acc_pipeline.py` 与 `app.js` 仍硬编码 `human:成员6` 及「请由成员 6 审批」文案；后续面向非本组用户需改为配置化审批人白名单（如 `IDEAFLOW_APPROVER_IDS` 或任意持有效服务端审批凭据的 `human:<审批人>`，向后兼容 `human:成员6`）并产品化前后端文案。 | 成员 4/5/6 |
 | `T-ACC` 覆盖率缺失（`COVERAGE_INCOMPLETE`）误归类为环境故障 | 退出码 3 触发 `t_acc_internal_error`（文案提示“T-ACC 环境或裁判故障”），当实际原因为单测缺少 `boundary` 等用例（`COVERAGE_INCOMPLETE`）时提示具有误导性，后续需与真实环境故障区分并引导补齐单测。 | 成员 4/6 |
 | 讨论中业务变更的真实模型效果 | 队列、去重、过期绑定、阶段边界接线与原子候选已落地；人工输入区分明确变更/问题/普通建议，先保存原文并生成绑定来源版本/哈希/序号的修改预览，待人工确认、补充或撤回后才提交候选基线；确认不等于独立复核通过或发布，仍需既有复核与门禁。请求状态覆盖已收到、生成预览中、待确认、候选待复核、已落实、需补充、处理受阻、已撤回；确认前相关内容变化会重新核对/生成预览。修订按问题保存合法候选并只补缺失项；验收结构检查保留稳定 ACC ID，语义变化交由独立复核，无依据删除与硬约束冲突继续阻断；删除了词语/数字相似度直接裁决冲突的分支。等待修改预览确认时任务进入 `awaiting_human`（不记为门禁失败、不进入快照/规格并释放执行线程），确认、补充或撤回后自动复用唯一恢复任务或从磁盘检查点恢复，不重置预算、不重复应用；确认必须携带预览编号、来源版本与哈希。初稿明确要求不再自动追加不完整空壳条目，改为保存原话覆盖待办并做语义定向分析（关联已有条目或生成完整条目）；恢复按来源分流，只有原始批次缺陷才进入批次重生成，程序补充条目与人工变更条目不做批次索引强校验，旧 `sources=explicit:idea` 保持兼容；确认预览恢复先在候选副本应用成功，再处理不完整条目与发布门禁。离线回归覆盖等待/自动恢复/重启后从磁盘恢复、覆盖待办分析、来源分流与原始批次损坏识别、确认预览候选应用/复核与内部失败持久化、两种业务预览确认、撤回、补充、过期预览、格式失败阻断、批次缺项恢复、验收改写复核、拒绝无依据删除及重复/恢复幂等；真实模型下的跨领域效果仍需补测 | 成员 2 |
+
+## 已解决（2026-12-28 入口 1 全链路与交付后返修实测收口）
+
+| 原问题 | 修复现状 | 证据 |
+| --- | --- | --- |
+| 长篇需求提交 `/api/generate` 受 1200 字硬上限拦截；讨论发布门禁误降级已落地的 `interaction`/`start` | `MAX_IDEA` 提升至 12000 字；`_delivery_value_grounded` 按 `app_type` token 与空白归一化子串校验接地 | `modules/requirements/ideaflow/server.py`、`baseline.py`；`modules/requirements/tests/test_web.py`、`test_no_keyword_decision.py` |
+| 纯前端静态资源目录模块（`write_paths: ["web/"]`）缺接口报 `MISSING_INTERFACES`；多页面 `web/*.html` 等声明产物被 `scaffold_check` 误判未登记 | `scaffold_contract` 自动展开目录型前端资源；`delivery_files` 读取 `deliverables.pages/assets/required` 并支持目录前缀匹配 | `modules/orchestrator/python/scaffold_contract.py`、`delivery_files.py`；`tests/test_scaffold_contract.py` |
+| 确定性评审误报 `pathlib.Path`/领域伪类型注解与同源单测跨模块 import 域类型；621 条单测验证 60s 硬超时 | `_annotation_compatible` 与 `_test_quality` 放行合法类型兼容与同源域类型导入；`verify_agentic_delivery` 默认超时调至 180s | `modules/orchestrator/python/codegen.py`、`review_gate.py`、`agentic_executor.py`；`tests/test_closed_loop_gaps.py`、`test_style_and_review.py` |
+| `FR-R*` 返修缺 `round` 崩溃且失败不可重试；大图上下文截断致 `manual_required`（0 阻断/全覆盖/0 异常）死锁交付确认 | `_record_module_repair` 与 `_human_op` 支持 `FR-R*` 重试；`delivery_gate()` 仅在 `blocking==0`、`errors==[]`、全 ACC 覆盖且 `web_quality` 未失败时放行签收 | `modules/orchestrator/python/agent.py`；`tests/test_project_review.py` |
+| 手动返修 `_reopen_tasks` 未透传 `summary` 到 `change_context`、完成后未刷新 G1 清单哈希；CLI 零退出码报 `429 额度已用尽` 或无改动假绿 | `_reopen_tasks` 写入 `change_context`；已存在 `manifest.json` 时自动刷新 G1；`agentic_executor` 拦截 0 退出码额度耗尽（`CLI_AUTH_REQUIRED`）与返修零改动（`NO_EFFECTIVE_CHANGE`） | `modules/orchestrator/python/agent.py`、`agentic_executor.py`；`tests/test_agentic_executor.py` |
 
 ## 已解决（2026-12-26 P0 验收前稳定性收口）
 
@@ -44,7 +53,7 @@
 
 | 原限制 | 现状 | 证据 |
 | --- | --- | --- |
-| 上下游模块尚未集成，需求和可视化模块为协作占位 | 已打通：想法 → 讨论 → 规格 → 计划 → 编排 → 交付，真实模型全程跑通 | `output/front-live/`；`docs/MEMBER_1_ACCEPTANCE.md` |
+| 上下游模块尚未集成，需求和可视化模块为协作占位 | 已打通：想法 → 讨论 → 规格 → 计划 → 编排 → 交付，真实模型全程跑通 | `tests/test_integration.py`、`tests/test_workbench_entry.py` |
 | resource 边参与阻塞调度 | 已修：`resource` 边不参与分层与调度 | `agent.py` 的 `planned_edges`/`topo_layers`；`tests/test_scheduling.py` |
 | 原型 normalize_tasks 丢弃描述、估时、规格引用 | 已修：描述、`estimate_days`、`requirement_refs`、`design_refs`、`write_paths` 均保留并透传 | `entry.py` 的 `normalize_tasks`；`tests/test_api_gaps.py` 的来源断言 |
 
@@ -83,6 +92,6 @@
 | 受控生成回退 | 存在 `scaffold_contract.json` 时找不到模块/契约非法必须拒绝；只有完全无骨架的历史独立任务保留旧单文件路径 | 成员 3 |
 | 标准规格兼容 | `project_adapters` 历史兼容要求完整正文哈希匹配可信标准文件；重算哈希的新版本失去旧兼容 | 成员 3 |
 | 真实模型端到端 | 本轮补齐了静态 Web 机制测试与离线回归，CLI / 单文件离线 Web / 服务型 Web 三类真实模型长跑仍需按有限预算补测 | 全员 |
-+| 恢复与证据绑定 | `load_save` 恢复时重新核对规格/计划/骨架输入绑定，缺失或不匹配会清空验收证据并阻塞（`SOURCE_BINDING_MISMATCH`）；模型调用记录带 `run_id`、阶段、角色、任务与输入/输出哈希 | 成员 3 |
-+| 静态单文件 Web T-ACC | 静态 Web 由 `StaticWebAdapter` 以 `file://` 执行 page/browser 用例；G1 改为校验离线入口与必需产物，不再要求 HTTP 启动与 Python 入口套壳 | 成员 3/6 |
-+| 交付契约边界调整后的真实运行 | CLI 真实需求→规格→计划→画像→8 模块生成→单测→装配全部跑通，T-ACC 第 1 次仅 1 条错误文案不匹配（要求含「除数不能为零」，实现为「非法表达式或除数为零」）；自动返修定位到 `MOD-M-01` 改写后破坏单测/示例自检，达到返修上限停止。静态单文件 Web 真实运行已生成并装配 `index.html`，画像把中文按钮文案当 CSS 选择器导致浏览器点击超时；现已增加 CSS 选择器校验与提示。服务型 Web 13 模块画像 3 次生成均在「单元测试预期与 ACC 错配」失败，尚未进入编码。以上均保留原始输出/失败 attempt 证据，未用 mock 冒充通过 | 全员 |
+| 恢复与证据绑定 | `load_save` 恢复时重新核对规格/计划/骨架输入绑定，缺失或不匹配会清空验收证据并阻塞（`SOURCE_BINDING_MISMATCH`）；模型调用记录带 `run_id`、阶段、角色、任务与输入/输出哈希 | 成员 3 |
+| 静态单文件 Web T-ACC | 静态 Web 由 `StaticWebAdapter` 以 `file://` 执行 page/browser 用例；G1 改为校验离线入口与必需产物，不再要求 HTTP 启动与 Python 入口套壳 | 成员 3/6 |
+| 交付契约边界调整后的真实运行 | CLI 真实需求→规格→计划→画像→8 模块生成→单测→装配全部跑通，T-ACC 第 1 次仅 1 条错误文案不匹配（要求含「除数不能为零」，实现为「非法表达式或除数为零」）；自动返修定位到 `MOD-M-01` 改写后破坏单测/示例自检，达到返修上限停止。静态单文件 Web 真实运行已生成并装配 `index.html`，画像把中文按钮文案当 CSS 选择器导致浏览器点击超时；现已增加 CSS 选择器校验与提示。服务型 Web 13 模块画像 3 次生成均在「单元测试预期与 ACC 错配」失败，尚未进入编码。以上均保留原始输出/失败 attempt 证据，未用 mock 冒充通过 | 全员 |

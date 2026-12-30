@@ -20,8 +20,9 @@ runs/
 **/.llm_config.json
 **/cli-config.local.json
 
-# 运行产物与本地 CI 日志（判定证据不入库）
+# 运行产物、导出包与本地 CI 日志（判定证据不入库）
 artifacts/
+exports/
 
 # local temp clones and tool caches
 .tmp-*/
