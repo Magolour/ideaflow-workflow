@@ -196,6 +196,47 @@ class PlanRecoveryTest(unittest.TestCase):
             self.assertIn("T0", saved["error"])
             self.assertEqual(agent.snapshot()["plan_generation"]["status"], "failed")
 
+    def test_cli_topological_task_order_canonicalized_and_repair_includes_frozen_deps(self):
+        spec = spec_data()
+        tasks = valid_tasks(spec)
+        # Reorder tasks as [T3, T1, T2] while keeping each task_id <-> design_refs binding exact
+        reordered = [tasks[2], tasks[0], tasks[1]]
+        calls = []
+
+        def provider_topo(system, prompt, request_id="spec_parse"):
+            calls.append(prompt)
+            return {"tasks": json.loads(json.dumps(reordered))}
+
+        plan = plan_from_spec_llm(spec, with_test_tasks=False, provider=provider_topo)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([t["task_id"] for t in plan["tasks"]], ["T1", "T2", "T3"])
+        self.assertEqual([t["design_refs"] for t in plan["tasks"]], [["M-01"], ["M-02"], ["M-03"]])
+
+        # Swapped design_refs must still be rejected even when task_id set is {T1, T2, T3}
+        bad_binding = json.loads(json.dumps(reordered))
+        bad_binding[0]["design_refs"] = ["M-01"]
+        with self.assertRaises(PlanValidationError):
+            _validate_plan_tasks({"tasks": bad_binding}, spec, cli=True,
+                                 mapping=plan_adapter._module_task_map(spec),
+                                 module_deps=plan_adapter._module_dependencies(
+                                     spec, plan_adapter._module_task_map(spec)))
+
+        # When attempt 1 fails estimate_days > 3, attempt 2 repair prompt includes frozen_dependencies
+        bad_days = json.loads(json.dumps(tasks))
+        bad_days[1]["estimate_days"] = 3.8
+        repair_prompts = []
+
+        def provider_repair(system, prompt, request_id="spec_parse"):
+            repair_prompts.append(prompt)
+            if len(repair_prompts) == 1:
+                return {"tasks": json.loads(json.dumps(bad_days))}
+            return {"tasks": json.loads(json.dumps(tasks))}
+
+        repaired_plan = plan_from_spec_llm(spec, with_test_tasks=False, provider=provider_repair)
+        self.assertEqual(len(repair_prompts), 2)
+        self.assertIn("frozen_dependencies", repair_prompts[1])
+        self.assertEqual([t["task_id"] for t in repaired_plan["tasks"]], ["T1", "T2", "T3"])
+
 
 if __name__ == "__main__":
     unittest.main()

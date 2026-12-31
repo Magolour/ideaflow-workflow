@@ -1025,7 +1025,7 @@ class RealtimeAgent:
             if task.get("historical_retained") is True:
                 continue
             row = task.get("execution") or {}
-            if (task.get("status") == "running" and row.get("process_state") == "unknown"
+            if (task.get("status") in {"running", "pending"} and row.get("process_state") == "unknown"
                     and tid in self.paused):
                 row["process_state"] = "exited"
                 row["status"] = "interrupted"
@@ -2373,7 +2373,7 @@ class RealtimeAgent:
             action = "approve"
         if action == "retry" and (
                 gate["gate_type"] != "task_failed" or not task
-                or task["status"] != "failed" or packet.get("task_id", task_id) != task_id):
+                or task["status"] not in {"failed", "pending"} or packet.get("task_id", task_id) != task_id):
             raise ValueError("只能重试队首失败人工门对应的任务")
 
         if recheck:
@@ -2455,12 +2455,13 @@ class RealtimeAgent:
                 raise ValueError(f"任务 {task_id} 未处于暂停状态")
             self.paused.discard(task_id)
             row = task.get("execution") or {}
-            if task.get("status") == "running" and row.get("process_state") == "unknown":
+            if task.get("status") in {"running", "pending"} and row.get("process_state") == "unknown":
                 row["process_state"] = "exited"
                 task["status"] = "pending"
             self.emit(f"human:{operator}", "task", task_id, "task_resumed",
                       f"恢复 {task['name']}")
             self._dispatch_ready()
+            self._ensure_auto_executor()
 
     def _agentic_runner(self, stage, task_id):
         # CLI runs under the workspace lock. Never acquire the scheduler lock here.
@@ -2848,14 +2849,19 @@ class RealtimeAgent:
         reopened = []
         for task_id in targets:
             task = self.tasks[task_id]
-            # Only a manual repair needs a new execution gate. Ordinary retries
-            # keep their failure review separate from the delivery confirmation.
-            if task.get("suggested_role") == "human" and task_id.startswith("T-ACC-R"):
+            # Confirmed rework (prepared=True: /api/change/confirm or feedback apply)
+            # and manual T-ACC-R* repairs close stale task_failed gates up front;
+            # legacy /api/events change-reopen keeps failure review separate from delivery.
+            if prepared or (task.get("suggested_role") == "human" and task_id.startswith("T-ACC-R")):
                 for gate in list(self.pending_gates):
                     if gate["object_id"] == task_id and gate["gate_type"] == "task_failed":
                         self._gate_close("human:web", row=gate)
             task["status"] = "pending"
             task["attempts"] = 0
+            self.paused.discard(task_id)
+            exec_row = task.get("execution")
+            if isinstance(exec_row, dict) and exec_row.get("process_state") == "unknown":
+                exec_row["process_state"] = "exited"
             if summary:
                 existing_ctx = task.get("change_context")
                 if not isinstance(existing_ctx, dict) or existing_ctx.get("change_id") != change_id:
@@ -2864,6 +2870,8 @@ class RealtimeAgent:
                         "summary": summary,
                     }
             reopened.append(task_id)
+        if not self.pending_gates and self.status == "waiting_human" and not self.global_paused:
+            self.status = "running"
 
         self.list_version = self._bump(self.list_version, "v")
         self.graph_id = self._bump(self.graph_id, "G-v")
@@ -5738,11 +5746,14 @@ class RealtimeAgent:
                             "requirement_refs": list((target_mod or {}).get("requirement_ids") or []),
                             "repair_round": self._final_review_round,
                         }
-                        result = agentic_executor.repair_task(
-                            work, self.spec or {}, self._build, repair_task,
-                            {"command": "repair:final_review",
-                             "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)},
-                            runner=self._agentic_runner("repair", f"{task_id}:entry"))
+                        with agentic_executor._workspace_lock(work):
+                            result = agentic_executor._execute(
+                                work, self.spec or {}, self._build, repair_task,
+                                self._agentic_runner("repair", f"{task_id}:entry"),
+                                agentic_executor._default_timeout(),
+                                failure={"command": "repair:final_review",
+                                         "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)},
+                                target_paths=repair_task["write_paths"])
                     elif isinstance(profile.get("web"), dict) and target_mod is not None:
                         result = web_project.repair_target(
                             work, self.spec or {}, scaffold, profile,
@@ -5789,11 +5800,14 @@ class RealtimeAgent:
                             "requirement_refs": list(module.get("requirement_ids") or []),
                             "repair_round": self._final_review_round,
                         }
-                        result = agentic_executor.repair_task(
-                            work, self.spec or {}, self._build, repair_task,
-                            {"command": "repair:final_review",
-                             "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)},
-                            runner=self._agentic_runner("repair", f"{task_id}:{identifier}"))
+                        with agentic_executor._workspace_lock(work):
+                            result = agentic_executor._execute(
+                                work, self.spec or {}, self._build, repair_task,
+                                self._agentic_runner("repair", f"{task_id}:{identifier}"),
+                                agentic_executor._default_timeout(),
+                                failure={"command": "repair:final_review",
+                                         "stdout_tail": json.dumps(failure["final_review"], ensure_ascii=False)},
+                                target_paths=repair_task["write_paths"])
                     elif not isinstance(profile.get("web"), dict):
                         failures.append(f"{identifier}: 缺少 Web 画像，无法返修前端资源")
                         continue

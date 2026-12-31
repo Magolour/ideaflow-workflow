@@ -808,6 +808,21 @@ def check(project_root: str | Path, scaffold: dict[str, Any],
     module_rows = []
     for module_id in required_ids:
         if file_by_id.get(module_id) == entry_norm:
+            has_defs = any(
+                isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                for n in tree.body
+            )
+            if not has_defs:
+                issues.append({
+                    "code": "ENTRY_EMPTY_SHELL",
+                    "module_id": module_id,
+                    "detail": f"入口文件 {entry_rel} 缺少模块 {module_id} 的实际函数或类定义",
+                })
+            module_rows.append({
+                "module_id": module_id, "module": paths.get(module_id) or entry_rel,
+                "imported": True, "called": has_defs,
+                "status": "passed" if has_defs else "failed",
+            })
             continue
         imported_path = paths.get(module_id)
         if not imported_path:
@@ -840,6 +855,10 @@ def check(project_root: str | Path, scaffold: dict[str, Any],
     if dynamic:
         issues.append({"code": "DYNAMIC_IMPORT_UNSUPPORTED",
                        "detail": "入口使用动态导入，防套壳无法静态确认：" + "、".join(dynamic[:3])})
+
+    if not module_rows and not issues:
+        issues.append({"code": "NO_REQUIRED_MODULES",
+                       "detail": "骨架未声明任何必须检查的上游模块"})
 
     status = "passed" if not issues and module_rows else "failed"
     return {

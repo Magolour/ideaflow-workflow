@@ -1210,6 +1210,7 @@ function confirmSpecAndSubmit() {
     requireText: true,
     textLabel: "确认人姓名（真实签字，必填）",
     textValue: previousSignature ? previousSignature.signer : "",
+    requireReason: false,
     reasonLabel: "备注（可选）",
     onOk: async (reason, signerRaw) => {
       const signer = String(signerRaw || "").trim();
@@ -7753,6 +7754,7 @@ function confirmSnapshot(runId, version, hash) {
     requireText: true,
     textLabel: "确认人姓名（必填）",
     textValue: (currentJob && currentJob.confirmed_by) || "",
+    requireReason: false,
     reasonLabel: "备注（可选）",
     confirmLabel: "确认并继续",
     onOk: async (reason, actorRaw) => {
@@ -11340,12 +11342,16 @@ function editSpecItem(itemId) {
 /* ---------------------------------------------------------------- 10. 弹层 */
 let modalHandler = null;
 function openModal(opts) {
-  const { title, hint, content, confirmLabel, needReason, reasonLabel, requireText, textLabel, textValue, onOk } = opts;
+  const { title, hint, content, confirmLabel, needReason, requireReason, reasonLabel, reasonPlaceholder, requireText, textLabel, textValue, onOk } = opts;
+  const reasonRequired = requireReason !== undefined
+    ? Boolean(requireReason)
+    : Boolean(requireText && needReason !== false);
   $("#modalTitle").textContent = title;
   $("#modalHint").textContent = hint || "";
   $("#modalReasonField").hidden = needReason === false;
   $("#modalReasonLabel").textContent = reasonLabel || "理由";
   $("#modalReason").value = "";
+  $("#modalReason").placeholder = reasonPlaceholder || (reasonRequired ? "写清原因，会写入决策记录" : "可选填写备注，会写入决策记录");
   const previewField = $("#modalPreview");
   if (previewField) {
     previewField.hidden = !content;
@@ -11371,7 +11377,7 @@ function openModal(opts) {
     const reason = $("#modalReason").value.trim();
     const textEl = $("#modalText");
     const text = textEl ? textEl.value.trim() : undefined;
-    if (requireText && needReason !== false && !reason) { showModalError("理由必填"); return; }
+    if (reasonRequired && !reason) { showModalError("理由必填"); return; }
     if (textEl && !text) { showModalError("文本不能为空"); return; }
     $("#modalOk").disabled = true;
     try {

@@ -199,6 +199,26 @@ def check_scaffold(out_dir) -> dict:
     if declared == 0:
         issues.append("骨架未声明任何模块（declared_modules=0，禁止零模块通过）")
 
+    spec_shared_paths: set[str] = set()
+    spec_path = out_dir / "spec.json"
+    if spec_path.is_file():
+        try:
+            spec_doc = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            spec_doc = None
+        if isinstance(spec_doc, dict) and isinstance(spec_doc.get("modules"), list):
+            path_owners: dict[str, set[str]] = {}
+            for mod in spec_doc["modules"]:
+                if not isinstance(mod, dict):
+                    continue
+                mid = str(mod.get("id") or mod.get("module_id") or "").strip()
+                for wp in mod.get("write_paths") or []:
+                    wp_str = str(wp or "").strip()
+                    if wp_str:
+                        key = Path(wp_str).as_posix().casefold()
+                        path_owners.setdefault(key, set()).add(mid or str(id(mod)))
+            spec_shared_paths = {k for k, owners in path_owners.items() if len(owners) > 1}
+
     files: list[tuple[str, str, dict]] = []
     seen_ids: set[str] = set()
     seen_paths: set[str] = set()
@@ -220,7 +240,7 @@ def check_scaffold(out_dir) -> dict:
             issues.append(f"模块 {name} 缺少文件路径（支持 file_path/file/path）")
             continue
         norm_rel = Path(relative).as_posix().casefold()
-        if norm_rel in seen_paths:
+        if norm_rel in seen_paths and norm_rel not in spec_shared_paths:
             issues.append(f"重复的模块文件路径：{relative}")
         else:
             seen_paths.add(norm_rel)
@@ -301,6 +321,8 @@ def check_scaffold(out_dir) -> dict:
         own = sibling_tokens_by_module.get(id(item), _module_tokens(item))
         for other_name, _other_relative, other in files:
             if other is item:
+                continue
+            if Path(_other_relative).as_posix().casefold() == Path(relative).as_posix().casefold():
                 continue
             other_tokens = sibling_tokens_by_module.get(id(other), _module_tokens(other))
             if imported & other_tokens and not (other_tokens & allowed):

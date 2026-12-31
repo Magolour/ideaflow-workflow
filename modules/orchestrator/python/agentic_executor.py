@@ -2009,6 +2009,36 @@ def build_agentic_case_mapping(out_dir: Path, spec: dict, scaffold: dict, profil
         add(ids, raw["category"], raw["test_ref"], "external", **links,
             executor=raw.get("executor", "cli"), execution=raw["execution"], expected=raw["expected"],
             **{k: raw[k] for k in ("source_ref", "oracle_ref", "timeout_seconds") if k in raw})
+    if profile.get("capability") == "web_service":
+        non_py_ids = {
+            m["module_id"] for m in scaffold["modules"]
+            if m.get("language", "python") != "python" and not m.get("test_file")
+        }
+        if non_py_ids:
+            acc_owners: dict[str, set[str]] = {}
+            for m in scaffold["modules"]:
+                for acc_id in _module_acceptance(m, rows):
+                    acc_owners.setdefault(acc_id, set()).add(m["module_id"])
+            covered_pairs = {
+                (acc_id, str(e.get("category") or ""))
+                for e in entries for acc_id in (e.get("acceptance_ids") or [])
+            }
+            grouped: dict[tuple[tuple[str, ...], str], list[str]] = {}
+            for row in rows:
+                acc_id = row["id"]
+                owners = acc_owners.get(acc_id, set())
+                if not owners or not owners.issubset(non_py_ids):
+                    continue
+                for kind in categories.get(acc_id, ()):
+                    if (acc_id, kind) in covered_pairs:
+                        continue
+                    grouped.setdefault((tuple(sorted(owners)), kind), []).append(acc_id)
+            for (owners_tuple, kind), acc_ids in grouped.items():
+                add(acc_ids, kind, f"web:page:/:{kind}", "external",
+                    module_ids=list(owners_tuple),
+                    executor="page",
+                    execution={"path": "/", "method": "GET"},
+                    expected={"status": 200, "contains": ["<html", "<script"]})
     parent_cases = _load_parent_baseline_cases(root, spec)
     if parent_cases:
         entries = _preserve_parent_cases(parent_cases, entries)

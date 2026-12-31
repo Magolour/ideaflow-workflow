@@ -909,6 +909,30 @@ class ProjectReviewTest(unittest.TestCase):
             self.assertIsNone(runtime.delivery_checks)
             self.assertEqual(called, ["complete"])
 
+    def test_shard_file_limit_preserves_18kb_entry_file_untruncated(self):
+        self.assertGreaterEqual(project_review.MAX_SHARD_FILE_CHARS, 24000)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Build an ~18 KB app.py whose do_GET() sits near the bottom (past 14 KB)
+            padding = "# padding line for shard budget test\n" * 450
+            (root / "app.py").write_text(
+                padding + "def do_GET(self):\n    return self._send_json(200, [])\n",
+                encoding="utf-8",
+            )
+            entries, _ = project_review.project_files(root)
+            app_entry = next(row for row in entries if row["path"] == "app.py")
+            self.assertFalse(app_entry["truncated"])
+            self.assertIn("def do_GET", app_entry["content"])
+
+    def test_non_python_final_review_repair_calls_execute_directly(self):
+        import agent as orch_agent
+        src = Path(orch_agent.__file__).read_text(encoding="utf-8")
+        marker = 'elif str(module.get("language") or "python") != "python":'
+        start = src.index(marker)
+        block = src[start:start + 950]
+        self.assertIn("agentic_executor._execute(", block)
+        self.assertNotIn("agentic_executor.repair_task(", block)
+
 
 if __name__ == "__main__":
     unittest.main()

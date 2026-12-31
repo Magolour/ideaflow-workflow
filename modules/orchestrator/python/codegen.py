@@ -769,8 +769,19 @@ def validate_module_source(code: str, module: dict, scaffold: dict) -> list[str]
         return [f"语法错误：第 {error.lineno} 行 {error.msg}"]
     defined: set[str] = set()
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             defined.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            defined.add(node.name)
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defined.add(f"{node.name}.{child.name}")
+                elif isinstance(child, ast.Assign):
+                    for target in child.targets:
+                        if isinstance(target, ast.Name):
+                            defined.add(f"{node.name}.{target.id}")
+                elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
+                    defined.add(f"{node.name}.{child.target.id}")
         elif isinstance(node, ast.Assign):
             defined.update(target.id for target in node.targets if isinstance(target, ast.Name))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):

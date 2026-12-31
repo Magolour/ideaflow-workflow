@@ -650,6 +650,32 @@ class ProviderFailureStopTest(unittest.TestCase):
                 runtime._provider("s", "u", request_id="codegen:T1")
             self.assertEqual(error.exception.category, "budget")
 
+    def test_validate_module_source_recognizes_class_method_exports(self):
+        import codegen
+        module = {
+            "module_id": "MOD-M-03",
+            "file_path": "app.py",
+            "import_path": "app",
+            "allowed_imports": [],
+            "exports": [
+                {"name": "ScoreStore.initialize", "kind": "class", "signature": "ScoreStore.initialize(db_path)"},
+                {"name": "ScoreStore.list_scores", "kind": "class", "signature": "ScoreStore.list_scores()"},
+            ],
+        }
+        scaffold = {"modules": [module]}
+        good_code = (
+            "class ScoreStore:\n"
+            "    @classmethod\n"
+            "    def initialize(cls, db_path):\n"
+            "        return cls()\n"
+            "    def list_scores(self):\n"
+            "        return []\n"
+        )
+        self.assertEqual(codegen.validate_module_source(good_code, module, scaffold), [])
+        missing_code = "class ScoreStore:\n    def list_scores(self):\n        return []\n"
+        problems = codegen.validate_module_source(missing_code, module, scaffold)
+        self.assertTrue(any("ScoreStore.initialize" in item for item in problems), problems)
+
 
 if __name__ == "__main__":
     unittest.main()

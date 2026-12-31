@@ -933,6 +933,12 @@ def _validate_plan_tasks(data: dict, spec: dict, *, cli: bool = False,
         known.add(task_id)
         parsed.append((index, item, task_id))
 
+    if (cli and not duplicate_ids and expected_ids
+            and len(parsed) == len(expected_ids) and known == set(expected_ids)):
+        if [tid for _, _, tid in parsed] != expected_ids:
+            by_id = {tid: item for _, item, tid in parsed}
+            parsed = [(idx, by_id[tid], tid) for idx, tid in enumerate(expected_ids)]
+
     if cli:
         if len(raw_tasks) != len(modules):
             errors.append(
@@ -1096,7 +1102,7 @@ def _plan_rules(spec: dict, *, cli: bool, mapping: dict[str, str] | None = None,
             "不得删除已冻结依赖、不得自依赖或成环、不得为满足未知依赖凭空增加占位任务。"
             "根任务 depends_on 为空数组。"
             f"格式示例（与本次规格模块一致）：{example}。"
-            "每个任务 0.5~3 天；requirement_refs 只能使用规格里出现过的编号；"
+            "每个任务 estimate_days 必须在 0.5~3 天内（若规格模块估时超过 3 天，单任务 estimate_days 封顶填 3）；requirement_refs 只能使用规格里出现过的编号；"
             "不得增加规格没有的需求或功能；"
             f"不要输出解释{budget_text}。"
         )
@@ -1118,6 +1124,7 @@ def _plan_rules(spec: dict, *, cli: bool, mapping: dict[str, str] | None = None,
 
 def _plan_repair_prompt(*, original_output, errors: list[str], spec: dict,
                         mapping: dict[str, str] | None = None,
+                        module_deps: dict[str, list[str]] | None = None,
                         cli: bool = False) -> str:
     valid_ids = ("、".join(f"{mid}→{tid}" for mid, tid in (mapping or {}).items())
                  if cli and mapping else "仅可引用原计划里已存在的 task_id")
@@ -1130,9 +1137,16 @@ def _plan_repair_prompt(*, original_output, errors: list[str], spec: dict,
         "valid_task_ids": valid_ids,
         "field_errors": errors,
     }
+    if cli and mapping and module_deps:
+        payload["frozen_dependencies"] = {
+            mapping[mid]: list(deps)
+            for mid, deps in module_deps.items()
+            if mid in mapping and deps
+        }
     return (
         "上一次计划未通过校验。只修正 field_errors 指出的字段，"
-        "其他有效字段与原计划保持完全一致；不得删除未知依赖制造通过，"
+        "其他有效字段与原计划保持完全一致；保留所有已冻结的 frozen_dependencies 与其他任务已正确的 depends_on/design_refs，不要调换任务依赖关系；"
+        "不得删除未知依赖制造通过，"
         "不得为消除未知引用凭空增加占位任务。\n"
         "来源规格与错误："
         + json.dumps(payload, ensure_ascii=False)
@@ -1179,7 +1193,7 @@ def plan_from_spec_llm(spec: dict, *, plan_id: str | None = None,
         if attempt == 2 and last_errors:
             prompt = (PLAN_SYSTEM_PROMPT + "\n" + _plan_repair_prompt(
                 original_output=last_output, errors=last_errors, spec=spec,
-                mapping=mapping, cli=cli_mode))
+                mapping=mapping, module_deps=module_deps, cli=cli_mode))
         record = {
             "attempt": attempt,
             "kind": "initial" if attempt == 1 else "repair",

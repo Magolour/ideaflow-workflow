@@ -1584,3 +1584,82 @@ class Check(unittest.TestCase):
             )
         self.assertEqual(caught.exception.code, "NO_EFFECTIVE_CHANGE")
         self.assertIn("修复三个前端交互细节", captured_prompts[0])
+
+        # Legacy change-reopen (prepared=False) clears paused/unknown state while keeping task_failed gate
+        runtime.tasks["T1"]["status"] = "failed"
+        runtime.tasks["T1"]["execution"] = {"process_state": "unknown", "status": "interrupted"}
+        runtime.paused.add("T1")
+        runtime.status = "waiting_human"
+        runtime.pending_gates = [{"gate_type": "task_failed", "object_id": "T1", "waiting_for": "human", "pending": True}]
+        runtime.waiting_on = runtime.pending_gates[0]
+        with patch.object(runtime, "_prepare_rework"), patch.object(runtime, "_dispatch_ready"):
+            runtime._reopen_tasks(["T1"], "CR-REOPEN-LEGACY", "传统重开")
+        self.assertEqual(len(runtime.pending_gates), 1)
+        self.assertEqual(runtime.status, "waiting_human")
+        self.assertNotIn("T1", runtime.paused)
+        self.assertEqual(runtime.tasks["T1"]["execution"]["process_state"], "exited")
+
+        # Confirmed rework (prepared=True) must close stale task_failed gate and resume running
+        runtime.tasks["T1"]["status"] = "failed"
+        runtime.tasks["T1"]["execution"] = {"process_state": "unknown", "status": "interrupted"}
+        runtime.paused.add("T1")
+        runtime.status = "waiting_human"
+        runtime.pending_gates = [{"gate_type": "task_failed", "object_id": "T1", "waiting_for": "human", "pending": True}]
+        runtime.waiting_on = runtime.pending_gates[0]
+        with patch.object(runtime, "_prepare_rework"), patch.object(runtime, "_dispatch_ready"):
+            runtime._reopen_tasks(["T1"], "CR-REOPEN-2", "修复失败任务", prepared=True)
+        self.assertEqual(runtime.pending_gates, [])
+        self.assertEqual(runtime.status, "running")
+        self.assertNotIn("T1", runtime.paused)
+        self.assertEqual(runtime.tasks["T1"]["execution"]["process_state"], "exited")
+
+    def test_web_service_case_mapping_covers_non_python_frontend_only_accs(self):
+        spec = {
+            "spec_id": "SPEC-WS-FE",
+            "version": 1,
+            "modules": [
+                {"id": "M-01", "name": "后端", "write_paths": ["app.py"], "acceptance_ids": ["ACC-R-01-01"]},
+                {"id": "M-02", "name": "前端", "write_paths": ["static/index.html"], "acceptance_ids": ["ACC-R-02-01"]},
+            ],
+            "acceptance": [
+                {
+                    "id": "ACC-R-01-01", "requirement_id": "R-01", "module_ids": ["M-01"],
+                    "criterion": "GET /api/health 返回 ok", "input": "GET /api/health", "expected": "200 ok",
+                    "category_applicability": {"normal": "required", "boundary": "not_applicable", "error": "not_applicable"},
+                    "category_reasons": {"boundary": "健康检查无边界分支", "error": "仅正常路径"},
+                },
+                {
+                    "id": "ACC-R-02-01", "requirement_id": "R-02", "module_ids": ["M-02"],
+                    "criterion": "前端棋盘正常渲染", "input": "打开首页", "expected": "显示棋盘",
+                    "category_applicability": {"normal": "required", "boundary": "not_applicable", "error": "not_applicable"},
+                    "category_reasons": {"boundary": "初始渲染无边界", "error": "无错误分支"},
+                },
+            ],
+        }
+        scaffold = {
+            "modules": [
+                {
+                    "module_id": "MOD-M-01", "file_path": "app.py", "language": "python",
+                    "import_path": "app", "test_file": "tests/test_app.py",
+                    "acceptance_ids": ["ACC-R-01-01"], "requirement_ids": ["R-01"],
+                },
+                {
+                    "module_id": "MOD-M-02", "file_path": "static/index.html", "language": "html",
+                    "import_path": "static/index.html", "test_file": "",
+                    "acceptance_ids": ["ACC-R-02-01"], "requirement_ids": ["R-02"],
+                },
+            ],
+        }
+        profile = {"capability": "web_service", "entry_file": "app.py", "web": {"health_path": "/api/health"}, "delivery_contract": {}}
+        (self.root / "tests").mkdir(parents=True, exist_ok=True)
+        (self.root / "tests" / "test_app.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_acc_r_01_01_normal(self):\n        self.assertEqual(200, 200)\n",
+            encoding="utf-8",
+        )
+        doc = executor.build_agentic_case_mapping(self.root, spec, scaffold, profile, write=False)
+        covered = {acc for row in doc["cases"] for acc in row.get("acceptance_ids", [])}
+        self.assertIn("ACC-R-01-01", covered)
+        self.assertIn("ACC-R-02-01", covered)
+        fe_cases = [row for row in doc["cases"] if "ACC-R-02-01" in row.get("acceptance_ids", [])]
+        self.assertEqual(fe_cases[0]["executor"], "page")

@@ -266,6 +266,66 @@ const sendEvent = async packet => { sent.push(packet); };
                                 capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证可选备注弹窗")
+    def test_optional_reason_modal_allows_empty_remark_for_snapshot_and_spec_confirm(self):
+        js = self.js
+        snap_fn = js[js.index("function confirmSnapshot("):js.index("function confirmSnapshot(") + 600]
+        spec_fn = js[js.index("function confirmSpecAndSubmit("):js.index("function confirmSpecAndSubmit(") + 600]
+        self.assertIn("requireReason: false", snap_fn)
+        self.assertIn("requireReason: false", spec_fn)
+        modal = js[js.index("let modalHandler"):js.index("let toastTimer")]
+        script = """
+const assert = require("node:assert/strict");
+const nodes = new Map();
+const $ = key => nodes.get(key);
+for (const id of ["modalTitle", "modalHint", "modalReasonField", "modalReasonLabel",
+                  "modalReason", "modalError", "modalOk", "modal"]) nodes.set("#" + id, {});
+$("#modalReasonField").before = wrap => nodes.set("#" + wrap.id, wrap);
+const document = {createElement() {
+  const input = {focus() {}};
+  return {set innerHTML(_value) { nodes.set("#modalText", input); },
+          querySelector() { return input; },
+          remove() { nodes.delete("#modalTextField"); nodes.delete("#modalText"); }};
+}};
+const setTimeout = callback => callback();
+const esc = text => text;
+const errorMessage = error => error.message;
+""" + modal + """
+(async () => {
+  const calls = [];
+  openModal({
+    title: "确认需求快照",
+    requireText: true,
+    textLabel: "确认人姓名（必填）",
+    textValue: "陈宇翔",
+    requireReason: false,
+    reasonLabel: "备注（可选）",
+    onOk: async (reason, actor) => { calls.push({reason, actor}); },
+  });
+  assert.equal($("#modalReasonField").hidden, false);
+  assert.match($("#modalReason").placeholder, /可选/);
+  await modalHandler();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {reason: "", actor: "陈宇翔"});
+  assert.equal($("#modal").hidden, true);
+
+  let requiredCalled = false;
+  openModal({
+    title: "提交原因",
+    requireText: true,
+    textValue: "内容",
+    reasonLabel: "提交原因",
+    onOk: async () => { requiredCalled = true; },
+  });
+  await modalHandler();
+  assert.equal(requiredCalled, false);
+  assert.equal($("#modalError").textContent, "理由必填");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script.encode("utf-8"),
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     def test_old02_placeholder_stats_and_delivery_warning(self):
         """OLD-02：执行/交付页展示占位、未验证、真实产物；有风险时交付要二次确认。"""
         for token in ("manual_placeholder_count", "unverified_count", "generated_file_count",

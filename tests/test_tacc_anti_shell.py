@@ -381,6 +381,33 @@ if False:
             self.assertEqual("failed", res_dead["status"])
             self.assertIn("MODULE_NOT_CALLED", {i["code"] for i in res_dead["issues"]})
 
+    def test_single_file_entry_modules_pass_when_defined_and_fail_when_empty(self) -> None:
+        scaffold = {
+            "modules": [
+                {"module_id": "MOD-M-01", "file_path": "app.py", "import_path": "app"},
+                {"module_id": "MOD-M-03", "file_path": "app.py", "import_path": "app"},
+            ],
+            "assembly": {"entry_file": "app.py", "must_import_modules": ["MOD-M-01", "MOD-M-03"]},
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            ok_dir = Path(folder) / "ok"
+            ok_dir.mkdir()
+            (ok_dir / "app.py").write_text(
+                "class ScoreStore:\n    pass\n\ndef handle_request():\n    return 200\n",
+                encoding="utf-8",
+            )
+            res_ok = anti_shell.check(ok_dir, scaffold, "app.py")
+            self.assertEqual("passed", res_ok["status"], res_ok)
+            self.assertEqual(len(res_ok["modules"]), 2)
+            self.assertTrue(all(row["status"] == "passed" for row in res_ok["modules"]))
+
+            empty_dir = Path(folder) / "empty"
+            empty_dir.mkdir()
+            (empty_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+            res_empty = anti_shell.check(empty_dir, scaffold, "app.py")
+            self.assertEqual("failed", res_empty["status"])
+            self.assertIn("ENTRY_EMPTY_SHELL", {i["code"] for i in res_empty["issues"]})
+
 
 if __name__ == "__main__":
     unittest.main()

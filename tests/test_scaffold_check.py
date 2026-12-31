@@ -231,6 +231,30 @@ class ScaffoldCheckTest(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertTrue(any("app.js" in issue for issue in report["issues"]))
 
+    def test_shared_file_path_allowed_only_when_frozen_in_spec(self):
+        self.contract({
+            "modules": [
+                {"module_id": "MOD-M-01", "file_path": "app.py", "language": "python", "import_path": "app"},
+                {"module_id": "MOD-M-02", "file_path": "app.py", "language": "python", "import_path": "app"},
+            ],
+            "assembly": {"entry_file": "app.py", "must_import_modules": ["MOD-M-01", "MOD-M-02"]},
+        })
+        self.write("app.py", "def handle():\n    return 200\n")
+        # Without spec.json declaring shared write_paths, duplicate file_path is still rejected
+        failed = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(failed["status"], "failed")
+        self.assertTrue(any("重复的模块文件路径" in issue for issue in failed["issues"]))
+        # When frozen spec.json explicitly assigns both modules to app.py, scaffold_check passes
+        self.write("spec.json", json.dumps({
+            "spec_id": "SPEC-SHARED",
+            "modules": [
+                {"id": "M-01", "write_paths": ["app.py"]},
+                {"id": "M-02", "write_paths": ["app.py"]},
+            ],
+        }))
+        passed = scaffold_check.check_scaffold(self.out)
+        self.assertEqual(passed["status"], "passed", passed["issues"])
+
 
 if __name__ == "__main__":
     unittest.main()
